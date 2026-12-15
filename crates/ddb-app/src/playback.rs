@@ -221,6 +221,20 @@ fn plan(
     }) else {
         return segments;
     };
+    // The same explicit encoding used for import also applies to local
+    // continuous CUE pregap reconstruction. Do not silently decode a
+    // different charset when prefs are invalid.
+    let cue_options = if rows.iter().take(128).any(|row| row.track.cue.is_some()) {
+        match crate::files::cue_options() {
+            Ok(options) => Some(options),
+            Err(err) => {
+                eprintln!("deadbeef-rs: CUE lookahead disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     for row in rows.iter().take(128) {
         let track = &row.track;
         if track.key.uri != first.key.uri || track.key.stream != first.key.stream {
@@ -230,7 +244,10 @@ fn plan(
         let mut range = track.key.range;
         let mut pregap_frames = 0;
         if track.cue.is_some() {
-            if let Ok(cue) = ddb_core::reload_cue_track(track, &Default::default(), &probe) {
+            let Some(options) = &cue_options else {
+                break;
+            };
+            if let Ok(cue) = ddb_core::reload_cue_track(track, options, &probe) {
                 pregap_frames = cue.pregap_frames;
                 if let Some(index00) = cue.index00 {
                     if previous_end == Some(index00.range.start) {

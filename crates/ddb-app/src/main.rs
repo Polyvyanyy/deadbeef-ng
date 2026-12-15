@@ -221,6 +221,7 @@ fn run(
         .transpose()?
         .unwrap_or_default();
     network::configure(&prefs);
+    files::configure_cue_preferences(paths.as_ref().map(|paths| paths.preferences.clone()));
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
     let (selected, audio_options, device_profile) =
         preferences::audio_setup(selection, device.as_deref(), &prefs)?;

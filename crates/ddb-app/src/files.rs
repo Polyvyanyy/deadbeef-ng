@@ -1,7 +1,30 @@
 use crate::playback;
-use ddb_core::{Command, Control, ImportOptions, Player};
+use ddb_core::{
+    config::Preferences, cue_preferences::CueImportPreferences, Command, Control, ImportOptions,
+    Player,
+};
 use ddb_plugin_api::Track;
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::OnceLock};
+
+static CUE_PREFERENCES: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub fn configure_cue_preferences(path: Option<PathBuf>) {
+    let _ = CUE_PREFERENCES.set(path);
+}
+
+fn cue_options_from(prefs: &Preferences) -> io::Result<ImportOptions> {
+    let mut options = ImportOptions::default();
+    CueImportPreferences::from_preferences(prefs)?.apply_to(&mut options);
+    Ok(options)
+}
+
+pub fn cue_options() -> io::Result<ImportOptions> {
+    if let Some(path) = CUE_PREFERENCES.get().and_then(Option::as_ref) {
+        cue_options_from(&Preferences::load(path)?)
+    } else {
+        Ok(ImportOptions::default())
+    }
+}
 
 pub fn add(player: &Player, paths: Vec<PathBuf>, append: bool) -> io::Result<()> {
     let mut files = Vec::new();
@@ -19,8 +42,7 @@ pub fn add(player: &Player, paths: Vec<PathBuf>, append: bool) -> io::Result<()>
         files.push(path);
     }
     if !files.is_empty() {
-        let result =
-            ddb_core::import_media_paths(&files, &ImportOptions::default(), &playback::probe)?;
+        let result = ddb_core::import_media_paths(&files, &cue_options()?, &playback::probe)?;
         for note in result.warnings.into_iter().take(12) {
             eprintln!("deadbeef-rs: {note}");
         }
@@ -504,5 +526,37 @@ mod tests {
             })
             .unwrap();
         assert!(service.execute(FileRequest::Save(request)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod cue_tests {
+    use super::*;
+    use ddb_core::{CueCharset, ProbedSource};
+
+    #[test]
+    fn application_options_use_the_saved_encoding_for_only_the_exact_local_sheet() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let sheet = temp.path().join("album.cue");
+        let wave = temp.path().join("album.wav");
+        std::fs::write(&wave, b"identity only; fake source clock in this test")?;
+        std::fs::write(&sheet, b"FILE album.wav WAVE\r\nTRACK 01 AUDIO\r\nTITLE \"\xd2\xe8\xf5\xee\"\r\nINDEX 01 00:00:00\r\n")?;
+        let sheet = sheet.canonicalize()?;
+        let mut prefs = Preferences::default();
+        let mut cue = CueImportPreferences::from_preferences(&prefs)?;
+        cue.set_charset(&sheet, CueCharset::named("cp1251")?)?;
+        cue.write_to(&mut prefs)?;
+        let persisted = temp.path().join("preferences.json");
+        prefs.save(&persisted)?;
+        let options = cue_options_from(&Preferences::load(&persisted)?)?;
+        let imported = ddb_core::import_media_paths(&[sheet], &options, &|_| {
+            Ok(ProbedSource {
+                sample_rate: 44_100,
+                total_frames: Some(44_100),
+            })
+        })?;
+        assert_eq!(imported.tracks[0].tags["title"], [String::from("Тихо")]);
+        Ok(())
     }
 }
