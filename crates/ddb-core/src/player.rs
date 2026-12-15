@@ -11,7 +11,7 @@ use ddb_plugin_api::{TagMap, TrackKey};
 use smart_tab::SmartTab;
 pub use smart_tab::{SmartTabSnapshot, SmartTabToken};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -870,6 +870,26 @@ impl State {
         };
     }
 
+    fn first_in_play_order(&self, mut matches: impl FnMut(&Entry) -> bool) -> Option<EntryId> {
+        let (&first, remaining) = self.order.split_first()?;
+        // A repeat of the first album normally ends here. Otherwise find the
+        // eligible live rows once; only the playback order chooses the winner.
+        if self.entry(first).is_some_and(|(_, entry)| matches(&entry)) {
+            return Some(first);
+        }
+        if remaining.is_empty() {
+            return None;
+        }
+        let eligible: HashSet<_> = self
+            .tabs
+            .values()
+            .flat_map(|tab| tab.data.entries.iter())
+            .filter(|entry| entry.id != first && matches(entry))
+            .map(|entry| entry.id)
+            .collect();
+        remaining.iter().copied().find(|id| eligible.contains(id))
+    }
+
     fn successor(&mut self, current: Option<EntryId>, natural_end: bool) -> Option<EntryId> {
         self.refresh_order(current);
         let pos = current.and_then(|id| self.order.iter().position(|x| *x == id));
@@ -887,10 +907,8 @@ impl State {
                     .and_then(|id| self.entry(id))
                     .is_none_or(|(_, next)| group != self.group(&next.track, ShuffleMode::Albums))
                 {
-                    return self.order.iter().copied().find(|id| {
-                        self.entry(*id).is_some_and(|(_, e)| {
-                            group == self.group(&e.track, ShuffleMode::Albums)
-                        })
+                    return self.first_in_play_order(|row| {
+                        group == self.group(&row.track, ShuffleMode::Albums)
                     });
                 }
             }
@@ -3318,6 +3336,100 @@ mod tests {
         let stopped = player.snapshot().playhead;
         assert_eq!(stopped.status, PlaybackStatus::Stopped);
         assert_eq!(stopped.wire_format, None);
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_album_wrap_is_linear_for_an_album_at_the_end_of_a_large_tab() -> io::Result<()> {
+        const ROWS: usize = 100_000;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let album_track = |name: &str, album: &str| {
+            let mut track = ddb_playlist::uri_track(name);
+            track.tags.insert("album".into(), vec![album.into()]);
+            track
+        };
+        let mut tracks = vec![album_track("/synthetic/library/earlier.flac", "Earlier"); ROWS - 2];
+        tracks.push(album_track("/synthetic/library/first.flac", "Repeat"));
+        tracks.push(album_track("/synthetic/library/end.flac", "Repeat"));
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks,
+        })?;
+        let before = player.snapshot();
+        let expected = before.tabs[0].entries[ROWS - 2].id;
+        let last = before.tabs[0].entries[ROWS - 1].id;
+        player.apply(Command::SetLoop(LoopMode::Album))?;
+        let epoch = play_audibly(&player, last)?;
+
+        // Count the actual eligible-row checks in the fallback, not wall time.
+        let checked = {
+            let mut state = player.lock();
+            state.refresh_order(Some(last));
+            let album = state.group(&before.tabs[0].entries[ROWS - 1].track, ShuffleMode::Albums);
+            let mut checked = 0;
+            assert_eq!(
+                state.first_in_play_order(|row| {
+                    checked += 1;
+                    state.group(&row.track, ShuffleMode::Albums) == album
+                }),
+                Some(expected)
+            );
+            checked
+        };
+        assert_eq!(checked, ROWS);
+        // Previously each candidate 1..=99,999 started a new sequential ID lookup.
+        let old_id_comparisons = (ROWS as u64 - 1) * ROWS as u64 / 2;
+        eprintln!("album wrap: old {old_id_comparisons} ID comparisons; new {checked} eligibility checks plus at most {ROWS} playback-order entries");
+
+        assert!(player.report_ended(epoch));
+        let after = player.snapshot();
+        assert_eq!(after.playhead.entry, Some(expected));
+        assert_ne!(after.playhead.epoch, epoch);
+        assert_eq!(after.active, before.active);
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_album_uses_playback_order_across_tabs_not_playlist_walk_order() -> io::Result<()> {
+        let player = Player::new();
+        let first_tab = player.snapshot().active.unwrap();
+        let second_tab = player.create_tab("Library")?;
+        let track = |name, album: &str| {
+            let mut row = ddb_playlist::uri_track(name);
+            row.tags.insert("album".into(), vec![album.into()]);
+            row
+        };
+        player.apply(Command::Insert {
+            tab: first_tab,
+            at: None,
+            tracks: vec![
+                track("/synthetic/a.flac", "Repeat"),
+                track("/synthetic/end.flac", "Repeat"),
+            ],
+        })?;
+        player.apply(Command::Insert {
+            tab: second_tab,
+            at: None,
+            tracks: vec![
+                track("/synthetic/other.flac", "Other"),
+                track("/synthetic/b.flac", "Repeat"),
+            ],
+        })?;
+        let snapshot = player.snapshot();
+        let first = snapshot.tabs[0].entries[0].id;
+        let last = snapshot.tabs[0].entries[1].id;
+        let unrelated = snapshot.tabs[1].entries[0].id;
+        let expected = snapshot.tabs[1].entries[1].id;
+        player.set_all_tabs(true);
+        player.apply(Command::SetShuffle(ShuffleMode::Tracks))?;
+        player.apply(Command::SetLoop(LoopMode::Album))?;
+        let epoch = play_audibly(&player, last)?;
+        // Explicitly fix the generated order to make the cross-tab assertion deterministic.
+        player.lock().order = vec![unrelated, expected, first, last];
+        assert!(player.report_ended(epoch));
+        assert_eq!(player.snapshot().playhead.entry, Some(expected));
         Ok(())
     }
 
