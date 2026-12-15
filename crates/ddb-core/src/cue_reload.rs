@@ -1,0 +1,418 @@
+//! Read-only previews for an explicitly selected external CUE sheet.
+use super::*;
+use ddb_plugin_api::{Entry, EntryId};
+use std::sync::Arc;
+
+pub use ddb_cue::CueCharset;
+
+const MAX_RELOAD_ROWS: usize = 4096;
+const MAX_RELOAD_SOURCES: usize = 512;
+
+#[derive(Clone)]
+pub struct CueReloadPreview {
+    pub(crate) sheet_uri: String,
+    charset: CueCharset,
+    original: Vec<u8>,
+    pub(crate) rows: Vec<CueReloadRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CueReloadRow {
+    pub(crate) entry: EntryId,
+    pub(crate) before: Arc<Track>,
+    pub(crate) after: CueTrack,
+}
+
+impl CueReloadRow {
+    pub fn entry(&self) -> EntryId {
+        self.entry
+    }
+
+    pub fn before(&self) -> &Track {
+        &self.before
+    }
+
+    pub fn replacement(&self) -> &CueTrack {
+        &self.after
+    }
+}
+
+impl CueReloadPreview {
+    pub fn sheet_uri(&self) -> &str {
+        &self.sheet_uri
+    }
+
+    pub fn charset(&self) -> CueCharset {
+        self.charset
+    }
+
+    pub fn rows(&self) -> &[CueReloadRow] {
+        &self.rows
+    }
+
+    pub(crate) fn verify_current_sheet(&self) -> io::Result<()> {
+        let path = Path::new(&self.sheet_uri);
+        if fs::canonicalize(path)? != path || read_sheet(&self.sheet_uri)? != self.original {
+            return Err(invalid("CUE changed after preview; reload it again"));
+        }
+        Ok(())
+    }
+}
+
+fn read_sheet(uri: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Vfs::default()
+        .open(uri)?
+        .take(CUE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CUE_LIMIT {
+        return Err(invalid("CUE sheet exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+/// Re-read one exact local sidecar from selected existing occurrences. This
+/// does not change a playlist, save settings, or write to any media. A changed
+/// FILE mapping must be re-imported, never silently paired with a new image.
+pub fn preview_cue_reload(
+    entries: &[Entry],
+    charset: CueCharset,
+    probe: &ProbeSource<'_>,
+) -> io::Result<CueReloadPreview> {
+    let origin = entries
+        .first()
+        .and_then(|entry| entry.track.cue.as_ref())
+        .filter(|origin| !origin.embedded)
+        .ok_or_else(|| invalid("select tracks from one external local CUE sheet"))?;
+    let path = local_path(&origin.sheet_uri)?;
+    if !path.is_absolute() || !cue_file(&path) {
+        return Err(invalid("CUE reload needs an absolute local .cue origin"));
+    }
+    let path = fs::canonicalize(path)?;
+    let sheet_uri = display_path(&path)?;
+    if sheet_uri != origin.sheet_uri {
+        return Err(invalid("CUE origin no longer points to the same sheet"));
+    }
+
+    let mut ids = BTreeSet::new();
+    if entries.len() > MAX_RELOAD_ROWS
+        || entries.iter().any(|entry| {
+            !ids.insert(entry.id)
+                || !entry
+                    .track
+                    .cue
+                    .as_ref()
+                    .is_some_and(|origin| !origin.embedded && origin.sheet_uri == sheet_uri)
+        })
+    {
+        return Err(invalid("reload requires distinct rows from one CUE sheet"));
+    }
+
+    let options = ImportOptions::default();
+    let mut importer = Importer::new(&options, probe);
+    let original = read_sheet(&sheet_uri)?;
+    let sheet = ddb_cue::parse(&original, charset.label())?;
+    let base = path
+        .parent()
+        .ok_or_else(|| invalid("CUE path has no directory"))?;
+    let files: BTreeSet<_> = sheet.file_names().collect();
+    if files.len() > MAX_RELOAD_SOURCES {
+        return Err(invalid("too many CUE sources in a reload"));
+    }
+    let paths: BTreeMap<_, _> = files
+        .into_iter()
+        .map(|file| {
+            let candidate = fs::canonicalize(base.join(file.replace('\\', "/")))?;
+            if !fs::metadata(&candidate)?.is_file() {
+                return Err(invalid("CUE FILE is not a regular local media file"));
+            }
+            Ok((file.to_owned(), display_path(&candidate)?))
+        })
+        .collect::<io::Result<_>>()?;
+
+    let indexed: BTreeMap<_, _> = sheet
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "AUDIO")
+        .map(|entry| (entry.number, entry))
+        .collect();
+    let mut selected = BTreeSet::new();
+    for entry in entries {
+        let cue = entry
+            .track
+            .cue
+            .as_ref()
+            .ok_or_else(|| invalid("CUE reference missing"))?;
+        let number = cue.number;
+        let source = indexed
+            .get(&number)
+            .and_then(|entry| entry.indices.get(&1))
+            .and_then(|index| paths.get(&index.file))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CUE track no longer exists"))?;
+        // Check each selected row before probing any source or reading tags.
+        if entry.track.key.uri != *source || entry.track.key.stream.is_some() {
+            return Err(invalid(
+                "CUE track refers to a different source; re-import the sheet",
+            ));
+        }
+        selected.insert(number);
+    }
+
+    let sources = paths
+        .iter()
+        .map(|(file, uri)| Ok((file.clone(), importer.source(uri)?)))
+        .collect::<io::Result<_>>()?;
+    let mut tracks: Vec<_> = sheet
+        .resolve(&sheet_uri, &sources)?
+        .into_iter()
+        .filter(|cue| {
+            cue.track
+                .cue
+                .as_ref()
+                .is_some_and(|origin| selected.contains(&origin.number))
+        })
+        .collect();
+    importer.enrich_cue(&mut tracks);
+    let resolved: BTreeMap<_, _> = tracks
+        .into_iter()
+        .filter_map(|track| Some((track.track.cue.as_ref()?.number, track)))
+        .collect();
+
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            let cue = entry
+                .track
+                .cue
+                .as_ref()
+                .ok_or_else(|| invalid("CUE reference missing"))?;
+            let after = resolved
+                .get(&cue.number)
+                .ok_or_else(|| invalid("CUE track missing from results"))?;
+            if after.track.cue.as_ref() != Some(cue) {
+                return Err(invalid("CUE identity changed"));
+            }
+            Ok(CueReloadRow {
+                entry: entry.id,
+                before: entry.track.clone(),
+                after: after.clone(),
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(CueReloadPreview {
+        sheet_uri,
+        charset,
+        original,
+        rows,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, Control, PlaybackStatus, Player};
+    use ddb_cue::Segment;
+    use ddb_plugin_api::TrackRange;
+
+    const HEAD: &[u8] = b"FILE album.flac WAVE\r\nTRACK 01 AUDIO\r\n  TITLE \"";
+    const TAIL: &[u8] = b"\"\r\n INDEX 01 00:00:00\r\nTRACK 02 AUDIO\r\n TITLE \"Other\"\r\n PREGAP 00:00:02\r\n INDEX 00 00:00:74\r\n INDEX 01 00:01:01\r\n";
+
+    fn probe(_: &str) -> io::Result<ProbedSource> {
+        Ok(ProbedSource {
+            sample_rate: 44_100,
+            total_frames: Some(132_300),
+        })
+    }
+
+    fn sheet(title: &[u8]) -> Vec<u8> {
+        [HEAD, title, TAIL].concat()
+    }
+
+    fn fixture(path: &Path) -> io::Result<(PathBuf, Player, ddb_plugin_api::PlaylistId)> {
+        let sidecar = path.join("album.cue");
+        fs::write(path.join("album.flac"), b"synthetic media for the probe")?;
+        fs::write(&sidecar, sheet(b"Old title"))?;
+        let imported = import_media_paths(
+            std::slice::from_ref(&sidecar),
+            &ImportOptions::default(),
+            &probe,
+        )?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: imported.tracks,
+        })?;
+        Ok((sidecar, player, tab))
+    }
+
+    #[test]
+    fn decodes_selected_windows_1251_and_gbk_and_bom_without_losing_exact_gaps() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (file, player, _) = fixture(dir.path())?;
+        let snapshot = player.snapshot();
+        let rows = &snapshot.tabs[0].entries;
+        for (encoding, fixture, title) in [
+            (
+                CueCharset::named("cp1251")?,
+                sheet(&[0xd2, 0xe8, 0xf5, 0xee]),
+                "Тихо",
+            ),
+            (
+                CueCharset::named("gb2312")?,
+                sheet(&[0xd6, 0xd0, 0xce, 0xc4]),
+                "中文",
+            ),
+            (
+                CueCharset::AUTO,
+                [&[0xef, 0xbb, 0xbf][..], &sheet("Ночь".as_bytes())].concat(),
+                "Ночь",
+            ),
+        ] {
+            fs::write(&file, &fixture)?;
+            let preview = preview_cue_reload(rows, encoding, &probe)?;
+            assert_eq!(preview.sheet_uri(), file.to_str().unwrap());
+            assert_eq!(preview.charset(), encoding);
+            assert_eq!(preview.rows()[0].entry(), rows[0].id);
+            assert_eq!(preview.rows()[0].replacement().track.tags["title"], [title]);
+            assert_eq!(
+                preview.rows()[0].replacement().track.key.range,
+                TrackRange::new(0, Some(43_512))?
+            );
+            let second = preview.rows()[1].replacement();
+            assert_eq!(
+                second.track.key.range,
+                TrackRange::new(44_688, Some(132_300))?
+            );
+            assert_eq!(second.pregap_frames, 1_176);
+            assert_eq!(
+                second.index00.as_ref().unwrap().range,
+                TrackRange::new(43_512, Some(44_688))?
+            );
+            assert_eq!(
+                second.segments(true).first(),
+                Some(&Segment::Silence(1_176))
+            );
+            assert!(
+                matches!(second.segments(false).first(), Some(Segment::Source(key)) if *key == second.track.key)
+            );
+            assert_eq!(fs::read(&file)?, fixture);
+            assert_eq!(player.snapshot(), snapshot);
+        }
+        assert!(preview_cue_reload(rows, CueCharset::named("windows-1251")?, &probe).is_err());
+        assert!(CueCharset::named("replacement").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_id_selection_queue_and_live_playback_with_atomic_sidecar_guard() -> io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (file, player, tab) = fixture(dir.path())?;
+        let initial = player.snapshot();
+        let ids: Vec<_> = initial.tabs[0].entries.iter().map(|row| row.id).collect();
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[0], ids[1]],
+        })?;
+        player.enqueue(&[ids[1], ids[0]])?;
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let current = player.snapshot().playhead;
+        assert!(player.report_ready(current.epoch, 44_100, Some(43_512), true));
+        assert!(player.report_position(current.epoch, 10_000));
+        player.apply(Command::Pause)?;
+        let live = player.snapshot();
+
+        let altered = String::from_utf8(sheet(b"New title"))
+            .unwrap()
+            .replace("00:00:74", "00:00:73")
+            .replace("00:01:01", "00:01:00");
+        fs::write(&file, &altered)?;
+        let preview = preview_cue_reload(&live.tabs[0].entries, CueCharset::AUTO, &probe)?;
+        assert_eq!(
+            preview.rows()[1].replacement().track.key.range.start,
+            44_100
+        );
+        assert_eq!(
+            player.apply_cue_reload(&preview).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(player.snapshot(), live);
+
+        player.apply(Command::Stop)?;
+        let stopped = player.snapshot();
+        fs::write(&file, b"temporary incomplete file")?;
+        assert!(player.apply_cue_reload(&preview).is_err());
+        assert_eq!(player.snapshot(), stopped);
+        fs::write(&file, &altered)?;
+        assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+        let background = player.create_tab("Background")?;
+        player.apply(Command::Insert {
+            tab: background,
+            at: None,
+            tracks: vec![uri_track("unrelated.flac")],
+        })?;
+        let background_entry = player.snapshot().tabs[1].entries[0].id;
+        player.apply(Command::PlayEntry(background_entry))?;
+        let unrelated = player.snapshot();
+        assert_eq!(player.apply_cue_reload(&preview)?, 2);
+        let reloaded = player.snapshot();
+        assert_eq!(reloaded.playhead, unrelated.playhead);
+        assert_eq!(reloaded.playing, unrelated.playing);
+        assert_eq!(
+            reloaded.tabs[0]
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(reloaded.tabs[0].selected, stopped.tabs[0].selected);
+        assert_eq!(reloaded.queue, stopped.queue);
+        assert_eq!(
+            reloaded.tabs[0].entries[0].track.tags["title"],
+            ["New title"]
+        );
+        assert_eq!(reloaded.tabs[0].entries[1].track.key.range.start, 44_100);
+        assert_eq!(
+            reloaded.tabs[0].entries[0].track.cue,
+            initial.tabs[0].entries[0].track.cue
+        );
+        assert!(player.apply_cue_reload(&preview).is_err());
+        assert_eq!(player.snapshot(), reloaded);
+        assert_eq!(fs::read(&file)?, altered.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_changed_file_reference_does_not_probe_or_mutate() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (file, player, _) = fixture(dir.path())?;
+        let snapshot = player.snapshot();
+        let rows = &snapshot.tabs[0].entries;
+        let count = std::cell::Cell::new(0);
+        let measured = |uri: &str| {
+            count.set(count.get() + 1);
+            probe(uri)
+        };
+        fs::write(dir.path().join("other.flac"), b"not selected")?;
+        let redirected = String::from_utf8(sheet(b"Different source"))
+            .unwrap()
+            .replace("FILE album.flac", "FILE other.flac");
+        fs::write(&file, redirected)?;
+        assert!(preview_cue_reload(rows, CueCharset::AUTO, &measured).is_err());
+        assert_eq!(count.get(), 0);
+        fs::write(
+            &file,
+            b"FILE album.flac WAVE\nTRACK 02 AUDIO\n INDEX 01 00:00:00\n",
+        )?;
+        assert!(preview_cue_reload(rows, CueCharset::AUTO, &measured).is_err());
+        assert_eq!(count.get(), 0);
+        fs::remove_file(&file)?;
+        assert!(preview_cue_reload(rows, CueCharset::AUTO, &measured).is_err());
+        assert_eq!(count.get(), 0);
+        assert_eq!(player.snapshot(), snapshot);
+        Ok(())
+    }
+}

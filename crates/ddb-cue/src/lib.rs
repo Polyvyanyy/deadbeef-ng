@@ -51,13 +51,39 @@ pub struct CueTrack {
     pub postgap_frames: u64,
 }
 
+/// An explicit supported label, or automatic BOM/UTF-8/detector selection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CueCharset(Option<&'static str>);
+
+impl CueCharset {
+    pub const AUTO: Self = Self(None);
+
+    pub fn named(label: &str) -> io::Result<Self> {
+        Encoding::for_label_no_replacement(label.as_bytes())
+            .map(|codec| Self(Some(codec.name())))
+            .ok_or_else(|| invalid("unknown or unsupported CUE encoding"))
+    }
+
+    /// Canonical encoding_rs label, absent when using automatic detection.
+    pub fn label(self) -> Option<&'static str> {
+        self.0
+    }
+}
+
 fn decode(bytes: &[u8], encoding: Option<&str>) -> io::Result<(String, &'static Encoding, usize)> {
     if bytes.len() > MAX_SHEET_BYTES {
         return Err(invalid("CUE sheet exceeds size limit"));
     }
     let bom = Encoding::for_bom(bytes);
     let encoding = if let Some(label) = encoding {
-        Encoding::for_label(label.as_bytes()).ok_or_else(|| invalid("unknown CUE encoding"))?
+        let selected = Encoding::for_label_no_replacement(label.as_bytes())
+            .ok_or_else(|| invalid("unknown or unsupported CUE encoding"))?;
+        if bom.is_some_and(|(found, _)| found != selected) {
+            return Err(invalid(
+                "selected CUE encoding conflicts with the byte-order mark",
+            ));
+        }
+        selected
     } else if let Some((encoding, _)) = bom {
         encoding
     } else if std::str::from_utf8(bytes).is_ok() {

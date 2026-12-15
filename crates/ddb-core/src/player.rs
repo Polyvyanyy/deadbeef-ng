@@ -1625,6 +1625,84 @@ impl Player {
         refreshed.len()
     }
 
+    /// Apply a read-only CUE preview atomically to the same existing rows.
+    /// Call off the UI and audio threads: the sidecar is checked again before
+    /// acquiring the player lock, so a changed or missing sheet is rejected.
+    /// Existing entry IDs, selection, order and queue are not replaced. A
+    /// same-sheet or same-image play plan may already include authored gaps
+    /// and upcoming rows, so leave the entire preview pending until it stops.
+    pub fn apply_cue_reload(&self, preview: &CueReloadPreview) -> io::Result<usize> {
+        preview.verify_current_sheet()?;
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "player has shut down",
+            ));
+        }
+        for row in &preview.rows {
+            let (tab, entry) = state
+                .entry(row.entry)
+                .ok_or_else(|| bad("CUE reload row no longer exists"))?;
+            state.editable(tab)?;
+            if entry.track != row.before {
+                return Err(bad("CUE reload is stale; preview the current rows again"));
+            }
+        }
+        if state.playing.as_ref().is_some_and(|playing| {
+            let track = &playing.track;
+            track
+                .cue
+                .as_ref()
+                .is_some_and(|cue| !cue.embedded && cue.sheet_uri == preview.sheet_uri)
+                || preview.rows.iter().any(|row| {
+                    row.before.key.uri == track.key.uri && row.before.key.stream == track.key.stream
+                })
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stop playback of this CUE sheet before applying its reload",
+            ));
+        }
+        let replacements: BTreeMap<_, _> = preview
+            .rows
+            .iter()
+            .filter(|row| row.before.as_ref() != &row.after.track)
+            .map(|row| (row.entry, Arc::new(row.after.track.clone())))
+            .collect();
+        if replacements.is_empty() {
+            return Ok(0);
+        }
+
+        for tab in state.tabs.values_mut() {
+            if let Some(origin) = &mut tab.origin {
+                if let Some(format) = origin
+                    .path
+                    .to_str()
+                    .and_then(|path| PlaylistFormat::from_name(path).ok())
+                {
+                    origin.tags_dirty |= tab.data.entries.iter().any(|row| {
+                        replacements.get(&row.id).is_some_and(|next| {
+                            format == PlaylistFormat::Json
+                                || exported_tags_changed(format, &row.track, &next.tags)
+                        })
+                    });
+                }
+            }
+            if tab.refresh_tracks(&replacements) {
+                tab.data.revision = tab.data.revision.wrapping_add(1);
+            }
+        }
+        let State { undo, redo, .. } = &mut *state;
+        for edit in undo.iter_mut().chain(redo.iter_mut()) {
+            for tab in edit.before.values_mut().chain(edit.after.values_mut()) {
+                tab.refresh_tracks(&replacements);
+            }
+        }
+        state.changed();
+        Ok(replacements.len())
+    }
+
     pub fn history(&self) -> Vec<HistoryEntry> {
         self.lock().recent.iter().cloned().collect()
     }

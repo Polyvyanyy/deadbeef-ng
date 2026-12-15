@@ -10,6 +10,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[path = "cue_reload.rs"]
+mod cue_reload;
+pub use cue_reload::{preview_cue_reload, CueCharset, CueReloadPreview, CueReloadRow};
+
 const CUE_LIMIT: u64 = 8 * 1024 * 1024;
 const IMPORT_LIMIT: usize = 1_000_000;
 
