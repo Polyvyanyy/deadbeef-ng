@@ -90,7 +90,9 @@ pub fn resolve_chapter_ranges(
 /// apply to every audio stream; QuickTime text chapters are distinct and
 /// currently return `Unsupported`. Ogg Vorbis and Opus use the comment
 /// header from the requested logical stream, or the default audio stream
-/// in the first Ogg link. Other formats yield an empty list.
+/// in the first Ogg link. Matroska uses the default (or first) simple
+/// edition. Alternate timelines, nested, linked, and track-specific chapter
+/// atoms are not resolved. Other formats yield an empty list.
 pub fn read_chapters(source: &mut dyn Media, stream: Option<u32>) -> io::Result<Vec<Chapter>> {
     if !source.is_seekable() {
         return Err(io::Error::new(
@@ -107,6 +109,9 @@ pub fn read_chapters(source: &mut dyn Media, stream: Option<u32>) -> io::Result<
         if &prefix[..4] == b"OggS" {
             source.seek(SeekFrom::Start(0))?;
             return crate::ogg_chapters::read(source, stream);
+        }
+        if prefix[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+            return crate::matroska_chapters::read(source, length);
         }
         if &prefix[4..] == b"ftyp" {
             return mp4_chapters(source, length);

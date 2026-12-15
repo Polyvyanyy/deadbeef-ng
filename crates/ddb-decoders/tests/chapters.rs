@@ -342,3 +342,239 @@ fn ogg_bad_chapter_headers_fail_without_reordering_or_merging() {
         []
     );
 }
+
+fn ebml(id: &[u8], data: &[u8]) -> Vec<u8> {
+    let bytes = data.len();
+    let width = (1..=4).find(|&w| bytes < (1 << (7 * w)) - 1).unwrap();
+    let size = ((1u32 << (7 * width)) | bytes as u32).to_be_bytes();
+    [id, &size[4 - width..], data].concat()
+}
+
+fn ebml_uint(id: &[u8], value: u64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    ebml(id, &bytes[first..])
+}
+
+fn matroska_segment(data: &[u8], unknown: bool) -> Vec<u8> {
+    let header = ebml(&[0x1a, 0x45, 0xdf, 0xa3], &ebml(&[0x42, 0x82], b"matroska"));
+    let segment_id = [0x18, 0x53, 0x80, 0x67];
+    if unknown {
+        [&header[..], &segment_id, &[0xff], data].concat()
+    } else {
+        [header, ebml(&segment_id, data)].concat()
+    }
+}
+
+fn mkv_atom(start: u64, end: Option<u64>, title: &str, extra: &[u8]) -> Vec<u8> {
+    let mut fields = ebml_uint(&[0x73, 0xc4], start + 1);
+    fields.extend(ebml_uint(&[0x91], start));
+    if let Some(end) = end {
+        fields.extend(ebml_uint(&[0x92], end));
+    }
+    fields.extend(ebml(&[0x80], &ebml(&[0x85], title.as_bytes())));
+    fields.extend(extra);
+    ebml(&[0xb6], &fields)
+}
+
+fn mkv_edition(default: bool, flags: &[u8], atoms: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut content = ebml_uint(&[0x45, 0xdb], u64::from(default));
+    content.extend(flags);
+    content.extend(atoms.into_iter().flatten());
+    ebml(&[0x45, 0xb9], &content)
+}
+
+fn mkv_chapters(editions: Vec<Vec<u8>>) -> Vec<u8> {
+    ebml(
+        &[0x10, 0x43, 0xa7, 0x70],
+        &editions.into_iter().flatten().collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn matroska_default_edition_keeps_exact_ns_and_skips_cluster_payload() {
+    let ignore = mkv_edition(
+        false,
+        &[],
+        vec![mkv_atom(
+            0,
+            None,
+            "other edition",
+            &mkv_atom(1, None, "nested", &[]),
+        )],
+    );
+    let selected = mkv_edition(
+        true,
+        &[],
+        vec![
+            mkv_atom(333_337_123, Some(1_234_567_890), "Интерлюдия\0", &[]),
+            mkv_atom(0, Some(290_000_002), "Intro", &[]),
+            mkv_atom(1_234_567_890, None, "Last", &[]),
+        ],
+    );
+    let later = mkv_edition(true, &[], vec![mkv_atom(0, None, "later default", &[])]);
+    // The chapter-looking bytes inside this sized cluster are not metadata.
+    let cluster = ebml(
+        &[0x1f, 0x43, 0xb6, 0x75],
+        &mkv_chapters(vec![later.clone()]),
+    );
+    let info = ebml(
+        &[0x15, 0x49, 0xa9, 0x66],
+        &ebml_uint(&[0x2a, 0xd7, 0xb1], 20_000),
+    );
+    let bytes = [cluster, info, mkv_chapters(vec![ignore, selected, later])].concat();
+    for unknown in [false, true] {
+        let chapters = read(matroska_segment(&bytes, unknown)).unwrap();
+        assert_eq!(
+            chapters,
+            [
+                chapter("Intro", 0, Some(290_000_002)),
+                chapter("Интерлюдия", 333_337_123, Some(1_234_567_890)),
+                chapter("Last", 1_234_567_890, None),
+            ]
+        );
+        let ranges = resolve_chapter_ranges(&chapters, 48_000, Some(96_000)).unwrap();
+        assert_eq!(
+            ranges.iter().map(|c| c.range).collect::<Vec<_>>(),
+            [
+                TrackRange {
+                    start: 0,
+                    end: Some(13_920)
+                },
+                TrackRange {
+                    start: 16_000,
+                    end: Some(59_259)
+                },
+                TrackRange {
+                    start: 59_259,
+                    end: Some(96_000)
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn matroska_hidden_disabled_and_instant_markers_do_not_make_tracks() {
+    let chosen = mkv_edition(
+        false,
+        &[],
+        vec![
+            mkv_atom(0, None, "Visible", &[]),
+            mkv_atom(1_000_000_000, None, "Hidden", &ebml_uint(&[0x98], 1)),
+            mkv_atom(
+                2_000_000_000,
+                None,
+                "Disabled",
+                &ebml_uint(&[0x45, 0x98], 0),
+            ),
+            mkv_atom(3_000_000_000, Some(3_000_000_000), "Instant", &[]),
+            mkv_atom(4_000_000_000, None, "After", &[]),
+        ],
+    );
+    let later = mkv_edition(false, &[], vec![mkv_atom(0, None, "not selected", &[])]);
+    let expected = [
+        chapter("Visible", 0, Some(1_000_000_000)),
+        chapter("After", 4_000_000_000, None),
+    ];
+    assert_eq!(
+        read(matroska_segment(&mkv_chapters(vec![chosen, later]), false)).unwrap(),
+        expected
+    );
+
+    let hidden = mkv_edition(
+        true,
+        &ebml_uint(&[0x45, 0xbd], 1),
+        vec![mkv_atom(0, None, "private", &[])],
+    );
+    assert_eq!(
+        read(matroska_segment(&mkv_chapters(vec![hidden]), false)).unwrap(),
+        []
+    );
+}
+
+#[test]
+fn matroska_unsupported_chapter_timelines_fail_instead_of_using_wrong_spans() {
+    for extra in [
+        mkv_atom(4, None, "nested", &[]),
+        ebml(&[0x6e, 0x67], &[0x5a; 16]),
+        ebml_uint(&[0x6e, 0xbc], 1),
+        ebml(&[0x8f], &ebml_uint(&[0x89], 7)),
+        ebml(&[0x69, 0x44], &[]),
+    ] {
+        let atoms = vec![mkv_atom(0, None, "unsupported", &extra)];
+        let src = mkv_chapters(vec![mkv_edition(false, &[], atoms)]);
+        assert_eq!(
+            read(matroska_segment(&src, false)).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    let ordered = mkv_edition(
+        true,
+        &ebml_uint(&[0x45, 0xdd], 1),
+        vec![mkv_atom(0, None, "alternate virtual timeline", &[])],
+    );
+    let simple = mkv_edition(false, &[], vec![mkv_atom(0, None, "wrong edition", &[])]);
+    assert_eq!(
+        read(matroska_segment(
+            &mkv_chapters(vec![simple, ordered]),
+            false
+        ))
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Unsupported
+    );
+    let cluster = [0x1f, 0x43, 0xb6, 0x75, 0xff];
+    assert_eq!(
+        read(matroska_segment(&cluster, true)).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn matroska_bad_sizes_and_overlaps_are_rejected() {
+    let bad_elements: &[&[u8]] = &[
+        &[0x10, 0x43, 0xa7, 0x70, 0x00],       // no leading VINT marker
+        &[0x10, 0x43, 0xa7, 0x70, 0x40],       // truncated extended size
+        &[0x10, 0x43, 0xa7, 0x70, 0x88, 0x44], // size extends past its parent
+        &[0x10, 0x43, 0xa7, 0x70, 0xff],       // not an unknown-size master type
+    ];
+    for e in bad_elements {
+        assert_eq!(
+            read(matroska_segment(e, false)).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let fields = [
+        vec![mkv_atom(0, Some(5), "A", &[]), mkv_atom(1, None, "B", &[])],
+        vec![mkv_atom(1, None, "A", &[]), mkv_atom(1, None, "B", &[])],
+        vec![mkv_atom(5, Some(1), "A", &[])],
+        vec![mkv_atom(5, None, "A", &ebml_uint(&[0x91], 6))],
+    ];
+    for atoms in fields {
+        let src = mkv_chapters(vec![mkv_edition(false, &[], atoms)]);
+        assert_eq!(
+            read(matroska_segment(&src, false)).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let oversized = ebml(&[0x10, 0x43, 0xa7, 0x70], &vec![0; 2 * 1024 * 1024 + 1]);
+    assert_eq!(
+        read(matroska_segment(&oversized, false))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let mut large_child_count = [0xec, 0x80].repeat(65_536);
+    large_child_count.extend(mkv_chapters(vec![mkv_edition(
+        false,
+        &[],
+        vec![mkv_atom(0, None, "too far", &[])],
+    )]));
+    assert_eq!(
+        read(matroska_segment(&large_child_count, false))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}

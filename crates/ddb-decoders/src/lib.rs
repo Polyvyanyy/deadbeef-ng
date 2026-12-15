@@ -7,6 +7,7 @@ pub use chapters::{read_chapters, resolve_chapter_ranges, Chapter, ChapterRange}
 mod flac;
 pub use flac::{native_flac as is_native_flac, verify_flac_md5, FlacMd5};
 mod lossless;
+mod matroska_chapters;
 mod mp4_trim;
 mod musepack;
 mod musepack_sv7;
