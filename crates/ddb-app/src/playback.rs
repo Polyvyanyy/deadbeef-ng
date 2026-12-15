@@ -177,7 +177,11 @@ fn output(
             Box::new(output)
         }
         #[cfg(feature = "alsa")]
-        Output::Alsa => Box::new(ddb_output_alsa::AlsaOutput::default()),
+        Output::Alsa => {
+            let mut output = ddb_output_alsa::AlsaOutput::default();
+            output.hardware_only = _exact;
+            Box::new(output)
+        }
         #[cfg(feature = "null-output")]
         Output::Null => Box::new(ddb_output_null::NullOutput::clocked()),
         #[allow(unreachable_patterns)]
