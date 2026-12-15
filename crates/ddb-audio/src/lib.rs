@@ -3,6 +3,7 @@
 
 mod abx;
 mod abx_playback;
+mod abx_prepare;
 mod live_visual;
 mod timeline;
 mod visual;
@@ -12,6 +13,7 @@ pub use abx::{
     AbxSession, MAX_ABX_PAIR_BYTES, MAX_ABX_SECONDS, MAX_ABX_TRIALS,
 };
 pub use abx_playback::{AbxPlayback, AbxPlaybackError, AbxPlaybackState};
+pub use abx_prepare::{AbxPcmPair, MAX_ABX_PEQ_WARMUP_SECONDS};
 
 pub use ddb_dsp::{
     Bs2bPreset, DitherMode, FirImpulse, LiveChannelLevel, LiveLevels, PeqBand, PeqKind,

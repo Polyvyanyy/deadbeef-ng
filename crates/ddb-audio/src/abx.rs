@@ -110,6 +110,35 @@ fn bad(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
+pub(crate) fn abx_pcm_format(format: Format) -> io::Result<Format> {
+    format.validate()?;
+    if format.encoding == Encoding::DsdMsb
+        || !matches!(
+            (format.channels, format.channel_mask),
+            (1, 0 | 4) | (2, 0 | 3)
+        )
+        || !(8_000..=192_000).contains(&format.rate)
+    {
+        return Err(bad("ABX requires mono/stereo PCM at 8–192 kHz"));
+    }
+    Ok(Format {
+        encoding: Encoding::F32,
+        ..format
+    })
+}
+
+pub(crate) fn abx_sample_count(format: Format, frames: u64) -> io::Result<usize> {
+    let channels = u64::from(format.channels);
+    let max_samples = (MAX_ABX_PAIR_BYTES / (2 * size_of::<f32>())) as u64;
+    if frames == 0
+        || frames > u64::from(format.rate) * u64::from(MAX_ABX_SECONDS)
+        || frames > max_samples / channels
+    {
+        return Err(bad("ABX excerpts are empty or exceed the preview limits"));
+    }
+    Ok((frames * channels) as usize)
+}
+
 struct PreparedPair {
     wire: WireFormat,
     frames: u64,
@@ -119,34 +148,19 @@ struct PreparedPair {
 
 impl PreparedPair {
     fn new(mut a: AbxExcerpt, mut b: AbxExcerpt) -> io::Result<Self> {
-        a.format.validate()?;
-        b.format.validate()?;
         if a.format != b.format || a.samples.len() != b.samples.len() {
             return Err(bad("ABX excerpts must have the same format and duration"));
         }
-        let format = a.format;
-        if format.encoding != Encoding::F32
-            || !matches!(
-                (format.channels, format.channel_mask),
-                (1, 0 | 4) | (2, 0 | 3)
-            )
-            || !(8_000..=192_000).contains(&format.rate)
-        {
-            return Err(bad(
-                "ABX requires explicitly prepared mono/stereo float PCM excerpts",
-            ));
+        if a.format.encoding != Encoding::F32 {
+            return Err(bad("ABX requires explicitly prepared float PCM excerpts"));
         }
+        let format = abx_pcm_format(a.format)?;
         let channels = usize::from(format.channels);
-        let frames = a.samples.len() / channels;
-        if a.samples.is_empty()
-            || a.samples.len() % channels != 0
-            || frames as u64 > u64::from(format.rate) * u64::from(MAX_ABX_SECONDS)
-            || a.samples.len() > MAX_ABX_PAIR_BYTES / (2 * size_of::<f32>())
-        {
-            return Err(bad(
-                "ABX excerpts are empty, unaligned or exceed the preview limits",
-            ));
+        if a.samples.len() % channels != 0 {
+            return Err(bad("ABX excerpts must contain whole PCM frames"));
         }
+        let frames = a.samples.len() / channels;
+        abx_sample_count(format, frames as u64)?;
         if !(-100.0..=24.0).contains(&a.integrated_lufs)
             || !(-100.0..=24.0).contains(&b.integrated_lufs)
         {
