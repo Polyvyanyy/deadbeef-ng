@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod abx;
+mod live_visual;
 mod timeline;
 mod visual;
 
@@ -11,8 +12,13 @@ pub use abx::{
 };
 
 pub use ddb_dsp::{
-    Bs2bPreset, DitherMode, FirImpulse, PeqBand, PeqKind, PeqParseError, PeqPreset, ReplayGain,
-    ReplayGainMode, ReplayGainProcessing, MAX_FIR_FRAMES, MAX_IR_WAV_BYTES, MAX_PEQ_BANDS,
+    Bs2bPreset, DitherMode, FirImpulse, LiveChannelLevel, LiveLevels, PeqBand, PeqKind,
+    PeqParseError, PeqPreset, ReplayGain, ReplayGainMode, ReplayGainProcessing, MAX_FIR_FRAMES,
+    MAX_IR_WAV_BYTES, MAX_PEQ_BANDS,
+};
+pub use live_visual::{
+    LiveOscilloscope, LiveSpectrum, LiveViews, LiveVisualSnapshot, LiveVisualizer, LiveWaveform,
+    WaveformColumn,
 };
 pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};
 pub use visual::{VisualRead, VisualWindow};
