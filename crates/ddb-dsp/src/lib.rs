@@ -337,3 +337,6 @@ pub use spectrum::Spectrum;
 
 mod tempo;
 pub use tempo::PitchTempo;
+
+mod spectrogram;
+pub use spectrogram::{analyze_spectrogram, Spectrogram, SpectrogramOptions};
