@@ -71,6 +71,8 @@ pub enum Command {
     SetGain(f64),
     SetLoop(LoopMode),
     SetShuffle(ShuffleMode),
+    /// Arm or clear Stop After without starting or interrupting playback.
+    SetStopAfter(StopAfter),
     Insert {
         tab: PlaylistId,
         at: Option<EntryId>,

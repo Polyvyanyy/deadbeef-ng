@@ -986,6 +986,12 @@ impl State {
                 self.shuffle = mode;
                 self.order.clear();
             }
+            Command::SetStopAfter(mode) => {
+                if matches!(mode, StopAfter::Entry(id) if self.entry(id).is_none()) {
+                    return Err(bad("unknown stop-after entry"));
+                }
+                self.stop_after = mode;
+            }
             Command::Insert { tab, at, tracks } => self.insert(tab, at, tracks, false)?,
             Command::Replace { tab, tracks } => self.insert(tab, None, tracks, true)?,
             Command::Move {
@@ -1945,6 +1951,62 @@ mod tests {
     }
 
     #[test]
+    fn stop_after_command_overrides_repeat_only_at_the_armed_boundary() {
+        let (player, tab, ids) = loaded();
+        let control: &dyn Control = &player;
+        control
+            .try_command(Command::SetLoop(LoopMode::Track))
+            .unwrap();
+        control
+            .try_command(Command::SetStopAfter(StopAfter::Track))
+            .unwrap();
+        let armed = control.snapshot();
+        assert_eq!(armed.stop_after, StopAfter::Track);
+        assert_eq!(armed.playhead.status, PlaybackStatus::Stopped);
+        assert!(armed.playhead.entry.is_none());
+
+        control.try_command(Command::PlayEntry(ids[0])).unwrap();
+        finish(&player, ids[0]);
+        let stopped = control.snapshot();
+        assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(stopped.stop_after, StopAfter::Off);
+        assert_eq!(stopped.loop_mode, LoopMode::Track);
+        assert_eq!(stopped.tabs[0].id, tab);
+        assert_eq!(stopped.tabs[0].selected.as_ref(), &ids[1..2]);
+
+        control.try_command(Command::Play).unwrap();
+        player
+            .apply(Command::SetStopAfter(StopAfter::Track))
+            .unwrap();
+        let before_clear = control.snapshot();
+        player.apply(Command::SetStopAfter(StopAfter::Off)).unwrap();
+        assert_eq!(control.snapshot().playhead, before_clear.playhead);
+        finish(&player, ids[1]);
+        let repeated = control.snapshot();
+        assert_eq!(repeated.playhead.entry, Some(ids[1]));
+        assert_ne!(repeated.playhead.epoch, before_clear.playhead.epoch);
+    }
+
+    #[test]
+    fn stop_after_command_rejects_a_removed_entry_without_changing_mode() {
+        let (player, tab, ids) = loaded();
+        player.remove_entries(tab, &ids[1..2]).unwrap();
+        player
+            .apply(Command::SetStopAfter(StopAfter::Track))
+            .unwrap();
+        let before = player.snapshot();
+        let events = player.subscribe(2);
+
+        let request_id = player
+            .try_command(Command::SetStopAfter(StopAfter::Entry(ids[1])))
+            .unwrap();
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Failure {request_id: id, ..}) if id == request_id)
+        );
+        assert_eq!(player.snapshot(), before);
+    }
+
+    #[test]
     fn stop_after_moves_selection_and_preserves_the_queue_return() {
         for stale_queue_tail in [false, true] {
             let player = Player::new();
@@ -1974,7 +2036,9 @@ mod tests {
 
             player.try_command(Command::Play).unwrap();
             assert_eq!(player.snapshot().playhead.entry, Some(queued[0]));
-            player.set_stop_after(StopAfter::Queue);
+            player
+                .try_command(Command::SetStopAfter(StopAfter::Queue))
+                .unwrap();
             if stale_queue_tail {
                 player.remove_entries(requests, &queued[1..]).unwrap();
                 finish(&player, queued[0]);
@@ -2006,7 +2070,7 @@ mod tests {
                 StopAfter::Track
             };
             player.set_stop_after_policy(policy);
-            player.set_stop_after(mode);
+            player.try_command(Command::SetStopAfter(mode)).unwrap();
             let armed = player.snapshot();
             assert_eq!(armed.stop_after_policy, policy);
             assert_eq!(armed.stop_after, mode);
@@ -2063,7 +2127,9 @@ mod tests {
                 album_once,
                 ..Default::default()
             });
-            player.set_stop_after(StopAfter::Album);
+            player
+                .apply(Command::SetStopAfter(StopAfter::Album))
+                .unwrap();
 
             player.apply(Command::Play).unwrap();
             finish(&player, ids[0]);
