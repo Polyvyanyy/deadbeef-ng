@@ -9,6 +9,7 @@ use crate::*;
 use ddb_playlist::Format as PlaylistFormat;
 use ddb_plugin_api::{TagMap, TrackKey};
 use smart_tab::SmartTab;
+pub use smart_tab::{SmartTabSnapshot, SmartTabToken};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
