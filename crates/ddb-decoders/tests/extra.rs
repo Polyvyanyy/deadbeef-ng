@@ -311,3 +311,191 @@ fn ffmpeg_exact_opus_lowdelay_stereo_preskip_and_tail() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+fn encode_opus_chapters(input: &Path, out: &Path, fields: &[&str]) {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
+        .args(["-v", "error", "-nostdin", "-y", "-i"])
+        .arg(input)
+        .args(["-c:a", "libopus"]);
+    for field in fields {
+        ffmpeg.args(["-metadata:s:a:0", field]);
+    }
+    assert!(ffmpeg.arg(out).status().unwrap().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires local ffmpeg and ffprobe with their Opus encoder/decoder"]
+fn ffmpeg_opus_chapter_proof_matches_all_cold_ranges_and_full_decoded_audio() {
+    use ddb_decoders::ffmpeg_extra::{local_opus_chapters, open_local_opus};
+
+    let dir = Scratch::new("opus-chapters");
+    let source = dir.0.join("cold.wav");
+    let encoded = dir.0.join("cold.opus");
+    let total = 5 * 48_000 + 89;
+    wave(&source, total as u32, 2);
+    encode_opus_chapters(
+        &source,
+        &encoded,
+        &[
+            "CHAPTER001=00:00:00.000",
+            "CHAPTER001NAME=Beginning",
+            "CHAPTER002=00:00:00.123456789",
+            "CHAPTER002NAME=Off-grid",
+            "CHAPTER003=00:00:04.123456",
+            "CHAPTER003NAME=Finale",
+        ],
+    );
+
+    let bytes = fs::read(&encoded).unwrap();
+    let serial = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+    let header = 27 + usize::from(bytes[26]);
+    assert_eq!(&bytes[header..header + 8], b"OpusHead");
+    let pre_skip = u16::from_le_bytes(bytes[header + 10..header + 12].try_into().unwrap());
+    assert!(pre_skip > 0);
+    let mut at = 0;
+    let mut eos = None;
+    while at < bytes.len() {
+        assert_eq!(&bytes[at..at + 4], b"OggS");
+        let next = at + 27 + usize::from(bytes[at + 26]);
+        let size = bytes[at + 27..next]
+            .iter()
+            .map(|&v| usize::from(v))
+            .sum::<usize>();
+        if bytes[at + 5] & 4 != 0 {
+            assert_eq!(next + size, bytes.len());
+            eos = Some(u64::from_le_bytes(
+                bytes[at + 6..at + 14].try_into().unwrap(),
+            ));
+        }
+        at = next + size;
+    }
+    assert_eq!(eos.unwrap(), total as u64 + u64::from(pre_skip));
+
+    let found = local_opus_chapters(&encoded, Some(serial))
+        .unwrap()
+        .unwrap();
+    assert_eq!((found.serial, found.total_frames), (serial, total as u64));
+    assert_eq!(local_opus_chapters(&encoded, None).unwrap().unwrap(), found);
+    assert_eq!(
+        local_opus_chapters(&encoded, Some(serial.wrapping_add(1)))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let mut meta = Local(File::open(&encoded).unwrap());
+    let raw = ddb_decoders::read_chapters(&mut meta, Some(serial)).unwrap();
+    assert_eq!(raw[1].start, std::time::Duration::from_nanos(123_456_789));
+    assert_eq!(raw[2].start, std::time::Duration::from_nanos(4_123_456_000));
+
+    let expected = opus_reference(&encoded, total * 2);
+    let mut joined = Vec::new();
+    let want = [
+        ("Beginning", 0, 5926),
+        ("Off-grid", 5926, 197_926),
+        ("Finale", 197_926, total),
+    ];
+    assert_eq!(found.ranges.len(), want.len());
+    for (chapter, (name, start, end)) in found.ranges.iter().zip(want) {
+        assert_eq!(chapter.title, name);
+        assert_eq!(chapter.range.start, start as u64);
+        assert_eq!(chapter.range.end, Some(end as u64));
+        let mut reader = open_local_opus(&encoded, Some(found.serial)).unwrap();
+        reader.seek(start as u64).unwrap();
+        let slice = read_opus_bits(reader.as_mut(), end - start);
+        assert_eq!(slice, expected[start * 2..end * 2]);
+        joined.extend(slice);
+
+        let mut cold_end = open_local_opus(&encoded, Some(found.serial)).unwrap();
+        cold_end.seek(end as u64).unwrap();
+        assert_eq!(
+            read_opus_bits(cold_end.as_mut(), 1),
+            expected[2 * end..2 * (end + 1).min(total)]
+        );
+    }
+    assert_eq!(joined, expected);
+    let chained = dir.0.join("chapter-chain.opus");
+    fs::write(&chained, [bytes.as_slice(), bytes.as_slice()].concat()).unwrap();
+    assert_eq!(
+        local_opus_chapters(&chained, Some(serial))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        PcmFactory
+            .open(Box::new(Local(File::open(&encoded).unwrap())), None)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires local ffmpeg and ffprobe with their Opus encoder/decoder"]
+fn ffmpeg_opus_chapter_proof_refuses_hidden_audio_or_any_boundary_beyond_budget() {
+    use ddb_decoders::ffmpeg_extra::{local_opus_chapters, open_local_opus, OPUS_SEEK_MAX_FRAMES};
+
+    let dir = Scratch::new("opus-chapter-refusal");
+    let source = dir.0.join("short.wav");
+    wav(&source, 48_011);
+    let path = dir.0.join("short.opus");
+    encode_opus_chapters(&source, &path, &[]);
+    assert!(local_opus_chapters(&path, None).unwrap().is_none());
+    encode_opus_chapters(
+        &source,
+        &path,
+        &[
+            "CHAPTER001=00:00:00.1234",
+            "CHAPTER001NAME=Would drop lead-in",
+        ],
+    );
+    let e = local_opus_chapters(&path, None).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    assert!(e.to_string().contains("whole audible interval"));
+    assert_eq!(
+        open_local_opus(&path, None).unwrap().total_frames(),
+        Some(48_011)
+    );
+
+    encode_opus_chapters(
+        &source,
+        &path,
+        &["CHAPTER001=00:00:00.0", "CHAPTER002=00:00:01.003"],
+    );
+    assert_eq!(
+        local_opus_chapters(&path, None).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        open_local_opus(&path, None).unwrap().total_frames(),
+        Some(48_011)
+    );
+
+    let limit = OPUS_SEEK_MAX_FRAMES;
+    let w = dir.0.join("budget.wav");
+    let encoded = dir.0.join("budget.opus");
+    let fields = ["CHAPTER001=00:00:00.0", "CHAPTER002=00:00:12.345678"];
+    for n in [limit, limit + 1] {
+        wav(&w, n as u32);
+        encode_opus_chapters(&w, &encoded, &fields);
+        let result = local_opus_chapters(&encoded, None);
+        if n == limit {
+            let accepted = result.unwrap().unwrap();
+            assert_eq!(accepted.total_frames, limit);
+            assert_eq!(accepted.ranges[1].range.end, Some(limit));
+        } else {
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+            assert!(refusal.to_string().contains("30-second cold seek budget"));
+            let mut whole = open_local_opus(&encoded, None).unwrap();
+            assert_eq!(whole.total_frames(), Some(n));
+            assert_eq!(whole.position(), 0);
+            assert_eq!(read_opus_bits(whole.as_mut(), 9).len(), 9);
+        }
+    }
+}

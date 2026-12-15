@@ -15,6 +15,8 @@ const UNSET_GRANULE: u64 = u64::MAX;
 pub(super) struct OpusLayout {
     pub channels: u16,
     pub frames: u64,
+    pub serial: u32,
+    pub comments: Vec<u8>,
 }
 
 fn bad(reason: &'static str) -> io::Error {
@@ -65,6 +67,7 @@ pub(super) fn scan(
     let mut seq = 1;
     let mut pending = Vec::new();
     let mut tags_done = false;
+    let mut comments = Vec::new();
     let mut duration = 0u64;
     let mut last_granule = 0;
     while left != 0 {
@@ -108,6 +111,7 @@ pub(super) fn scan(
                     return Err(bad("Opus audio shares a comment-header page"));
                 }
                 validate_tags(&pending)?;
+                comments = std::mem::take(&mut pending);
                 tags_done = true;
             } else {
                 duration = duration
@@ -136,6 +140,8 @@ pub(super) fn scan(
             return Ok(OpusLayout {
                 channels,
                 frames: page.granule - skip,
+                serial: stream,
+                comments,
             });
         } else if complete == 0 {
             if page.granule != UNSET_GRANULE {

@@ -1,6 +1,8 @@
 //! Explicit local Opus playback with bounded, exact replay from BOS.
 
-use crate::{err, opus_layout};
+use crate::{
+    err, ffmpeg_extra::OpusChapterLayout, ogg_chapters, opus_layout, resolve_chapter_ranges,
+};
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
 use std::{
     fs::{self, File, Metadata},
@@ -33,41 +35,122 @@ pub const OPUS_SEEK_MAX_FRAMES: u64 = 30 * RATE as u64;
 /// from BOS, not an estimated pre-roll. Over-budget seeks leave the decoder
 /// unchanged.
 pub fn open_local_opus(path: &Path, serial: Option<u32>) -> io::Result<Box<dyn Decoder>> {
-    if !fs::metadata(path)?.is_file() {
+    Ok(Box::new(CheckedOpus::read(path, serial)?.open()?))
+}
+
+/// Return all embedded chapters, only after exact cold decoding of the
+/// selected single-link file. A usable layout covers every audible frame
+/// from zero through EOS, and every boundary (including EOS) is within the
+/// 30-second BOS seek budget. No partial list is returned. A valid source
+/// without chapter tags returns `None`; refusal does not change whole-file
+/// playback. This is a snapshot, not a persistent proof for a changed file.
+/// Open the same source with the returned logical serial through
+/// [`open_local_opus`] for later playback.
+pub fn local_opus_chapters(
+    path: &Path,
+    serial: Option<u32>,
+) -> io::Result<Option<OpusChapterLayout>> {
+    let checked = CheckedOpus::read(path, serial)?;
+    let chapters = ogg_chapters::opus_comments(&checked.layout.comments)?;
+    if chapters.is_empty() {
+        return Ok(None);
+    }
+    let total_frames = checked.layout.frames;
+    let ranges = resolve_chapter_ranges(&chapters, RATE, Some(total_frames))?;
+    if ranges.first().map(|chapter| chapter.range.start) != Some(0)
+        || ranges.last().and_then(|chapter| chapter.range.end) != Some(total_frames)
+        || ranges
+            .windows(2)
+            .any(|pair| pair[0].range.end != Some(pair[1].range.start))
+    {
         return Err(err(
-            ErrorKind::InvalidInput,
-            "Opus helper requires a regular local file",
+            ErrorKind::Unsupported,
+            "Opus chapters do not cover the whole audible interval",
         ));
     }
-    let mut file = File::open(path)?;
-    let stamp = FileStamp::read(&file)?;
-    let layout = opus_layout::scan(&mut file, stamp.length, serial)?;
-    let pinned = PathBuf::from(format!(
-        "/proc/{}/fd/{}",
-        std::process::id(),
-        file.as_raw_fd()
-    ));
-    stamp.check(&file)?;
-    check_stream(&pinned, layout.channels)?;
-    stamp.check(&file)?;
-    let decoder = OpusLocal {
-        process: decode(&pinned)?,
-        file,
-        stamp,
-        pinned,
-        format: Format {
-            rate: RATE,
-            channels: layout.channels,
-            channel_mask: if layout.channels == 1 { 4 } else { 3 },
-            encoding: Encoding::F32,
-        },
-        total: layout.frames,
-        pos: 0,
-        usable: true,
-        scratch: [0; FRAMES_PER_READ * 2 * 4],
-    };
+    // The validated, contiguous ranges cannot have a boundary beyond EOS.
+    // Verify the most distant cold boundary once, from zero. Every earlier
+    // boundary is a prefix of the same continuous decoder output.
+    if total_frames > OPUS_SEEK_MAX_FRAMES {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "Opus chapters exceed the 30-second cold seek budget",
+        ));
+    }
+    let serial = checked.layout.serial;
+    let mut decoder = checked.open()?;
+    decoder.seek(total_frames)?;
+    if decoder.read(AudioMut::F32(&mut [0.0; 2]))? != 0 {
+        return Err(err(ErrorKind::InvalidData, "missing verified Opus end"));
+    }
     decoder.stamp.check(&decoder.file)?;
-    Ok(Box::new(decoder))
+    Ok(Some(OpusChapterLayout {
+        serial,
+        total_frames,
+        ranges,
+    }))
+}
+
+struct CheckedOpus {
+    file: File,
+    stamp: FileStamp,
+    pinned: PathBuf,
+    layout: opus_layout::OpusLayout,
+}
+
+impl CheckedOpus {
+    fn read(path: &Path, serial: Option<u32>) -> io::Result<Self> {
+        if !fs::metadata(path)?.is_file() {
+            return Err(err(
+                ErrorKind::InvalidInput,
+                "Opus helper requires a regular local file",
+            ));
+        }
+        let mut file = File::open(path)?;
+        let stamp = FileStamp::read(&file)?;
+        let layout = opus_layout::scan(&mut file, stamp.length, serial)?;
+        let pinned = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            file.as_raw_fd()
+        ));
+        stamp.check(&file)?;
+        Ok(Self {
+            file,
+            stamp,
+            pinned,
+            layout,
+        })
+    }
+
+    fn open(self) -> io::Result<OpusLocal> {
+        let Self {
+            file,
+            stamp,
+            pinned,
+            layout,
+        } = self;
+        check_stream(&pinned, layout.channels)?;
+        stamp.check(&file)?;
+        let decoder = OpusLocal {
+            process: decode(&pinned)?,
+            file,
+            stamp,
+            pinned,
+            format: Format {
+                rate: RATE,
+                channels: layout.channels,
+                channel_mask: if layout.channels == 1 { 4 } else { 3 },
+                encoding: Encoding::F32,
+            },
+            total: layout.frames,
+            pos: 0,
+            usable: true,
+            scratch: [0; FRAMES_PER_READ * 2 * 4],
+        };
+        decoder.stamp.check(&decoder.file)?;
+        Ok(decoder)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

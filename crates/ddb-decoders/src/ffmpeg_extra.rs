@@ -10,7 +10,7 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-pub use crate::ffmpeg_opus::{open_local_opus, OPUS_SEEK_MAX_FRAMES};
+pub use crate::ffmpeg_opus::{local_opus_chapters, open_local_opus, OPUS_SEEK_MAX_FRAMES};
 
 #[cfg(not(target_os = "linux"))]
 pub const OPUS_SEEK_MAX_FRAMES: u64 = 30 * 48_000;
@@ -18,6 +18,27 @@ pub const OPUS_SEEK_MAX_FRAMES: u64 = 30 * 48_000;
 /// The verified descriptor-pinned helper is available only on Linux.
 #[cfg(not(target_os = "linux"))]
 pub fn open_local_opus(_path: &Path, _serial: Option<u32>) -> io::Result<Box<dyn Decoder>> {
+    Err(err(
+        ErrorKind::Unsupported,
+        "verified local Opus requires Linux",
+    ))
+}
+
+/// Chapters verified against the complete local Ogg Opus link and an actual
+/// cold decode. The frame clock is 48 kHz after pre-skip and EOS trim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpusChapterLayout {
+    pub serial: u32,
+    pub total_frames: u64,
+    pub ranges: Vec<crate::ChapterRange>,
+}
+
+/// The verified descriptor-pinned helper is available only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn local_opus_chapters(
+    _path: &Path,
+    _serial: Option<u32>,
+) -> io::Result<Option<OpusChapterLayout>> {
     Err(err(
         ErrorKind::Unsupported,
         "verified local Opus requires Linux",

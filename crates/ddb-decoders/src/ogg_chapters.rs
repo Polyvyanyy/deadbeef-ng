@@ -245,6 +245,11 @@ fn timecode(raw: &[u8]) -> Option<Duration> {
     ))
 }
 
+#[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+pub(super) fn opus_comments(packet: &[u8]) -> io::Result<Vec<Chapter>> {
+    comments(Codec::Opus, packet)
+}
+
 fn comments(codec: Codec, packet: &[u8]) -> io::Result<Vec<Chapter>> {
     let header = match codec {
         Codec::Vorbis => b"\x03vorbis".as_slice(),
