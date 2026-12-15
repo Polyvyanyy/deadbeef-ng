@@ -3,9 +3,9 @@ use crate::playlist::TrackLength;
 use ddb_core::{
     Command, Control, LoopMode, PlaybackStatus, Playhead, SeekTarget, ShuffleMode, Snapshot,
 };
-use ddb_plugin_api::Entry;
+use ddb_plugin_api::{Encoding, Entry};
 use gtk::{gio, glib, prelude::*};
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, fmt::Write, rc::Rc, sync::Arc};
 
 const CSS: &str = "
 .ddb-menu { padding: 0 2px; border-bottom: 1px solid alpha(currentColor, 0.12); }
@@ -428,14 +428,40 @@ pub fn status_name(status: PlaybackStatus) -> &'static str {
 
 pub fn playback_status(head: &Playhead) -> String {
     let mut text = status_name(head.status).to_owned();
-    if head.entry.is_some() && head.status != PlaybackStatus::Stopped && head.rate_hz != 0 {
+    if head.entry.is_none() || head.status == PlaybackStatus::Stopped {
+        return text;
+    }
+    let format = head
+        .source_format
+        .filter(|format| format.validate().is_ok());
+    if let Some(format) = format {
+        match format.encoding {
+            Encoding::S32 { valid_bits } => _ = write!(text, " | {valid_bits}-bit PCM"),
+            Encoding::F32 => text.push_str(" | Float PCM (decoded)"),
+            Encoding::DsdMsb => text.push_str(" | DSD"),
+        }
+    }
+    // The playback rate is the timebase used by position, not the hardware rate.
+    match (format.map(|format| format.rate), head.rate_hz) {
+        (Some(source), 0) => _ = write!(text, " | {source} Hz source"),
+        (Some(source), playback) if source != playback => {
+            _ = write!(text, " | {source} Hz source → {playback} Hz playback");
+        }
+        (_, playback) if playback != 0 => _ = write!(text, " | {playback} Hz"),
+        _ => {}
+    }
+    if let Some(format) = format {
+        match format.channels {
+            1 => text.push_str(" | mono"),
+            2 => text.push_str(" | stereo"),
+            count => _ = write!(text, " | {count} ch"),
+        }
+    }
+    if head.rate_hz != 0 {
         let rate = u64::from(head.rate_hz);
-        text.push_str(&format!(
-            " | {rate} Hz | {}",
-            clock_text(head.position_frames / rate)
-        ));
+        _ = write!(text, " | {}", clock_text(head.position_frames / rate));
         if let Some(length) = head.length_frames {
-            text.push_str(&format!(" / {}", clock_text(length / rate)));
+            _ = write!(text, " / {}", clock_text(length / rate));
         }
     }
     text
@@ -513,7 +539,7 @@ pub fn track_totals(model: &crate::model::PlaylistModel, label: &gtk::Label) {
 mod tests {
     use super::*;
     use ddb_core::tf::{Context, Program};
-    use ddb_plugin_api::{EntryId, Track, TrackKey, TrackRange};
+    use ddb_plugin_api::{EntryId, Format, Track, TrackKey, TrackRange};
     use std::collections::BTreeMap;
 
     fn row(id: u64, range: TrackRange, tags: &[(&str, &str)]) -> Entry {
@@ -548,6 +574,70 @@ mod tests {
         assert_eq!(playback_status(&head), "Paused | 8000 Hz | 0:01");
         head.length_frames = Some(96_000);
         assert_eq!(playback_status(&head), "Paused | 8000 Hz | 0:01 / 0:12");
+        head.status = PlaybackStatus::Stopped;
+        assert_eq!(playback_status(&head), "Stopped");
+    }
+
+    #[test]
+    fn playback_status_uses_valid_pcm_bits_and_known_channel_counts() {
+        let pcm = Format {
+            rate: 96_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::S32 { valid_bits: 24 },
+        };
+        let mut head = Playhead {
+            entry: Some(EntryId(1)),
+            rate_hz: pcm.rate,
+            source_format: Some(pcm),
+            position_frames: 192_000,
+            length_frames: Some(1_536_000),
+            status: PlaybackStatus::Playing,
+            ..Default::default()
+        };
+        assert_eq!(
+            playback_status(&head),
+            "Playing | 24-bit PCM | 96000 Hz | stereo | 0:02 / 0:16"
+        );
+        for (channels, label) in [(1, "mono"), (6, "6 ch")] {
+            head.source_format = Some(Format {
+                encoding: Encoding::F32,
+                channels,
+                channel_mask: 0,
+                ..pcm
+            });
+            assert_eq!(
+                playback_status(&head),
+                format!("Playing | Float PCM (decoded) | 96000 Hz | {label} | 0:02 / 0:16")
+            );
+        }
+    }
+
+    #[test]
+    fn playback_status_distinguishes_dsd_source_rate_from_the_playback_clock() {
+        let mut head = Playhead {
+            entry: Some(EntryId(1)),
+            source_format: Some(Format {
+                rate: 2_822_400,
+                channels: 2,
+                channel_mask: 3,
+                encoding: Encoding::DsdMsb,
+            }),
+            status: PlaybackStatus::Buffering,
+            ..Default::default()
+        };
+        assert_eq!(
+            playback_status(&head),
+            "Buffering | DSD | 2822400 Hz source | stereo"
+        );
+        head.rate_hz = 88_200;
+        head.position_frames = 88_200;
+        head.length_frames = Some(1_411_200);
+        head.status = PlaybackStatus::Paused;
+        assert_eq!(
+            playback_status(&head),
+            "Paused | DSD | 2822400 Hz source → 88200 Hz playback | stereo | 0:01 / 0:16"
+        );
         head.status = PlaybackStatus::Stopped;
         assert_eq!(playback_status(&head), "Stopped");
     }
