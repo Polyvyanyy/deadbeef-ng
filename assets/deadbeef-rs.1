@@ -1,0 +1,65 @@
+.TH DEADBEEF-RS 1
+.SH NAME
+deadbeef-rs \- modular audio player for Linux
+.SH SYNOPSIS
+.B deadbeef-rs
+.RI [ options ]
+.RI [ file ...]
+.SH DESCRIPTION
+With no files or playback commands,
+.B deadbeef-rs
+opens the graphical player.
+Commands can control an existing instance in the current user's session.
+Use
+.B --
+before a filename beginning with a hyphen.
+.SH OPTIONS
+.TP
+.BR --help ", " --version
+Show help or version information and exit.
+.TP
+.B --headless
+Start without a graphical window.
+.TP
+.BI --output " backend"
+Select an audio backend. Use
+.B pipewire
+for native PipeWire,
+.B alsa
+for direct ALSA, and
+.B null
+to discard audio if the build includes it.
+.TP
+.B --queue
+Append the supplied files without replacing the current list.
+.TP
+.BR --play ", " --pause ", " --play-pause ", " --stop
+Control playback.
+.TP
+.BR --next ", " --prev
+Select the next or previous track.
+.TP
+.B --status
+Print the running player's playback state.
+.TP
+.BI --nowplaying-tf " format"
+Print information about the current track using a title-format expression.
+.TP
+.BI --volume " [level]"
+Read or set the volume of the running instance.
+.TP
+.B --quit
+Request a clean shutdown.
+.SH ENVIRONMENT
+.TP
+.B XDG_RUNTIME_DIR
+Per-user runtime directory for the control socket.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_STATE_HOME ", " XDG_CACHE_HOME
+Directories for preferences, persistent session state, and disposable cached data.
+.SH EXAMPLES
+.nf
+deadbeef-rs album.cue
+deadbeef-rs --queue "Music/Track 02.flac"
+deadbeef-rs --nowplaying-tf '%artist% - %title%'
+.fi

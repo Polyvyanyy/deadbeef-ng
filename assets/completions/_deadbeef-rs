@@ -1,0 +1,19 @@
+#compdef deadbeef-rs
+
+_arguments \
+  '--help[show help]' \
+  '--version[show version]' \
+  '--headless[run without a window]' \
+  '--output[select output backend]:backend:(pipewire alsa null)' \
+  '--queue[append files]' \
+  '--play[start playback]' \
+  '--pause[pause playback]' \
+  '--play-pause[toggle playback]' \
+  '--stop[stop playback]' \
+  '--next[next track]' \
+  '--prev[previous track]' \
+  '--status[show playback state]' \
+  '--nowplaying-tf[format the current track]:format:' \
+  '--volume[read or set volume]::volume:' \
+  '--quit[close the running player]' \
+  '*:audio file:_files'

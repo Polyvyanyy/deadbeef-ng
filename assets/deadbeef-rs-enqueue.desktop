@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Enqueue in DeaDBeeF RS
+Name[ru]=Добавить в очередь DeaDBeeF RS
+Exec=deadbeef-rs --queue %F
+Icon=deadbeef-rs
+Terminal=false
+NoDisplay=true
+MimeType=audio/flac;audio/mpeg;audio/ogg;audio/opus;audio/wav;audio/x-wav;audio/x-mpegurl;application/x-cue;inode/directory;
