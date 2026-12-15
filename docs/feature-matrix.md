@@ -24,7 +24,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3332 | No scan library on startup | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
 | #3329 | Add support for the global shortcuts desktop portal interface | ddb-desktop | default-feature | Opt-in X11 global shortcut was exercised in a private X server. The Wayland portal adapter has no real compositor test. | Implemented |
 | #3325 | Multiple rows for the playlist tabs | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
-| #3313 | Group duration and total tracks number | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
+| #3313 | Group duration and total tracks number | ddb-core | default-feature | Playlist group headings show track counts and aggregate known duration. A deterministic projection test covers mixed known and unknown lengths. | Verified |
 | #3302 | Media Library: search the full query result not just title | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
 | #3296 | Medialib: prevent erasing library index on missing folders | ddb-medialib | fix-by-design | Temporary directories and simulated mount identities cover a missing root, an exposed underlying directory, cache migration and recovery without wiping other roots. | Verified |
 | #3288 | Media Library: Support Multi-Group Files | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
@@ -116,7 +116,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #2681 | Rating metadata remapping for various file / tag formats | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
 | #2671 | CLI seeking support | ddb-cli | default-feature | Run the requested control command over the private socket and check the resulting snapshot. | Planned |
 | #2668 | Feature request - To stop playing music in x minutes | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
-| #2606 | feature request: fuzzy search bar: would be crazy good for quick music selection. | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
+| #2606 | feature request: fuzzy search bar: would be crazy good for quick music selection. | ddb-core | default-feature | In a private GTK session, fuzzy search tolerates a typo and activates the matching playlist entry by stable ID. | Verified |
 | #2588 | [Request] Customizable Playlist browser widget | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #2579 | Enqueue shouldn't steal focus | ddb-app | fix-by-design | Enqueue IPC does not raise the window. | Planned |
 | #2566 | [Feature request] Love Button for last.fm | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
@@ -135,7 +135,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #2440 | Add to Playlist by Right Click | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #2435 | [Feature request] Last.fm scrobbler API v2 support: to submit both artist and album artist tags | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
 | #2398 | Toggle to swap artist and song title for streaming radio? | ddb-vfs | default-feature | Check HTTP/ICY metadata, station identity, prebuffer cap and directory parsing with local data. | Planned |
-| #2393 | Filter playlist on ID3 tags | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
+| #2393 | Filter playlist on ID3 tags | ddb-core | default-feature | The live filter accepts tag-scoped expressions; a configurable multi-pane faceted browser is not implemented. | Implemented |
 | #2386 | Noise after sharp disconnect | ddb-audio | fix-by-design | Exercise rate boundaries, jitter and disconnects under variable render buffers while keeping the UI tap independent. | Planned |
 | #2383 | Any way of increasing prebuffer length? | ddb-audio | default-feature | Verify hot swap, buffering limits, rate-change recovery and explicit fallback with deterministic outputs. | Planned |
 | #2377 | [Feature Request] Run command on song change | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
@@ -193,7 +193,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #1938 | please support chinese .cue files or Add files detect .cue files encoding | ddb-cue | default-feature | GBK and Windows-1251 sidecars autodetect; CLI opened synthetic GBK without manual override. | Verified |
 | #1931 | Feature request: Make column configuration playlist specific | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #1921 | More EQ bands/parametric EQ needed | ddb-dsp | optional-module | Use the corresponding effects, postprocess or depth-reduction fixture only when enabled. | Planned |
-| #1916 | Change plain search to fuzzy search | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
+| #1916 | Change plain search to fuzzy search | ddb-core | default-feature | Query terms can span tag fields and ignore repeated whitespace, with an explicit fuzzy mode. Core and GTK search tests exercise the same query implementation. | Verified |
 | #1883 | How to stop the JACK server automatically when the music stops? | ddb-audio | dropped-legacy | Do not control the JACK server from the player; only release streams the player owns. | Planned |
 | #1859 | Feature request: Silence removal plugin | ddb-dsp | optional-module | Use the corresponding effects, postprocess or depth-reduction fixture only when enabled. | Planned |
 | #1858 | Feature request: Guess metadata from filepath | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
@@ -286,7 +286,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #741 | Daemonize | ddb-app | default-feature | Run and control a single headless server from a second process. | Planned |
 | #726 | tell user about wrong last.fm password | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
 | #724 | Add sort by file modification time | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
-| #722 | Search for playlist entries with wildcards or/and regex. | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
+| #722 | Search for playlist entries with wildcards or/and regex. | ddb-core | default-feature | GTK playlist search exercises separate wildcard and regex queries against the same multi-track fixture. | Verified |
 | #721 | Rename playlist title on a double click. | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #705 | add and option to force 32bit float output to the driver, with the conversion done before softvolume | ddb-dsp | default-feature | Measure response, gain and channel mapping; check per-track state with PCM only. | Planned |
 | #690 | Adding music folder renders deadbeef window unusable while scanning | ddb-gtk4 | fix-by-design | Test focused/empty/large GTK lists and verify responsive operations under controlled changes. | Planned |
@@ -305,7 +305,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #657 | DeaDBeeF Pro SLS Support | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
 | #655 | "Add to another playlist" action / context menu item | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
 | #654 | Monitor changes in a folder | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
-| #651 | Длительность альбома / группы треков | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
+| #651 | Длительность альбома / группы треков | ddb-core | default-feature | Group headings total track lengths without claiming a full duration when some entries lack a known length. | Verified |
 | #645 | Please add --start-stop in the same way as --play-pause | ddb-cli | default-feature | Run the requested control command over the private socket and check the resulting snapshot. | Planned |
 | #642 | Keyboard shortcuts for tab navigation | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #638 | xspf playlist support | ddb-playlist | default-feature | Round-trip the named format and regress path resolution relative to its original location. | Planned |
@@ -348,9 +348,9 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #532 | Multiscrobbling in last.fm scrobbler | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
 | #525 | Can't use addition mouse buttons as hotkeys | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #521 | Add console option for hidding to tray | ddb-cli | default-feature | Run the requested control command over the private socket and check the resulting snapshot. | Planned |
-| #520 | add search box to main window | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
+| #520 | add search box to main window | ddb-gtk4 | default-feature | The main playlist has an inline live search. The GTK regression observes its filtered rows and checks activation after switching playlists. | Verified |
 | #519 | Управление выбором обложки альбома (screenshot incl.) | ddb-desktop | default-feature | Check the named SNI, shortcut, artwork or explicit local action under a controlled desktop bus. | Planned |
-| #518 | separate grouping string and display string | ddb-gtk4 | default-feature | Persist custom grouping independently of whether grouping is enabled; separate grouping identity from display text; apply each configured bar and highlight style. | Planned |
+| #518 | separate grouping string and display string | ddb-gtk4 | default-feature | Layout accepts independent group-key and label title formats; regression keeps one group for tracks with different display tags and selects its most common label. | Verified |
 | #516 | Do not change th position of cursor when jumping in playlist | ddb-gtk4 | fix-by-design | Test focused/empty/large GTK lists and verify responsive operations under controlled changes. | Planned |
 | #515 | Possibility to use PCM instead of software mixer | ddb-output-alsa | default-feature | Exercise native device/format transitions and compare hardware PCM precision. | Planned |
 | #514 | Streamripper plugin | ddb-vfs | optional-module | Resolve or record the requested source type only when its provider is enabled. | Planned |
@@ -480,7 +480,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #1527 | ffmpeg: enumerate all extensions supported by ffmpeg. | ddb-decoders | optional-module | Probe optional decoders in the configured build and verify native preference and availability. | Planned |
 | #1524 | Support webm in ffmpeg plugin. | ddb-decoders | optional-module | Probe optional decoders in the configured build and verify native preference and availability. | Planned |
 | #1519 | Update deadbeef.desktop.in | assets | default-feature | Validate the launcher and localized AppStream data with the correct MIME and queue actions. | Planned |
-| #1516 | Tokenised playlist search | ddb-core | default-feature | Match item-specific title formatting, playlist, search, history or playback scope against independent expectations. | Planned |
+| #1516 | Tokenised playlist search | ddb-core | default-feature | Tested tokenized queries across tag fields, quoted terms and tag-scoped terms. The GTK inline filter consumes the same matcher. | Verified |
 | #1495 | Assorted FreeBSD fixes | ddb-desktop | fix-by-design | Re-register cleanly, bound work, avoid duplicate events and retry reporting only when enabled. | Planned |
 | #1488 | gtkui: splitter: add children always with resize property set to FALSE | ddb-gtk4 | fix-by-design | GTK4 regression for named interaction and focused/selected row identity. | Planned |
 | #1446 | Allow empty button labels for button widgets | ddb-gtk4 | default-feature | Validate the corresponding tray-free GTK4 layout, row action, theme, localization or dialog. | Planned |

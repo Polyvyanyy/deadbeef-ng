@@ -30,6 +30,9 @@ pub enum Kind {
         children: Vec<Node>,
     },
     Playlist,
+    PlaylistColumns {
+        settings: crate::playlist::PlaylistSettings,
+    },
     PlaylistBrowser,
     LibraryTree,
     CoverGrid,
@@ -68,8 +71,11 @@ impl Layout {
                 },
             )
         };
+        let playlist = || PlaylistColumns {
+            settings: Default::default(),
+        };
         let root = match preset {
-            Preset::Classic => split(1, true, 0.16, node(2, Controls), node(3, Playlist)),
+            Preset::Classic => split(1, true, 0.16, node(2, Controls), node(3, playlist())),
             Preset::Compact => node(1, Controls),
             Preset::Library => split(
                 1,
@@ -79,7 +85,7 @@ impl Layout {
                 node(
                     3,
                     Tabs {
-                        children: vec![node(4, Playlist), node(5, CoverGrid)],
+                        children: vec![node(4, playlist()), node(5, CoverGrid)],
                     },
                 ),
             ),
@@ -87,7 +93,7 @@ impl Layout {
                 1,
                 true,
                 0.70,
-                node(2, Playlist),
+                node(2, playlist()),
                 node(
                     3,
                     Tabs {
@@ -137,6 +143,7 @@ impl Layout {
                         visit(child, depth + 1, ids)?;
                     }
                 }
+                Kind::PlaylistColumns { settings } => settings.validate()?,
                 _ => {}
             }
             Ok(())
@@ -316,7 +323,7 @@ impl Kind {
             Self::Split { vertical: true, .. } => "Top / bottom split",
             Self::Split { .. } => "Left / right split",
             Self::Tabs { .. } => "Tabs",
-            Self::Playlist => "Playlist",
+            Self::Playlist | Self::PlaylistColumns { .. } => "Playlist",
             Self::PlaylistBrowser => "Playlist browser",
             Self::LibraryTree => "Library tree",
             Self::CoverGrid => "Album grid",

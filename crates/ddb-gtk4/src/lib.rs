@@ -6,9 +6,9 @@ pub mod files;
 pub mod layout;
 mod library;
 pub mod model;
+pub mod playlist;
 
 use ddb_core::{Command, Control, PlaybackStatus, SeekTarget};
-use ddb_plugin_api::Entry;
 use gtk::{gio, glib, prelude::*};
 use model::PlaylistModel;
 use std::{
@@ -22,59 +22,6 @@ use std::{
 };
 
 pub const APPLICATION_ID: &str = "io.github.deadbeef_rs";
-
-pub fn playlist_view(
-    model: &PlaylistModel,
-    activate: impl FnMut(Entry) + 'static,
-) -> gtk::ListView {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        if let Some(row) = item.downcast_ref::<gtk::ListItem>() {
-            let label = gtk::Label::builder()
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build();
-            row.set_child(Some(&label));
-        }
-    });
-    factory.connect_bind(|_, item| {
-        let Some(row) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let Some(label) = row.child().and_downcast::<gtk::Label>() else {
-            return;
-        };
-        let Some(boxed) = row.item().and_downcast::<glib::BoxedAnyObject>() else {
-            return;
-        };
-        let entry = boxed.borrow::<Entry>();
-        let tag = |key| {
-            entry
-                .track
-                .tags
-                .get(key)
-                .and_then(|v| v.first())
-                .map(String::as_str)
-        };
-        let title =
-            tag("title").unwrap_or_else(|| entry.track.key.uri.rsplit('/').next().unwrap_or(""));
-        let text = match tag("artist") {
-            Some(artist) => format!("{artist} · {title}"),
-            None => title.to_owned(),
-        };
-        label.set_label(&text);
-    });
-    let selection = gtk::SingleSelection::new(Some(model.clone()));
-    let view = gtk::ListView::new(Some(selection), Some(factory));
-    let model = model.clone();
-    let callback = std::cell::RefCell::new(activate);
-    view.connect_activate(move |_, position| {
-        if let Some(entry) = model.entry(position) {
-            callback.borrow_mut()(entry);
-        }
-    });
-    view
-}
 
 fn transport(label: &str, control: &Arc<dyn Control>, cmd: Command, bar: &gtk::Box) {
     let control = control.clone();
@@ -229,7 +176,9 @@ pub fn run_with_files(
                     .collect();
             }
             if let Some(tab) = state.tabs.iter().find(|t| Some(t.id) == state.active) {
-                model.replace(tab.entries.clone());
+                model.replace_named(tab.entries.clone(), &tab.title);
+            } else {
+                model.replace_named(Arc::from([]), "");
             }
             status.set_label(match state.playhead.status {
                 PlaybackStatus::Playing => "Playing",

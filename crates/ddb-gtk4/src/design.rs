@@ -1,11 +1,17 @@
 use crate::{
     layout::{Editor, Kind, Layout, Node, Preset},
     model::PlaylistModel,
-    playlist_view, transport,
+    playlist::{PlaylistPane, PlaylistSettings},
+    transport,
 };
 use ddb_core::{Command, Control};
 use gtk::{gio, glib, prelude::*};
 use std::{cell::RefCell, io::Read, rc::Rc, sync::Arc};
+
+struct SearchTarget {
+    bar: glib::WeakRef<gtk::SearchBar>,
+    entry: glib::WeakRef<gtk::SearchEntry>,
+}
 
 struct View {
     editor: Rc<RefCell<Editor>>,
@@ -17,6 +23,7 @@ struct View {
     choices: glib::WeakRef<gtk::DropDown>,
     panel_ids: RefCell<Vec<u32>>,
     notice: glib::WeakRef<gtk::Label>,
+    search_targets: RefCell<Vec<SearchTarget>>,
 }
 
 impl View {
@@ -49,6 +56,7 @@ impl View {
         while let Some(old) = content.first_child() {
             content.remove(&old);
         }
+        self.search_targets.borrow_mut().clear();
         content.append(&render(&layout.root, self));
     }
 
@@ -133,18 +141,25 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
             }
             tabs.upcast()
         }
-        Kind::Playlist => {
+        Kind::Playlist | Kind::PlaylistColumns { .. } => {
             let player = view.player.clone();
-            let list = playlist_view(&view.model, move |entry| {
+            let default = PlaylistSettings::default();
+            let settings = match &node.kind {
+                Kind::PlaylistColumns { settings } => settings,
+                _ => &default,
+            };
+            match PlaylistPane::new(&view.model, settings, move |entry| {
                 let _ = player.try_command(Command::PlayEntry(entry.id));
-            });
-            list.add_css_class("ddb-playlist");
-            gtk::ScrolledWindow::builder()
-                .hexpand(true)
-                .vexpand(true)
-                .child(&list)
-                .build()
-                .upcast()
+            }) {
+                Ok(pane) => {
+                    view.search_targets.borrow_mut().push(SearchTarget {
+                        bar: pane.search_bar.downgrade(),
+                        entry: pane.search.downgrade(),
+                    });
+                    pane.widget.upcast()
+                }
+                Err(error) => gtk::Label::new(Some(error)).upcast(),
+            }
         }
         Kind::Controls => {
             let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -317,7 +332,28 @@ pub fn surface(
         choices: choices.downgrade(),
         panel_ids: RefCell::new(Vec::new()),
         notice: notice.downgrade(),
+        search_targets: RefCell::new(Vec::new()),
     });
+    let find = gio::SimpleAction::new("find-playlist", None);
+    let weak = Rc::downgrade(&view);
+    find.connect_activate(move |_, _| {
+        let Some(view) = weak.upgrade() else {
+            return;
+        };
+        for target in view.search_targets.borrow().iter() {
+            if let (Some(bar), Some(entry)) = (target.bar.upgrade(), target.entry.upgrade()) {
+                if bar.is_mapped() {
+                    bar.set_search_mode(true);
+                    entry.grab_focus();
+                    break;
+                }
+            }
+        }
+    });
+    window.add_action(&find);
+    if let Some(app) = window.application() {
+        app.set_accels_for_action("win.find-playlist", &["<Control>f"]);
+    }
     view.rebuild();
 
     let choice_view = view.clone();
