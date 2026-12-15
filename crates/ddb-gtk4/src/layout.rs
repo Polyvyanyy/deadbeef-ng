@@ -75,8 +75,13 @@ impl Layout {
             settings: Default::default(),
         };
         let root = match preset {
-            Preset::Classic => split(1, true, 0.16, node(2, Controls), node(3, playlist())),
-            Preset::Compact => node(1, Controls),
+            Preset::Classic => node(1, playlist()),
+            Preset::Compact => node(
+                1,
+                PlaylistColumns {
+                    settings: crate::playlist::PlaylistSettings::compact(),
+                },
+            ),
             Preset::Library => split(
                 1,
                 false,
@@ -429,7 +434,7 @@ mod tests {
     }
     #[test]
     fn repeated_nodes_do_not_replace_current_layout() {
-        let mut layout = Layout::preset(Preset::Classic);
+        let mut layout = Layout::preset(Preset::Library);
         if let Kind::Split { children, .. } = &mut layout.root.kind {
             children[0].id = layout.root.id;
         }
@@ -438,7 +443,9 @@ mod tests {
 
     #[test]
     fn design_edits_are_transactional_and_reversible() {
-        let original = Layout::preset(Preset::Classic);
+        let mut base = Editor::new(Layout::preset(Preset::Classic)).unwrap();
+        base.split(1, true, Kind::Controls).unwrap();
+        let original = base.layout().clone();
         let mut editor = Editor::new(original.clone()).unwrap();
         editor.split(3, false, Kind::LibraryTree).unwrap();
         editor.tabify(3, Kind::Lyrics).unwrap();
@@ -446,7 +453,7 @@ mod tests {
         let [first, second] = complex.root.children() else {
             panic!("expected splitter");
         };
-        assert_eq!(first.id, 2);
+        assert_eq!(first.id, 1);
         let inner = &second.children()[0];
         let removed = inner.children()[1].id;
         editor.move_sibling(removed, false).unwrap();

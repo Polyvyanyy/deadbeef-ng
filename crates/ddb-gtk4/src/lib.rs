@@ -1,19 +1,19 @@
 //! GTK front end. Only commands and immutable state cross into the player.
 #![forbid(unsafe_code)]
 
+mod chrome;
 mod design;
 pub mod files;
 pub mod layout;
 mod library;
 pub mod model;
 pub mod playlist;
+mod preferences;
 
-use ddb_core::{Command, Control, PlaybackStatus, SeekTarget};
+use ddb_core::{Command, Control, Event};
 use gtk::{gio, glib, prelude::*};
 use model::PlaylistModel;
 use std::{
-    cell::Cell,
-    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -22,15 +22,6 @@ use std::{
 };
 
 pub const APPLICATION_ID: &str = "io.github.deadbeef_rs";
-
-fn transport(label: &str, control: &Arc<dyn Control>, cmd: Command, bar: &gtk::Box) {
-    let control = control.clone();
-    let button = gtk::Button::with_label(label);
-    button.connect_clicked(move |_| {
-        let _ = control.try_command(cmd.clone());
-    });
-    bar.append(&button);
-}
 
 pub fn initialize() -> Result<(), glib::BoolError> {
     gtk::init()
@@ -63,54 +54,51 @@ pub fn run_with_files(
             window.present();
             return;
         }
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.add_css_class("ddb-window");
-        let status = gtk::Label::builder().label("Stopped").xalign(0.0).build();
         let model = PlaylistModel::default();
-        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
-        seek.set_draw_value(false);
-        seek.add_css_class("ddb-seek");
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("DeaDBeeF")
-            .default_width(840)
-            .default_height(520)
+            .default_width(1142)
+            .default_height(560)
             .child(&panel)
             .build();
-        if let Some(files) = &files {
-            panel.append(&files::toolbar(&window, control.clone(), files.clone()));
-        }
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        tabs.add_css_class("ddb-tabs");
-        let tab_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .child(&tabs)
+        chrome::style(&window);
+        let status = gtk::Label::builder().label("Stopped").xalign(0.0).build();
+        let totals = gtk::Label::builder()
+            .label("0 tracks | 0:00:00 total playtime")
+            .xalign(0.0)
             .build();
-        panel.append(&tab_scroll);
+        let notice = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .hexpand(true)
+            .build();
+        if let Some(files) = &files {
+            files::install(&window, control.clone(), files.clone(), &notice);
+            preferences::install(&window, files.clone(), &notice);
+        }
+        panel.append(&chrome::menu(&window, &control));
+        let transport = chrome::Transport::new(control.clone());
+        panel.append(&transport.widget);
+        let (tab_strip, tabs) = chrome::tabs();
+        panel.append(&tab_strip);
         panel.append(&design::surface(
             &window,
             &model,
             control.clone(),
             files.clone(),
+            &notice,
         ));
-        panel.append(&seek);
-        panel.append(&status);
-        let updating = Rc::new(Cell::new(false));
-        let player = control.clone();
-        let in_update = updating.clone();
-        seek.connect_value_changed(move |slider| {
-            let head = player.snapshot().playhead;
-            if !in_update.get() && head.seekable {
-                if let Some(len) = head.length_frames {
-                    let target = SeekTarget::AbsoluteFrames((slider.value() * len as f64) as u64);
-                    let _ = player.try_command(Command::Seek {
-                        epoch: head.epoch,
-                        target,
-                    });
-                }
-            }
-        });
+        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        status_bar.add_css_class("ddb-status");
+        status_bar.append(&status);
+        status_bar.append(&gtk::Label::new(Some("|")));
+        status_bar.append(&totals);
+        status_bar.append(&notice);
+        panel.append(&status_bar);
+        chrome::track_totals(&model, &totals);
         let player = control.clone();
         let stop = stop.clone();
         let raise = raise.clone();
@@ -132,7 +120,11 @@ pub fn run_with_files(
             if raise.swap(false, Ordering::Relaxed) {
                 window.present();
             }
-            for _ in events.try_iter().take(64) {}
+            for event in events.try_iter().take(64) {
+                if let Event::Failure { reason, .. } = event {
+                    notice.set_label(&reason);
+                }
+            }
             let state = player.snapshot();
             if version == Some(state.version) {
                 return glib::ControlFlow::Continue;
@@ -155,8 +147,10 @@ pub fn run_with_files(
                 }
                 for &(id, title, active) in &descriptors {
                     let button = gtk::Button::with_label(title);
+                    button.add_css_class("flat");
+                    button.add_css_class("ddb-tab");
                     if active {
-                        button.add_css_class("suggested-action");
+                        button.add_css_class("active");
                     }
                     let control = player.clone();
                     button.connect_clicked(move |_| {
@@ -180,22 +174,9 @@ pub fn run_with_files(
             } else {
                 model.replace_named(Arc::from([]), "");
             }
-            status.set_label(match state.playhead.status {
-                PlaybackStatus::Playing => "Playing",
-                PlaybackStatus::Paused => "Paused",
-                PlaybackStatus::Buffering => "Buffering",
-                PlaybackStatus::Stopped => "Stopped",
-            });
-            updating.set(true);
-            seek.set_sensitive(state.playhead.seekable);
-            seek.set_value(
-                state
-                    .playhead
-                    .length_frames
-                    .filter(|&n| n > 0)
-                    .map_or(0.0, |n| state.playhead.position_frames as f64 / n as f64),
-            );
-            updating.set(false);
+            status.set_label(chrome::status_name(state.playhead.status));
+            chrome::reflect_modes(&window, &state);
+            transport.refresh(&state);
             glib::ControlFlow::Continue
         });
         window.present();

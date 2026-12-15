@@ -1,0 +1,496 @@
+//! Menu, transport, tabs, and status around the configurable central layout.
+use ddb_core::{Command, Control, LoopMode, PlaybackStatus, SeekTarget, ShuffleMode, Snapshot};
+use gtk::{gio, glib, prelude::*};
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+const CSS: &str = "
+.ddb-menu { padding: 0 2px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.ddb-menu > item { padding: 2px 8px; min-height: 19px; }
+.ddb-transport { padding: 2px 5px; }
+.ddb-transport button { min-height: 25px; min-width: 26px; padding: 2px; }
+.ddb-transport scale { padding: 0 4px; }
+.ddb-tabs { padding: 0 4px; border-bottom: 1px solid alpha(currentColor, 0.18); }
+.ddb-tabs .ddb-tab { min-height: 22px; padding: 1px 10px; border-radius: 5px 5px 0 0; }
+.ddb-tabs .ddb-tab.active { background: alpha(currentColor, 0.08); }
+.ddb-tabs > button { min-height: 22px; min-width: 22px; padding: 1px 4px; }
+.ddb-playlist-header { padding: 3px 7px; border-bottom: 1px solid alpha(currentColor, 0.20); }
+.ddb-playlist row { padding: 2px 7px; }
+.ddb-playlist-group { padding: 3px 0; }
+.ddb-status { padding: 5px 9px; border-top: 1px solid alpha(currentColor, 0.15); }
+";
+
+pub fn style(window: &gtk::ApplicationWindow) {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(CSS);
+    gtk::style_context_add_provider_for_display(
+        &gtk::prelude::WidgetExt::display(window),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+pub(crate) fn action(window: &gtk::ApplicationWindow, name: &str, callback: impl Fn() + 'static) {
+    let action = gio::SimpleAction::new(name, None);
+    action.connect_activate(move |_, _| callback());
+    window.add_action(&action);
+}
+
+fn section(menu: &gio::Menu, actions: &[(&str, &str)]) {
+    let part = gio::Menu::new();
+    for (label, action) in actions {
+        part.append(Some(label), Some(action));
+    }
+    menu.append_section(None, &part);
+}
+
+fn choose(menu: &gio::Menu, label: &str, action: &str, value: &str) {
+    let item = gio::MenuItem::new(Some(label), None);
+    item.set_action_and_target_value(Some(action), Some(&value.to_variant()));
+    menu.append_item(&item);
+}
+
+pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk::PopoverMenuBar {
+    let weak = window.downgrade();
+    action(window, "quit-player", move || {
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+    for (name, cmd) in [
+        ("undo-playlist", Command::Undo),
+        ("redo-playlist", Command::Redo),
+        ("play", Command::Play),
+        ("pause", Command::Pause),
+        ("stop", Command::Stop),
+        ("previous", Command::Prev),
+        ("next", Command::Next),
+    ] {
+        let player = control.clone();
+        action(window, name, move || {
+            let _ = player.try_command(cmd.clone());
+        });
+    }
+    let player = control.clone();
+    let choose_repeat = gio::SimpleAction::new_stateful(
+        "repeat",
+        Some(glib::VariantTy::STRING),
+        &"none".to_variant(),
+    );
+    choose_repeat.connect_activate(move |action, value| {
+        let Some(value) = value.and_then(|arg| arg.str()) else {
+            return;
+        };
+        let mode = match value {
+            "none" => LoopMode::None,
+            "track" => LoopMode::Track,
+            "album" => LoopMode::Album,
+            "playlist" => LoopMode::Playlist,
+            _ => return,
+        };
+        if player.try_command(Command::SetLoop(mode)).is_ok() {
+            action.set_state(&value.to_variant());
+        }
+    });
+    window.add_action(&choose_repeat);
+    let shuffle_player = control.clone();
+    let choose_shuffle = gio::SimpleAction::new_stateful(
+        "shuffle",
+        Some(glib::VariantTy::STRING),
+        &"none".to_variant(),
+    );
+    choose_shuffle.connect_activate(move |action, value| {
+        let Some(value) = value.and_then(|arg| arg.str()) else {
+            return;
+        };
+        let mode = match value {
+            "none" => ShuffleMode::None,
+            "tracks" => ShuffleMode::Tracks,
+            "albums" => ShuffleMode::Albums,
+            "folders" => ShuffleMode::Folders,
+            _ => return,
+        };
+        if shuffle_player
+            .try_command(Command::SetShuffle(mode))
+            .is_ok()
+        {
+            action.set_state(&value.to_variant());
+        }
+    });
+    window.add_action(&choose_shuffle);
+    let weak = window.downgrade();
+    action(window, "about-player", move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let about = gtk::AboutDialog::builder()
+            .transient_for(&window)
+            .modal(true)
+            .program_name("DeaDBeeF")
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments("A modular music player for Linux")
+            .build();
+        about.present();
+    });
+    if let Some(app) = window.application() {
+        for (name, accel) in [
+            ("undo-playlist", "<Control>z"),
+            ("redo-playlist", "<Control><Shift>z"),
+            ("quit-player", "<Control>q"),
+        ] {
+            app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+        }
+    }
+    let file = gio::Menu::new();
+    section(
+        &file,
+        &[
+            ("Add files…", "win.add-files"),
+            ("Add folder…", "win.add-folder"),
+            ("Open playlist…", "win.open-playlist"),
+        ],
+    );
+    section(
+        &file,
+        &[
+            ("New playlist", "win.new-playlist"),
+            ("Save playlist", "win.save-playlist"),
+            ("Save playlist as…", "win.save-playlist-as"),
+            ("Close playlist", "win.close-playlist"),
+        ],
+    );
+    section(&file, &[("Quit", "win.quit-player")]);
+    let edit = gio::Menu::new();
+    section(
+        &edit,
+        &[
+            ("Undo", "win.undo-playlist"),
+            ("Redo", "win.redo-playlist"),
+            ("Find…", "win.find-playlist"),
+        ],
+    );
+    section(&edit, &[("Preferences…", "win.preferences")]);
+    let view = gio::Menu::new();
+    section(
+        &view,
+        &[
+            ("Group playlist", "win.group-playlist"),
+            ("Design Mode", "win.design-mode"),
+        ],
+    );
+    let layout = gio::Menu::new();
+    for (label, value) in [
+        ("Classic", "classic"),
+        ("Compact", "compact"),
+        ("Media Library", "library"),
+    ] {
+        choose(&layout, label, "win.layout-preset", value);
+    }
+    view.append_submenu(Some("Layouts"), &layout);
+    section(
+        &view,
+        &[
+            ("Open layout…", "win.open-layout"),
+            ("Export layout…", "win.export-layout"),
+        ],
+    );
+    let playback = gio::Menu::new();
+    section(
+        &playback,
+        &[
+            ("Play", "win.play"),
+            ("Pause", "win.pause"),
+            ("Stop", "win.stop"),
+            ("Previous", "win.previous"),
+            ("Next", "win.next"),
+        ],
+    );
+    let repeat = gio::Menu::new();
+    for (label, value) in [
+        ("Off", "none"),
+        ("Track", "track"),
+        ("Album", "album"),
+        ("Playlist", "playlist"),
+    ] {
+        choose(&repeat, label, "win.repeat", value);
+    }
+    playback.append_submenu(Some("Repeat"), &repeat);
+    let shuffle = gio::Menu::new();
+    for (label, value) in [
+        ("Off", "none"),
+        ("Tracks", "tracks"),
+        ("Albums", "albums"),
+        ("Folders", "folders"),
+    ] {
+        choose(&shuffle, label, "win.shuffle", value);
+    }
+    playback.append_submenu(Some("Shuffle"), &shuffle);
+    let help = gio::Menu::new();
+    help.append(Some("About DeaDBeeF"), Some("win.about-player"));
+    let menus = gio::Menu::new();
+    for (label, menu) in [
+        ("File", file),
+        ("Edit", edit),
+        ("View", view),
+        ("Playback", playback),
+        ("Help", help),
+    ] {
+        menus.append_submenu(Some(label), &menu);
+    }
+    let bar = gtk::PopoverMenuBar::from_model(Some(&menus));
+    bar.add_css_class("ddb-menu");
+    bar
+}
+
+fn icon_button(icon: &str, label: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some(label));
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button
+}
+
+pub fn playback_buttons(player: &Arc<dyn Control>, bar: &gtk::Box) {
+    for (icon, label, command) in [
+        ("media-playback-stop-symbolic", "Stop", Command::Stop),
+        ("media-playback-start-symbolic", "Play", Command::Play),
+        ("media-playback-pause-symbolic", "Pause", Command::Pause),
+        (
+            "media-skip-backward-symbolic",
+            "Previous track",
+            Command::Prev,
+        ),
+        ("media-skip-forward-symbolic", "Next track", Command::Next),
+    ] {
+        let player = player.clone();
+        let button = icon_button(icon, label);
+        button.connect_clicked(move |_| {
+            let _ = player.try_command(command.clone());
+        });
+        bar.append(&button);
+    }
+}
+
+pub struct Transport {
+    pub widget: gtk::Box,
+    seek: gtk::Scale,
+    volume: gtk::Scale,
+    time: gtk::Label,
+    updating: Rc<Cell<bool>>,
+}
+
+impl Transport {
+    pub fn new(player: Arc<dyn Control>) -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        widget.add_css_class("ddb-transport");
+        playback_buttons(&player, &widget);
+        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.001);
+        seek.update_property(&[gtk::accessible::Property::Label("Seek position")]);
+        seek.set_draw_value(false);
+        seek.set_hexpand(true);
+        let time = gtk::Label::builder().label("0:00").width_chars(10).build();
+        time.add_css_class("numeric");
+        let speaker = gtk::Image::from_icon_name("audio-volume-high-symbolic");
+        let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        volume.update_property(&[gtk::accessible::Property::Label("Volume")]);
+        volume.set_draw_value(false);
+        volume.set_width_request(86);
+        for child in [
+            seek.clone().upcast::<gtk::Widget>(),
+            time.clone().upcast(),
+            speaker.upcast(),
+            volume.clone().upcast(),
+        ] {
+            widget.append(&child);
+        }
+        let updating = Rc::new(Cell::new(false));
+        let in_update = updating.clone();
+        let controller = player.clone();
+        seek.connect_value_changed(move |slider| {
+            if in_update.get() {
+                return;
+            }
+            let head = controller.snapshot().playhead;
+            if head.seekable {
+                if let Some(length) = head.length_frames {
+                    let target =
+                        SeekTarget::AbsoluteFrames((slider.value() * length as f64).round() as u64);
+                    let _ = controller.try_command(Command::Seek {
+                        epoch: head.epoch,
+                        target,
+                    });
+                }
+            }
+        });
+        let volume_update = updating.clone();
+        volume.connect_value_changed(move |slider| {
+            if !volume_update.get() && player.snapshot().playhead.volume_writable {
+                let _ = player.try_command(Command::SetGain(slider.value()));
+            }
+        });
+        Self {
+            widget,
+            seek,
+            volume,
+            time,
+            updating,
+        }
+    }
+
+    pub fn refresh(&self, state: &Snapshot) {
+        let head = state.playhead;
+        self.updating.set(true);
+        self.seek.set_sensitive(head.seekable);
+        self.seek.set_value(
+            head.length_frames
+                .filter(|&frames| frames > 0)
+                .map_or(0.0, |frames| head.position_frames as f64 / frames as f64),
+        );
+        self.volume.set_sensitive(head.volume_writable);
+        self.volume.set_value(head.linear_gain.clamp(0.0, 1.0));
+        self.volume.set_tooltip_text(Some(if head.volume_writable {
+            "Volume"
+        } else {
+            "This output does not allow volume changes"
+        }));
+        self.updating.set(false);
+        let unit = u64::from(head.rate_hz.max(1));
+        let used = clock_text(head.position_frames / unit);
+        if let Some(total) = head.length_frames {
+            self.time
+                .set_label(&format!("{used} / {}", clock_text(total / unit)));
+        } else {
+            self.time.set_label(&used);
+        }
+    }
+}
+
+pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
+    for (name, value) in [
+        (
+            "repeat",
+            match snapshot.loop_mode {
+                LoopMode::None => "none",
+                LoopMode::Track => "track",
+                LoopMode::Album => "album",
+                LoopMode::Playlist => "playlist",
+            },
+        ),
+        (
+            "shuffle",
+            match snapshot.shuffle {
+                ShuffleMode::None => "none",
+                ShuffleMode::Tracks => "tracks",
+                ShuffleMode::Albums => "albums",
+                ShuffleMode::Folders => "folders",
+            },
+        ),
+    ] {
+        if let Some(action) = window
+            .lookup_action(name)
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_state(&value.to_variant());
+        }
+    }
+}
+
+pub fn tabs() -> (gtk::Box, gtk::Box) {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    bar.add_css_class("ddb-tabs");
+    let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 1);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&tabs)
+        .build();
+    bar.append(&scroll);
+    let add = icon_button("list-add-symbolic", "New playlist");
+    add.set_action_name(Some("win.new-playlist"));
+    bar.append(&add);
+    (bar, tabs)
+}
+
+pub fn status_name(status: PlaybackStatus) -> &'static str {
+    match status {
+        PlaybackStatus::Stopped => "Stopped",
+        PlaybackStatus::Playing => "Playing",
+        PlaybackStatus::Paused => "Paused",
+        PlaybackStatus::Buffering => "Buffering",
+    }
+}
+
+pub fn clock_text(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+pub fn track_totals(model: &crate::model::PlaylistModel, label: &gtk::Label) {
+    let weak = label.downgrade();
+    let sequence = Rc::new(Cell::new(0_u64));
+    model.connect_items_changed(move |model, _, _, _| {
+        let Some(label) = weak.upgrade() else {
+            return;
+        };
+        let current = sequence.get().wrapping_add(1);
+        sequence.set(current);
+        let data = model.snapshot();
+        let count = data.entries.len();
+        let weak = label.downgrade();
+        let sequence = sequence.clone();
+        label.set_label(&format!("{count} tracks"));
+        glib::MainContext::default().spawn_local(async move {
+            let summary = gio::spawn_blocking(move || {
+                let mut known = 0;
+                let mut millisecond = 0_u128;
+                for entry in data.entries.iter() {
+                    let track = &entry.track;
+                    let duration = track
+                        .key
+                        .range
+                        .len()
+                        .zip(track.sample_rate.filter(|&rate| rate != 0))
+                        .map(|(frames, rate)| u128::from(frames) * 1000 / u128::from(rate))
+                        .or_else(|| {
+                            track
+                                .tags
+                                .get("duration_ms")
+                                .and_then(|values| values.first())
+                                .and_then(|value| value.parse().ok())
+                        });
+                    if let Some(duration) = duration {
+                        known += 1;
+                        millisecond = millisecond.saturating_add(duration);
+                    }
+                }
+                (known, millisecond.saturating_add(500) / 1000)
+            })
+            .await;
+            if sequence.get() != current {
+                return;
+            }
+            if let (Some(label), Ok((known, secs))) = (weak.upgrade(), summary) {
+                let tracks = if count == 1 {
+                    "1 track".into()
+                } else {
+                    format!("{count} tracks")
+                };
+                let time = format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+                let scope = if known == count {
+                    "total playtime"
+                } else {
+                    "known playtime"
+                };
+                label.set_label(&format!("{tracks} | {time} {scope}"));
+            }
+        });
+    });
+}

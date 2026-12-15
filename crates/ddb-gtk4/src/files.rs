@@ -1,7 +1,13 @@
 use ddb_core::{Control, TabSnapshot};
 use ddb_plugin_api::PlaylistId;
 use gtk::{gio, glib, prelude::*};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    task::{Poll, Waker},
+};
 
 #[derive(Clone, Debug)]
 pub enum FileRequest {
@@ -182,12 +188,103 @@ struct SaveOptions {
     relative: bool,
 }
 
+async fn pick_save_options(
+    window: &gtk::ApplicationWindow,
+    source: Option<&Path>,
+    previous_relative: bool,
+) -> Option<SaveOptions> {
+    type Reply = Rc<RefCell<(Option<Option<SaveOptions>>, Option<Waker>)>>;
+    fn complete(reply: &Reply, value: Option<SaveOptions>) {
+        let mut state = reply.borrow_mut();
+        if state.0.is_none() {
+            state.0 = Some(value);
+            if let Some(waker) = state.1.take() {
+                waker.wake();
+            }
+        }
+    }
+    let reply: Reply = Rc::new(RefCell::new((None, None)));
+    let dialog = gtk::Window::builder()
+        .title("Playlist export format")
+        .transient_for(window)
+        .modal(true)
+        .resizable(false)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.append(
+        &gtk::Label::builder()
+            .label("Save playlist as")
+            .xalign(0.0)
+            .build(),
+    );
+    let format = gtk::DropDown::from_strings(&["JSON", "M3U8", "M3U", "PLS", "XSPF"]);
+    format.set_selected(
+        FORMATS
+            .iter()
+            .position(|&fmt| fmt == source_format(source))
+            .unwrap_or(0) as u32,
+    );
+    content.append(&format);
+    let relative = gtk::CheckButton::with_label("Write relative paths");
+    relative.set_active(previous_relative);
+    content.append(&relative);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let next = gtk::Button::with_label("Choose location…");
+    next.add_css_class("suggested-action");
+    actions.append(&cancel);
+    actions.append(&next);
+    content.append(&actions);
+    dialog.set_child(Some(&content));
+    dialog.set_default_widget(Some(&next));
+    let state = reply.clone();
+    dialog.connect_close_request(move |_| {
+        complete(&state, None);
+        glib::Propagation::Proceed
+    });
+    let weak = dialog.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.close();
+        }
+    });
+    let state = reply.clone();
+    let weak = dialog.downgrade();
+    next.connect_clicked(move |_| {
+        complete(
+            &state,
+            Some(SaveOptions {
+                selection: format.selected() + 1,
+                relative: relative.is_active(),
+            }),
+        );
+        if let Some(dialog) = weak.upgrade() {
+            dialog.close();
+        }
+    });
+    dialog.present();
+    std::future::poll_fn(|cx| {
+        let mut state = reply.borrow_mut();
+        if let Some(value) = state.0.take() {
+            return Poll::Ready(value);
+        }
+        state.1 = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await
+}
+
 async fn operate(
     operation: Operation,
     window: gtk::ApplicationWindow,
     control: Arc<dyn Control>,
     service: Arc<dyn FileControl>,
-    options: SaveOptions,
+    relative: Rc<Cell<bool>>,
 ) -> Result<bool, String> {
     match operation {
         Operation::New => {
@@ -281,11 +378,6 @@ async fn operate(
                     _ => return Ok(false),
                 }
             }
-            let format = options
-                .selection
-                .checked_sub(1)
-                .and_then(|i| FORMATS.get(i as usize).copied())
-                .unwrap_or_else(|| source_format(source.as_deref()));
             let writable_source = source
                 .as_deref()
                 .and_then(std::path::Path::extension)
@@ -296,6 +388,24 @@ async fn operate(
                         .any(|format| ext.eq_ignore_ascii_case(format))
                 });
             let must_choose = matches!(operation, Operation::SaveAs) || !writable_source;
+            let options = if must_choose {
+                let Some(options) =
+                    pick_save_options(&window, source.as_deref(), relative.get()).await
+                else {
+                    return Ok(false);
+                };
+                options
+            } else {
+                SaveOptions {
+                    selection: 0,
+                    relative: relative.get(),
+                }
+            };
+            let format = options
+                .selection
+                .checked_sub(1)
+                .and_then(|index| FORMATS.get(index as usize).copied())
+                .unwrap_or_else(|| source_format(source.as_deref()));
             let destination = if must_choose {
                 let dialog = gtk::FileDialog::builder()
                     .title("Save playlist as")
@@ -352,6 +462,7 @@ async fn operate(
                 ask(service.clone(), FileRequest::Save(request)).await?;
                 return Ok(true);
             }
+            relative.set(options.relative);
             if closing {
                 ask(
                     service,
@@ -368,78 +479,38 @@ async fn operate(
     Ok(true)
 }
 
-pub fn toolbar(
+pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     control: Arc<dyn Control>,
     service: Arc<dyn FileControl>,
-) -> gtk::Box {
-    let toolbar = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    toolbar.append(&row);
-    let format = gtk::DropDown::from_strings(&[
-        "Source format / JSON",
-        "JSON",
-        "M3U8",
-        "M3U",
-        "PLS",
-        "XSPF",
-    ]);
-    let relative = gtk::CheckButton::with_label("Relative paths");
-    let notice = gtk::Label::builder().xalign(0.0).wrap(true).build();
-    notice.add_css_class("ddb-notice");
-    for (label, action, operation, accelerator) in [
-        ("Add files…", "add-files", Operation::AddFiles, "<Control>o"),
-        (
-            "Add folder…",
-            "add-folder",
-            Operation::AddFolder,
-            "<Control><Shift>o",
-        ),
-        (
-            "Open playlist…",
-            "open-playlist",
-            Operation::OpenPlaylist,
-            "",
-        ),
-        ("New playlist", "new-playlist", Operation::New, "<Control>t"),
-        ("Save", "save-playlist", Operation::Save, "<Control>s"),
-        (
-            "Save as…",
-            "save-playlist-as",
-            Operation::SaveAs,
-            "<Control><Shift>s",
-        ),
-        (
-            "Close playlist",
-            "close-playlist",
-            Operation::Close,
-            "<Control>w",
-        ),
+    notice: &gtk::Label,
+) {
+    let relative = Rc::new(Cell::new(false));
+    for (action, operation, accelerator) in [
+        ("add-files", Operation::AddFiles, "<Control>o"),
+        ("add-folder", Operation::AddFolder, "<Control><Shift>o"),
+        ("open-playlist", Operation::OpenPlaylist, ""),
+        ("new-playlist", Operation::New, "<Control>t"),
+        ("save-playlist", Operation::Save, "<Control>s"),
+        ("save-playlist-as", Operation::SaveAs, "<Control><Shift>s"),
+        ("close-playlist", Operation::Close, "<Control>w"),
     ] {
         let command = gio::SimpleAction::new(action, None);
         let service = service.clone();
         let control = control.clone();
         let weak_window = window.downgrade();
         let weak_notice = notice.downgrade();
-        let weak_format = format.downgrade();
-        let weak_relative = relative.downgrade();
+        let relative = relative.clone();
         command.connect_activate(move |_, _| {
-            let (Some(window), Some(notice), Some(format), Some(relative)) = (
-                weak_window.upgrade(),
-                weak_notice.upgrade(),
-                weak_format.upgrade(),
-                weak_relative.upgrade(),
-            ) else {
+            let (Some(window), Some(notice)) = (weak_window.upgrade(), weak_notice.upgrade())
+            else {
                 return;
-            };
-            let options = SaveOptions {
-                selection: format.selected(),
-                relative: relative.is_active(),
             };
             let control = control.clone();
             let service = service.clone();
+            let relative = relative.clone();
             glib::MainContext::default().spawn_local(async move {
-                match operate(operation, window, control, service, options).await {
+                match operate(operation, window, control, service, relative).await {
                     Ok(true) => notice.set_label(""),
                     Ok(false) => {}
                     Err(message) => notice.set_label(&message),
@@ -447,17 +518,10 @@ pub fn toolbar(
             });
         });
         window.add_action(&command);
-        let detailed = format!("win.{action}");
-        let button = gtk::Button::with_label(label);
-        button.set_action_name(Some(&detailed));
-        row.append(&button);
         if let (false, Some(app)) = (accelerator.is_empty(), window.application()) {
-            app.set_accels_for_action(&detailed, &[accelerator]);
+            app.set_accels_for_action(&format!("win.{action}"), &[accelerator]);
         }
     }
-    row.append(&format);
-    row.append(&relative);
-    toolbar.append(&notice);
     let drop_target = gtk::DropTarget::new(
         gtk::gdk::FileList::static_type(),
         gtk::gdk::DragAction::COPY,
@@ -483,7 +547,6 @@ pub fn toolbar(
         true
     });
     window.add_controller(drop_target);
-    toolbar
 }
 
 #[cfg(test)]

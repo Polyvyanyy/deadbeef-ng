@@ -55,10 +55,16 @@ impl Default for PlaylistSettings {
         };
         Self {
             columns: vec![
+                column("♪", "%list_index%", true, false),
+                column(
+                    "Artist / Album",
+                    "$if2(%artist%,'Unknown Artist')[ ' / '%album%]",
+                    false,
+                    false,
+                ),
+                column("Track", "%track number%", true, false),
                 column("Title", "%title%", false, true),
-                column("Artist", "%artist%", false, false),
-                column("Album", "%album%", false, false),
-                column("Length", "%length%", true, false),
+                column("Duration", "%length%", true, false),
             ],
             grouping: Some(Grouping {
                 key: "$if(%album%,%album artist%' | '%album%,)".into(),
@@ -76,6 +82,15 @@ fn compile(source: &str) -> Result<Program, &'static str> {
 }
 
 impl PlaylistSettings {
+    pub(crate) fn compact() -> Self {
+        let mut options = Self::default();
+        options
+            .columns
+            .retain(|column| matches!(column.title.as_str(), "Title" | "Duration"));
+        options.grouping = None;
+        options
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.columns.is_empty() || self.columns.len() > 16 {
             return Err("expected one to sixteen playlist columns");
@@ -368,12 +383,13 @@ fn render(label: &gtk::Label, formatted: Rendered) {
 }
 
 fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
-    let chars = if column.right_aligned {
-        8
-    } else if column.expand {
-        22
-    } else {
-        14
+    let chars = match column.title.as_str() {
+        "♪" => 3,
+        "Track" => 6,
+        "Artist / Album" => 23,
+        _ if column.right_aligned => 9,
+        _ if column.expand => 22,
+        _ => 14,
     };
     let label = gtk::Label::builder()
         .xalign(if column.right_aligned { 1.0 } else { 0.0 })
@@ -589,6 +605,7 @@ pub struct PlaylistPane {
     pub view: gtk::ListView,
     pub search_bar: gtk::SearchBar,
     pub search: gtk::SearchEntry,
+    pub(crate) grouping: gtk::CheckButton,
 }
 
 impl PlaylistPane {
@@ -616,31 +633,22 @@ impl PlaylistPane {
             gtk::DropDown::from_strings(&["Text", "Fuzzy", "Wildcards", "Regular expression"]);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.append(&search);
+        row.append(&status);
         row.append(&mode);
         let search_bar = gtk::SearchBar::builder()
             .show_close_button(true)
             .child(&row)
             .build();
         search_bar.connect_entry(&search);
-        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let find = gtk::ToggleButton::with_label("Find");
-        find.bind_property("active", &search_bar, "search-mode-enabled")
-            .bidirectional()
-            .sync_create()
-            .build();
         let group = gtk::CheckButton::with_label("Group tracks");
         group.set_sensitive(settings.grouping.is_some());
         group.set_active(settings.grouping.is_some());
-        toolbar.append(&find);
-        toolbar.append(&group);
-        toolbar.append(&status);
         let scroll = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
             .child(&view)
             .build();
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        widget.append(&toolbar);
         widget.append(&search_bar);
         widget.append(&header);
         widget.append(&scroll);
@@ -694,26 +702,27 @@ impl PlaylistPane {
             request.grouped.set(check.is_active());
             request.refresh();
         });
-        let focus = view.downgrade();
-        let current_selection = selection.clone();
-        let keyboard = model.clone();
+        let action = Rc::new(RefCell::new(activate));
+        let weak = Rc::downgrade(&live);
+        let from_search = action.clone();
         search.connect_activate(move |_| {
-            if let Some((position, _)) = keyboard
-                .imp()
-                .results
-                .borrow()
-                .rows
-                .iter()
-                .enumerate()
-                .find(|(_, row)| matches!(row, Row::Track(_)))
-            {
-                current_selection.set_selected(position.try_into().unwrap_or(u32::MAX));
-                if let Some(view) = focus.upgrade() {
-                    view.grab_focus();
-                }
+            let Some(live) = weak.upgrade() else {
+                return;
+            };
+            if live.ready.get() != Some(live.generation.load(Ordering::Relaxed)) {
+                return;
+            }
+            let first = {
+                let results = live.model.imp().results.borrow();
+                results.rows.iter().find_map(|row| match row {
+                    Row::Track(index) => results.source.entries.get(*index).cloned(),
+                    _ => None,
+                })
+            };
+            if let Some(entry) = first {
+                from_search.borrow_mut()(entry);
             }
         });
-        let action = RefCell::new(activate);
         let weak = Rc::downgrade(&live);
         view.connect_activate(move |_, position| {
             if let Some(live) = weak.upgrade() {
@@ -730,6 +739,7 @@ impl PlaylistPane {
             view,
             search_bar,
             search,
+            grouping: group,
         })
     }
 

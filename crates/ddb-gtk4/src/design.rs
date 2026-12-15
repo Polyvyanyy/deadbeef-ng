@@ -1,8 +1,8 @@
 use crate::{
+    chrome,
     layout::{Editor, Kind, Layout, Node, Preset},
     model::PlaylistModel,
     playlist::{PlaylistPane, PlaylistSettings},
-    transport,
 };
 use ddb_core::{Command, Control};
 use gtk::{gio, glib, prelude::*};
@@ -11,6 +11,7 @@ use std::{cell::RefCell, io::Read, rc::Rc, sync::Arc};
 struct SearchTarget {
     bar: glib::WeakRef<gtk::SearchBar>,
     entry: glib::WeakRef<gtk::SearchEntry>,
+    group: gtk::CheckButton,
 }
 
 struct View {
@@ -155,6 +156,7 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
                     view.search_targets.borrow_mut().push(SearchTarget {
                         bar: pane.search_bar.downgrade(),
                         entry: pane.search.downgrade(),
+                        group: pane.grouping.clone(),
                     });
                     pane.widget.upcast()
                 }
@@ -165,14 +167,7 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
             let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             bar.set_valign(gtk::Align::Center);
             bar.add_css_class("ddb-transport");
-            for (label, action) in [
-                ("Previous", Command::Prev),
-                ("Play / pause", Command::Toggle),
-                ("Stop", Command::Stop),
-                ("Next", Command::Next),
-            ] {
-                transport(label, &view.player, action, &bar);
-            }
+            chrome::playback_buttons(&view.player, &bar);
             bar.upcast()
         }
         Kind::LibraryTree | Kind::CoverGrid => match (&view.files, view.window.upgrade()) {
@@ -266,16 +261,10 @@ pub fn surface(
     model: &PlaylistModel,
     player: Arc<dyn Control>,
     files: Option<Arc<dyn crate::files::FileControl>>,
+    notice: &gtk::Label,
 ) -> gtk::Box {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let design = gtk::ToggleButton::with_label("Design Mode");
-    let presets =
-        gtk::DropDown::from_strings(&["Classic", "Compact", "Media Library", "Audiophile"]);
-    header.append(&design);
-    header.append(&presets);
-    surface.append(&header);
     let editor_row = gtk::Box::new(gtk::Orientation::Vertical, 3);
     let options = gtk::Box::new(gtk::Orientation::Horizontal, 3);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
@@ -284,11 +273,18 @@ pub fn surface(
     editor_row.set_visible(false);
     surface.append(&editor_row);
     let editor_row_ref = editor_row.downgrade();
-    design.connect_toggled(move |toggle| {
+    let design = gio::SimpleAction::new_stateful("design-mode", None, &false.to_variant());
+    design.connect_activate(move |action, _| {
+        let active = !action
+            .state()
+            .and_then(|state| state.get::<bool>())
+            .unwrap_or(false);
+        action.set_state(&active.to_variant());
         if let Some(row) = editor_row_ref.upgrade() {
-            row.set_visible(toggle.is_active());
+            row.set_visible(active);
         }
     });
+    window.add_action(&design);
     let choices = gtk::DropDown::from_strings(&[]);
     let panels = [
         Kind::Playlist,
@@ -315,10 +311,6 @@ pub fn surface(
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.set_vexpand(true);
-    let notice = gtk::Label::new(None);
-    notice.add_css_class("ddb-notice");
-    notice.set_xalign(0.0);
-    surface.append(&notice);
     surface.append(&content);
     let view = Rc::new(View {
         editor: Rc::new(RefCell::new(
@@ -357,18 +349,38 @@ pub fn surface(
     view.rebuild();
 
     let choice_view = view.clone();
-    presets.connect_selected_notify(move |picker| {
-        if let Some(&preset) = [
-            Preset::Classic,
-            Preset::Compact,
-            Preset::Library,
-            Preset::Audiophile,
-        ]
-        .get(picker.selected() as usize)
-        {
-            choice_view.edit(|editor, _| editor.apply(Layout::preset(preset)));
+    let preset = gio::SimpleAction::new("layout-preset", Some(glib::VariantTy::STRING));
+    preset.connect_activate(move |_, value| match value.and_then(|value| value.str()) {
+        Some("classic") => {
+            choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Classic)))
+        }
+        Some("compact") => {
+            choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Compact)))
+        }
+        Some("library") => {
+            choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Library)))
+        }
+        _ => {}
+    });
+    window.add_action(&preset);
+    let group_view = Rc::downgrade(&view);
+    let group = gio::SimpleAction::new_stateful("group-playlist", None, &true.to_variant());
+    group.connect_activate(move |action, _| {
+        let Some(view) = group_view.upgrade() else {
+            return;
+        };
+        for target in view.search_targets.borrow().iter() {
+            if target.bar.upgrade().is_some_and(|bar| bar.is_mapped())
+                && target.group.is_sensitive()
+            {
+                let active = !target.group.is_active();
+                target.group.set_active(active);
+                action.set_state(&active.to_variant());
+                break;
+            }
         }
     });
+    window.add_action(&group);
 
     for (title, operation) in [
         ("Replace", 0),
@@ -421,7 +433,7 @@ pub fn surface(
 
     let window_ref = window.downgrade();
     let load = view.clone();
-    button(&header, "Open layout…", move || {
+    chrome::action(window, "open-layout", move || {
         let Some(window) = window_ref.upgrade() else {
             return;
         };
@@ -459,7 +471,7 @@ pub fn surface(
         });
     });
     let window_ref = window.downgrade();
-    button(&header, "Export layout…", move || {
+    chrome::action(window, "export-layout", move || {
         let Some(window) = window_ref.upgrade() else {
             return;
         };
