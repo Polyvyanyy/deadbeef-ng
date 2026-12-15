@@ -519,6 +519,12 @@ fn dialog(
         let save = gtk::Button::with_label("Save Tags");
         save.add_css_class("suggested-action");
         footer.append(&save);
+        let weak_save = save.downgrade();
+        tabs.connect_switch_page(move |_, _, index| {
+            if let Some(save) = weak_save.upgrade() {
+                save.set_visible(index == 0);
+            }
+        });
         let ids = snapshot.entries;
         let owner = window.downgrade();
         save.connect_clicked(move |button| {

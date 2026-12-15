@@ -13,6 +13,7 @@ pub struct CoverPane {
     apply: gtk::Button,
     status: gtk::Label,
     description: gtk::Label,
+    proposed_description: gtk::Label,
     current: gtk::Picture,
     proposed: gtk::Picture,
     loaded: Cell<bool>,
@@ -95,10 +96,14 @@ impl CoverPane {
         let images = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let current = picture("Current embedded front cover");
         let proposed = picture("Proposed front cover");
+        let proposed_description = label("");
         for (title, image) in [("Current", &current), ("Proposed", &proposed)] {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
             column.append(&label(title));
             column.append(image);
+            if title == "Proposed" {
+                column.append(&proposed_description);
+            }
             images.append(&column);
         }
         widget.append(&images);
@@ -115,6 +120,7 @@ impl CoverPane {
             apply,
             status,
             description,
+            proposed_description,
             current,
             proposed,
             loaded: Cell::new(false),
@@ -254,6 +260,15 @@ impl CoverPane {
                 (Some(pane), Ok(FileReply::FrontCoverPreview(summary))) => {
                     pane.display(&summary.current);
                     let proposed = summary.proposed.as_ref().and_then(texture);
+                    if let Some(image) = summary.proposed.as_ref() {
+                        pane.proposed_description.set_label(&format!(
+                            "{} · {}×{} · {} bytes",
+                            if image.mime == "image/png" { "PNG" } else { "JPEG" },
+                            image.width, image.height, image.bytes.len()
+                        ));
+                    } else if summary.action == FrontCoverAction::Remove {
+                        pane.proposed_description.set_label("No front cover");
+                    }
                     match summary.action {
                         FrontCoverAction::Unchanged => pane.status.set_label("No front cover changes are needed."),
                         FrontCoverAction::Add | FrontCoverAction::Replace if proposed.is_none() => {
@@ -321,6 +336,7 @@ impl CoverPane {
             discard(self.service.clone(), ticket);
         }
         self.proposed.set_paintable(None::<&gdk::Paintable>);
+        self.proposed_description.set_label("");
         self.apply.set_sensitive(false);
     }
 

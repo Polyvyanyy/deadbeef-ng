@@ -155,6 +155,23 @@ fn technical(rows: &[Arc<Track>], local: Option<(&PathBuf, &Metadata)>) -> Vec<(
     info
 }
 
+fn supports_local_tag_write(path: &Path) -> bool {
+    use std::io::Read;
+
+    let Some(uri) = path.to_str() else {
+        return false;
+    };
+    let Ok((mut source, metadata)) = ddb_vfs::open_local_with_metadata(uri) else {
+        return false;
+    };
+    let mut prefix = [0; 16];
+    if metadata.permissions().readonly() || source.read_exact(&mut prefix).is_err() {
+        return false;
+    }
+    // DSDIFF metadata is readable, but this app must not offer a writer for it.
+    &prefix[..4] != b"FRM8" || &prefix[12..] != b"DSD "
+}
+
 pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertiesSnapshot> {
     let rows = selected(player, &entries)?;
     let loaded: Vec<_> = rows
@@ -185,9 +202,9 @@ pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertie
         })
         .collect();
     let editable = loaded.iter().all(|value| {
-        value.as_ref().is_some_and(|(path, _)| {
-            std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
-        })
+        value
+            .as_ref()
+            .is_some_and(|(path, _)| supports_local_tag_write(path))
     });
     let info = loaded.first().and_then(Option::as_ref).map(|(p, m)| (p, m));
     let analysis_track = match (entries.as_slice(), rows.as_slice()) {
