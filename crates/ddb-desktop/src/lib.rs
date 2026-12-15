@@ -10,3 +10,9 @@ pub mod mpris;
 
 #[cfg(feature = "tray")]
 pub mod tray;
+
+#[cfg(feature = "hotkeys")]
+pub mod hotkeys;
+
+#[cfg(feature = "notifications")]
+pub mod notify;

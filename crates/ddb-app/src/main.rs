@@ -4,6 +4,8 @@ mod files;
 #[cfg(feature = "medialib")]
 mod library;
 mod playback;
+#[cfg(feature = "hotkeys")]
+mod shortcuts;
 
 use ddb_cli::{
     ipc::{Address, Reply, Server},
@@ -204,8 +206,18 @@ fn run(
         player.resume_paused()?;
     }
 
-    #[cfg(any(feature = "mpris", feature = "tray"))]
-    let desktop = start_desktop(player.clone(), stop.clone(), raise.clone(), headless);
+    #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
+    let desktop = start_desktop(
+        player.clone(),
+        stop.clone(),
+        raise.clone(),
+        headless,
+        &prefs,
+    );
+    #[cfg(feature = "hotkeys")]
+    if !headless {
+        shortcuts::start(&prefs, player.clone(), stop.clone());
+    }
     let audio = playback::start(player.clone(), stop.clone(), selected, audio_options)?;
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
@@ -246,7 +258,7 @@ fn run(
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
     let _ = audio.join();
-    #[cfg(any(feature = "mpris", feature = "tray"))]
+    #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
     if let Ok(desktop) = desktop {
         let until = std::time::Instant::now() + Duration::from_millis(250);
         while !desktop.is_finished() && std::time::Instant::now() < until {
@@ -420,13 +432,22 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
     }
 }
 
-#[cfg(any(feature = "mpris", feature = "tray"))]
+#[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
 fn start_desktop(
     player: Arc<Player>,
     stop: Arc<AtomicBool>,
     raise: Arc<AtomicBool>,
     headless: bool,
+    _prefs: &ddb_core::config::Preferences,
 ) -> io::Result<thread::JoinHandle<()>> {
+    #[cfg(feature = "notifications")]
+    let notifications = !headless
+        && _prefs
+            .components
+            .get("desktop")
+            .and_then(|values| values.get("notifications"))
+            .and_then(|value| value.as_bool())
+            == Some(true);
     thread::Builder::new()
         .name("desktop-services".into())
         .spawn(move || {
@@ -447,6 +468,12 @@ fn start_desktop(
                     .ok()
             };
 
+            #[cfg(feature = "notifications")]
+            let mut notice = notifications
+                .then(ddb_desktop::notify::Notifications::new)
+                .and_then(Result::ok);
+            #[cfg(feature = "notifications")]
+            let mut notified = None;
             let events = player.subscribe(32);
             let mut previous = player.snapshot();
             while !stop.load(Ordering::Acquire) {
@@ -478,6 +505,44 @@ fn start_desktop(
                 if let Some(tray) = &tray {
                     if previous.playhead.status != next.playhead.status {
                         tray.set_playback(next.playhead.status);
+                    }
+                }
+                #[cfg(feature = "notifications")]
+                if next.playhead.status == PlaybackStatus::Playing
+                    && notified != Some(next.playhead.epoch)
+                {
+                    if let (Some(notice), Some(track)) = (&mut notice, &next.playing) {
+                        let value = |name| {
+                            track
+                                .tags
+                                .iter()
+                                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                                .and_then(|(_, values)| values.first())
+                                .map(String::as_str)
+                        };
+                        let title = value("title").unwrap_or_else(|| {
+                            track.key.uri.rsplit('/').next().unwrap_or("DeaDBeeF")
+                        });
+                        let body = [value("artist"), value("album")]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let cover = ddb_vfs::local_path(&track.key.uri).ok().and_then(|path| {
+                            let directory = path.parent()?;
+                            let allowed = directory.parent().unwrap_or(directory);
+                            match ddb_desktop::artwork::resolve(
+                                &path,
+                                allowed,
+                                ddb_desktop::artwork::DEFAULT_PRIORITY,
+                                || Ok(None),
+                            )? {
+                                ddb_desktop::artwork::Artwork::LocalFile(path) => Some(path),
+                                ddb_desktop::artwork::Artwork::Embedded(_) => None,
+                            }
+                        });
+                        let _ = notice.now_playing(title, &body, cover.as_deref(), -1);
+                        notified = Some(next.playhead.epoch);
                     }
                 }
                 previous = next;

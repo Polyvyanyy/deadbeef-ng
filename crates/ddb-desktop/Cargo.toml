@@ -10,9 +10,16 @@ license.workspace = true
 default = ["mpris"]
 mpris = ["dep:zbus"]
 tray = ["dep:ksni", "dep:zbus"]
+notifications = ["dep:zbus"]
+hotkeys = ["dep:ashpd", "dep:async-io", "dep:futures-lite", "dep:futures-util", "dep:zbus", "dep:x11rb"]
 
 [dependencies]
 ddb-core = { path = "../ddb-core" }
 ddb-plugin-api.workspace = true
 zbus = { version = "=5.5.0", optional = true }
 ksni = { version = "=0.3.1", default-features = false, features = ["async-io", "blocking"], optional = true }
+ashpd = { version = "=0.10.2", default-features = false, features = ["async-std"], optional = true }
+async-io = { version = "2", optional = true }
+futures-lite = { version = "2", optional = true }
+x11rb = { version = "=0.13.2", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["io"], optional = true }
