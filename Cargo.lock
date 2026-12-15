@@ -9,6 +9,10 @@ version = "0.1.0"
 [[package]]
 name = "ddb-audio"
 version = "0.1.0"
+dependencies = [
+ "ddb-plugin-api",
+ "rtrb",
+]
 
 [[package]]
 name = "ddb-cli"
@@ -64,6 +68,9 @@ version = "0.1.0"
 [[package]]
 name = "ddb-output-null"
 version = "0.1.0"
+dependencies = [
+ "ddb-plugin-api",
+]
 
 [[package]]
 name = "ddb-output-pipewire"
@@ -88,3 +95,9 @@ version = "0.1.0"
 [[package]]
 name = "ddb-vfs"
 version = "0.1.0"
+
+[[package]]
+name = "rtrb"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad8388ea1a9e0ea807e442e8263a699e7edcb320ecbcd21b4fa8ff859acce3ba"

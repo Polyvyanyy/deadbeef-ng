@@ -1,2 +1,6 @@
-//! ddb-audio module boundary.
+//! Playback preparation and the real-time transport timeline.
 #![forbid(unsafe_code)]
+
+mod timeline;
+
+pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};
