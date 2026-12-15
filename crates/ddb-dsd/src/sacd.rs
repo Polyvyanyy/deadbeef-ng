@@ -27,9 +27,28 @@ struct Layout {
     stride: u64,
     offset: u64,
 }
+const LAYOUTS: [Layout; 3] = [
+    Layout {
+        stride: 2048,
+        offset: 0,
+    },
+    Layout {
+        stride: 2064,
+        offset: 12,
+    },
+    Layout {
+        stride: 2054,
+        offset: 6,
+    },
+];
+
 impl Layout {
+    fn data_offset(self, lsn: u32) -> u64 {
+        u64::from(lsn) * self.stride + self.offset
+    }
+
     fn sector(self, r: &mut dyn Media, lsn: u32) -> io::Result<[u8; SECTOR]> {
-        let offset = u64::from(lsn) * self.stride + self.offset;
+        let offset = self.data_offset(lsn);
         if r.byte_len().is_some_and(|n| offset + SECTOR as u64 > n) {
             return Err(invalid("SACD sector outside image"));
         }
@@ -65,16 +84,7 @@ fn toc(source: &mut dyn Media) -> io::Result<(Layout, Vec<SacdTrack>)> {
         return Err(unsupported("SACD images require a seekable source"));
     }
     let mut master = None;
-    for layout in [
-        Layout {
-            stride: 2048,
-            offset: 0,
-        },
-        Layout {
-            stride: 2064,
-            offset: 12,
-        },
-    ] {
+    for layout in LAYOUTS {
         if let Ok(page) = layout.sector(source, MASTER) {
             if page.starts_with(b"SACDMTOC") {
                 master = Some((layout, page));
@@ -271,10 +281,10 @@ fn track_text(b: &[u8], i: usize, charset: u8) -> (String, String) {
 pub struct SacdFactory;
 impl DecoderFactory for SacdFactory {
     fn probe(&self, prefix: &[u8], hint: Option<&str>) -> u8 {
-        if [510 * 2048, 510 * 2064 + 12]
-            .iter()
-            .any(|&off| prefix.get(off..off + 8) == Some(b"SACDMTOC"))
-        {
+        if LAYOUTS.iter().any(|layout| {
+            let offset = layout.data_offset(MASTER) as usize;
+            prefix.get(offset..offset + 8) == Some(b"SACDMTOC")
+        }) {
             100
         } else if hint.is_some_and(|s| s.eq_ignore_ascii_case("iso")) {
             10
