@@ -7,7 +7,8 @@ mod plan;
 pub use plan::{plan, ApplyPlan, PlanError, PreferenceField, Selection};
 
 const CONFIG_LIMIT: usize = 512 * 1024;
-const PRESET_LIMIT: usize = 4096;
+/// Maximum byte count for an explicitly selected legacy equalizer preset.
+pub const LEGACY_EQ_PRESET_MAX_BYTES: usize = 4096;
 pub(crate) const PLAYLIST_LIMIT: usize = 64;
 const PLAYLIST_BYTES_LIMIT: usize = 32 * 1024 * 1024;
 const COLUMN_LIMIT: usize = 128;
@@ -131,6 +132,16 @@ pub struct EqualizerPreset {
     pub bands_db: [f32; 18],
 }
 
+/// The explicitly chosen legacy graphic equalizer file format. This is
+/// not the old player's raw configuration or its saved DSP chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EqualizerPresetFormat {
+    /// .ddbeq: 18 decimal dB bands followed by a decimal preamp.
+    DeaDBeeF,
+    /// .feq as imported by the old player: 18 integer dB bands, preamp 0 dB.
+    Foobar2000,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreviewOnly {
     RepeatAndShuffle,
@@ -180,7 +191,7 @@ pub fn preview(sources: Sources<'_>) -> io::Result<Preview> {
     if sources.config.is_some_and(|data| data.len() > CONFIG_LIMIT)
         || sources
             .eq_preset
-            .is_some_and(|data| data.len() > PRESET_LIMIT)
+            .is_some_and(|data| data.len() > LEGACY_EQ_PRESET_MAX_BYTES)
         || sources.playlists.len() > PLAYLIST_LIMIT
         || sources
             .playlists
@@ -196,7 +207,7 @@ pub fn preview(sources: Sources<'_>) -> io::Result<Preview> {
         parse_config(text, &mut staged);
     }
     if let Some(data) = sources.eq_preset {
-        staged.eq_preset = parse_preset(data);
+        staged.eq_preset = parse_equalizer_preset(data, EqualizerPresetFormat::DeaDBeeF).ok();
         if staged.eq_preset.is_none() {
             staged.warnings.push(Warning::InvalidEqualizerPreset);
         } else {
@@ -433,15 +444,44 @@ fn gain(value: &str) -> Option<f32> {
         .filter(|gain| gain.is_finite() && gain.abs() <= 120.0)
 }
 
-fn parse_preset(data: &[u8]) -> Option<EqualizerPreset> {
-    let text = std::str::from_utf8(data).ok()?;
-    let mut values = text.trim().lines().map(gain);
+/// Parse a bounded, explicitly selected preset without changing configuration
+/// or DSP. Legacy preview values need not fit the current DSP slider limits.
+/// Reject malformed/trailing fields rather than partially applying a preset.
+pub fn parse_equalizer_preset(
+    data: &[u8],
+    format: EqualizerPresetFormat,
+) -> io::Result<EqualizerPreset> {
+    if data.len() > LEGACY_EQ_PRESET_MAX_BYTES {
+        return Err(invalid("legacy equalizer preset exceeds its size limit"));
+    }
+    let text =
+        std::str::from_utf8(data).map_err(|_| invalid("legacy equalizer preset is not UTF-8"))?;
+    let mut values = text.trim().lines().map(|line| match format {
+        EqualizerPresetFormat::DeaDBeeF => gain(line),
+        EqualizerPresetFormat::Foobar2000 => line
+            .trim()
+            .parse::<i16>()
+            .ok()
+            .filter(|value| (-120..=120).contains(value))
+            .map(f32::from),
+    });
     let mut bands_db = [0.0; 18];
     for gain_db in &mut bands_db {
-        *gain_db = values.next()??;
+        *gain_db = values
+            .next()
+            .flatten()
+            .ok_or_else(|| invalid("legacy equalizer preset requires 18 valid band gains"))?;
     }
-    let preamp_db = values.next()??;
-    values.next().is_none().then_some(EqualizerPreset {
+    let preamp_db = match format {
+        EqualizerPresetFormat::DeaDBeeF => values.next().flatten().ok_or_else(|| {
+            invalid("DeaDBeeF preset requires a valid preamp after its band gains")
+        })?,
+        EqualizerPresetFormat::Foobar2000 => 0.0,
+    };
+    if values.next().is_some() {
+        return Err(invalid("legacy equalizer preset has trailing values"));
+    }
+    Ok(EqualizerPreset {
         preamp_db,
         bands_db,
     })
@@ -450,6 +490,79 @@ fn parse_preset(data: &[u8]) -> Option<EqualizerPreset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_foobar_preset_matches_the_legacy_gtk_band_order_and_neutral_preamp() -> io::Result<()>
+    {
+        use crate::track_eq::{GlobalSuperEq, SuperEqPreset};
+
+        let gains: [i16; 18] = [
+            -60, -20, -12, -9, -8, -7, -6, -5, -4, 0, 1, 2, 4, 6, 8, 10, 12, 24,
+        ];
+        let data = gains
+            .iter()
+            .map(|value| format!("{value:+}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let source = parse_equalizer_preset(data.as_bytes(), EqualizerPresetFormat::Foobar2000)?;
+        assert_eq!(source.bands_db, gains.map(f32::from));
+        assert_eq!(source.preamp_db, 0.0);
+        assert!(parse_equalizer_preset(data.as_bytes(), EqualizerPresetFormat::DeaDBeeF).is_err());
+        let current = GlobalSuperEq::default();
+        let prospective = GlobalSuperEq {
+            preset: SuperEqPreset::new(
+                source.bands_db.map(f64::from),
+                f64::from(source.preamp_db),
+            )?,
+            ..current
+        };
+        assert_eq!(prospective.preset.bands_db(), &gains.map(f64::from));
+        assert_eq!(prospective.active_preset(), None);
+        assert_eq!(current, GlobalSuperEq::default());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_preset_files_do_not_infer_missing_gains_or_accept_trailing_records() -> io::Result<()>
+    {
+        use EqualizerPresetFormat::{DeaDBeeF, Foobar2000};
+
+        let valid = format!("{}+3.125\r\n", "2.500000\r\n".repeat(18));
+        let preset = parse_equalizer_preset(valid.as_bytes(), DeaDBeeF)?;
+        assert_eq!(preset.preamp_db, 3.125);
+        assert_eq!(preset.bands_db, [2.5; 18]);
+        assert_eq!(
+            preview(Sources {
+                eq_preset: Some(valid.as_bytes()),
+                ..Sources::default()
+            })?
+            .eq_preset,
+            Some(preset)
+        );
+        assert!(parse_equalizer_preset(valid.as_bytes(), Foobar2000).is_err());
+
+        for bad_band in ["", "NaN", "1.5", "1e1", "1dB", "121", "-121"] {
+            let data = format!("{}{}\n{}", "3\n".repeat(4), bad_band, "3\n".repeat(13));
+            assert!(
+                parse_equalizer_preset(data.as_bytes(), Foobar2000).is_err(),
+                "{bad_band:?}"
+            );
+        }
+        for count in [0, 17, 19] {
+            assert!(parse_equalizer_preset("1\n".repeat(count).as_bytes(), Foobar2000).is_err());
+        }
+        for format in [DeaDBeeF, Foobar2000] {
+            assert!(parse_equalizer_preset(&[0xff, 0x00], format).is_err());
+            assert!(
+                parse_equalizer_preset(&vec![b' '; LEGACY_EQ_PRESET_MAX_BYTES + 1], format)
+                    .is_err()
+            );
+        }
+        let too_high = format!("{}25\n", "0\n".repeat(17));
+        let staged = parse_equalizer_preset(too_high.as_bytes(), Foobar2000)?;
+        assert!(crate::track_eq::SuperEqPreset::new(staged.bands_db.map(f64::from), 0.0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stages_formatting_source_without_trimming_literal_output() -> io::Result<()> {
