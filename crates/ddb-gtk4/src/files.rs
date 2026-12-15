@@ -1,4 +1,4 @@
-use ddb_core::{Control, TabSnapshot};
+use ddb_core::{Control, StopAfterPolicy, TabSnapshot};
 use ddb_plugin_api::{EntryId, PlaylistId, TagMap};
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -118,6 +118,10 @@ pub struct PreferencesValues {
     pub pipewire_dop_confirmed: bool,
     pub resume_previous: bool,
     pub resume_paused: bool,
+    pub stop_after_policy: StopAfterPolicy,
+    pub network_user_agent: Option<String>,
+    pub network_proxy_enabled: bool,
+    pub network_proxy_endpoint: Option<String>,
     pub rg_source: ReplayGainSourceSetting,
     pub rg_processing: ReplayGainProcessingSetting,
     pub rg_preamp_db: f64,
