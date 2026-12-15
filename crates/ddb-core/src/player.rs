@@ -1831,6 +1831,43 @@ impl Player {
         refreshed.len()
     }
 
+    /// Review explicitly measured CUE gains against a read-only CUE preview
+    /// made before scanning. Call off UI/audio threads. Captured row identities,
+    /// original sheet bytes and sources must still match; the result cannot
+    /// commit a write or rediscover current UI highlights.
+    pub fn preview_measured_cue_replaygain(
+        &self,
+        preview: &CueReloadPreview,
+        measured: &[MeasuredCueReplayGain],
+        include_album: bool,
+    ) -> io::Result<MeasuredCueReplayGainProposal> {
+        let proposal = preview.propose_measured_replaygain(measured, include_album)?;
+        preview.verify_measured_inputs()?;
+        let measured: HashSet<_> = measured.iter().map(|row| row.entry).collect();
+        let mut wanted: HashMap<_, _> = preview
+            .rows
+            .iter()
+            .filter(|row| measured.contains(&row.entry))
+            .map(|row| (row.entry, &row.before))
+            .collect();
+        let state = self.lock();
+        Self::ensure_open(&state)?;
+        for (&tab, data) in &state.tabs {
+            for row in data.data.entries.iter() {
+                if let Some(expected) = wanted.remove(&row.id) {
+                    state.editable(tab)?;
+                    if !Arc::ptr_eq(&row.track, expected) {
+                        return Err(bad("measured CUE row changed; preview and scan it again"));
+                    }
+                }
+                if wanted.is_empty() {
+                    return Ok(proposal);
+                }
+            }
+        }
+        Err(bad("measured CUE row is no longer in the playlist"))
+    }
+
     /// Apply a read-only CUE preview atomically to the same existing rows.
     /// Call off the UI and audio threads: the sidecar bytes and source file
     /// revisions are checked again before acquiring the player lock. This

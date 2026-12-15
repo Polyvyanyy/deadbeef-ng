@@ -14,7 +14,8 @@ use std::{
 mod cue_reload;
 pub use cue_reload::{
     plan_cue_replaygain, prepare_cue_replaygain, preview_cue_reload, CueCharset, CueReloadPreview,
-    CueReloadRow, CueReplayGainCommit, CueReplayGainPlan,
+    CueReloadRow, CueReplayGainCommit, CueReplayGainPlan, CueSourceStamp, MeasuredCueAlbum,
+    MeasuredCueReplayGain, MeasuredCueReplayGainProposal,
 };
 
 const CUE_LIMIT: u64 = 8 * 1024 * 1024;
