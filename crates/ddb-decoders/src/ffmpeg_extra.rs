@@ -10,7 +10,9 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-pub use crate::ffmpeg_opus::{local_opus_chapters, open_local_opus, OPUS_SEEK_MAX_FRAMES};
+pub use crate::ffmpeg_opus::{
+    local_opus_chapters, open_local_opus, open_local_opus_chapter, OPUS_SEEK_MAX_FRAMES,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub const OPUS_SEEK_MAX_FRAMES: u64 = 30 * 48_000;
@@ -39,6 +41,19 @@ pub fn local_opus_chapters(
     _path: &Path,
     _serial: Option<u32>,
 ) -> io::Result<Option<OpusChapterLayout>> {
+    Err(err(
+        ErrorKind::Unsupported,
+        "verified local Opus requires Linux",
+    ))
+}
+
+/// The verified descriptor-pinned helper is available only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn open_local_opus_chapter(
+    _path: &Path,
+    _serial: u32,
+    _expected: ddb_plugin_api::TrackRange,
+) -> io::Result<Box<dyn Decoder>> {
     Err(err(
         ErrorKind::Unsupported,
         "verified local Opus requires Linux",

@@ -499,3 +499,117 @@ fn ffmpeg_opus_chapter_proof_refuses_hidden_audio_or_any_boundary_beyond_budget(
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires local ffmpeg and ffprobe with their Opus encoder/decoder"]
+fn ffmpeg_opus_selected_chapter_validates_current_range_and_keeps_the_checked_fd() {
+    use ddb_decoders::ffmpeg_extra::{local_opus_chapters, open_local_opus_chapter};
+    use ddb_plugin_api::TrackRange;
+
+    let dir = Scratch::new("opus-chapter-fd");
+    let source = dir.0.join("source.wav");
+    let encoded = dir.0.join("story.opus");
+    let total = 96_113;
+    wav(&source, total as u32);
+    encode_opus_chapters(
+        &source,
+        &encoded,
+        &["CHAPTER001=00:00:00.0", "CHAPTER002=00:00:00.500000"],
+    );
+    let layout = local_opus_chapters(&encoded, None).unwrap().unwrap();
+    let selected = layout.ranges[1].range;
+    assert_eq!(
+        selected,
+        TrackRange {
+            start: 24_000,
+            end: Some(total as u64)
+        }
+    );
+    let serial = layout.serial;
+    let expected = opus_reference(&encoded, total);
+    let wrong = TrackRange {
+        start: selected.start + 1,
+        end: selected.end,
+    };
+    let e = open_local_opus_chapter(&encoded, serial, wrong)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        open_local_opus_chapter(&encoded, serial.wrapping_add(1), selected)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let mut pinned = open_local_opus_chapter(&encoded, serial, selected).unwrap();
+    assert_eq!(pinned.position(), selected.start);
+    assert_eq!(pinned.total_frames(), Some(total as u64));
+    assert_eq!(
+        read_opus_bits(pinned.as_mut(), 513),
+        expected[24_000..24_513]
+    );
+
+    // A metadata-only edit of the synthetic file changes one chapter but
+    // deliberately retains the serial, exact audible length and audio.
+    let mut bytes = fs::read(&encoded).unwrap();
+    let old = b"CHAPTER002=00:00:00.500000";
+    let new = b"CHAPTER002=00:00:00.750000";
+    let mut page_at = 0;
+    loop {
+        let body = page_at + 27 + usize::from(bytes[page_at + 26]);
+        let end = body
+            + bytes[page_at + 27..body]
+                .iter()
+                .map(|&v| usize::from(v))
+                .sum::<usize>();
+        if let Some(i) = bytes[body..end]
+            .windows(old.len())
+            .position(|w| w.eq_ignore_ascii_case(old))
+        {
+            bytes[body + i..body + i + new.len()].copy_from_slice(new);
+            bytes[page_at + 22..page_at + 26].fill(0);
+            let crc = bytes[page_at..end].iter().fold(0u32, |mut crc, &byte| {
+                crc ^= u32::from(byte) << 24;
+                for _ in 0..8 {
+                    crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c1_1db7 } else { 0 };
+                }
+                crc
+            });
+            bytes[page_at + 22..page_at + 26].copy_from_slice(&crc.to_le_bytes());
+            break;
+        }
+        page_at = end;
+        assert!(
+            page_at < bytes.len(),
+            "encoder did not retain the chapter tag"
+        );
+    }
+    fs::rename(&encoded, dir.0.join("old-source.opus")).unwrap();
+    fs::write(&encoded, bytes).unwrap();
+    let updated = local_opus_chapters(&encoded, Some(serial))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.total_frames, layout.total_frames);
+    assert_eq!(updated.ranges[1].range.start, 36_000);
+    let err = open_local_opus_chapter(&encoded, serial, selected)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("refresh chapters"));
+    let mut reopened = open_local_opus_chapter(&encoded, serial, updated.ranges[1].range).unwrap();
+    assert_eq!(reopened.position(), 36_000);
+    assert_eq!(
+        read_opus_bits(reopened.as_mut(), 19),
+        expected[36_000..36_019]
+    );
+
+    // A rewind must not reopen the now-replaced pathname.
+    fs::write(&encoded, b"not Ogg audio").unwrap();
+    pinned.seek(selected.start).unwrap();
+    assert_eq!(
+        read_opus_bits(pinned.as_mut(), 1751),
+        expected[24_000..25_751]
+    );
+}

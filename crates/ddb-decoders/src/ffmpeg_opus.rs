@@ -3,7 +3,7 @@
 use crate::{
     err, ffmpeg_extra::OpusChapterLayout, ogg_chapters, opus_layout, resolve_chapter_ranges,
 };
-use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
+use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, TrackRange};
 use std::{
     fs::{self, File, Metadata},
     io::{self, ErrorKind, Read},
@@ -51,44 +51,39 @@ pub fn local_opus_chapters(
     serial: Option<u32>,
 ) -> io::Result<Option<OpusChapterLayout>> {
     let checked = CheckedOpus::read(path, serial)?;
-    let chapters = ogg_chapters::opus_comments(&checked.layout.comments)?;
-    if chapters.is_empty() {
+    let Some(layout) = checked.chapter_layout()? else {
         return Ok(None);
-    }
-    let total_frames = checked.layout.frames;
-    let ranges = resolve_chapter_ranges(&chapters, RATE, Some(total_frames))?;
-    if ranges.first().map(|chapter| chapter.range.start) != Some(0)
-        || ranges.last().and_then(|chapter| chapter.range.end) != Some(total_frames)
-        || ranges
-            .windows(2)
-            .any(|pair| pair[0].range.end != Some(pair[1].range.start))
-    {
+    };
+    checked.open_verified_chapters()?;
+    Ok(Some(layout))
+}
+
+/// Revalidate a selected chapter and open it on the same pinned source.
+/// The current single-link chapter list must contain the exact requested
+/// half-open range with this logical serial. The returned PCM decoder is
+/// positioned at the start, uses original source coordinates, and does not
+/// clip at the chapter end; the caller enforces the range during playback.
+/// This checks the current timeline, not a previous file's audio hash.
+pub fn open_local_opus_chapter(
+    path: &Path,
+    serial: u32,
+    expected: TrackRange,
+) -> io::Result<Box<dyn Decoder>> {
+    let checked = CheckedOpus::read(path, Some(serial))?;
+    if !checked.chapter_layout()?.is_some_and(|layout| {
+        layout
+            .ranges
+            .iter()
+            .any(|chapter| chapter.range == expected)
+    }) {
         return Err(err(
-            ErrorKind::Unsupported,
-            "Opus chapters do not cover the whole audible interval",
+            ErrorKind::InvalidInput,
+            "selected Opus chapter range is no longer present; refresh chapters",
         ));
     }
-    // The validated, contiguous ranges cannot have a boundary beyond EOS.
-    // Verify the most distant cold boundary once, from zero. Every earlier
-    // boundary is a prefix of the same continuous decoder output.
-    if total_frames > OPUS_SEEK_MAX_FRAMES {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "Opus chapters exceed the 30-second cold seek budget",
-        ));
-    }
-    let serial = checked.layout.serial;
-    let mut decoder = checked.open()?;
-    decoder.seek(total_frames)?;
-    if decoder.read(AudioMut::F32(&mut [0.0; 2]))? != 0 {
-        return Err(err(ErrorKind::InvalidData, "missing verified Opus end"));
-    }
-    decoder.stamp.check(&decoder.file)?;
-    Ok(Some(OpusChapterLayout {
-        serial,
-        total_frames,
-        ranges,
-    }))
+    let mut decoder = checked.open_verified_chapters()?;
+    decoder.seek(expected.start)?;
+    Ok(Box::new(decoder))
 }
 
 struct CheckedOpus {
@@ -121,6 +116,49 @@ impl CheckedOpus {
             pinned,
             layout,
         })
+    }
+
+    fn chapter_layout(&self) -> io::Result<Option<OpusChapterLayout>> {
+        let chapters = ogg_chapters::opus_comments(&self.layout.comments)?;
+        if chapters.is_empty() {
+            return Ok(None);
+        }
+        let total_frames = self.layout.frames;
+        let ranges = resolve_chapter_ranges(&chapters, RATE, Some(total_frames))?;
+        if ranges.first().map(|chapter| chapter.range.start) != Some(0)
+            || ranges.last().and_then(|chapter| chapter.range.end) != Some(total_frames)
+            || ranges
+                .windows(2)
+                .any(|pair| pair[0].range.end != Some(pair[1].range.start))
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "Opus chapters do not cover the whole audible interval",
+            ));
+        }
+        if total_frames > OPUS_SEEK_MAX_FRAMES {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "Opus chapters exceed the 30-second cold seek budget",
+            ));
+        }
+        Ok(Some(OpusChapterLayout {
+            serial: self.layout.serial,
+            total_frames,
+            ranges,
+        }))
+    }
+
+    fn open_verified_chapters(self) -> io::Result<OpusLocal> {
+        let mut decoder = self.open()?;
+        // Validate the farthest cold boundary once. Earlier chapter
+        // boundaries are prefixes of the same continuous decoder output.
+        decoder.seek(decoder.total)?;
+        if decoder.read(AudioMut::F32(&mut [0.0; 2]))? != 0 {
+            return Err(err(ErrorKind::InvalidData, "missing verified Opus end"));
+        }
+        decoder.stamp.check(&decoder.file)?;
+        Ok(decoder)
     }
 
     fn open(self) -> io::Result<OpusLocal> {
