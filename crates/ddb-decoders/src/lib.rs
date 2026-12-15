@@ -10,6 +10,7 @@ mod lossless;
 mod mp4_trim;
 mod musepack;
 mod musepack_sv7;
+mod ogg_chapters;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};

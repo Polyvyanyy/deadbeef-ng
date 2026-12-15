@@ -27,7 +27,7 @@ fn malformed(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-fn validate(chapters: &[Chapter]) -> io::Result<()> {
+pub(super) fn validate(chapters: &[Chapter]) -> io::Result<()> {
     for (i, c) in chapters.iter().enumerate() {
         if c.end.is_some_and(|end| end <= c.start) {
             return Err(malformed("reversed or empty chapter interval"));
@@ -88,8 +88,10 @@ pub fn resolve_chapter_ranges(
 /// Read embedded chapters without decoding audio or running an external
 /// demuxer. The media cursor is restored. Movie-level MP4/M4B Nero chapters
 /// apply to every audio stream; QuickTime text chapters are distinct and
-/// currently return `Unsupported`. Other formats yield an empty list.
-pub fn read_chapters(source: &mut dyn Media, _stream: Option<u32>) -> io::Result<Vec<Chapter>> {
+/// currently return `Unsupported`. Ogg Vorbis and Opus use the comment
+/// header from the requested logical stream, or the default audio stream
+/// in the first Ogg link. Other formats yield an empty list.
+pub fn read_chapters(source: &mut dyn Media, stream: Option<u32>) -> io::Result<Vec<Chapter>> {
     if !source.is_seekable() {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
@@ -102,6 +104,10 @@ pub fn read_chapters(source: &mut dyn Media, _stream: Option<u32>) -> io::Result
             return Ok(Vec::new());
         };
         let prefix = get::<8>(source, 0)?;
+        if &prefix[..4] == b"OggS" {
+            source.seek(SeekFrom::Start(0))?;
+            return crate::ogg_chapters::read(source, stream);
+        }
         if &prefix[4..] == b"ftyp" {
             return mp4_chapters(source, length);
         }
