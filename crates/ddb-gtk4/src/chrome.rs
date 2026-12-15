@@ -243,11 +243,13 @@ pub fn menu(
     section(
         &edit,
         &[
+            ("Clear Playlist…", "win.clear-playlist"),
             ("Select All", "win.playlist-select-all"),
             ("Deselect All", "win.playlist-deselect-all"),
             ("Invert Selection", "win.playlist-invert-selection"),
         ],
     );
+    crate::playlist_edit::append_selection(&edit);
     crate::playlist_edit::append_sort(&edit);
     if playlist_clipboard {
         section(

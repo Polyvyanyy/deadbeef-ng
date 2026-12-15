@@ -1,6 +1,9 @@
 //! Edit menu commands act on the displayed playlist, not on file-manager selection.
 use crate::{chrome, playlist::SelectionEdit};
-use ddb_core::{Command, Control, PlaylistSort, SortDirection};
+use ddb_core::{
+    Command, Control, PlaylistSelectionDisposition, PlaylistSort, SortDirection, TabSnapshot,
+};
+use ddb_plugin_api::EntryId;
 use gtk::{gio, glib, prelude::*};
 use std::{rc::Rc, sync::Arc};
 
@@ -29,6 +32,19 @@ fn sort(value: &str) -> Option<PlaylistSort> {
     })
 }
 
+pub(crate) fn append_selection(parent: &gio::Menu) {
+    let options = gio::Menu::new();
+    options.append(
+        Some("Remove Marked Tracks…"),
+        Some("win.remove-marked-tracks"),
+    );
+    options.append(
+        Some("Crop to Marked Tracks…"),
+        Some("win.crop-marked-tracks"),
+    );
+    parent.append_submenu(Some("Selection"), &options);
+}
+
 pub(crate) fn append_sort(parent: &gio::Menu) {
     let options = gio::Menu::new();
     for (caption, key) in SORTS {
@@ -39,12 +55,183 @@ pub(crate) fn append_sort(parent: &gio::Menu) {
     parent.append_submenu(Some("Sort by"), &options);
 }
 
+fn confirm_clear(window: &gtk::ApplicationWindow, notice: &gtk::Label, player: Arc<dyn Control>) {
+    let state = player.snapshot();
+    let Some(active) = state.tabs.iter().find(|tab| Some(tab.id) == state.active) else {
+        notice.set_label("No active playlist.");
+        return;
+    };
+    if active.entries.is_empty() {
+        notice.set_label("The active playlist is already empty.");
+        return;
+    }
+    let command = Command::ClearPlaylist {
+        tab: active.id,
+        revision: active.revision,
+    };
+    let question = format!(
+        "Remove all {} entries from “{}”? No media files will be deleted. You can undo this.",
+        active.entries.len(),
+        active.title,
+    );
+    confirm_edit(
+        window,
+        notice,
+        player,
+        command,
+        "Clear Playlist?",
+        &question,
+        "Clear Playlist",
+    );
+}
+
+fn confirm_edit(
+    window: &gtk::ApplicationWindow,
+    notice: &gtk::Label,
+    player: Arc<dyn Control>,
+    command: Command,
+    title: &str,
+    question: &str,
+    action: &str,
+) {
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_top(14);
+    body.set_margin_bottom(14);
+    body.set_margin_start(14);
+    body.set_margin_end(14);
+    let explanation = gtk::Label::new(Some(question));
+    explanation.set_wrap(true);
+    explanation.set_xalign(0.0);
+    body.append(&explanation);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    buttons.append(&cancel);
+    let confirm = gtk::Button::with_label(action);
+    confirm.add_css_class("destructive-action");
+    buttons.append(&confirm);
+    body.append(&buttons);
+    let dialog = gtk::Window::builder()
+        .title(title)
+        .transient_for(window)
+        .destroy_with_parent(true)
+        .modal(true)
+        .default_width(420)
+        .child(&body)
+        .build();
+    dialog.set_default_widget(Some(&cancel));
+    let close = dialog.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(dialog) = close.upgrade() {
+            dialog.close();
+        }
+    });
+    let close = dialog.downgrade();
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            if let Some(dialog) = close.upgrade() {
+                dialog.close();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(keys);
+    let close = dialog.downgrade();
+    let notice = notice.downgrade();
+    confirm.connect_clicked(move |confirm| {
+        confirm.set_sensitive(false);
+        if player.try_command(command.clone()).is_err() {
+            if let Some(notice) = notice.upgrade() {
+                notice.set_label("The playlist is busy. Open the action again to review it.");
+            }
+        }
+        if let Some(dialog) = close.upgrade() {
+            dialog.close();
+        }
+    });
+    dialog.present();
+    cancel.grab_focus();
+}
+
 pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     notice: &gtk::Label,
     player: Arc<dyn Control>,
     adjust_selection: impl Fn(SelectionEdit) -> Result<(), String> + 'static,
+    marked_scope: impl Fn() -> Result<(TabSnapshot, Vec<EntryId>), String> + 'static,
 ) {
+    let parent = window.downgrade();
+    let clear_notice = notice.downgrade();
+    let clear_player = player.clone();
+    chrome::action(window, "clear-playlist", move || {
+        if let (Some(window), Some(notice)) = (parent.upgrade(), clear_notice.upgrade()) {
+            confirm_clear(&window, &notice, clear_player.clone());
+        }
+    });
+    let marked_scope = Rc::new(marked_scope);
+    for (name, disposition, question, confirm) in [
+        (
+            "remove-marked-tracks",
+            PlaylistSelectionDisposition::RemoveMarked,
+            "Remove Marked Tracks?",
+            "Remove Marked",
+        ),
+        (
+            "crop-marked-tracks",
+            PlaylistSelectionDisposition::KeepMarked,
+            "Crop to Marked Tracks?",
+            "Keep Marked Only",
+        ),
+    ] {
+        let parent = window.downgrade();
+        let notice = notice.downgrade();
+        let marked_scope = marked_scope.clone();
+        let player = player.clone();
+        chrome::action(window, name, move || {
+            let (Some(window), Some(notice)) = (parent.upgrade(), notice.upgrade()) else {
+                return;
+            };
+            let (tab, marked) = match marked_scope() {
+                Ok(scope) => scope,
+                Err(error) => {
+                    notice.set_label(&error);
+                    return;
+                }
+            };
+            let removing = match disposition {
+                PlaylistSelectionDisposition::RemoveMarked => marked.len(),
+                PlaylistSelectionDisposition::KeepMarked => {
+                    tab.entries.len().saturating_sub(marked.len())
+                }
+            };
+            if removing == 0 {
+                notice.set_label("There are no unmarked tracks to remove.");
+                return;
+            }
+            let message = format!(
+                "Remove {} entries from “{}”? Only the playlist changes. You can undo this.",
+                removing, tab.title
+            );
+            let command = Command::EditPlaylistSelection {
+                tab: tab.id,
+                revision: tab.revision,
+                marked,
+                disposition,
+            };
+            confirm_edit(
+                &window,
+                &notice,
+                player.clone(),
+                command,
+                question,
+                &message,
+                confirm,
+            );
+        });
+    }
     let adjust_selection = Rc::new(adjust_selection);
     for (action, edit) in [
         ("playlist-select-all", SelectionEdit::All),

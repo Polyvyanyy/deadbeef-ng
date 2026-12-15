@@ -1595,6 +1595,21 @@ impl PlaylistPane {
         Self::projected_comparison_targets(&selection, &projection.results())
     }
 
+    pub(crate) fn marked_for_edit(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+    ) -> Result<Vec<EntryId>, String> {
+        let (selection, projection) = Self::visible_selection(view, active_entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let marked =
+            Self::bounded_selected(&selection, &projection.results(), MAX_PROPERTIES_SELECTION)
+                .map_err(|()| SELECTION_LIMIT_NOTICE.to_owned())?;
+        if marked.is_empty() {
+            return Err("Mark one or more visible playlist tracks first.".to_owned());
+        }
+        Ok(marked)
+    }
+
     pub(crate) fn property_selection(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
