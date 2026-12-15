@@ -472,6 +472,7 @@ fn row_context(
     cells: &gtk::Box,
     item: &gtk::ListItem,
     selection: glib::WeakRef<gtk::SingleSelection>,
+    bookmarks: Option<Rc<crate::bookmarks::Actions>>,
 ) {
     let cells_ref = cells.downgrade();
     let item = item.downgrade();
@@ -483,12 +484,12 @@ fn row_context(
         let (Some(cells), Some(item)) = (cells_ref.upgrade(), item.upgrade()) else {
             return;
         };
-        let supported = cells
+        let spectrogram = cells
             .root()
             .and_downcast::<gtk::ApplicationWindow>()
             .and_then(|window| window.lookup_action("track-spectrogram-entry"))
             .is_some();
-        if !supported || cells.last_child().is_some_and(|w| w.is::<gtk::Popover>()) {
+        if cells.last_child().is_some_and(|w| w.is::<gtk::Popover>()) {
             return;
         }
         let target = item.item().and_downcast::<glib::BoxedAnyObject>();
@@ -497,10 +498,14 @@ fn row_context(
             let Row::Track(index) = row.row else {
                 return None;
             };
-            row.source.entries.get(index).map(|entry| entry.id)
+            row.source.entries.get(index).cloned()
         }) else {
             return;
         };
+        let bookmarks = bookmarks.as_ref().filter(|actions| actions.for_row(&entry));
+        if !spectrogram && bookmarks.is_none() {
+            return;
+        }
         gesture.set_state(gtk::EventSequenceState::Claimed);
         if let Some(selection) = selection.upgrade() {
             selection.set_selected(item.position());
@@ -508,22 +513,33 @@ fn row_context(
         let popup = gtk::Popover::new();
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        let analyze = gtk::Button::with_label("Track Spectrogram…");
-        analyze.set_has_frame(false);
-        popup.set_child(Some(&analyze));
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        if spectrogram {
+            let analyze = gtk::Button::with_label("Track Spectrogram…");
+            analyze.set_has_frame(false);
+            let anchor = cells.downgrade();
+            let weak = popup.downgrade();
+            let id = entry.id;
+            analyze.connect_clicked(move |_| {
+                // Resolve the GTK action before its anchor becomes unparented.
+                if let Some(anchor) = anchor.upgrade() {
+                    let _ = anchor
+                        .activate_action("win.track-spectrogram-entry", Some(&id.0.to_variant()));
+                }
+                if let Some(popup) = weak.upgrade() {
+                    popup.popdown();
+                }
+            });
+            menu.append(&analyze);
+        }
+        if let Some(actions) = bookmarks {
+            if spectrogram {
+                menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            actions.append_rows(&menu, &popup, &entry);
+        }
+        popup.set_child(Some(&menu));
         popup.set_parent(&cells);
-        let anchor = cells.downgrade();
-        let weak = popup.downgrade();
-        analyze.connect_clicked(move |_| {
-            // Activate from the attached row, before the popup becomes unparented.
-            if let Some(anchor) = anchor.upgrade() {
-                let _ = anchor
-                    .activate_action("win.track-spectrogram-entry", Some(&entry.0.to_variant()));
-            }
-            if let Some(popup) = weak.upgrade() {
-                popup.popdown();
-            }
-        });
         popup.connect_closed(|popup| {
             let popup = popup.downgrade();
             glib::idle_add_local_once(move || {
@@ -542,6 +558,7 @@ fn make_columns(
     selection: &gtk::SingleSelection,
     source: &PlaylistModel,
     bound: Rc<RefCell<BoundRows>>,
+    bookmarks: Option<Rc<crate::bookmarks::Actions>>,
 ) -> Result<(gtk::Box, gtk::ListView), &'static str> {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("ddb-playlist-header");
@@ -590,7 +607,7 @@ fn make_columns(
                 cells.append(&column_label(column, size));
             }
         }
-        row_context(&cells, item, select_for_context.clone());
+        row_context(&cells, item, select_for_context.clone(), bookmarks.clone());
         stack.add_named(&cells, Some("track"));
         item.set_child(Some(&stack));
     });
@@ -799,6 +816,15 @@ impl PlaylistPane {
         settings: &PlaylistSettings,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
+        Self::with_bookmarks(source, settings, None, activate)
+    }
+
+    pub(crate) fn with_bookmarks(
+        source: &PlaylistModel,
+        settings: &PlaylistSettings,
+        bookmarks: Option<Rc<crate::bookmarks::Actions>>,
+        activate: impl FnMut(Entry) + 'static,
+    ) -> Result<Self, &'static str> {
         settings.validate()?;
         let model: Projection = glib::Object::new();
         let selection = gtk::SingleSelection::builder()
@@ -807,7 +833,13 @@ impl PlaylistPane {
             .can_unselect(true)
             .build();
         let bound = Rc::new(RefCell::new(BoundRows::default()));
-        let (header, view) = make_columns(&settings.columns, &selection, source, bound.clone())?;
+        let (header, view) = make_columns(
+            &settings.columns,
+            &selection,
+            source,
+            bound.clone(),
+            bookmarks,
+        )?;
         let status = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(pango::EllipsizeMode::End)
@@ -932,10 +964,10 @@ impl PlaylistPane {
         })
     }
 
-    pub(crate) fn selected_id(
+    pub(crate) fn selected_entry(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
-    ) -> Option<EntryId> {
+    ) -> Option<Entry> {
         let selection = view.model().and_downcast::<gtk::SingleSelection>()?;
         let projection = selection.model().and_downcast::<Projection>()?;
         let data = projection.imp().results.borrow();
@@ -947,7 +979,7 @@ impl PlaylistPane {
         let Row::Track(index) = data.row(selection.selected())? else {
             return None;
         };
-        data.source.entries.get(*index).map(|entry| entry.id)
+        data.source.entries.get(*index).cloned()
     }
 
     pub fn materialized_rows(&self) -> u64 {

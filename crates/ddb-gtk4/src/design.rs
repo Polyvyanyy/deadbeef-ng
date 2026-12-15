@@ -1,5 +1,5 @@
 use crate::{
-    chrome,
+    bookmarks, chrome,
     files::{ask, FileReply, FileRequest},
     history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
@@ -8,7 +8,7 @@ use crate::{
     playlist::{PlaylistPane, PlaylistSettings},
 };
 use ddb_core::{Command, Control};
-use ddb_plugin_api::EntryId;
+use ddb_plugin_api::{Entry, EntryId};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -30,6 +30,7 @@ struct View {
     files: Option<Arc<dyn crate::files::FileControl>>,
     live_visual: Option<Rc<Hub>>,
     history: Rc<History>,
+    bookmarks: Option<Rc<bookmarks::Actions>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
@@ -50,6 +51,10 @@ impl View {
     }
 
     fn selected_track(&self) -> Option<EntryId> {
+        self.selected_entry().map(|entry| entry.id)
+    }
+
+    fn selected_entry(&self) -> Option<Entry> {
         let state = self.player.snapshot();
         let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
         let focus = self
@@ -61,15 +66,15 @@ impl View {
             let Some(list) = target.list.upgrade().filter(|list| list.is_mapped()) else {
                 continue;
             };
-            let Some(id) = PlaylistPane::selected_id(&list, &tab.entries) else {
+            let Some(entry) = PlaylistPane::selected_entry(&list, &tab.entries) else {
                 continue;
             };
             if focus.as_ref().is_some_and(|focus| {
                 focus == list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&list)
             }) {
-                return Some(id);
+                return Some(entry);
             }
-            other.get_or_insert(id);
+            other.get_or_insert(entry);
         }
         other
     }
@@ -290,9 +295,14 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 Kind::PlaylistColumns { settings } => settings,
                 _ => &default,
             };
-            match PlaylistPane::new(&view.model, settings, move |entry| {
-                let _ = player.try_command(Command::PlayEntry(entry.id));
-            }) {
+            match PlaylistPane::with_bookmarks(
+                &view.model,
+                settings,
+                view.bookmarks.clone(),
+                move |entry| {
+                    let _ = player.try_command(Command::PlayEntry(entry.id));
+                },
+            ) {
                 Ok(pane) => {
                     view.search_targets.borrow_mut().push(SearchTarget {
                         bar: pane.search_bar.downgrade(),
@@ -467,12 +477,16 @@ pub fn surface(
     surface.append(&content);
     let history = History::new(player.clone());
     crate::history::install(window, history.clone());
+    let player_for_bookmarks = player.clone();
     let view = Rc::new(View {
         editor: Rc::new(RefCell::new(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
         )),
         player,
         history,
+        bookmarks: files.as_ref().map(|service| {
+            bookmarks::Actions::new(window, notice, service.clone(), player_for_bookmarks)
+        }),
         live_visual: files
             .as_ref()
             .and_then(|service| service.live_visual())
@@ -522,6 +536,12 @@ pub fn surface(
             notice,
             move || weak.upgrade().and_then(|view| view.selected_track()),
         );
+    }
+    if let Some(bookmarks) = &view.bookmarks {
+        let weak = Rc::downgrade(&view);
+        bookmarks.install(window, move || {
+            weak.upgrade().and_then(|view| view.selected_entry())
+        });
     }
     view.rebuild();
     view.restore_layout();

@@ -288,6 +288,16 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
         choose(&stop_after, label, "win.stop-after", value);
     }
     playback.append_submenu(Some("Stop After"), &stop_after);
+    let bookmarks = gio::Menu::new();
+    section(
+        &bookmarks,
+        &[
+            ("Set Bookmark Here", "win.bookmark-set"),
+            ("Resume From Bookmark", "win.bookmark-resume"),
+            ("Clear Bookmark…", "win.bookmark-clear"),
+        ],
+    );
+    playback.append_submenu(Some("Bookmarks"), &bookmarks);
     let help = gio::Menu::new();
     help.append(Some("About DeaDBeeF"), Some("win.about-player"));
     let menus = gio::Menu::new();

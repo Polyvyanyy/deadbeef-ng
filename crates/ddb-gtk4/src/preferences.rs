@@ -187,9 +187,56 @@ fn gain_scale(value: f64) -> gtk::Scale {
     scale
 }
 
+struct BookmarkPrefs {
+    autosave: gtk::CheckButton,
+    minimum: gtk::SpinButton,
+}
+
+impl BookmarkPrefs {
+    fn append(page: &gtk::Box, values: &PreferencesValues) -> Self {
+        page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        page.append(&heading("Bookmarks"));
+        let autosave =
+            gtk::CheckButton::with_label("Automatically save bookmarks for long local tracks");
+        autosave.set_active(values.bookmark_autosave);
+        page.append(&autosave);
+
+        let minimum = gtk::SpinButton::with_range(60.0, 86_400.0, 1.0);
+        minimum.set_digits(0);
+        minimum.set_numeric(true);
+        minimum.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
+        minimum.set_increments(1.0, 60.0);
+        minimum.set_value(values.bookmark_min_duration_seconds.clamp(60, 86_400) as f64);
+        minimum.set_sensitive(autosave.is_active());
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        row(&grid, 0, "Minimum track duration (seconds)", &minimum);
+        page.append(&grid);
+        page.append(&note("Automatic saving applies only to eligible local tracks (60–86,400 seconds). These changes take effect after restarting. Use Resume From Bookmark to explicitly return to a saved position."));
+        let target = minimum.downgrade();
+        autosave.connect_toggled(move |button| {
+            if let Some(minimum) = target.upgrade() {
+                minimum.set_sensitive(button.is_active());
+            }
+        });
+        Self { autosave, minimum }
+    }
+
+    fn values(&self) -> (bool, u64) {
+        self.minimum.update();
+        (
+            self.autosave.is_active(),
+            self.minimum.value_as_int() as u64,
+        )
+    }
+}
+
 struct PlaybackPage {
     resume: gtk::CheckButton,
     pause: gtk::CheckButton,
+    bookmarks: Option<BookmarkPrefs>,
     source: gtk::DropDown,
     processing: gtk::DropDown,
     preamp: gtk::Scale,
@@ -200,7 +247,7 @@ struct PlaybackPage {
 }
 
 impl PlaybackPage {
-    fn new(values: &PreferencesValues) -> (gtk::Box, Self) {
+    fn new(values: &PreferencesValues, bookmarks_available: bool) -> (gtk::Box, Self) {
         let playback = page();
         playback.append(&heading("ReplayGain"));
         let grid = gtk::Grid::builder()
@@ -232,6 +279,7 @@ impl PlaybackPage {
         });
         playback.append(&resume);
         playback.append(&pause);
+        let bookmarks = bookmarks_available.then(|| BookmarkPrefs::append(&playback, values));
         playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         playback.append(&heading("Stop After"));
         let track_once = gtk::CheckButton::with_label("Reset after stopping at the current track");
@@ -249,6 +297,7 @@ impl PlaybackPage {
             Self {
                 resume,
                 pause,
+                bookmarks,
                 source,
                 processing,
                 preamp,
@@ -720,6 +769,14 @@ impl Form {
         let value = self.device.text();
         let value = value.trim();
         let dsd = self.dsd_mode();
+        let (bookmark_autosave, bookmark_min_duration_seconds) =
+            self.playback.bookmarks.as_ref().map_or(
+                (
+                    self.original.bookmark_autosave,
+                    self.original.bookmark_min_duration_seconds,
+                ),
+                BookmarkPrefs::values,
+            );
         PreferencesValues {
             backend: self.backend(),
             device: if value.is_empty() {
@@ -735,8 +792,8 @@ impl Form {
                 && self.dop_confirm.is_active(),
             resume_previous: self.playback.resume.is_active(),
             resume_paused: self.playback.pause.is_active(),
-            bookmark_autosave: self.original.bookmark_autosave,
-            bookmark_min_duration_seconds: self.original.bookmark_min_duration_seconds,
+            bookmark_autosave,
+            bookmark_min_duration_seconds,
             stop_after_policy: self.playback.stop_after_policy(),
             network_user_agent: self.network.user_agent(),
             network_proxy_enabled: self.network.proxy_enabled.is_active(),
@@ -948,7 +1005,8 @@ fn build(
     audio.append(&profile_button);
     tabs.append_page(&scroll_page(&audio), Some(&gtk::Label::new(Some("Sound"))));
 
-    let (playback_page, playback) = PlaybackPage::new(&snapshot.values);
+    let (playback_page, playback) =
+        PlaybackPage::new(&snapshot.values, snapshot.bookmarks_available);
     tabs.append_page(
         &scroll_page(&playback_page),
         Some(&gtk::Label::new(Some("Playback"))),
@@ -1353,7 +1411,7 @@ mod tests {
                     AudioBackend::Null,
                 ],
                 current_backend: AudioBackend::Null,
-                bookmarks_available: false,
+                bookmarks_available: true,
                 dsd_pcm_fir_available: false,
                 medialib_available: true,
                 notifications_available: true,
@@ -1472,6 +1530,16 @@ mod tests {
         resume.set_active(true);
         assert!(pause.is_sensitive());
         pause.set_active(false);
+        let autosave = check_button(
+            &playback,
+            "Automatically save bookmarks for long local tracks",
+        );
+        let minimum = descendants::<gtk::SpinButton>(&playback).remove(0);
+        assert!(!autosave.is_active() && !minimum.is_sensitive());
+        assert_eq!(minimum.value_as_int(), 600);
+        autosave.set_active(true);
+        assert!(minimum.is_sensitive());
+        minimum.set_value(1200.0);
         check_button(&playback, "Reset after stopping at the current track").set_active(false);
         check_button(&playback, "Reset after stopping at the end of the queue").set_active(false);
         let replaygain = descendants::<gtk::Grid>(&playback).remove(0);
@@ -1568,6 +1636,8 @@ mod tests {
             pipewire_dop_confirmed: true,
             resume_previous: true,
             resume_paused: false,
+            bookmark_autosave: true,
+            bookmark_min_duration_seconds: 1200,
             stop_after_policy: StopAfterPolicy {
                 track_once: false,
                 album_once: true,
