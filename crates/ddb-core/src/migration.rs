@@ -48,6 +48,7 @@ pub struct LegacyPreferences {
     pub shuffle: Option<ShuffleMode>,
     pub titlebar_playing: Option<TitleFormat>,
     pub titlebar_stopped: Option<TitleFormat>,
+    pub playlist_group_by: Option<TitleFormat>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,17 @@ pub struct TitleFormat {
     pub source: String,
     /// Accepted by the current parser; this does not guarantee identical rendering.
     pub syntax_accepted: bool,
+}
+
+impl TitleFormat {
+    /// Compile the staged source for a sample in the destination's actual context.
+    ///
+    /// The caller should preview the result and get explicit approval before
+    /// changing settings. Parsing does not guarantee equivalent rendering:
+    /// for example, an unsupported function can render empty text.
+    pub fn compile(&self) -> io::Result<tf::Program> {
+        tf::Program::compile(&self.source)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +124,7 @@ const SETTING_KEYS: &[&str] = &[
     "playback.order",
     "gtkui.titlebar_playing_tf",
     "gtkui.titlebar_stopped_tf",
+    "gtkui.playlist.group_by_tf",
     "gtkui.columns.playlist",
     "gtkui.columns.search",
     "eq.enable",
@@ -177,17 +190,24 @@ fn invalid(reason: &'static str) -> io::Error {
 fn parse_config(text: &str, staged: &mut Preview) {
     let mut values = BTreeMap::new();
     let mut ignored = 0;
-    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_start_matches([' ', '\t']);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (field, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let (field, value) = line.split_once([' ', '\t']).unwrap_or((line, ""));
         let is_eq_band = field
             .strip_prefix("eq.band")
             .and_then(|index| index.parse::<usize>().ok())
             .is_some_and(|index| index < 18);
         if (SETTING_KEYS.contains(&field) || is_eq_band) && !value.contains('\0') {
-            values.insert(field, value.trim());
+            let value = match field {
+                "gtkui.titlebar_playing_tf"
+                | "gtkui.titlebar_stopped_tf"
+                | "gtkui.playlist.group_by_tf" => value.trim_start_matches([' ', '\t']),
+                _ => value.trim(),
+            };
+            values.insert(field, value);
         } else {
             ignored += 1;
         }
@@ -237,6 +257,10 @@ fn parse_config(text: &str, staged: &mut Preview) {
             .map(title_format),
         titlebar_stopped: values
             .get("gtkui.titlebar_stopped_tf")
+            .copied()
+            .map(title_format),
+        playlist_group_by: values
+            .get("gtkui.playlist.group_by_tf")
             .copied()
             .map(title_format),
     };
@@ -365,6 +389,48 @@ fn parse_preset(data: &[u8]) -> Option<EqualizerPreset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_formatting_source_without_trimming_literal_output() -> io::Result<()> {
+        let config = concat!(
+            "\u{feff}gtkui.titlebar_playing_tf    \u{a0}%title%  \r\n",
+            "gtkui.titlebar_stopped_tf Broken %title\r\n",
+            "gtkui.playlist.group_by_tf $upper(%album%)  \r\n",
+            "gtkui.columns.playlist [{\"title\":\"Title\",\"id\":-1,\"size\":165,\"format\":\" %title% \",\"sort_format\":\"$lower(%title%)\"}]\r\n",
+        );
+        let staged = preview(Sources {
+            config: Some(config.as_bytes()),
+            ..Sources::default()
+        })?;
+        let mut track = ddb_playlist::uri_track("/synthetic/file.flac");
+        track.tags.insert("title".into(), vec!["Snow".into()]);
+        track.tags.insert("album".into(), vec!["North".into()]);
+        let context = tf::Context {
+            track: Some(&track),
+            ..Default::default()
+        };
+        let titlebar = staged.preferences.titlebar_playing.as_ref().unwrap();
+        assert_eq!(titlebar.source, "\u{a0}%title%  ");
+        assert_eq!(titlebar.compile()?.render(&context)?.text, "\u{a0}Snow  ");
+
+        let broken = staged.preferences.titlebar_stopped.as_ref().unwrap();
+        assert_eq!(broken.source, "Broken %title");
+        assert!(!broken.syntax_accepted);
+        assert!(broken.compile().is_err());
+
+        let group = staged.preferences.playlist_group_by.as_ref().unwrap();
+        assert_eq!(group.source, "$upper(%album%)  ");
+        assert_eq!(group.compile()?.render(&context)?.text, "NORTH  ");
+
+        let column = &staged.playlist_columns[0];
+        let format = column.format.as_ref().unwrap();
+        assert_eq!(format.source, " %title% ");
+        assert_eq!(format.compile()?.render(&context)?.text, " Snow ");
+        let sort = column.sort_format.as_ref().unwrap();
+        assert_eq!(sort.compile()?.render(&context)?.text, "snow");
+        assert!(staged.warnings.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn stages_allowlisted_settings_columns_and_eq_without_applying_them() -> io::Result<()> {
