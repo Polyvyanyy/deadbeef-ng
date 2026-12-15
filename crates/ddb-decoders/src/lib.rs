@@ -17,6 +17,7 @@ mod musepack;
 mod musepack_sv7;
 mod ogg_chapters;
 mod quicktime_chapters;
+mod rf64;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use matroska_flac::MatroskaFlac;
@@ -88,7 +89,7 @@ pub struct PcmFactory;
 impl DecoderFactory for PcmFactory {
     fn probe(&self, prefix: &[u8], _hint: Option<&str>) -> u8 {
         match prefix {
-            _ if musepack_sv7::is_signature(prefix) => 100,
+            _ if musepack_sv7::is_signature(prefix) || rf64::signature(prefix) => 100,
             [b'f', b'L', b'a', b'C', ..]
             | [b'O', b'g', b'g', b'S', ..]
             | [b'T', b'T', b'A', b'1', ..]
@@ -145,6 +146,12 @@ impl PcmFactory {
                 return Err(err(ErrorKind::InvalidInput, "unknown AIFF stream"));
             }
             return Ok(aiff::decoder(source, parts));
+        }
+        if let Some(parts) = rf64::inspect(source.as_mut())? {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown RF64 stream"));
+            }
+            return Ok(rf64::decoder(source, parts));
         }
         let seekable = source.is_seekable();
         let source_bytes = source.byte_len();
