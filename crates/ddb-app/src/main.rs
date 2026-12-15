@@ -541,7 +541,9 @@ fn handle(
                 channels: head.source_format.map(|format| format.channels),
                 ..Context::default()
             };
-            return Ok(Program::compile(&format)?.render(&context)?.text);
+            return Ok(Program::compile(&format)?
+                .render_with_observed_channels(&context)?
+                .text);
         }
     };
     player.apply(command)?;

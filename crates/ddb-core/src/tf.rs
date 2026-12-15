@@ -292,6 +292,13 @@ impl Value {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Legacy,
+    SortKey,
+    ObservedChannels,
+}
+
 struct Eval<'a, 'b> {
     ctx: &'a Context<'b>,
     variables: BTreeMap<String, String>,
@@ -299,7 +306,7 @@ struct Eval<'a, 'b> {
     style: Style,
     steps: usize,
     value_index: Option<i128>,
-    strict_calls: bool,
+    mode: RenderMode,
 }
 
 impl Program {
@@ -317,14 +324,22 @@ impl Program {
     }
 
     pub fn render(&self, context: &Context<'_>) -> io::Result<Rendered> {
-        self.render_with_calls(context, false)
+        self.render_in_mode(context, RenderMode::Legacy)
+    }
+
+    /// For live displays, render channel fields only from nonzero
+    /// `context.channels` observed for the current playback epoch. Neither
+    /// legacy channel tags nor the default stereo label are used. Other
+    /// fields behave exactly as in [Self::render].
+    pub fn render_with_observed_channels(&self, context: &Context<'_>) -> io::Result<Rendered> {
+        self.render_in_mode(context, RenderMode::ObservedChannels)
     }
 
     pub(crate) fn render_sort_key(&self, context: &Context<'_>) -> io::Result<String> {
-        Ok(self.render_with_calls(context, true)?.text)
+        Ok(self.render_in_mode(context, RenderMode::SortKey)?.text)
     }
 
-    fn render_with_calls(&self, context: &Context<'_>, strict_calls: bool) -> io::Result<Rendered> {
+    fn render_in_mode(&self, context: &Context<'_>, mode: RenderMode) -> io::Result<Rendered> {
         if let Some(column) = context.column {
             let text = match column {
                 Column::FileNumber => context
@@ -348,7 +363,7 @@ impl Program {
             style: Style::default(),
             steps: 0,
             value_index: None,
-            strict_calls,
+            mode,
         };
         let mut body = eval.nodes(&self.0, false)?.body;
         if !context.multiline {
@@ -570,13 +585,16 @@ impl Eval<'_, '_> {
     }
 
     fn channels(&self) -> Option<String> {
-        let raw = self
-            .ctx
-            .channels
-            .map(|n| n.to_string())
-            .or_else(|| self.tag(&["channels", ":channels"]));
-        // Unknown channels use the historic stereo display for real track rows.
-        let raw = raw.or_else(|| self.ctx.track.map(|_| "stereo".to_owned()))?;
+        let raw = if self.mode == RenderMode::ObservedChannels {
+            self.ctx.channels.filter(|&n| n != 0)?.to_string()
+        } else {
+            // Unknown channels use the historic stereo display for real track rows.
+            self.ctx
+                .channels
+                .map(|n| n.to_string())
+                .or_else(|| self.tag(&["channels", ":channels"]))
+                .or_else(|| self.ctx.track.map(|_| "stereo".to_owned()))?
+        };
         Some(match raw.parse::<u16>() {
             Ok(1) => "mono".to_owned(),
             Ok(2) => "stereo".to_owned(),
@@ -822,7 +840,7 @@ impl Eval<'_, '_> {
     }
 
     fn invalid_call_arguments(&self) -> io::Result<Value> {
-        if self.strict_calls {
+        if self.mode == RenderMode::SortKey {
             Err(invalid("invalid title format arguments"))
         } else {
             Ok(Value::default())
@@ -1257,9 +1275,11 @@ impl Eval<'_, '_> {
                 }));
             }
             "channels" if args.is_empty() => {
-                return Ok(self
-                    .channels()
-                    .map_or_else(Value::default, |label| Value::text(label, true)));
+                return Ok(match self.channels() {
+                    Some(label) => Value::text(label, true),
+                    None if self.mode == RenderMode::ObservedChannels => Value::missing(),
+                    None => Value::default(),
+                });
             }
             "rgb" => {
                 if args.len() != 3 && !args.is_empty() {
@@ -1291,7 +1311,9 @@ impl Eval<'_, '_> {
                     name == "put",
                 ));
             }
-            _ if self.strict_calls => return Err(invalid("unsupported title format call")),
+            _ if self.mode == RenderMode::SortKey => {
+                return Err(invalid("unsupported title format call"))
+            }
             _ => String::new(),
         };
         Ok(styled(text))
@@ -1529,6 +1551,112 @@ mod tests {
             ),
             "North Ensemble|North Ensemble|Studio Four|-4.26 dB|Ensemble, North"
         );
+    }
+
+    #[test]
+    fn live_channel_fields_do_not_use_tags_or_legacy_stereo_defaults() -> io::Result<()> {
+        let mut tagged = ddb_playlist::uri_track("/synthetic/track.flac");
+        tagged.tags.insert(":CHANNELS".into(), vec!["8".into()]);
+        let untagged = ddb_playlist::uri_track("/synthetic/other.flac");
+        let pattern = Program::compile(
+            "%channels%|$channels()|[ch:%channels%/$channels()]|$if2($channels(),unknown)",
+        )?;
+        for track in [&tagged, &untagged] {
+            for (channels, expected) in [
+                (None, "|||unknown"),
+                (Some(0), "|||unknown"),
+                (Some(1), "mono|mono|ch:mono/mono|mono"),
+                (Some(2), "stereo|stereo|ch:stereo/stereo|stereo"),
+                (Some(5), "5|5|ch:5/5|5"),
+            ] {
+                let context = Context {
+                    track: Some(track),
+                    channels,
+                    ..Context::default()
+                };
+                assert_eq!(
+                    pattern.render_with_observed_channels(&context)?.text,
+                    expected
+                );
+            }
+        }
+        for (track, legacy) in [
+            (&tagged, "8|8|ch:8/8|8"),
+            (&untagged, "stereo|stereo|ch:stereo/stereo|stereo"),
+        ] {
+            let context = Context {
+                track: Some(track),
+                ..Context::default()
+            };
+            assert_eq!(pattern.render(&context)?.text, legacy);
+        }
+
+        let optional = Program::compile("[row:%title% $channels()]")?;
+        assert_eq!(
+            optional
+                .render_with_observed_channels(&Context {
+                    track: Some(&tagged),
+                    ..Context::default()
+                })?
+                .text,
+            ""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_five_channel_display_waits_for_a_fresh_decoder_observation_after_reopen(
+    ) -> io::Result<()> {
+        use crate::{Command, Control, PlaybackStatus, Player};
+        use ddb_plugin_api::{Encoding, Format};
+
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("/synthetic/five-channel.iso")],
+        })?;
+        let entry = player.snapshot().tabs[0].entries[0].id;
+        let template = Program::compile("%channels%|$channels()")?;
+        let live = || -> io::Result<(u64, String)> {
+            let snapshot = player.snapshot();
+            let context = Context {
+                track: snapshot.playing.as_deref(),
+                channels: snapshot
+                    .playhead
+                    .source_format
+                    .map(|source| source.channels),
+                ..Context::default()
+            };
+            Ok((
+                snapshot.playhead.epoch,
+                template.render_with_observed_channels(&context)?.text,
+            ))
+        };
+        let five = Format {
+            rate: 2_822_400,
+            channels: 5,
+            channel_mask: 0,
+            encoding: Encoding::DsdMsb,
+        };
+
+        player.apply(Command::PlayEntry(entry))?;
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Buffering);
+        let (first, opening) = live()?;
+        assert_eq!(opening, "|");
+        assert!(player.report_source_format(first, five));
+        assert_eq!(live()?.1, "5|5");
+
+        player.apply(Command::PlayEntry(entry))?;
+        let (second, reopening) = live()?;
+        assert_ne!(second, first);
+        assert_eq!(reopening, "|");
+        assert!(!player.report_source_format(first, five));
+        assert_eq!(live()?.1, "|");
+        assert!(player.report_source_format(second, five));
+        assert_eq!(live()?.1, "5|5");
+        Ok(())
     }
 
     #[test]
