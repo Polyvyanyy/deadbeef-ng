@@ -4,8 +4,8 @@
 mod timeline;
 
 pub use ddb_dsp::{
-    Bs2bPreset, PeqBand, PeqKind, PeqParseError, PeqPreset, ReplayGain, ReplayGainMode,
-    ReplayGainProcessing, MAX_PEQ_BANDS,
+    Bs2bPreset, FirImpulse, PeqBand, PeqKind, PeqParseError, PeqPreset, ReplayGain, ReplayGainMode,
+    ReplayGainProcessing, MAX_FIR_FRAMES, MAX_IR_WAV_BYTES, MAX_PEQ_BANDS,
 };
 pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};
 

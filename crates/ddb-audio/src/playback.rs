@@ -1,7 +1,7 @@
 use crate::{timeline, AudioProducer, AudioRender};
 use ddb_dsp::{
-    Bs2bCrossfeed, Bs2bPreset, EqPreset, ParametricEq, PeqPreset, PitchTempo, ReplayGain,
-    ReplayGainAdjustment, SincResampler, SuperEq,
+    Bs2bCrossfeed, Bs2bPreset, EqPreset, FirConvolver, FirImpulse, ParametricEq, PeqPreset,
+    PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
 };
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
@@ -303,6 +303,7 @@ struct Session {
     eq: Option<SuperEq>,
     peq: Option<ParametricEq>,
     bs2b: Option<Bs2bCrossfeed>,
+    convolver: Option<FirConvolver>,
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
@@ -352,6 +353,19 @@ impl Session {
                 .as_ref()
                 .map(|preset| {
                     let mut stage = ParametricEq::new(preset.clone())?;
+                    stage.prepare(source)?;
+                    Ok::<_, io::Error>(stage)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let convolver = if !wire.is_passthrough() && !effects.bit_perfect {
+            effects
+                .convolver
+                .as_ref()
+                .map(|impulse| {
+                    let mut stage = FirConvolver::new(impulse.clone());
                     stage.prepare(source)?;
                     Ok::<_, io::Error>(stage)
                 })
@@ -413,6 +427,7 @@ impl Session {
             eq,
             peq,
             bs2b,
+            convolver,
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
@@ -430,6 +445,7 @@ impl Session {
         self.eq.is_some()
             || self.peq.is_some()
             || self.bs2b.is_some()
+            || self.convolver.is_some()
             || self.resampler.is_some()
             || self.tempo.is_some()
     }
@@ -635,6 +651,9 @@ impl Session {
         if let Some(peq) = &mut self.peq {
             peq.process(valid);
         }
+        if let Some(convolver) = &mut self.convolver {
+            convolver.process(valid);
+        }
         if let Some(bs2b) = &mut self.bs2b {
             bs2b.process(valid);
         }
@@ -719,6 +738,7 @@ struct Effects {
     eq_per_track: BTreeMap<EntryId, EqPreset>,
     peq: Option<PeqPreset>,
     bs2b: Option<Bs2bPreset>,
+    convolver: Option<FirImpulse>,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
     bit_perfect: bool,
@@ -1282,6 +1302,35 @@ impl Playback {
             .is_some_and(|session| session.bs2b.is_some())
     }
 
+    /// Set an already parsed WAV impulse response for ordinary PCM, or disable
+    /// convolution with `None`. The impulse must match the presentation rate.
+    /// Native DSD, DoP and bit-perfect PCM never prepare or run this stage.
+    pub fn set_convolver(&mut self, impulse: Option<FirImpulse>) -> Result<(), PlaybackError> {
+        if self.effects.convolver == impulse {
+            return Ok(());
+        }
+        let live_pcm = self
+            .session
+            .as_ref()
+            .filter(|session| !self.effects.bit_perfect && !session.wire.is_passthrough());
+        if let (Some(session), Some(impulse)) = (live_pcm, &impulse) {
+            FirConvolver::validate_for_format(impulse, session.source)?;
+        }
+        let rebuild = live_pcm.is_some();
+        self.effects.convolver = impulse;
+        if rebuild {
+            self.seek(self.current.absolute_frames)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the active session actually has a prepared FIR stage.
+    pub fn convolver_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.convolver.is_some())
+    }
+
     /// Register settings before the first poll for every entry in a play
     /// plan. Changes do not rewrite PCM already queued to the sink.
     pub fn set_replaygain(&mut self, entry: EntryId, settings: ReplayGain, tags: &TagMap) {
@@ -1799,6 +1848,11 @@ mod tests {
             );
             playback.set_rate_override(Some(48_000)).unwrap();
             playback
+                .set_convolver(Some(
+                    FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
+                ))
+                .unwrap();
+            playback
                 .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()))
                 .unwrap();
             playback
@@ -1816,6 +1870,7 @@ mod tests {
             };
             assert_eq!(playback.negotiated_format(), Some(wire));
             assert!(!playback.parametric_eq_active());
+            assert!(!playback.convolver_active());
             assert_eq!(playback.poll().unwrap().rate_hz, 2_822_400);
             playback.set_rate_override(Some(96_000)).unwrap();
             assert_eq!(playback.negotiated_format(), Some(wire));
@@ -1835,6 +1890,11 @@ mod tests {
         let trace = sink.trace.clone();
         let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
         playback.set_rate_override(Some(44_100)).unwrap();
+        playback
+            .set_convolver(Some(
+                FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
+            ))
+            .unwrap();
         playback
             .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()))
             .unwrap();
@@ -1870,6 +1930,7 @@ mod tests {
             )
             .unwrap();
         assert!(!playback.parametric_eq_active());
+        assert!(!playback.convolver_active());
         assert!(playback.set_gain(0.1).is_err());
         playback.poll().unwrap();
         playback.set_rate_override(Some(96_000)).unwrap();
@@ -1919,6 +1980,43 @@ mod tests {
             |samples: &[f32]| -> f64 { samples.iter().map(|&x| f64::from(x).powi(2)).sum() };
         let delta_db = 10.0 * (energy(&output[480..]) / energy(&input[480..])).log10();
         assert!((delta_db - 4.0).abs() < 0.03, "{delta_db}");
+    }
+
+    #[test]
+    fn fir_convolver_is_sample_aligned_and_does_not_append_a_tail() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let impulse = FirImpulse::from_samples(48_000, 1, vec![0.5, 0.25]).unwrap();
+        playback.set_convolver(Some(impulse)).unwrap();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 2,
+                    samples: vec![1.0, -1.0, 0.0, 0.0, 1.0, 0.0],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        assert!(playback.convolver_active());
+        assert!(playback
+            .set_convolver(Some(
+                FirImpulse::from_samples(44_100, 1, vec![1.0]).unwrap()
+            ))
+            .is_err());
+        wait_eof(&mut playback);
+        assert!(!playback.convolver_active());
+        let expected = [0.5_f32, -0.5, 0.25, -0.25, 0.5, 0.0];
+        assert_eq!(
+            trace.lock().unwrap().wire,
+            expected
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
