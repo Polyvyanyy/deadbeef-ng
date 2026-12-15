@@ -464,4 +464,66 @@ mod tests {
         assert_eq!(fs::read_dir(&prior_output)?.count(), 0);
         Ok(())
     }
+
+    #[test]
+    fn gtk_file_control_exposes_only_real_wav_output_and_effective_dither() -> io::Result<()> {
+        use ddb_gtk4::files::{
+            ConversionOptions, ConversionRow, DitherSetting, FileControl, FileReply, FileRequest,
+            WavePreset,
+        };
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.wav");
+        let output = dir.path().join("output");
+        fs::create_dir(&output)?;
+        fs::write(&input, wave())?;
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        player.apply(ddb_core::Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track(input.to_str().unwrap())],
+        })?;
+        let snapshot = player.snapshot();
+        let row = &snapshot.tabs[0].entries[0];
+        let files = crate::files::GtkFiles::new(player);
+        assert!(files.can_convert());
+        let preview = files
+            .execute(FileRequest::ConverterPreview(ConversionOptions {
+                rows: vec![ConversionRow {
+                    entry: row.id,
+                    key: row.track.key.clone(),
+                }],
+                folder: output.clone(),
+                preset: WavePreset::Pcm16,
+                dither: DitherSetting::NoiseShaped,
+            }))
+            .map_err(io::Error::other)?;
+        let FileReply::ConverterPreview { ticket, outputs } = preview else {
+            panic!("expected typed preview");
+        };
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].bits, Some(16));
+        assert_eq!(outputs[0].rate_hz, 8_000);
+        assert_eq!(outputs[0].frames, 8);
+        assert_eq!(outputs[0].dither, DitherSetting::Off); // No real narrowing.
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+        let done = files
+            .execute(FileRequest::ConverterRun {
+                ticket,
+                cancel: Arc::new(AtomicBool::new(false)),
+            })
+            .map_err(io::Error::other)?;
+        let FileReply::ConverterDone {
+            written,
+            failures,
+            cancelled,
+        } = done
+        else {
+            panic!("expected typed completion");
+        };
+        assert_eq!(written, [output.join("source.wav")]);
+        assert!(failures.is_empty() && !cancelled);
+        assert_eq!(fs::read(&written[0])?, wave());
+        Ok(())
+    }
 }

@@ -118,6 +118,7 @@ pub struct GtkFiles {
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
+    converter: crate::conversion::Converter,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     #[cfg(feature = "sleep-inhibition")]
@@ -136,6 +137,7 @@ impl GtkFiles {
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
+            converter: crate::conversion::Converter::default(),
             preferences: None,
             active_layout: None,
             #[cfg(feature = "sleep-inhibition")]
@@ -185,6 +187,10 @@ impl GtkFiles {
 
 #[cfg(feature = "gtk4")]
 impl ddb_gtk4::files::FileControl for GtkFiles {
+    fn can_convert(&self) -> bool {
+        true
+    }
+
     fn live_visual(&self) -> Option<std::sync::Arc<dyn ddb_gtk4::files::LiveVisualControl>> {
         self.live_visual
             .clone()
@@ -227,6 +233,77 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ddb_gtk4::layout::Layout::from_json(layout.as_bytes())
                         .map_err(io::Error::other)?;
                     ddb_core::config::save_active_layout(path, &layout)?;
+                }
+                FileRequest::ConverterPreview(options) => {
+                    use ddb_converter::{DitherMode, WavOutputPlan, WavPreset};
+                    use ddb_gtk4::files::{ConversionOutput, DitherSetting, WavePreset};
+                    let dither = match options.dither {
+                        DitherSetting::Off => DitherMode::Off,
+                        DitherSetting::Tpdf => DitherMode::Tpdf,
+                        DitherSetting::NoiseShaped => DitherMode::NoiseShaped,
+                    };
+                    let preset = match options.preset {
+                        WavePreset::Preserve => WavPreset::Preserve,
+                        WavePreset::Pcm16 => WavPreset::Pcm16(dither),
+                        WavePreset::Pcm24 => WavPreset::Pcm24(dither),
+                        WavePreset::Pcm32 => WavPreset::Pcm32(dither),
+                        WavePreset::Float32 => WavPreset::Float32,
+                    };
+                    let rows = options
+                        .rows
+                        .into_iter()
+                        .map(|row| (row.entry, row.key))
+                        .collect();
+                    let (ticket, outputs) =
+                        self.converter.preview(p, rows, &options.folder, preset)?;
+                    let outputs = outputs
+                        .into_iter()
+                        .map(|output| {
+                            let WavOutputPlan::Ready {
+                                destination: path,
+                                target,
+                                frames,
+                                pcm_bytes,
+                            } = output
+                            else {
+                                return Err(io::Error::other(
+                                    "The WAVE output could not be staged without overwriting",
+                                ));
+                            };
+                            let bits = match target.format.encoding {
+                                ddb_plugin_api::Encoding::F32 => None,
+                                ddb_plugin_api::Encoding::S32 { valid_bits } => Some(valid_bits),
+                                ddb_plugin_api::Encoding::DsdMsb => {
+                                    return Err(io::Error::other(
+                                        "WAVE export cannot preserve raw DSD",
+                                    ));
+                                }
+                            };
+                            let dither = match target.dither {
+                                DitherMode::Off => DitherSetting::Off,
+                                DitherMode::Tpdf => DitherSetting::Tpdf,
+                                DitherMode::NoiseShaped => DitherSetting::NoiseShaped,
+                            };
+                            Ok(ConversionOutput {
+                                path,
+                                frames,
+                                pcm_bytes,
+                                rate_hz: target.format.rate,
+                                channels: target.format.channels,
+                                bits,
+                                dither,
+                            })
+                        })
+                        .collect::<io::Result<_>>()?;
+                    return Ok(FileReply::ConverterPreview { ticket, outputs });
+                }
+                FileRequest::ConverterRun { ticket, cancel } => {
+                    let summary = self.converter.run(p, ticket, &cancel)?;
+                    return Ok(FileReply::ConverterDone {
+                        written: summary.written,
+                        failures: summary.failures,
+                        cancelled: summary.cancelled,
+                    });
                 }
                 FileRequest::DspInspectFir(path) => {
                     let wav = crate::dsp_settings::parse_impulse(&path)?;

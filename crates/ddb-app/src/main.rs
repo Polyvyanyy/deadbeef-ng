@@ -3,7 +3,7 @@
 mod audio_probe;
 mod bookmarks;
 mod chapters;
-#[cfg(all(feature = "gtk4", test))]
+#[cfg(feature = "gtk4")]
 mod conversion;
 mod dsp_settings;
 mod files;
