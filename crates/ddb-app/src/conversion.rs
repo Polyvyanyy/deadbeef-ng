@@ -427,4 +427,41 @@ mod tests {
         assert_eq!(fs::read_dir(&output)?.count(), 0);
         Ok(())
     }
+
+    #[test]
+    fn cancel_and_output_directory_replacement_leave_no_exported_file() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.wav");
+        let output = dir.path().join("output");
+        let prior_output = dir.path().join("renamed-output");
+        fs::create_dir(&output)?;
+        fs::write(&input, wave())?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(ddb_core::Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track(input.to_str().unwrap())],
+        })?;
+        let row = &player.snapshot().tabs[0].entries[0];
+        let selected = vec![(row.id, row.track.key.clone())];
+        let converter = Converter::default();
+        let (ticket, _) =
+            converter.preview(&player, selected.clone(), &output, WavPreset::Preserve)?;
+        let cancelled = converter.run(&player, ticket, &AtomicBool::new(true))?;
+        assert!(
+            cancelled.cancelled && cancelled.written.is_empty() && cancelled.failures.is_empty()
+        );
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+
+        let (ticket, _) = converter.preview(&player, selected, &output, WavPreset::Preserve)?;
+        fs::rename(&output, &prior_output)?;
+        fs::create_dir(&output)?;
+        assert!(converter
+            .run(&player, ticket, &AtomicBool::new(false))
+            .is_err());
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+        assert_eq!(fs::read_dir(&prior_output)?.count(), 0);
+        Ok(())
+    }
 }
