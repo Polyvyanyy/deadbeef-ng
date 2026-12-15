@@ -1,5 +1,8 @@
 use crate::{timeline, AudioProducer, AudioRender};
-use ddb_dsp::{EqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq};
+use ddb_dsp::{
+    EqPreset, ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler,
+    SuperEq,
+};
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
     OutputDevice, OutputDiagnostics, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
@@ -298,6 +301,7 @@ struct Session {
     decoded_dsd: Vec<u8>,
     dsd: DsdPacking,
     eq: Option<SuperEq>,
+    peq: Option<ParametricEq>,
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
@@ -341,6 +345,19 @@ impl Session {
             eq_delay = filter.latency_frames();
             eq = Some(filter);
         }
+        let peq = if !wire.is_passthrough() && !effects.bit_perfect {
+            effects
+                .peq
+                .as_ref()
+                .map(|preset| {
+                    let mut stage = ParametricEq::new(preset.clone())?;
+                    stage.prepare(source)?;
+                    Ok::<_, io::Error>(stage)
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let resampler = if !wire.is_passthrough() && wire.rate != source.rate {
             Some(SincResampler::new(
                 source.rate,
@@ -382,6 +399,7 @@ impl Session {
             decoded_dsd: vec![0; samples / 8],
             dsd: DsdPacking::new(source.channels),
             eq,
+            peq,
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
@@ -393,6 +411,10 @@ impl Session {
             finalized: false,
             buffering_frames,
         })
+    }
+
+    fn float_processing(&self) -> bool {
+        self.eq.is_some() || self.peq.is_some() || self.resampler.is_some() || self.tempo.is_some()
     }
 
     fn range(&self) -> TrackRange {
@@ -417,7 +439,7 @@ impl Session {
             if self.gap_pending > 0 {
                 let n = self.gap_pending.min(BLOCK as u64) as usize;
                 self.gap_pending -= n as u64;
-                if self.eq.is_some() || self.resampler.is_some() || self.tempo.is_some() {
+                if self.float_processing() {
                     self.pcm.resize(n * usize::from(self.source.channels), 0.0);
                     self.process_float()?;
                 } else {
@@ -473,8 +495,7 @@ impl Session {
         let ramp = 1.0 / (f64::from(self.source.rate) * 0.012).max(1.0);
         let volume_adjusted = !effects.bit_perfect && (*gain != 1.0 || requested_gain != 1.0);
         let modified = volume_adjusted || !replay.is_identity();
-        let float_processing =
-            self.eq.is_some() || self.resampler.is_some() || self.tempo.is_some();
+        let float_processing = self.float_processing();
         let mut volume = || {
             if volume_adjusted {
                 *gain += (requested_gain - *gain) * ramp;
@@ -593,12 +614,15 @@ impl Session {
         }
         let skip = self.eq_delay.min(self.pcm.len() / channels);
         self.eq_delay -= skip;
-        let valid = &self.pcm[skip * channels..];
+        let valid = &mut self.pcm[skip * channels..];
+        if let Some(peq) = &mut self.peq {
+            peq.process(valid);
+        }
         let samples = if let Some(tempo) = &mut self.tempo {
             tempo.push(valid, &mut self.tempo_samples)?;
             &self.tempo_samples
         } else {
-            valid
+            &*valid
         };
         Self::feed_float(
             samples,
@@ -673,6 +697,7 @@ impl Session {
 struct Effects {
     eq_default: EqPreset,
     eq_per_track: BTreeMap<EntryId, EqPreset>,
+    peq: Option<PeqPreset>,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
     bit_perfect: bool,
@@ -856,15 +881,23 @@ impl Playback {
         self.current.rate_hz = source.rate;
         self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
         self.current.status = PlaybackStatus::Buffering;
-        self.session = Some(Session::start(
-            decoder,
-            segments,
-            pregaps,
-            wire,
-            epoch,
-            self.options.buffer_ms,
-            &self.effects,
-        )?);
+        self.session = Some(
+            match Session::start(
+                decoder,
+                segments,
+                pregaps,
+                wire,
+                epoch,
+                self.options.buffer_ms,
+                &self.effects,
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    let _ = self.stop();
+                    return Err(error);
+                }
+            },
+        );
         Ok(())
     }
 
@@ -1030,7 +1063,7 @@ impl Playback {
         self.current.status = PlaybackStatus::Stopped;
         decoder.seek(absolute)?;
         let wire = self.negotiate(decoder.format())?;
-        let mut next = Session::start(
+        let mut next = match Session::start(
             decoder,
             old.segments,
             old.pregaps,
@@ -1038,7 +1071,13 @@ impl Playback {
             self.current.epoch,
             self.options.buffer_ms,
             &self.effects,
-        )?;
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self.stop();
+                return Err(error);
+            }
+        };
         next.active_segment = at;
         next.gap_seen = Some(at);
         next.baseline = absolute;
@@ -1164,6 +1203,39 @@ impl Playback {
             self.seek(self.current.absolute_frames)?;
         }
         Ok(())
+    }
+
+    /// Configure parametric EQ for ordinary PCM; `None` disables the stage.
+    /// Applying a changed preset to an active PCM stream rebuilds its processing
+    /// from the current source position. Exact PCM, DoP and native DSD ignore it.
+    pub fn set_parametric_eq(&mut self, preset: Option<PeqPreset>) -> Result<(), PlaybackError> {
+        if let Some(preset) = &preset {
+            preset.validate()?;
+        }
+        let preset = preset.filter(|p| !p.is_bypass());
+        if self.effects.peq == preset {
+            return Ok(());
+        }
+        let live_pcm = self
+            .session
+            .as_ref()
+            .filter(|session| !self.effects.bit_perfect && !session.wire.is_passthrough());
+        if let (Some(session), Some(preset)) = (live_pcm, &preset) {
+            ParametricEq::new(preset.clone())?.prepare(session.source)?;
+        }
+        let rebuild = live_pcm.is_some();
+        self.effects.peq = preset;
+        if rebuild {
+            self.seek(self.current.absolute_frames)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the active PCM session actually has a prepared PEQ stage.
+    pub fn parametric_eq_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.peq.is_some())
     }
 
     /// Register settings before the first poll for every entry in a play
@@ -1675,6 +1747,9 @@ mod tests {
             );
             playback.set_rate_override(Some(48_000)).unwrap();
             playback
+                .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()))
+                .unwrap();
+            playback
                 .play(
                     EntryId(1),
                     Box::new(Dsd64 { octet: 0 }),
@@ -1688,6 +1763,7 @@ mod tests {
                 encoding,
             };
             assert_eq!(playback.negotiated_format(), Some(wire));
+            assert!(!playback.parametric_eq_active());
             assert_eq!(playback.poll().unwrap().rate_hz, 2_822_400);
             playback.set_rate_override(Some(96_000)).unwrap();
             assert_eq!(playback.negotiated_format(), Some(wire));
@@ -1707,6 +1783,9 @@ mod tests {
         let trace = sink.trace.clone();
         let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
         playback.set_rate_override(Some(44_100)).unwrap();
+        playback
+            .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()))
+            .unwrap();
         playback.set_gain(0.25).unwrap();
         playback
             .set_equalizer(
@@ -1738,6 +1817,7 @@ mod tests {
                 TrackRange::new(1, Some(41)).unwrap(),
             )
             .unwrap();
+        assert!(!playback.parametric_eq_active());
         assert!(playback.set_gain(0.1).is_err());
         playback.poll().unwrap();
         playback.set_rate_override(Some(96_000)).unwrap();
@@ -1747,6 +1827,45 @@ mod tests {
         assert!(trace.seeks.is_empty());
         assert_eq!(trace.requests[0].rate, 192_000);
         assert_eq!(trace.wire, expected(1, 41));
+    }
+
+    #[test]
+    fn parametric_eq_shapes_pcm_and_preserves_the_media_length() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let preset =
+            PeqPreset::parse_apo("Preamp: -2 dB\nFilter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1")
+                .unwrap();
+        playback.set_parametric_eq(Some(preset)).unwrap();
+        let input: Vec<_> = (0..960)
+            .map(|n| (std::f64::consts::TAU * f64::from(n) / 48.0).sin() as f32 * 0.1)
+            .collect();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    samples: input.clone(),
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        assert!(playback.parametric_eq_active());
+        wait_eof(&mut playback);
+        assert!(!playback.parametric_eq_active());
+        let trace = trace.lock().unwrap();
+        let output: Vec<_> = trace
+            .wire
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(output.len(), input.len());
+        let energy =
+            |samples: &[f32]| -> f64 { samples.iter().map(|&x| f64::from(x).powi(2)).sum() };
+        let delta_db = 10.0 * (energy(&output[480..]) / energy(&input[480..])).log10();
+        assert!((delta_db - 4.0).abs() < 0.03, "{delta_db}");
     }
 
     #[test]
