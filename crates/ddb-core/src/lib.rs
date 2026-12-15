@@ -207,6 +207,7 @@ pub trait Control: Send + Sync {
     fn subscribe(&self, capacity: usize) -> Receiver<Event>;
 }
 
+pub mod bookmarks;
 mod player;
 pub mod tf;
 

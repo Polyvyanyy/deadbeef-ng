@@ -15,6 +15,11 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Per-track resume points are local state, separate from the active session.
+    pub fn bookmarks(&self) -> PathBuf {
+        self.session.with_file_name("bookmarks.json")
+    }
+
     /// The last accepted layout is durable, independent of the playback session.
     pub fn active_layout(&self) -> PathBuf {
         self.preferences.with_file_name("active-layout.json")
