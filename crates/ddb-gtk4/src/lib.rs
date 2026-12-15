@@ -9,6 +9,7 @@ mod library;
 pub mod model;
 pub mod playlist;
 mod preferences;
+mod signal_path;
 mod track_properties;
 
 use ddb_core::{Command, Control, Event};
@@ -66,7 +67,11 @@ pub fn run_with_files(
             .child(&panel)
             .build();
         chrome::style(&window);
-        let status = gtk::Label::builder().label("Stopped").xalign(0.0).build();
+        let status = gtk::Label::builder()
+            .label("Stopped")
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
         let totals = gtk::Label::builder()
             .label("0 tracks | 0:00:00 total playtime")
             .xalign(0.0)
@@ -97,6 +102,8 @@ pub fn run_with_files(
         status_bar.append(&status);
         status_bar.append(&gtk::Label::new(Some("|")));
         status_bar.append(&totals);
+        let signal_path = signal_path::SignalPathView::new(&window);
+        status_bar.append(&signal_path.button);
         status_bar.append(&notice);
         panel.append(&status_bar);
         chrome::track_totals(&model, &totals);
@@ -180,6 +187,7 @@ pub fn run_with_files(
             if status.label() != text {
                 status.set_label(&text);
             }
+            signal_path.update(signal_path::Readout::from_snapshot(&state));
             chrome::reflect_modes(&window, &state);
             transport.refresh(&state);
             glib::ControlFlow::Continue

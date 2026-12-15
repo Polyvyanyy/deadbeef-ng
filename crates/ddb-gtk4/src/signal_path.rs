@@ -1,0 +1,569 @@
+//! Read-only playback diagnostics with separate source, transport and graph observations.
+use ddb_core::{PlaybackStatus, SignalPath, SignalPathFailure, SignalProcessing, Snapshot};
+use ddb_plugin_api::{BitOrder, DsdWord, Encoding, Format, WireEncoding, WireFormat};
+use gtk::{glib, prelude::*};
+use std::{cell::RefCell, rc::Rc};
+
+const PIPEWIRE_HINT_PATH: &str = "~/.config/pipewire/pipewire.conf.d/deadbeef-hires.conf";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GraphView {
+    pub requested_sink: Option<String>,
+    pub linked_sink: Option<String>,
+    pub rate_hz: Option<u32>,
+    pub sink_volume_unity: Option<bool>,
+    pub raw_link_verified: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Readout {
+    pub source: Option<Format>,
+    pub processing: Option<String>,
+    pub accepted: Option<WireFormat>,
+    pub expected_dop_rate: Option<u32>,
+    pub graph: Option<GraphView>,
+    pub warnings: Vec<String>,
+    pub last_failure: Option<String>,
+    pub suggested_carrier_rate: Option<u32>,
+}
+
+impl Readout {
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let head = snapshot.playhead;
+        let active = head.entry.is_some() && head.status != PlaybackStatus::Stopped;
+        let path = snapshot
+            .signal_path
+            .as_deref()
+            .filter(|path| active && path.epoch == head.epoch);
+        let failure = snapshot.signal_path_failure.as_deref();
+        let warnings = path.map_or_else(Vec::new, dop_warnings);
+        let suggested_carrier_rate = path
+            .filter(|_| !warnings.is_empty())
+            .and_then(|path| path.expected_dop_rate_hz)
+            .or_else(|| failure.and_then(|failure| failure.attempted.expected_dop_rate_hz));
+        Self {
+            source: path
+                .and_then(|path| path.source)
+                .or_else(|| active.then_some(head.source_format).flatten()),
+            processing: path
+                .and_then(|path| processing(&path.processing))
+                .map(str::to_owned),
+            accepted: path
+                .and_then(|path| path.wire)
+                .or_else(|| active.then_some(head.wire_format).flatten()),
+            expected_dop_rate: path.and_then(|path| path.expected_dop_rate_hz),
+            graph: path.map(GraphView::from_path),
+            warnings,
+            last_failure: failure.map(failure_text),
+            suggested_carrier_rate,
+        }
+    }
+}
+
+fn processing(processing: &SignalProcessing) -> Option<&'static str> {
+    match processing {
+        SignalProcessing::Unknown => None,
+        SignalProcessing::Bypassed => {
+            Some("Player DSP bypass reported; this does not verify later stages.")
+        }
+        SignalProcessing::Pcm => {
+            Some("PCM playback pipeline; individual DSP stages were not reported.")
+        }
+        SignalProcessing::DsdToPcm => Some("DSD converted to PCM."),
+    }
+}
+
+impl GraphView {
+    fn from_path(path: &SignalPath) -> Self {
+        Self {
+            requested_sink: path.requested_sink.clone(),
+            linked_sink: path.actual_sink.clone(),
+            rate_hz: path.output.graph_rate_hz,
+            sink_volume_unity: path.output.sink_volume_unity,
+            raw_link_verified: path.output.raw_link_verified,
+        }
+    }
+}
+
+fn dop_warnings(path: &SignalPath) -> Vec<String> {
+    let Some(required) = path.expected_dop_rate_hz else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    if let Some(graph) = path.output.graph_rate_hz.filter(|&rate| rate != required) {
+        notes.push(format!(
+            "Clock mismatch: DoP needs a {required} Hz carrier, but PipeWire reported {graph} Hz. Stop playback, confirm the endpoint supports DoP, and recheck the graph at the required rate. Forced DoP does not fall back to PCM."
+        ));
+    }
+    if path.output.sink_volume_unity == Some(false) {
+        notes.push(
+            "Non-unity sink volume observed. Stop playback and check that the player and sink are at unity (0 dB / 100%) and that no volume or effects change the DoP carrier."
+                .into(),
+        );
+    }
+    if path.output.raw_link_verified == Some(false) {
+        notes.push(
+            "The linked transport did not pass the raw-link check. Verify the sink and its route before retrying DoP, or explicitly select the PCM conversion mode."
+                .into(),
+        );
+    }
+    notes
+}
+
+fn failure_text(failure: &SignalPathFailure) -> String {
+    let attempt = &failure.attempted;
+    let mut lines = vec![failure.reason.clone()];
+    if let Some(source) = attempt.source {
+        lines.push(format!("Attempted source: {}", source_format(source)));
+    }
+    if let Some(rate) = attempt.expected_dop_rate_hz {
+        lines.push(format!("Required DoP carrier: {rate} Hz"));
+    }
+    if let Some(rate) = attempt.output.graph_rate_hz {
+        lines.push(format!(
+            "Graph clock observed during the attempt: {rate} Hz"
+        ));
+    }
+    if let Some(sink) = &attempt.requested_sink {
+        lines.push(format!("Requested sink during the attempt: {sink}"));
+    }
+    if let Some(sink) = &attempt.actual_sink {
+        lines.push(format!("Linked sink during the attempt: {sink}"));
+    }
+    lines.extend(dop_warnings(attempt));
+    lines.join("\n\n")
+}
+
+fn channels(channels: u16) -> String {
+    match channels {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        0 => "channels not reported".into(),
+        count => format!("{count} channels"),
+    }
+}
+
+fn source_format(format: Format) -> String {
+    let (name, unit) = match format.encoding {
+        Encoding::S32 { valid_bits } => (format!("{valid_bits}-bit PCM"), "Hz"),
+        Encoding::F32 => ("Float PCM (decoded)".into(), "Hz"),
+        Encoding::DsdMsb => ("DSD".into(), "Hz per channel"),
+    };
+    format!(
+        "{name} · {} {unit} · {}",
+        format.rate,
+        channels(format.channels)
+    )
+}
+
+fn wire_format(format: WireFormat) -> String {
+    let (name, unit) = match format.encoding {
+        WireEncoding::S16Le => ("PCM S16 LE".into(), "Hz"),
+        WireEncoding::S24PackedLe => ("PCM S24 packed LE".into(), "Hz"),
+        WireEncoding::S24Le => ("PCM S24 in 32-bit LE".into(), "Hz"),
+        WireEncoding::S32Le => ("PCM S32 LE".into(), "Hz"),
+        WireEncoding::F32Le => ("PCM F32 LE".into(), "Hz"),
+        WireEncoding::Dop24PackedLe => ("DoP · 24-bit packed LE carrier".into(), "Hz carrier"),
+        WireEncoding::DopS32Le => ("DoP · 32-bit LE carrier container".into(), "Hz carrier"),
+        WireEncoding::NativeDsd { word, order } => {
+            let word = match word {
+                DsdWord::U8 => "U8",
+                DsdWord::U16Be => "U16 BE",
+                DsdWord::U16Le => "U16 LE",
+                DsdWord::U32Be => "U32 BE",
+                DsdWord::U32Le => "U32 LE",
+            };
+            let order = match order {
+                BitOrder::MsbFirst => "MSB first",
+                BitOrder::LsbFirst => "LSB first",
+            };
+            (
+                format!("Native DSD · {word}, {order}"),
+                "transport frames/s",
+            )
+        }
+    };
+    format!(
+        "{name} · {} {unit} · {}",
+        format.rate,
+        channels(format.channels)
+    )
+}
+
+fn graph_text(graph: &GraphView) -> String {
+    let requested = graph.requested_sink.as_deref().unwrap_or("not specified");
+    let linked = graph.linked_sink.as_deref().unwrap_or("not observed");
+    let rate = graph
+        .rate_hz
+        .map_or_else(|| "not measured".into(), |rate| format!("{rate} Hz"));
+    let gain = match graph.sink_volume_unity {
+        Some(true) => "unity observed",
+        Some(false) => "non-unity observed",
+        None => "not measured",
+    };
+    let raw = match graph.raw_link_verified {
+        Some(true) => "passed",
+        Some(false) => "did not pass",
+        None => "not measured",
+    };
+    format!(
+        "Requested sink: {requested}\nLinked sink: {linked}\nPipeWire graph clock: {rate}\nSink volume: {gain}\nRaw-link check: {raw}"
+    )
+}
+
+fn rate_hint(carrier: u32) -> Option<String> {
+    if carrier == 0 {
+        return None;
+    }
+    let mut rates = vec![44_100, 48_000, carrier];
+    rates.sort_unstable();
+    rates.dedup();
+    let values = rates
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!(
+        "context.properties = {{\n    default.clock.allowed-rates = [ {values} ]\n}}"
+    ))
+}
+
+fn value_label() -> gtk::Label {
+    gtk::Label::builder()
+        .xalign(0.0)
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build()
+}
+
+fn heading(title: &str) -> gtk::Label {
+    let label = gtk::Label::builder().label(title).xalign(0.0).build();
+    label.add_css_class("heading");
+    label
+}
+
+fn section(body: &gtk::Box, title: &str) -> gtk::Label {
+    body.append(&heading(title));
+    let label = value_label();
+    label.set_margin_bottom(5);
+    body.append(&label);
+    label
+}
+
+struct Dialog {
+    window: glib::WeakRef<gtk::Window>,
+    source: gtk::Label,
+    processing: gtk::Label,
+    accepted: gtk::Label,
+    graph: gtk::Label,
+    warnings: gtk::Box,
+    warning_text: gtk::Label,
+    last_failure: gtk::Box,
+    failure_text: gtk::Label,
+    hint: gtk::Box,
+    config: gtk::Label,
+}
+
+impl Dialog {
+    fn new(owner: &gtk::ApplicationWindow) -> (gtk::Window, Self) {
+        let window = gtk::Window::builder()
+            .title("Signal Path")
+            .transient_for(owner)
+            .default_width(660)
+            .default_height(385)
+            .build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        body.set_margin_top(13);
+        body.set_margin_bottom(13);
+        body.set_margin_start(15);
+        body.set_margin_end(15);
+        let source = section(&body, "Source reported by decoder");
+        let processing = section(&body, "Processing");
+        let accepted = section(&body, "Accepted output transport");
+        let graph = section(&body, "Output route and PipeWire graph");
+        let warning_note = value_label();
+        warning_note.set_label(
+            "A matching stream format does not verify that a physical DAC received unaltered audio.",
+        );
+        warning_note.add_css_class("dim-label");
+        body.append(&warning_note);
+
+        let warnings = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        let warning_text = section(&warnings, "Check the current path");
+        body.append(&warnings);
+        let last_failure = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        let failure_text = section(&last_failure, "Last rejected playback attempt");
+        body.append(&last_failure);
+
+        let hint = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        hint.append(&heading("Optional PipeWire configuration example"));
+        let path = value_label();
+        path.set_label(PIPEWIRE_HINT_PATH);
+        hint.append(&path);
+        let explain = value_label();
+        explain.set_label("Add the required carrier rate to your existing list of rates. This only allows a switch when the graph is idle; it does not force the rate or verify hardware support. Nothing is written or restarted here.");
+        hint.append(&explain);
+        let config = value_label();
+        config.add_css_class("monospace");
+        let frame = gtk::Frame::new(None);
+        frame.set_child(Some(&config));
+        hint.append(&frame);
+        let copy = gtk::Button::with_label("Copy Example");
+        copy.set_halign(gtk::Align::Start);
+        let text = config.downgrade();
+        copy.connect_clicked(move |button| {
+            if let Some(text) = text.upgrade() {
+                gtk::prelude::WidgetExt::display(button)
+                    .clipboard()
+                    .set_text(&text.label());
+            }
+        });
+        hint.append(&copy);
+        body.append(&hint);
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .vexpand(true)
+            .child(&body)
+            .build();
+        root.append(&scroller);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        footer.add_css_class("ddb-status");
+        let close = gtk::Button::with_label("Close");
+        close.set_hexpand(true);
+        close.set_halign(gtk::Align::End);
+        footer.append(&close);
+        let owner = window.downgrade();
+        close.connect_clicked(move |_| {
+            if let Some(window) = owner.upgrade() {
+                window.close();
+            }
+        });
+        root.append(&footer);
+        let escape = gtk::EventControllerKey::new();
+        let owner = window.downgrade();
+        escape.connect_key_pressed(move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(window) = owner.upgrade() {
+                window.close();
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(escape);
+        window.set_child(Some(&root));
+        gtk::prelude::GtkWindowExt::set_focus(&window, Some(&close));
+        (
+            window.clone(),
+            Self {
+                window: window.downgrade(),
+                source,
+                processing,
+                accepted,
+                graph,
+                warnings,
+                warning_text,
+                last_failure,
+                failure_text,
+                hint,
+                config,
+            },
+        )
+    }
+
+    fn show(&self, path: &Readout) {
+        self.source.set_label(
+            &path
+                .source
+                .map_or_else(|| "Not reported".into(), source_format),
+        );
+        self.processing
+            .set_label(path.processing.as_deref().unwrap_or("Not reported"));
+        let mut format = path
+            .accepted
+            .map_or_else(|| "No format reported as accepted".into(), wire_format);
+        if let Some(rate) = path.expected_dop_rate {
+            format.push_str(&format!("\nRequested DoP carrier: {rate} Hz"));
+        }
+        self.accepted.set_label(&format);
+        self.graph.set_label(
+            &path
+                .graph
+                .as_ref()
+                .map_or_else(|| "Not measured for this path".into(), graph_text),
+        );
+
+        self.warnings.set_visible(!path.warnings.is_empty());
+        self.warning_text.set_label(&path.warnings.join("\n\n"));
+        self.last_failure.set_visible(path.last_failure.is_some());
+        self.failure_text
+            .set_label(path.last_failure.as_deref().unwrap_or(""));
+        let example = path.suggested_carrier_rate.and_then(rate_hint);
+        self.hint.set_visible(example.is_some());
+        self.config.set_label(example.as_deref().unwrap_or(""));
+    }
+}
+
+#[derive(Default)]
+struct State {
+    readout: Readout,
+    dialog: Option<Dialog>,
+}
+
+pub(crate) struct SignalPathView {
+    pub button: gtk::Button,
+    state: Rc<RefCell<State>>,
+}
+
+impl SignalPathView {
+    pub(crate) fn new(owner: &gtk::ApplicationWindow) -> Self {
+        let state = Rc::new(RefCell::new(State::default()));
+        let button = gtk::Button::with_label("Signal Path…");
+        button.add_css_class("flat");
+        button.set_tooltip_text(Some(
+            "Inspect the decoder, processing, output and measured graph",
+        ));
+        let weak_owner = owner.downgrade();
+        let view = state.clone();
+        button.connect_clicked(move |_| {
+            let mut state = view.borrow_mut();
+            if let Some(existing) = state
+                .dialog
+                .as_ref()
+                .and_then(|dialog| dialog.window.upgrade())
+            {
+                existing.present();
+            } else if let Some(owner) = weak_owner.upgrade() {
+                let (window, dialog) = Dialog::new(&owner);
+                dialog.show(&state.readout);
+                state.dialog = Some(dialog);
+                window.present();
+            }
+        });
+        Self { button, state }
+    }
+
+    pub(crate) fn update(&self, readout: Readout) {
+        let mut state = self.state.borrow_mut();
+        if state.readout == readout {
+            return;
+        }
+        if let Some(dialog) = &state.dialog {
+            if dialog.window.upgrade().is_some() {
+                dialog.show(&readout);
+            } else {
+                state.dialog = None;
+            }
+        }
+        state.readout = readout;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_format_dop_transport_and_graph_are_separate_observations() {
+        let source = Format {
+            rate: 2_822_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::DsdMsb,
+        };
+        let wire = WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        };
+        assert_eq!(
+            source_format(source),
+            "DSD · 2822400 Hz per channel · stereo"
+        );
+        assert!(wire_format(wire).contains("176400 Hz carrier"));
+        let graph = GraphView {
+            requested_sink: Some("synthetic.requested".into()),
+            rate_hz: Some(48_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            graph_text(&graph),
+            "Requested sink: synthetic.requested\nLinked sink: not observed\nPipeWire graph clock: 48000 Hz\nSink volume: not measured\nRaw-link check: not measured"
+        );
+        let example = rate_hint(wire.rate).unwrap();
+        assert!(example.contains("default.clock.allowed-rates = [ 44100 48000 176400 ]"));
+        assert!(!example.contains("force-rate"));
+        assert_eq!(rate_hint(0), None);
+    }
+
+    #[test]
+    fn stale_diagnostics_are_never_treated_as_current_playback() {
+        use ddb_core::Playhead;
+        use ddb_plugin_api::{EntryId, OutputDiagnostics};
+        use std::sync::Arc;
+
+        let source = Format {
+            rate: 2_822_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::DsdMsb,
+        };
+        let wire = WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        };
+        let attempt = SignalPath {
+            epoch: 7,
+            source: Some(source),
+            wire: Some(wire),
+            output: OutputDiagnostics {
+                graph_rate_hz: Some(48_000),
+                sink_volume_unity: Some(false),
+                raw_link_verified: Some(false),
+            },
+            requested_sink: Some("synthetic.target".into()),
+            actual_sink: None,
+            processing: SignalProcessing::Bypassed,
+            expected_dop_rate_hz: Some(176_400),
+        };
+        let mut snapshot = Snapshot {
+            playhead: Playhead {
+                entry: Some(EntryId(3)),
+                epoch: 7,
+                status: PlaybackStatus::Playing,
+                ..Default::default()
+            },
+            signal_path: Some(Arc::new(attempt.clone())),
+            ..Default::default()
+        };
+        let observed = Readout::from_snapshot(&snapshot);
+        assert_eq!(observed.source, Some(source));
+        assert_eq!(observed.accepted, Some(wire));
+        assert_eq!(observed.warnings.len(), 3);
+        assert_eq!(observed.suggested_carrier_rate, Some(wire.rate));
+        assert!(observed.graph.unwrap().linked_sink.is_none());
+
+        snapshot.playhead.status = PlaybackStatus::Stopped;
+        snapshot.playhead.epoch = 8;
+        snapshot.signal_path_failure = Some(Arc::new(SignalPathFailure {
+            attempted: attempt,
+            reason: "Synthetic rejected clock".into(),
+        }));
+        let rejected = Readout::from_snapshot(&snapshot);
+        assert_eq!(rejected.source, None);
+        assert_eq!(rejected.accepted, None);
+        assert_eq!(rejected.graph, None);
+        assert!(rejected.warnings.is_empty());
+        let failure = rejected.last_failure.unwrap();
+        assert!(failure.contains("Synthetic rejected clock"));
+        assert!(failure.contains("48000 Hz"));
+        assert_eq!(rejected.suggested_carrier_rate, Some(176_400));
+    }
+}
