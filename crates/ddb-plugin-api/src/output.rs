@@ -116,6 +116,13 @@ pub struct OutputDiagnostics {
     pub raw_link_verified: Option<bool>,
 }
 
+/// Type observed on the opened ALSA PCM handle, not a physical DAC claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AlsaRoute {
+    KernelPcm,
+    SoftwarePlugin,
+}
+
 /// Control-side operations: no method is called from a render callback.
 pub trait AudioOutput: Send {
     fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError>;
@@ -130,6 +137,10 @@ pub trait AudioOutput: Send {
     /// Latest control-side observations; backends may leave any field unknown.
     fn diagnostics(&self) -> OutputDiagnostics {
         OutputDiagnostics::default()
+    }
+    /// The accepted ALSA handle type; None when not observed or not open.
+    fn alsa_route(&self) -> Option<AlsaRoute> {
+        None
     }
 }
 
