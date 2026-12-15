@@ -65,6 +65,13 @@ pub enum FileRequest {
         entry: EntryId,
         key: TrackKey,
     },
+    /// Inspect and stage a WAVE export. Does not create output files.
+    ConverterPreview(ConversionOptions),
+    /// Execute one exact preview after explicit confirmation. Tickets are single-use.
+    ConverterRun {
+        ticket: u64,
+        cancel: Arc<AtomicBool>,
+    },
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryGroups {
@@ -127,7 +134,55 @@ pub enum FileReply {
     },
     FlacVerification(FlacVerification),
     Spectrogram(SpectrogramData),
+    ConverterPreview {
+        ticket: u64,
+        outputs: Vec<ConversionOutput>,
+    },
+    ConverterDone {
+        written: Vec<PathBuf>,
+        failures: Vec<String>,
+        cancelled: bool,
+    },
     LibraryGroups(Vec<LibraryGroup>),
+}
+
+/// One exact playlist row, including stream/range identity for local CUE tracks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversionRow {
+    pub entry: EntryId,
+    pub key: TrackKey,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WavePreset {
+    #[default]
+    Preserve,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Float32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversionOptions {
+    pub rows: Vec<ConversionRow>,
+    pub folder: PathBuf,
+    pub preset: WavePreset,
+    pub dither: DitherSetting,
+}
+
+/// Predicted audio payload, excluding the WAVE header and any metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversionOutput {
+    pub path: PathBuf,
+    pub frames: u64,
+    pub pcm_bytes: u32,
+    pub rate_hz: u32,
+    pub channels: u16,
+    /// A reported integer PCM word size in bits, or None for IEEE float.
+    pub bits: Option<u8>,
+    /// Effective dither (Off when the selected preset keeps original precision).
+    pub dither: DitherSetting,
 }
 
 /// Bounded, independent analysis of a selected source range, not a playback tap.
@@ -418,6 +473,11 @@ pub trait LiveVisualControl: Send + Sync {
 pub trait FileControl: Send + Sync {
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
+
+    /// Reports whether this build has a WAVE preview/run service. Must not perform I/O.
+    fn can_convert(&self) -> bool {
+        false
+    }
 
     fn live_visual(&self) -> Option<Arc<dyn LiveVisualControl>> {
         None
