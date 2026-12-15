@@ -1,4 +1,4 @@
-//! Native WavPack DSD storage and fast compression blocks.
+//! Native WavPack DSD storage, fast and high compression blocks.
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, Media};
 use std::{
     borrow::Cow,
@@ -133,12 +133,11 @@ fn read_block(source: &mut dyn Media, at: u64) -> io::Result<Block> {
             decoded_len,
             internal == 2,
         )?),
-        3 => {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "WavPack DSD high compression is not supported",
-            ))
-        }
+        3 => Cow::Owned(crate::wavpack_high::decode(
+            data,
+            decoded_len,
+            internal == 2,
+        )?),
         _ => {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,

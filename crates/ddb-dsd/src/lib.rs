@@ -11,6 +11,7 @@ pub use sacd::{read_toc, SacdFactory, SacdTrack};
 
 mod wavpack;
 mod wavpack_fast;
+mod wavpack_high;
 
 mod pcm;
 pub use pcm::PcmDecoder;

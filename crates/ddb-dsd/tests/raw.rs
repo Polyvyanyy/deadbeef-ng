@@ -183,7 +183,7 @@ fn wavpack_dsd_fast_reads_mixed_groups_and_seeks_to_the_bit() {
 }
 
 #[test]
-fn wavpack_dsd_fast_checks_decoded_crc_and_does_not_open_high() {
+fn wavpack_dsd_fast_checks_crc_after_decode_and_rejects_short_payload() {
     let payload = fast_payload(true);
     let mut wrong_crc = wv_dsd_payload(&FAST_BYTES, 0, 4, 1, &payload);
     wrong_crc[28] ^= 1;
@@ -192,15 +192,47 @@ fn wavpack_dsd_fast_checks_decoded_crc_and_does_not_open_high() {
     assert_eq!(crc_error.to_string(), "WavPack DSD checksum");
     let short = wv_dsd_payload(&FAST_BYTES, 0, 4, 1, &payload[..payload.len() - 1]);
     assert_eq!(open_wv(short).err().unwrap().kind(), ErrorKind::InvalidData);
-    let high = wv_dsd_payload(&FAST_BYTES, 0, 4, 3, &[]);
-    let high_error = open_wv(high).err().unwrap();
-    assert_eq!(high_error.kind(), ErrorKind::Unsupported);
-    assert!(high_error.to_string().contains("high compression"));
+}
+
+#[test]
+fn wavpack_dsd_high_endpoint_and_checksum() {
+    // A zero arithmetic point selects the lower (one bit) interval.
+    // The reference-encoder test below exercises changing predictions.
+    let expected = [0xff; 1024];
+    let mut payload = vec![6, 20];
+    for _ in 0..2 {
+        payload.extend([128, 128, 128, 128, 128, 0, 0]);
+    }
+    payload.extend([0; 256]);
+    let encoded = wv_dsd_payload(&expected, 0, 512, 3, &payload);
+    let mut decoder = open_wv(encoded.clone()).unwrap();
+    let mut out = [0; 1024];
+    assert_eq!(decoder.read(AudioMut::Dsd(&mut out)).unwrap(), 512 * 8);
+    assert_eq!(out, expected);
+    assert_eq!(decoder.read(AudioMut::Dsd(&mut out)).unwrap(), 0);
+
+    let mut damaged = encoded;
+    damaged[28] ^= 1;
+    let error = open_wv(damaged).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "WavPack DSD checksum");
+
+    let incomplete_interval = wv_dsd_payload(&expected, 0, 512, 3, &payload[..19]);
+    assert_eq!(
+        open_wv(incomplete_interval).err().unwrap().kind(),
+        ErrorKind::InvalidData,
+    );
+    payload[1] = 19;
+    let unknown_curve = wv_dsd_payload(&expected, 0, 512, 3, &payload);
+    assert_eq!(
+        open_wv(unknown_curve).err().unwrap().kind(),
+        ErrorKind::InvalidData,
+    );
 }
 
 #[test]
 #[ignore = "lossless WavPack DSD oracle requires wavpack and wvunpack"]
-fn wavpack_dsd_fast_matches_reference_encoder_and_decoder() {
+fn wavpack_dsd_modes_match_reference_encoder_and_decoder() {
     use std::{fs, path::PathBuf, process::Command};
 
     struct TempDir(PathBuf);
@@ -211,7 +243,7 @@ fn wavpack_dsd_fast_matches_reference_encoder_and_decoder() {
     }
 
     let channels = 2;
-    let frames = 16_384;
+    let frames = 8192usize;
     let mut state = 0x1a43_529bu32;
     let mut source = (0..frames * channels)
         .map(|_| {
@@ -226,6 +258,35 @@ fn wavpack_dsd_fast_matches_reference_encoder_and_decoder() {
             [0x69, 0x66, 0x96, 0xa9][i % 4],
             [0x96, 0x9a, 0x69, 0x99][i / 3 % 4],
         ]);
+    }
+    // Balance the short-term bit density against a slower moving mean.
+    // A changing, bit-conditioned source exercises the adaptive mode.
+    for (gain, widths) in [
+        (8.0, [30.0, 42.0]),
+        (24.0, [40.0, 30.0]),
+        (48.0, [52.0, 45.0]),
+    ] {
+        let (mut short, mut mean) = ([0.5; 2], [0.5; 2]);
+        for i in 0..frames {
+            for c in 0..channels {
+                let mut octet = 0;
+                for k in 0..8 {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let time = (i * 8 + k) as f64 / 2_822_400.0;
+                    let signal =
+                        0.085 * (std::f64::consts::TAU * (410.0 + 300.0 * c as f64) * time).sin();
+                    let target = (0.5 + signal - gain * (short[c] - mean[c])).clamp(0.01, 0.99);
+                    let bit = f64::from(state) / 4_294_967_296.0 < target;
+                    let density = f64::from(u8::from(bit));
+                    short[c] += (density - short[c]) / widths[c];
+                    mean[c] += (density - mean[c]) / (8.0 * widths[c]);
+                    octet = octet << 1 | u8::from(bit);
+                }
+                source.push(octet);
+            }
+        }
     }
     let mut prop = b"SND ".to_vec();
     prop.extend(riff(b"FS  ", &2_822_400u32.to_be_bytes()));
@@ -242,7 +303,7 @@ fn wavpack_dsd_fast_matches_reference_encoder_and_decoder() {
     let wv = temp.0.join("signal.wv");
     fs::write(&dff, riff(b"FRM8", &form)).unwrap();
     assert!(Command::new("wavpack")
-        .args(["-q", "--blocksize=16384"])
+        .args(["-q", "-h", "--threads=1", "--blocksize=8192"])
         .arg(&dff)
         .arg("-o")
         .arg(&wv)
@@ -259,27 +320,47 @@ fn wavpack_dsd_fast_matches_reference_encoder_and_decoder() {
     assert_eq!(oracle.stdout, source);
 
     let bytes = fs::read(wv).unwrap();
-    assert_eq!(encoded_dsd_modes(&bytes), [0, 1]);
+    let modes = encoded_dsd_modes(&bytes);
+    assert_eq!(modes.len(), 5);
+    assert_eq!(&modes[..2], &[0, 1]);
+    assert!(
+        modes.iter().filter(|&&mode| mode == 3).count() >= 2,
+        "encoder did not produce multiple high blocks: {modes:?}",
+    );
     let mut d = open_wv(bytes).unwrap();
-    assert_eq!(d.total_frames(), Some(2 * frames as u64 * 8));
+    assert_eq!(
+        d.total_frames(),
+        Some(modes.len() as u64 * frames as u64 * 8)
+    );
     assert_eq!(d.format().rate, 2_822_400);
     assert_eq!(d.format().channels, 2);
-    let mut out = vec![0; 2 * channels * frames];
+    let mut out = vec![0; source.len()];
     for packet in out.chunks_mut(frames * channels) {
         assert_eq!(d.read(AudioMut::Dsd(packet)).unwrap(), frames * 8);
     }
     assert_eq!(out, oracle.stdout);
 
-    let pos = frames * 8 - 5;
-    d.seek(pos as u64).unwrap();
-    let mut across = [0; 26];
-    assert_eq!(d.read(AudioMut::Dsd(&mut across)).unwrap(), 104);
-    for i in 0..104 {
-        for c in 0..channels {
-            let source_bit = pos + i;
-            let expected =
-                (oracle.stdout[source_bit / 8 * channels + c] >> (7 - source_bit % 8)) & 1;
-            assert_eq!((across[i / 8 * channels + c] >> (7 - i % 8)) & 1, expected);
+    for (i, &mode) in modes.iter().enumerate().filter(|(_, &mode)| mode != 0) {
+        let start = i * frames * channels;
+        if mode == 3 {
+            let mut different = [false; 256];
+            for &octet in &oracle.stdout[start..start + frames * channels] {
+                different[octet as usize] = true;
+            }
+            assert!(different.into_iter().filter(|&present| present).count() >= 32);
+        }
+
+        let pos = i * frames * 8 - 5;
+        d.seek(pos as u64).unwrap();
+        let mut across = [0; 26];
+        assert_eq!(d.read(AudioMut::Dsd(&mut across)).unwrap(), 104);
+        for i in 0..104 {
+            for c in 0..channels {
+                let source_bit = pos + i;
+                let expected =
+                    (oracle.stdout[source_bit / 8 * channels + c] >> (7 - source_bit % 8)) & 1;
+                assert_eq!((across[i / 8 * channels + c] >> (7 - i % 8)) & 1, expected);
+            }
         }
     }
 }
