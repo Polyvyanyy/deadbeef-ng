@@ -2,6 +2,7 @@
 
 mod dsf;
 mod selection;
+mod wave_info;
 
 pub use selection::{common_values, write_local_track, FieldValues};
 
@@ -317,7 +318,7 @@ pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
     if dsf::write(&path, edit)? {
         return Ok(());
     }
-    let file = fs::File::open(&path)?;
+    let mut file = fs::File::open(&path)?;
     let original = file.metadata()?;
     if !original.is_file() || original.permissions().readonly() {
         return Err(io::Error::new(
@@ -325,8 +326,18 @@ pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
             "not a writable regular media file",
         ));
     }
+    match wave_info::plan(&mut file, original.len(), edit)? {
+        wave_info::Plan::Other => (),
+        wave_info::Plan::Unchanged => return Ok(()),
+        wave_info::Plan::Replace(patch) => {
+            let mut temp = tag_temp(&path)?;
+            patch.write(&mut file, &mut temp)?;
+            return publish_tag(&path, &original, temp);
+        }
+    }
+    file.rewind()?;
     let mut parsed = parse(
-        file,
+        &mut file,
         &Options {
             include_artwork: true,
             ..Default::default()
@@ -366,20 +377,53 @@ pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
             tag.push_picture(picture);
         }
     }
-    let mut temp = tempfile::NamedTempFile::new_in(
-        path.parent()
-            .ok_or_else(|| invalid("missing media directory"))?,
-    )?;
-    io::copy(&mut fs::File::open(&path)?, &mut temp)?;
+    let mut temp = tag_temp(&path)?;
+    file.rewind()?;
+    io::copy(&mut file, &mut temp)?;
     temp.as_file_mut().rewind()?;
     tag.save_to(temp.as_file_mut(), WriteOptions::default())
         .map_err(error)?;
+    publish_tag(&path, &original, temp)
+}
+
+fn tag_temp(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| invalid("missing media directory"))?,
+    )
+}
+
+fn publish_tag(
+    path: &Path,
+    original: &fs::Metadata,
+    mut temp: tempfile::NamedTempFile,
+) -> io::Result<()> {
     temp.flush()?;
     temp.as_file().set_permissions(original.permissions())?;
     temp.as_file().sync_all()?;
-    let current = fs::metadata(&path)?;
-    if current.len() != original.len() || current.modified()? != original.modified()? {
+    let current = fs::symlink_metadata(path)?;
+    if !current.is_file()
+        || current.len() != original.len()
+        || current.modified()? != original.modified()?
+    {
         return Err(io::Error::other("media file changed during tag update"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            current.dev(),
+            current.ino(),
+            current.ctime(),
+            current.ctime_nsec(),
+        ) != (
+            original.dev(),
+            original.ino(),
+            original.ctime(),
+            original.ctime_nsec(),
+        ) {
+            return Err(io::Error::other("media file changed during tag update"));
+        }
     }
     temp.persist(path)?;
     Ok(())
