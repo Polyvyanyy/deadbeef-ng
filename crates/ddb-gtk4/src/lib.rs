@@ -4,6 +4,7 @@
 mod chrome;
 mod design;
 pub mod files;
+mod flac_verification;
 pub mod layout;
 mod library;
 pub mod model;

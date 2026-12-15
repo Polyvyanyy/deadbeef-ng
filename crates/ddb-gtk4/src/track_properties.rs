@@ -4,6 +4,7 @@ use crate::{
     files::{
         ask, FileControl, FileReply, FileRequest, TrackPropertiesSnapshot, TrackPropertyValues,
     },
+    flac_verification,
 };
 use ddb_plugin_api::{EntryId, TagMap};
 use gtk::{glib, prelude::*};
@@ -363,12 +364,16 @@ fn metadata(editable: bool, fields: Vec<(String, TrackPropertyValues)>) -> (gtk:
     (panel, editors)
 }
 
-fn technical(details: Vec<(String, String)>) -> gtk::ScrolledWindow {
+fn technical(
+    details: Vec<(String, String)>,
+    check: Option<&flac_verification::Checker>,
+) -> gtk::ScrolledWindow {
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    inset(&content, 12);
     let grid = gtk::Grid::builder()
         .row_spacing(9)
         .column_spacing(18)
         .build();
-    inset(&grid, 12);
     if details.is_empty() {
         grid.attach(
             &note("The player did not report any technical details."),
@@ -392,8 +397,12 @@ fn technical(details: Vec<(String, String)>) -> gtk::ScrolledWindow {
         grid.attach(&label, 0, i as i32, 1, 1);
         grid.attach(&value, 1, i as i32, 1, 1);
     }
+    content.append(&grid);
+    if let Some(check) = check {
+        content.append(&check.widget);
+    }
     gtk::ScrolledWindow::builder()
-        .child(&grid)
+        .child(&content)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build()
 }
@@ -421,10 +430,18 @@ fn dialog(
     root.append(&heading);
     let tabs = gtk::Notebook::new();
     tabs.set_vexpand(true);
+    let flac = flac_verification::target(&snapshot)
+        .map(|entry| flac_verification::Checker::new(service.clone(), entry));
+    if let Some(check) = flac.clone() {
+        window.connect_close_request(move |_| {
+            check.cancel();
+            glib::Propagation::Proceed
+        });
+    }
     let (metadata, fields) = metadata(snapshot.editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
-        &technical(snapshot.technical),
+        &technical(snapshot.technical, flac.as_deref()),
         Some(&gtk::Label::new(Some("Technical"))),
     );
     root.append(&tabs);
@@ -456,6 +473,10 @@ fn dialog(
         let ids = snapshot.entries;
         let owner = window.downgrade();
         save.connect_clicked(move |button| {
+            if flac.as_ref().is_some_and(|check| check.busy()) {
+                feedback.set_label("Wait for or cancel the FLAC checksum check before writing tags.");
+                return;
+            }
             let mut changes = TagMap::new();
             for field in fields.borrow().iter() {
                 match field.change() {
