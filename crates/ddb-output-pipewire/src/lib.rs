@@ -255,25 +255,21 @@ fn format_pod(format: WireFormat) -> Result<Vec<u8>, OutputError> {
 }
 
 fn matches_format(format: WireFormat, pod: &Pod) -> bool {
-    let Ok(object) = pod.as_object() else {
+    use spa::param::{
+        format::{MediaSubtype, MediaType},
+        format_utils::parse_format,
+    };
+    let Ok((MediaType::Audio, subtype)) = parse_format(pod) else {
         return false;
     };
-    let id = |key| {
-        object
-            .find_prop(Id(key))
-            .and_then(|p| p.value().get_id().ok())
-            .map(|id| id.0)
+    let wanted = channel_positions(format);
+    let channels = usize::from(format.channels);
+    let positioned = |actual: &[u32]| {
+        format.channel_mask == 0
+            || wanted.is_some_and(|positions| positions.get(..channels) == actual.get(..channels))
     };
-    let int = |key| {
-        object
-            .find_prop(Id(key))
-            .and_then(|p| p.value().get_int().ok())
-    };
-    if id(sys::SPA_FORMAT_mediaType) != Some(sys::SPA_MEDIA_TYPE_audio) {
-        return false;
-    }
     if let Some(raw) = pcm_format(format.encoding) {
-        if id(sys::SPA_FORMAT_mediaSubtype) != Some(sys::SPA_MEDIA_SUBTYPE_raw) {
+        if subtype != MediaSubtype::Raw {
             return false;
         }
         let mut info = AudioInfoRaw::new();
@@ -283,13 +279,21 @@ fn matches_format(format: WireFormat, pod: &Pod) -> bool {
         info.rate() == format.rate
             && info.channels() == u32::from(format.channels)
             && info.format() == raw
-            && (format.channel_mask == 0 || channel_positions(format) == Some(info.position()))
+            && positioned(&info.position())
     } else if let Some((rate, interleave, order)) = dsd_parameters(format) {
-        id(sys::SPA_FORMAT_mediaSubtype) == Some(sys::SPA_MEDIA_SUBTYPE_dsd)
-            && id(sys::SPA_FORMAT_AUDIO_bitorder) == Some(order)
-            && int(sys::SPA_FORMAT_AUDIO_rate) == Some(rate)
-            && int(sys::SPA_FORMAT_AUDIO_channels) == Some(format.channels.into())
-            && int(sys::SPA_FORMAT_AUDIO_interleave) == Some(interleave)
+        if subtype != MediaSubtype::Dsd {
+            return false;
+        }
+        // SAFETY: SPA parses an immutable Pod and writes into a correctly sized
+        // initialized C record. No pointer from the result escapes this call.
+        let mut info: sys::spa_audio_info_dsd = unsafe { mem::zeroed() };
+        let parsed = unsafe { sys::spa_format_audio_dsd_parse(pod.as_raw_ptr(), &mut info) };
+        parsed >= 0
+            && info.bitorder == order
+            && info.rate == rate as u32
+            && info.channels == u32::from(format.channels)
+            && info.interleave == interleave
+            && positioned(&info.position)
     } else {
         false
     }
@@ -459,10 +463,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         .register()
         .map_err(backend)?;
 
-    let mut flags = StreamFlags::AUTOCONNECT
-        | StreamFlags::INACTIVE
-        | StreamFlags::MAP_BUFFERS
-        | StreamFlags::RT_PROCESS;
+    let mut flags = StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS;
     if format.is_passthrough() {
         flags |= StreamFlags::NO_CONVERT | StreamFlags::EXCLUSIVE | StreamFlags::DONT_RECONNECT;
     }
@@ -484,6 +485,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         }
         loop_.loop_().iterate(ITERATION);
     }
+    stream.set_active(false).map_err(backend)?;
     let _ = ready.send(Ok(()));
     let mut drain = None::<(Instant, Reply)>;
     loop {
@@ -654,6 +656,63 @@ impl Drop for PipeWireOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FiniteTone {
+        format: WireFormat,
+        remaining: usize,
+        submitted: Arc<AtomicU64>,
+    }
+
+    impl Render for FiniteTone {
+        fn format(&self) -> WireFormat {
+            self.format
+        }
+
+        fn render(&mut self, dst: &mut [u8]) -> ddb_plugin_api::RenderReport {
+            let frames = self.remaining.min(dst.len() / self.format.frame_bytes());
+            dst[..frames * self.format.frame_bytes()].fill(0);
+            self.remaining -= frames;
+            self.submitted.fetch_add(frames as u64, Ordering::Release);
+            ddb_plugin_api::RenderReport {
+                media_frames: frames,
+                output_frames: frames,
+                eof: self.remaining == 0,
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated PipeWire virtual sink"]
+    fn live_pipewire_reconfigures_and_renders() {
+        let target = std::env::var("DDB_TEST_PIPEWIRE_SINK").expect("set the virtual sink name");
+        let mut output = PipeWireOutput::default();
+        assert!(output.devices().unwrap().iter().any(|d| d.id == target));
+        for rate in [44_100, 192_000] {
+            let format = WireFormat {
+                rate,
+                channels: 2,
+                channel_mask: 3,
+                encoding: WireEncoding::S32Le,
+            };
+            output.open(Some(&target), format).unwrap();
+            let submitted = Arc::new(AtomicU64::new(0));
+            output
+                .start(Box::new(FiniteTone {
+                    format,
+                    remaining: 9011,
+                    submitted: submitted.clone(),
+                }))
+                .unwrap();
+            let until = Instant::now() + IO_TIMEOUT;
+            while submitted.load(Ordering::Acquire) < 9011 && Instant::now() < until {
+                assert_eq!(output.poll_error(), None);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(submitted.load(Ordering::Acquire), 9011);
+            output.set_active(false).unwrap();
+            output.stop().unwrap();
+        }
+    }
 
     #[test]
     fn exact_format_pods_distinguish_packed_pcm_and_dsd() {
