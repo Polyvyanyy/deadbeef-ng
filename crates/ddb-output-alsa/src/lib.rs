@@ -399,6 +399,8 @@ impl AudioOutput for AlsaOutput {
     }
 
     fn stop(&mut self) -> Result<(), OutputError> {
+        // A later open can be polled before start creates its fault channel.
+        self.faults = None;
         self.active_route = None;
         if let Some(channel) = self.control.take() {
             let _ = channel.send(Control::Stop);
@@ -513,6 +515,38 @@ mod tests {
         assert_eq!(submitted.load(Ordering::Acquire), 8003);
         device.drain().unwrap();
         device.stop().unwrap();
+    }
+
+    #[test]
+    fn new_negotiation_does_not_publish_the_previous_stream_fault() {
+        let wire = WireFormat {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::S16Le,
+        };
+        let mut output = AlsaOutput::default();
+        output.open(Some("null"), wire).unwrap();
+
+        // An old worker can report a fault before its control owner next
+        // polls. A rejected negotiation must not leak it into a later open.
+        let (fault, receiver) = mpsc::channel();
+        output.faults = Some(receiver);
+        let error = device_error(alsa::Error::new("snd_pcm_writei", libc::EBUSY));
+        assert!(matches!(error, OutputError::Busy(_)));
+        fault.send(error).unwrap();
+        drop(fault);
+
+        let unsupported = WireFormat { rate: 0, ..wire };
+        assert_eq!(
+            output.open(Some("null"), unsupported),
+            Err(OutputError::Unsupported(unsupported))
+        );
+        output.open(Some("null"), wire).unwrap();
+        assert_eq!(output.alsa_route(), Some(AlsaRoute::SoftwarePlugin));
+        // Playback polls for faults before starting to feed the new output.
+        assert_eq!(output.poll_error(), None);
+        output.stop().unwrap();
     }
 
     #[test]
