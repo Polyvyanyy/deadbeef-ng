@@ -1,13 +1,15 @@
 //! Packet-based PCM decoders.
 #![forbid(unsafe_code)]
 
-mod flac32;
+mod flac;
+mod lossless;
+mod mp4_trim;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use symphonia::core::{
     audio::{AudioBufferRef, SampleBuffer},
-    codecs::{Decoder as Codec, DecoderOptions, CODEC_TYPE_NULL},
+    codecs::{Decoder as Codec, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_NULL},
     errors::Error,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
@@ -54,7 +56,10 @@ pub struct PcmFactory;
 impl DecoderFactory for PcmFactory {
     fn probe(&self, prefix: &[u8], _hint: Option<&str>) -> u8 {
         match prefix {
-            [b'f', b'L', b'a', b'C', ..] | [b'O', b'g', b'g', b'S', ..] => 100,
+            [b'f', b'L', b'a', b'C', ..]
+            | [b'O', b'g', b'g', b'S', ..]
+            | [b'T', b'T', b'A', b'1', ..]
+            | [b'M', b'A', b'C', b' ', ..] => 100,
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..]
             | [b'F', b'O', b'R', b'M', _, _, _, _, b'A', b'I', b'F', b'F' | b'C', ..] => 100,
             [_, _, _, _, b'f', b't', b'y', b'p', ..] | [0x1a, 0x45, 0xdf, 0xa3, ..] => 90,
@@ -68,13 +73,26 @@ impl DecoderFactory for PcmFactory {
         mut source: Box<dyn Media>,
         stream: Option<u32>,
     ) -> io::Result<Box<dyn Decoder>> {
-        if flac32::requires_wide_path(source.as_mut())? {
+        if flac::native_flac(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown FLAC stream"));
             }
-            return Ok(Box::new(flac32::WideFlac::open(source)?));
+            return Ok(Box::new(flac::Flac::open(source)?));
+        }
+        if let Some(kind) = lossless::open(&mut source)? {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown lossless stream"));
+            }
+            return lossless::decoder(kind, source);
         }
         let seekable = source.is_seekable();
+        let edits = if seekable {
+            let edits = mp4_trim::inspect(source.as_mut()).unwrap_or_default();
+            source.seek(SeekFrom::Start(0))?;
+            edits
+        } else {
+            Vec::new()
+        };
         let mss = MediaSourceStream::new(Box::new(Source(source)), Default::default());
         let probed = symphonia::default::get_probe()
             .format(
@@ -109,7 +127,7 @@ impl DecoderFactory for PcmFactory {
             seekable,
             time_base: params.time_base,
             start_ts: params.start_ts,
-            total: params.n_frames,
+            total: None,
             valid_bits,
             format: Format {
                 rate: params.sample_rate.unwrap_or(0),
@@ -123,6 +141,49 @@ impl DecoderFactory for PcmFactory {
         };
         if !result.decode_packet()? {
             return Err(err(ErrorKind::UnexpectedEof, "no audio packets"));
+        }
+        let source_rate = result.format.rate;
+        result.total = params
+            .n_frames
+            .filter(|&n| n != 0)
+            .map(|n| timestamp_to_frame(params.time_base, n, source_rate))
+            .transpose()?;
+        if matches!(params.codec, CODEC_TYPE_AAC | CODEC_TYPE_ALAC) {
+            if let Some(edit) = edits.get(track_id as usize).copied().flatten() {
+                let (start, length) = match edit {
+                    mp4_trim::Trim::Samples { start, length } => (start, length),
+                    mp4_trim::Trim::Edit {
+                        start,
+                        length,
+                        movie_rate,
+                    } => {
+                        let start = timestamp_to_frame(params.time_base, start, source_rate)?;
+                        let length = u64::try_from(
+                            (u128::from(length) * u128::from(source_rate)
+                                + u128::from(movie_rate) / 2)
+                                / u128::from(movie_rate),
+                        )
+                        .map_err(|_| {
+                            err(
+                                ErrorKind::InvalidData,
+                                "MP4 presentation interval exceeds position limits",
+                            )
+                        })?;
+                        (start, length)
+                    }
+                };
+                let length = result
+                    .total
+                    .map_or(length, |n| length.min(n.saturating_sub(start)));
+                if length > 0 && start.checked_add(length).is_some() {
+                    result.discard_until(start)?;
+                    return Ok(Box::new(mp4_trim::Trimmed {
+                        inner: Box::new(result),
+                        start,
+                        length,
+                    }));
+                }
+            }
         }
         Ok(Box::new(result))
     }
@@ -161,6 +222,9 @@ struct Pcm {
 
 fn timestamp_to_frame(tb: Option<TimeBase>, ts: u64, rate: u32) -> io::Result<u64> {
     if let Some(tb) = tb {
+        if tb.numer == 0 || tb.denom == 0 {
+            return Err(err(ErrorKind::InvalidData, "invalid timestamp time base"));
+        }
         let frame = u128::from(ts) * u128::from(rate) * u128::from(tb.numer) / u128::from(tb.denom);
         u64::try_from(frame).map_err(|_| err(ErrorKind::InvalidData, "timestamp too large"))
     } else {
@@ -287,12 +351,20 @@ impl Decoder for Pcm {
             self.offset = 0;
             return Ok(());
         }
+        let anchor = if self.codec.codec_params().codec == CODEC_TYPE_AAC {
+            absolute.saturating_sub(2048)
+        } else {
+            absolute
+        };
         let ts = if let Some(tb) = self.time_base {
-            let ticks = u128::from(absolute) * u128::from(tb.denom)
+            if tb.numer == 0 || tb.denom == 0 {
+                return Err(err(ErrorKind::InvalidData, "invalid timestamp time base"));
+            }
+            let ticks = u128::from(anchor) * u128::from(tb.denom)
                 / (u128::from(self.format.rate) * u128::from(tb.numer));
             u64::try_from(ticks).map_err(|_| err(ErrorKind::InvalidInput, "timestamp overflow"))?
         } else {
-            absolute
+            anchor
         };
         let ts = ts
             .checked_add(self.start_ts)
@@ -375,3 +447,6 @@ impl Decoder for Pcm {
         Ok(frames)
     }
 }
+
+#[cfg(feature = "ffmpeg-extra")]
+pub mod ffmpeg_extra;

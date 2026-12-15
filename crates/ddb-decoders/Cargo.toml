@@ -11,3 +11,9 @@ ddb-plugin-api.workspace = true
 symphonia = { version = "=0.5.5", features = ["all"] }
 
 encoding_rs = "=0.8.35"
+ape-decoder = "=0.3.2"
+oxideav-tta = { version = "=0.0.4", default-features = false }
+crc32fast = "=1.5.0"
+
+[features]
+ffmpeg-extra = []

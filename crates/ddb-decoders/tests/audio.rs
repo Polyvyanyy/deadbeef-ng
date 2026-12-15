@@ -128,3 +128,93 @@ fn flac_rejects_a_bad_frame_checksum() {
     assert_eq!(d.read(AudioMut::S32(&mut out)).unwrap(), 16);
     assert!(d.read(AudioMut::S32(&mut out)).is_err());
 }
+
+#[test]
+fn tta_stereo_lossless_and_seek_over_compressed_frame_boundary() {
+    let rate = 48_000;
+    let n = 51_002;
+    let pcm: Vec<_> = (0..n)
+        .flat_map(|i| [-2_000_000 + i * 7, 4_500_000 - i * 11])
+        .collect();
+    let encoded = oxideav_tta::encode(&pcm, 2, 24, rate).unwrap();
+    let mut d = PcmFactory
+        .open(Box::new(Bytes(Cursor::new(encoded))), None)
+        .unwrap();
+    assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: 24 });
+    let start = 50_150;
+    d.seek(start as u64).unwrap();
+    let mut out = [0; 100];
+    let mut done = 0;
+    while done < out.len() {
+        let got = d.read(AudioMut::S32(&mut out[done..])).unwrap();
+        assert_ne!(got, 0);
+        done += 2 * got;
+    }
+    assert_eq!(
+        out.as_slice(),
+        pcm[start * 2..start * 2 + 100]
+            .iter()
+            .map(|n| n << 8)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn flac_20bit_variable_mode_with_equal_block_sizes_and_seek_table() {
+    let mut info = [0; 34];
+    info[..2].copy_from_slice(&16u16.to_be_bytes());
+    info[2..4].copy_from_slice(&16u16.to_be_bytes());
+    info[10..18].copy_from_slice(&((44_100u64 << 44) | (19 << 36) | 32).to_be_bytes());
+    let mut encoded = b"fLaC\0\0\0\x22".to_vec();
+    encoded.extend(info);
+    let mut frames = Vec::new();
+    let mut seeks = Vec::new();
+    let expected: Vec<i32> = (0..32).map(|i| (-500_000 + 6553 * i) << 12).collect();
+    for sample in [0u8, 16] {
+        seeks.extend(u64::from(sample).to_be_bytes());
+        seeks.extend((frames.len() as u64).to_be_bytes());
+        seeks.extend(16u16.to_be_bytes());
+        let mut f = vec![0xff, 0xf9, 0x69, 0, sample, 15];
+        f.push(f.iter().fold(0u8, |mut crc, &b| {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x80 != 0 { 7 } else { 0 };
+            }
+            crc
+        }));
+        f.push(2);
+        for pair in expected[usize::from(sample)..usize::from(sample) + 16].chunks_exact(2) {
+            let a = (pair[0] >> 12) as u32 & 0xfffff;
+            let b = (pair[1] >> 12) as u32 & 0xfffff;
+            let data = (u64::from(a) << 20) | u64::from(b);
+            f.extend_from_slice(&data.to_be_bytes()[3..]);
+        }
+        let crc = f.iter().fold(0u16, |mut crc, &b| {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+            }
+            crc
+        });
+        f.extend(crc.to_be_bytes());
+        frames.extend(f);
+    }
+    encoded.extend([0x83, 0, 0, seeks.len() as u8]);
+    encoded.extend(seeks);
+    encoded.extend(frames);
+    let mut d = PcmFactory
+        .open(Box::new(Bytes(Cursor::new(encoded))), None)
+        .unwrap();
+    assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: 20 });
+    for start in [15, 18, 1, 16, 31] {
+        d.seek(start as u64).unwrap();
+        let mut out = [0; 3];
+        let mut count = 0;
+        while count < 3.min(32 - start) {
+            let n = d.read(AudioMut::S32(&mut out[count..])).unwrap();
+            assert_ne!(n, 0);
+            count += n;
+        }
+        assert_eq!(out[..count], expected[start..start + count]);
+    }
+}

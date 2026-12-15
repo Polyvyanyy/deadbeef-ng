@@ -1,12 +1,9 @@
-//! The signed 33-bit stereo side channel needed by 32-bit FLAC.
+//! Native FLAC frames with sample-accurate seeking and integer output.
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, Media};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 
 fn bad() -> io::Error {
-    io::Error::new(
-        ErrorKind::InvalidData,
-        "invalid 32-bit FLAC frame or metadata",
-    )
+    io::Error::new(ErrorKind::InvalidData, "invalid FLAC frame or metadata")
 }
 fn get<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     let mut b = [0; N];
@@ -14,7 +11,7 @@ fn get<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(b)
 }
 
-pub fn requires_wide_path(source: &mut dyn Media) -> io::Result<bool> {
+pub fn native_flac(source: &mut dyn Media) -> io::Result<bool> {
     if !source.is_seekable() {
         return Ok(false);
     }
@@ -28,17 +25,14 @@ pub fn requires_wide_path(source: &mut dyn Media) -> io::Result<bool> {
             Err(e)
         };
     }
-    Ok(header.starts_with(b"fLaC")
-        && header[4] & 0x7f == 0
-        && header[5..8] == [0, 0, 34]
-        && (header[20] & 1) == 1
-        && header[21] >> 4 == 15)
+    Ok(header.starts_with(b"fLaC") && header[4] & 0x7f == 0 && header[5..8] == [0, 0, 34])
 }
 
-pub struct WideFlac {
+pub struct Flac {
     r: BufReader<Box<dyn Media>>,
     format: Format,
     first: u64,
+    byte_pos: u64,
     file_size: Option<u64>,
     total: Option<u64>,
     fixed_block: usize,
@@ -50,7 +44,7 @@ pub struct WideFlac {
     pos: u64,
 }
 
-impl WideFlac {
+impl Flac {
     pub fn open(source: Box<dyn Media>) -> io::Result<Self> {
         let file_size = source.byte_len();
         let limit = file_size.unwrap_or(u64::MAX);
@@ -81,7 +75,8 @@ impl WideFlac {
                     let v = u64::from_be_bytes(b[10..18].try_into().map_err(|_| bad())?);
                     let rate = (v >> 44) as u32;
                     let channels = ((v >> 41) & 7) as u16 + 1;
-                    if (v >> 36) & 31 != 31 {
+                    let valid_bits = ((v >> 36) & 31) as u8 + 1;
+                    if valid_bits < 4 {
                         return Err(bad());
                     }
                     let samples = v & ((1u64 << 36) - 1);
@@ -91,7 +86,7 @@ impl WideFlac {
                         rate,
                         channels,
                         channel_mask: chan[usize::from(channels) - 1],
-                        encoding: Encoding::S32 { valid_bits: 32 },
+                        encoding: Encoding::S32 { valid_bits },
                     };
                     spec.validate()?;
                     format = Some(spec);
@@ -129,6 +124,7 @@ impl WideFlac {
             r,
             format: format.ok_or_else(bad)?,
             first: pos,
+            byte_pos: pos,
             file_size,
             total,
             fixed_block,
@@ -142,7 +138,7 @@ impl WideFlac {
     }
 
     fn next_block(&mut self) -> io::Result<bool> {
-        let offset = self.r.stream_position()?;
+        let offset = self.byte_pos;
         if self.file_size == Some(offset) {
             return Ok(false);
         }
@@ -164,7 +160,20 @@ impl WideFlac {
         }
         let bs_rate = h(br.byte()?);
         let channels = h(br.byte()?);
-        if channels & 1 != 0 || channels & 0x0e != 0 && channels & 0x0e != 14 {
+        let Encoding::S32 { valid_bits } = self.format.encoding else {
+            return Err(bad());
+        };
+        let frame_width = match (channels >> 1) & 7 {
+            0 => valid_bits,
+            1 => 8,
+            2 => 12,
+            4 => 16,
+            5 => 20,
+            6 => 24,
+            7 => 32,
+            _ => return Err(bad()),
+        };
+        if channels & 1 != 0 || frame_width != valid_bits {
             return Err(bad());
         }
         let assign = channels >> 4;
@@ -250,9 +259,9 @@ impl WideFlac {
         let mut planar = Vec::with_capacity(ch);
         for c in 0..ch {
             let width = if assign == 9 && c == 0 || matches!(assign, 8 | 10) && c == 1 {
-                33
+                valid_bits + 1
             } else {
-                32
+                valid_bits
             };
             planar.push(subframe(&mut br, width, count)?);
         }
@@ -260,12 +269,22 @@ impl WideFlac {
             return Err(bad());
         }
         let actual = br.crc;
+        let consumed = br.bytes + 3;
         let expected = u16::from_be_bytes(get(&mut self.r)?);
         if actual != expected {
             return Err(bad());
         }
+        self.byte_pos = offset.checked_add(consumed).ok_or_else(bad)?;
         self.block.clear();
         self.block.reserve(ch * count);
+        let align = |sample: i64| -> io::Result<i32> {
+            let shift = 32 - valid_bits;
+            let n = i32::try_from(sample).map_err(|_| bad())?;
+            if ((n << shift) >> shift) != n {
+                return Err(bad());
+            }
+            Ok(n << shift)
+        };
         for i in 0..count {
             if assign >= 8 {
                 let (a, b) = (planar[0][i], planar[1][i]);
@@ -277,12 +296,11 @@ impl WideFlac {
                         ((mid + b) >> 1, (mid - b) >> 1)
                     }
                 };
-                self.block.push(i32::try_from(l).map_err(|_| bad())?);
-                self.block.push(i32::try_from(r).map_err(|_| bad())?);
+                self.block.push(align(l)?);
+                self.block.push(align(r)?);
             } else {
                 for channel in &planar {
-                    self.block
-                        .push(i32::try_from(channel[i]).map_err(|_| bad())?);
+                    self.block.push(align(channel[i])?);
                 }
             }
         }
@@ -298,7 +316,7 @@ impl WideFlac {
     }
 }
 
-impl Decoder for WideFlac {
+impl Decoder for Flac {
     fn format(&self) -> Format {
         self.format
     }
@@ -322,6 +340,7 @@ impl Decoder for WideFlac {
         let at = self.index.partition_point(|&(s, _)| s <= target);
         let (anchor, offset) = at.checked_sub(1).map_or((0, 0), |i| self.index[i]);
         self.r.seek(SeekFrom::Start(self.first + offset))?;
+        self.byte_pos = self.first + offset;
         let mut next = anchor;
         // A damaged optional seek point must not cause a seemingly successful
         // seek into unrelated samples. On failure, scan from the first frame.
@@ -337,6 +356,7 @@ impl Decoder for WideFlac {
                 }
                 _ if retry => {
                     self.r.seek(SeekFrom::Start(self.first))?;
+                    self.byte_pos = self.first;
                     retry = false;
                     next = 0;
                 }
@@ -407,6 +427,7 @@ struct Bits<'a, R> {
     pending: u8,
     remaining: u8,
     crc: u16,
+    bytes: u64,
 }
 impl<'a, R: Read> Bits<'a, R> {
     fn new(r: &'a mut R) -> Self {
@@ -415,6 +436,7 @@ impl<'a, R: Read> Bits<'a, R> {
             pending: 0,
             remaining: 0,
             crc: 0,
+            bytes: 0,
         }
     }
     fn crc(&mut self, b: u8) {
@@ -426,6 +448,7 @@ impl<'a, R: Read> Bits<'a, R> {
     fn byte(&mut self) -> io::Result<u8> {
         let [b] = get(self.r)?;
         self.crc(b);
+        self.bytes += 1;
         Ok(b)
     }
     fn unsigned(&mut self, mut n: u8) -> io::Result<u64> {
