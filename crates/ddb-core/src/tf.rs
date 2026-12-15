@@ -556,6 +556,15 @@ impl Eval<'_, '_> {
         })
     }
 
+    // The explicitly numbered fields read the first raw tag value. Unlike
+    // ordinary metadata they are not a display join or an indexed selection.
+    fn raw_ordinal(&self, names: &[&str]) -> Option<&str> {
+        names
+            .iter()
+            .find_map(|name| self.exact_tag(name)?.first().filter(|s| !s.is_empty()))
+            .map(String::as_str)
+    }
+
     fn channels(&self) -> Option<String> {
         let raw = self
             .ctx
@@ -631,6 +640,8 @@ impl Eval<'_, '_> {
             "composer",
             "performer",
         ];
+        const TRACK_NUMBER: &[&str] = &["track", "tracknumber", "track number"];
+        const DISC_NUMBER: &[&str] = &["disc", "discnumber", "disc number"];
         match name {
             "title" => {
                 tag(&["title"]).or_else(|| display().map(|path| file_stem(&path).to_owned()))
@@ -656,9 +667,9 @@ impl Eval<'_, '_> {
             "title sort" | "titlesort" => {
                 tag(&["titlesort", "title sort", "track_title_sort_order"])
             }
-            "tracknumber" => tag(&["track", "tracknumber", "track number"]).map(|s| {
-                let raw = s.split('/').next().unwrap_or("");
-                if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            "tracknumber" => self.raw_ordinal(TRACK_NUMBER).map(|raw| {
+                // Only a completely numeric value is eligible for zero-padding.
+                if raw.bytes().all(|b| b.is_ascii_digit()) {
                     if self.ctx.sortable_track_number {
                         if let Ok(number) = raw.parse::<u128>() {
                             return format!("{number:05}");
@@ -669,14 +680,16 @@ impl Eval<'_, '_> {
                 }
                 raw.to_owned()
             }),
-            "track number" | "track" => tag(&["track", "tracknumber", "track number"])
-                .map(|s| s.split('/').next().unwrap_or("").to_owned()),
+            "track number" => self.raw_ordinal(TRACK_NUMBER).map(str::to_owned),
+            "track" => tag(TRACK_NUMBER).map(|s| s.split('/').next().unwrap_or("").to_owned()),
             "totaltracks" | "total tracks" => tag(&["numtracks", "totaltracks", "tracktotal"])
                 .or_else(|| {
                     tag(&["track"]).and_then(|s| s.split_once('/').map(|x| x.1.to_owned()))
                 }),
-            "discnumber" | "disc number" | "disc" => tag(&["disc", "discnumber", "disc number"])
-                .map(|s| s.split('/').next().unwrap_or("").to_owned()),
+            "discnumber" => self.raw_ordinal(DISC_NUMBER).map(str::to_owned),
+            "disc number" | "disc" => {
+                tag(DISC_NUMBER).map(|s| s.split('/').next().unwrap_or("").to_owned())
+            }
             "totaldiscs" | "total discs" => tag(&["numdiscs", "totaldiscs", "disctotal"])
                 .or_else(|| tag(&["disc"]).and_then(|s| s.split_once('/').map(|x| x.1.to_owned()))),
             "date" => tag(&["date", "year"]),
@@ -1543,6 +1556,42 @@ mod tests {
         assert_eq!(pattern.render(&context).unwrap().text, "(2,5)");
         context.column = Some(Column::FileNumber);
         assert_eq!(pattern.render(&context).unwrap().text, "3");
+    }
+
+    #[test]
+    fn explicit_track_and_disc_numbers_keep_the_first_raw_ordinal() {
+        for (format, key, values, sortable, expected) in [
+            ("%track number%", "track", &["7/14"][..], false, "7/14"),
+            ("%tracknumber%", "track", &["7/14"][..], false, "7/14"),
+            ("%tracknumber%", "track", &["7/14"][..], true, "7/14"),
+            ("%tracknumber%", "track", &["4", "9"][..], false, "04"),
+            ("%discnumber%", "disc", &["2/4"][..], false, "2/4"),
+            (
+                "$itematindex(1,%track number%)",
+                "track",
+                &["4", "9"][..],
+                false,
+                "4",
+            ),
+        ] {
+            let mut track = ddb_playlist::uri_track("/synthetic/row.flac");
+            track.tags.insert(
+                key.to_owned(),
+                values.iter().map(|value| (*value).to_owned()).collect(),
+            );
+            let context = Context {
+                track: Some(&track),
+                sortable_track_number: sortable,
+                ..Default::default()
+            };
+            let program = Program::compile(format).unwrap();
+            assert_eq!(program.render(&context).unwrap().text, expected, "{format}");
+            assert_eq!(
+                program.render_sort_key(&context).unwrap(),
+                expected,
+                "{format}"
+            );
+        }
     }
 
     #[test]
