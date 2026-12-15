@@ -73,6 +73,11 @@ impl CoverImage {
         })
     }
 
+    /// Encoded PNG/JPEG bytes, not decoded pixels.
+    pub fn encoded_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn format(&self) -> CoverFormat {
         self.format
     }

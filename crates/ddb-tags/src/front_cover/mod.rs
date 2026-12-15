@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-use crate::flac_blocks::{FlacBlocks, MAX_BLOCK_BYTES, PICTURE, VORBIS_COMMENT};
+use crate::flac_blocks::{FlacBlocks, CUESHEET, MAX_BLOCK_BYTES, PICTURE, VORBIS_COMMENT};
 
 const FRONT: u32 = 3;
 
@@ -66,11 +66,22 @@ impl FrontCoverPlan {
     /// no-op; publish a changed file by syncing and replacing in the same held
     /// directory. The final check and rename are not a filesystem CAS. Mode
     /// and ownership are preserved; ACLs and other xattrs are not copied.
-    pub fn commit(mut self) -> io::Result<FrontCoverCommit> {
+    pub fn commit(self) -> io::Result<FrontCoverCommit> {
+        self.commit_checked(|| Ok(()))
+    }
+
+    /// Recheck the caller's live selection or other authorization immediately
+    /// before replacement, after staging the file (also checks no-op edits).
+    pub fn commit_checked(
+        mut self,
+        recheck: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<FrontCoverCommit> {
         if let Some(bytes) = self.replacement {
-            self.source.replace_metadata(&self.original, &bytes)?;
+            self.source
+                .replace_metadata_checked(&self.original, &bytes, recheck)?;
             Ok(FrontCoverCommit::Written)
         } else {
+            recheck()?;
             self.source.verify_metadata(&self.original)?;
             Ok(FrontCoverCommit::Unchanged)
         }
@@ -105,6 +116,19 @@ pub fn preview(track: &Track) -> io::Result<FrontCoverPreview> {
 impl FrontCoverPreview {
     pub fn existing(&self) -> Option<FrontCoverInfo> {
         self.metadata.front_info
+    }
+
+    /// A bounded, structurally checked PNG or JPEG for a preview decoder.
+    /// Unsupported, mismatched or malformed embedded images are not exposed.
+    pub fn existing_image(&self) -> Option<CoverImage> {
+        let format = self.existing()?.format?;
+        let block = self.metadata.layout.blocks[self.metadata.front?];
+        let existing = decode_front(self.metadata.layout.body(block)).ok()?;
+        if existing.data.len() > MAX_COVER_INPUT_BYTES {
+            return None;
+        }
+        let image = CoverImage::from_bytes(existing.data.to_vec()).ok()?;
+        (image.format() == format).then_some(image)
     }
 
     /// Choose an explicit action against this preview: Add requires absence;
@@ -170,6 +194,9 @@ impl Metadata {
         let mut front_info = None;
         for (index, &block) in layout.blocks.iter().enumerate() {
             let body = layout.body(block);
+            if block.kind == CUESHEET {
+                return Err(shared_cue());
+            }
             if block.kind == VORBIS_COMMENT {
                 validate_comments(body)?;
             }
@@ -215,10 +242,20 @@ fn field<'a>(input: &mut &'a [u8], len: u32) -> io::Result<&'a [u8]> {
     Ok(field)
 }
 
+fn shared_cue() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "front-cover editing does not change a shared embedded CUE image",
+    )
+}
+
 fn validate_comments(body: &[u8]) -> io::Result<()> {
     crate::flac_blocks::visit_comments(body, |comment| {
         if let Some(at) = comment.iter().position(|&b| b == b'=') {
             let key = &comment[..at];
+            if key.eq_ignore_ascii_case(b"CUESHEET") {
+                return Err(shared_cue());
+            }
             if [
                 b"METADATA_BLOCK_PICTURE".as_slice(),
                 b"COVERART",
@@ -439,6 +476,63 @@ mod tests {
             (actual.uid(), actual.gid(), actual.mode()),
             (initial.uid(), initial.gid(), initial.mode())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_image_is_validated_and_commit_callback_can_refuse_staged_write() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("checked.flac");
+        let media = track(&path);
+        let expected = image::png_fixture(73);
+        let original = flac(vec![streaminfo(), picture(FRONT as u8, 73, DESCRIPTION)]);
+        fs::write(&path, &original)?;
+        let inode = fs::metadata(&path)?.ino();
+        let found = preview(&media)?.existing_image().unwrap();
+        assert_eq!(found.format(), CoverFormat::Png);
+        assert_eq!(found.dimensions(), (1, 1));
+        assert_eq!(found.encoded_bytes(), expected);
+
+        let plan = preview(&media)?.plan(FrontCoverEdit::Replace(cover(12)))?;
+        let result = plan.commit_checked(|| {
+            assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+            assert_eq!(fs::read(&path)?, original);
+            Err(io::Error::new(io::ErrorKind::Interrupted, "row changed"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::metadata(&path)?.ino(), inode);
+
+        let noop = preview(&media)?.plan(FrontCoverEdit::Replace(cover(73)))?;
+        assert_eq!(noop.change(), FrontCoverChange::Unchanged);
+        assert!(noop.commit_checked(|| Err(invalid("stale item"))).is_err());
+
+        let mut malformed = picture(FRONT as u8, 73, DESCRIPTION);
+        *malformed.last_mut().unwrap() ^= 1;
+        fs::write(&path, flac(vec![streaminfo(), malformed]))?;
+        let found = preview(&media)?;
+        assert!(found.existing().is_some());
+        assert!(found.existing_image().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_cue_prevents_whole_file_cover_edit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shared.flac");
+        for cue in [
+            block(CUESHEET, &[0; 64]),
+            comments(&[b"CuEsHeEt=read-only album metadata"]),
+        ] {
+            let original = flac(vec![streaminfo(), cue]);
+            fs::write(&path, &original)?;
+            assert_eq!(
+                preview(&track(&path)).err().unwrap().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(fs::read(&path)?, original);
+        }
         Ok(())
     }
 

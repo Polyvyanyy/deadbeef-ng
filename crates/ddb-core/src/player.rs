@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+#[path = "front_cover_write.rs"]
+pub mod front_cover_write;
 #[path = "migration_apply.rs"]
 mod migration_apply;
 #[cfg(target_os = "linux")]

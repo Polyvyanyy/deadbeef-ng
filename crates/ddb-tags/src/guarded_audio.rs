@@ -129,10 +129,6 @@ impl LocalAudio {
         self.verify_name()
     }
 
-    pub fn replace_metadata(self, original: &[u8], replacement: &[u8]) -> io::Result<()> {
-        self.replace_metadata_checked(original, replacement, || Ok(()))
-    }
-
     pub fn replace_metadata_checked(
         mut self,
         original: &[u8],
