@@ -26,7 +26,7 @@ pub enum Analysis {
 enum Plan {
     Flac {
         source: Arc<Track>,
-        preview: FlacReplayGainPreview,
+        preview: Box<FlacReplayGainPreview>,
     },
     Cue(Box<MeasuredCueReplayGainProposal>),
 }
@@ -101,7 +101,13 @@ impl GainEditor {
                     peak: preview.track_gain().peak,
                     will_write: preview.would_write(),
                 };
-                (summary, Plan::Flac { source, preview })
+                (
+                    summary,
+                    Plan::Flac {
+                        source,
+                        preview: Box::new(preview),
+                    },
+                )
             }
             Analysis::Cue { preview, measured } => {
                 let gain = measured.gain;
@@ -151,7 +157,7 @@ impl GainEditor {
         };
         let path = preview.path().to_path_buf();
         let entry = preview.entry();
-        let changed = player.commit_flac_replaygain(preview)? == FlacReplayGainCommit::Written;
+        let changed = player.commit_flac_replaygain(*preview)? == FlacReplayGainCommit::Written;
 
         // Refresh only the exact playlist occurrence if it still refers to the
         // analyzed track; the file write itself has already completed.
