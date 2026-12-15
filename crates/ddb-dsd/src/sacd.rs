@@ -318,7 +318,7 @@ impl DecoderFactory for SacdFactory {
             _ => tracks.into_iter().next(),
         }
         .ok_or_else(|| invalid("unknown SACD stream"))?;
-        if track.dst && track.stream >> 16 != 0 {
+        if track.dst && !dst::supports_coded_channels(usize::from(track.channels)) {
             return Err(unsupported("DST-compressed multichannel SACD track"));
         }
         let next_sector = track.first;

@@ -37,9 +37,19 @@ fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 fn file(count: u32, fps: u16, rate: u32, frames: &[(&[u8], Option<u32>)]) -> Vec<u8> {
+    file_with_channels(count, fps, rate, b"\0\x02SLFTSRGT", frames)
+}
+
+fn file_with_channels(
+    count: u32,
+    fps: u16,
+    rate: u32,
+    channels: &[u8],
+    frames: &[(&[u8], Option<u32>)],
+) -> Vec<u8> {
     let mut props = b"SND ".to_vec();
     props.extend(chunk(b"FS  ", &rate.to_be_bytes()));
-    props.extend(chunk(b"CHNL", b"\0\x02SLFTSRGT"));
+    props.extend(chunk(b"CHNL", channels));
     props.extend(chunk(b"CMPR", b"DST \x03DST"));
     let mut frte = count.to_be_bytes().to_vec();
     frte.extend(fps.to_be_bytes());
@@ -174,4 +184,47 @@ fn dff_dst_rejects_frame_count_and_frame_rate_mismatches() {
         let e = open(file(count, fps, 2_822_400, &frames)).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
+}
+
+#[test]
+fn five_channel_shared_coded_and_literal_frames_keep_bit_coordinates() {
+    // One literal tap -1, constant probability, zero arithmetic point.
+    // Five half-probability flags shift the tables three bits past stereo.
+    let coded = [0xfc, 0, 0x1f, 0xf0, 0];
+    let plain: Vec<u8> = [0]
+        .into_iter()
+        .chain((0..PER_CHANNEL).flat_map(|_| [0, 32, 64, 96, 128]))
+        .collect();
+    let frames = [(&coded[..], None), (&plain[..], None)];
+    let mut d = open(file_with_channels(
+        2,
+        75,
+        2_822_400,
+        b"\0\x05MLFTMRGTC   LS  RS  ",
+        &frames,
+    ))
+    .unwrap();
+    assert_eq!(d.format().channels, 5);
+    assert_eq!(d.format().channel_mask, 0x37);
+    assert_eq!(d.format().encoding, Encoding::DsdMsb);
+    let mut head = vec![0; 5 * PER_CHANNEL];
+    assert_eq!(d.read(AudioMut::Dsd(&mut head)).unwrap(), FRAME_BITS);
+    assert!(head.iter().all(|&byte| byte == 0xaa));
+    let start = FRAME_BITS as u64 - 5;
+    d.seek(start).unwrap();
+    assert_eq!(d.position(), start);
+    let mut cross = [0; 5];
+    assert_eq!(d.read(AudioMut::Dsd(&mut cross)).unwrap(), 8);
+    assert_eq!(cross, [0x50, 0x51, 0x52, 0x53, 0x54]);
+
+    let error = open(file_with_channels(
+        1,
+        75,
+        2_822_400,
+        b"\0\x06MLFTMRGTC   LFE LS  RS  ",
+        &frames[..1],
+    ))
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
 }

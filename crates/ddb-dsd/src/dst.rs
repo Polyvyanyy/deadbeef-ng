@@ -1,11 +1,16 @@
-//! DST frame decoding for DSD64 stereo with one shared segment and
-//! table mapping, with literal or second-order Rice-coded tables. A
-//! plain frame also supports interleaved multichannel
-//! DSD64 data. No state carries between frames.
+//! DST frame decoding for stereo and five-channel DSD64 with one shared
+//! segment and table mapping, with literal or second-order Rice-coded tables.
+//! Plain frames also support other interleaved DSD64 layouts.
+//! No history carries between frames.
 
 use std::io::{self, ErrorKind};
 
 pub(super) const BYTES_PER_CHANNEL: usize = 4704;
+const MAX_CODED_CHANNELS: usize = 5;
+
+pub(super) fn supports_coded_channels(channels: usize) -> bool {
+    matches!(channels, 2 | 5)
+}
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
@@ -214,27 +219,30 @@ pub(super) fn decode(frame: &[u8], channels: usize, out: &mut [u8]) -> io::Resul
     }
     // Coded, shared filter/probability segmentation, one segment for
     // all channels, shared mapping, and one table for every channel.
-    if channels != 2 || header & 0xfc != 0xfc {
+    if !supports_coded_channels(channels) || header & 0xfc != 0xfc {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
-            "DST coded frames require stereo and one shared segment and mapping",
+            "DST coded frames require stereo or five channels with one shared segment and mapping",
         ));
     }
     let mut bits = Bits {
         bytes: frame,
-        offset: 8,
+        offset: 6,
     };
-    let half_prob = [header & 2 != 0, header & 1 != 0];
+    let mut half_prob = [false; MAX_CODED_CHANNELS];
+    for flag in &mut half_prob[..channels] {
+        *flag = bits.read(1)? != 0;
+    }
     let filter = TableKind::Filter.read(&mut bits)?;
     let probabilities = TableKind::Probability.read(&mut bits)?;
     let prediction = Predictor::from_taps(&filter);
     let mut code = Arithmetic::start(bits)?;
     let x_probability = ((filter[0] as u8).reverse_bits() >> 1) + 1;
     code.next(u32::from(x_probability));
-    let mut history = [u128::from_le_bytes([0xaa; 16]); 2];
+    let mut history = [u128::from_le_bytes([0xaa; 16]); MAX_CODED_CHANNELS];
     out.fill(0);
     for i in 0..BYTES_PER_CHANNEL * 8 {
-        for ch in 0..2 {
+        for ch in 0..channels {
             let sample = prediction.estimate(history[ch]);
             let probability = if half_prob[ch] && i < filter.len() {
                 128
@@ -244,7 +252,7 @@ pub(super) fn decode(frame: &[u8], channels: usize, out: &mut [u8]) -> io::Resul
             };
             let bit = u8::from(sample < 0) ^ code.next(probability);
             history[ch] = (history[ch] << 1) | u128::from(bit);
-            out[(i / 8) * 2 + ch] |= bit << (7 - i % 8);
+            out[(i / 8) * channels + ch] |= bit << (7 - i % 8);
         }
     }
     if code.bits.left() > 7 {

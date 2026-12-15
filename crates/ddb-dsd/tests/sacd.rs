@@ -163,7 +163,7 @@ fn incomplete_2054_sector_fails_before_a_partial_frame() {
 }
 
 #[test]
-fn compressed_multichannel_area_is_listed_but_not_decoded() {
+fn compressed_six_channel_area_is_listed_but_not_decoded() {
     let (mut logical, _, _) = synthetic_disc();
     page(&mut logical, 524)[21] = 0;
     let image = wrap_sectors(&logical, 2054, 6);
@@ -346,4 +346,28 @@ fn dst_routes_arithmetic_frames_and_refuses_other_profiles() {
         .err()
         .unwrap();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn five_channel_shared_coded_frame_is_assembled_in_the_multichannel_area() {
+    let (mut logical, _, _) = synthetic_disc();
+    let area = page(&mut logical, 524);
+    area[21] = 0;
+    area[32] = 5;
+    u32be(area, 76, 556);
+    u32be(page(&mut logical, 526), 1028, 2);
+    let coded = [0xfc, 0, 0x1f, 0xf0, 0];
+    dst_page(&mut logical, 555, &[(Some((0, 2)), &coded[..2])]);
+    dst_page(&mut logical, 556, &[(None, &coded[2..])]);
+    let image = wrap_sectors(&logical, 2054, 6);
+    let mut d = SacdFactory
+        .open(Box::new(Bytes(Cursor::new(image))), Some(65537))
+        .unwrap();
+    assert_eq!(d.format().channels, 5);
+    assert_eq!(d.format().channel_mask, 0x37);
+    assert_eq!(d.total_frames(), Some(37_632));
+    d.seek(1).unwrap();
+    let mut out = [0; 10];
+    assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), 16);
+    assert_eq!(out, [0x55; 10]);
 }
