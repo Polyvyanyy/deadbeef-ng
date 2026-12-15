@@ -1,13 +1,16 @@
 //! Bounded conversion batches and WAVE export.
 #![forbid(unsafe_code)]
+mod preflight;
+
 pub use ddb_dsp::DitherMode;
 use ddb_dsp::IntegerDither;
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, TrackKey};
+use preflight::{check_destinations, WavSize};
+pub use preflight::{preflight_wav, WavOutputPlan};
 use std::{
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Seek, SeekFrom, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
@@ -59,7 +62,7 @@ pub fn portable_component(s: &str) -> String {
     b
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Existing {
     Replace,
     Skip,
@@ -75,45 +78,80 @@ pub enum WavPreset {
     Preserve,
     Pcm16(DitherMode),
     Pcm24(DitherMode),
+    Pcm32(DitherMode),
+    Float32,
+}
+
+/// Effective result of selecting a preset for one source format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WavTarget {
+    pub format: Format,
+    /// Integer quantization occurs even if dither is explicitly Off.
+    pub quantizes_to_integer: bool,
+    /// Off when precision is preserved or widened, or the destination is float.
+    pub dither: DitherMode,
 }
 
 impl WavPreset {
-    fn prepare(
-        self,
-        source: Format,
-        keys: &[TrackKey],
-    ) -> io::Result<(Format, Option<IntegerDither>)> {
+    /// Resolve the exact WAVE format and whether integer dither can apply.
+    /// Integer-to-float conversion can round beyond F32's precision; in that
+    /// case it rounds once to the nearest representable float, without dither.
+    pub fn inspect(self, source: Format) -> io::Result<WavTarget> {
         source.validate()?;
         let source_bits = match source.encoding {
             Encoding::S32 { valid_bits } => Some(valid_bits),
             Encoding::F32 => None,
             Encoding::DsdMsb => return Err(bad("convert DSD to PCM before WAVE export")),
         };
-        let (valid_bits, mode) = match self {
-            Self::Preserve => return Ok((source, None)),
-            Self::Pcm16(mode) => (16, mode),
-            Self::Pcm24(mode) => (24, mode),
+        let (encoding, quantizes_to_integer, mode) = match self {
+            Self::Preserve => (source.encoding, false, DitherMode::Off),
+            Self::Float32 => (Encoding::F32, false, DitherMode::Off),
+            Self::Pcm16(mode) | Self::Pcm24(mode) | Self::Pcm32(mode) => {
+                let valid_bits = match self {
+                    Self::Pcm16(_) => 16,
+                    Self::Pcm24(_) => 24,
+                    _ => 32,
+                };
+                (
+                    Encoding::S32 { valid_bits },
+                    source_bits.is_none_or(|precision| precision > valid_bits),
+                    mode,
+                )
+            }
         };
-        let output = Format {
-            encoding: Encoding::S32 { valid_bits },
-            ..source
+        let format = Format { encoding, ..source };
+        WavSize::new(format)?;
+        Ok(WavTarget {
+            format,
+            quantizes_to_integer,
+            dither: if quantizes_to_integer {
+                mode
+            } else {
+                DitherMode::Off
+            },
+        })
+    }
+}
+
+impl WavTarget {
+    fn quantizer(self, keys: &[TrackKey]) -> io::Result<Option<IntegerDither>> {
+        let Encoding::S32 { valid_bits } = self.format.encoding else {
+            return Ok(None);
         };
-        let quantizer = if source_bits.is_none_or(|precision| precision > valid_bits) {
-            // Seed per ordered selection, independent of the decoder's read
-            // sizes and batch scheduling.
-            let mut seed = DefaultHasher::new();
-            keys.hash(&mut seed);
-            valid_bits.hash(&mut seed);
-            Some(IntegerDither::new(
-                mode,
-                valid_bits,
-                usize::from(source.channels),
-                seed.finish(),
-            )?)
-        } else {
-            None
-        };
-        Ok((output, quantizer))
+        if !self.quantizes_to_integer {
+            return Ok(None);
+        }
+        // Seed per ordered selection, independent of decoder read size or scheduling.
+        let mut seed = DefaultHasher::new();
+        keys.hash(&mut seed);
+        valid_bits.hash(&mut seed);
+        IntegerDither::new(
+            self.dither,
+            valid_bits,
+            usize::from(self.format.channels),
+            seed.finish(),
+        )
+        .map(Some)
     }
 }
 
@@ -160,21 +198,6 @@ fn temporary(parent: &Path) -> io::Result<(Temp, File)> {
         ErrorKind::AlreadyExists,
         "no unused staging name",
     ))
-}
-
-fn reject_alias(job: &WavJob) -> io::Result<()> {
-    let target = match fs::metadata(&job.destination) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for src in &job.source_paths {
-        let m = fs::metadata(src)?;
-        if m.dev() == target.dev() && m.ino() == target.ino() {
-            return Err(bad("destination aliases a source"));
-        }
-    }
-    Ok(())
 }
 
 fn wave_header(format: Format) -> io::Result<(Vec<u8>, u16)> {
@@ -272,16 +295,23 @@ pub fn wav_with_preset_and_metadata(
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled());
     }
-    reject_alias(job)?;
-    if job.existing == Existing::Skip && job.destination.exists() {
-        return Ok(Outcome::Skipped);
+    let exists = check_destinations(std::slice::from_ref(job))?[0];
+    if exists {
+        match job.existing {
+            Existing::Skip => return Ok(Outcome::Skipped),
+            Existing::Error => return Err(preflight::existing(&job.destination)),
+            Existing::Replace => {}
+        }
     }
     let mut keys = job.sources.iter();
     let key = keys.next().ok_or_else(|| bad("no source to convert"))?;
     let mut decoder = open(key)?;
     let format = decoder.format();
-    let (target, mut quantizer) = preset.prepare(format, &job.sources)?;
+    let choice = preset.inspect(format)?;
+    let target = choice.format;
+    let mut quantizer = choice.quantizer(&job.sources)?;
     let (h, bits) = wave_header(target)?;
+    let size = WavSize::new(target)?;
     let parent = job
         .destination
         .parent()
@@ -306,20 +336,18 @@ pub fn wav_with_preset_and_metadata(
             return Err(bad("input audio formats differ"));
         }
         let mut pos = key.range.start;
-        if key.range.end.is_some_and(|end| end < pos) {
+        let end = key.range.end.or_else(|| decoder.total_frames());
+        if end.is_some_and(|end| end < pos) {
             return Err(bad("reversed source range"));
         }
-        if pos != 0 {
+        if pos != decoder.position() {
             decoder.seek(pos)?;
         }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
             }
-            let limit = key
-                .range
-                .end
-                .map_or(cap, |n| (n - pos).min(cap as u64) as usize);
+            let limit = end.map_or(cap, |n| (n - pos).min(cap as u64) as usize);
             if limit == 0 {
                 break;
             }
@@ -331,7 +359,7 @@ pub fn wav_with_preset_and_metadata(
                 return Err(bad("decoder returned more frames than requested"));
             }
             if frames == 0 {
-                if key.range.end.is_some_and(|n| n > pos) {
+                if end.is_some_and(|n| n > pos) {
                     return Err(io::Error::new(
                         ErrorKind::UnexpectedEof,
                         "source ended before range boundary",
@@ -342,7 +370,11 @@ pub fn wav_with_preset_and_metadata(
             buffer.clear();
             for i in 0..frames * ch {
                 if target.encoding == Encoding::F32 {
-                    buffer.extend(float[i].to_le_bytes());
+                    let value = match format.encoding {
+                        Encoding::F32 => float[i],
+                        _ => (f64::from(int[i]) / 2_147_483_648.0) as f32,
+                    };
+                    buffer.extend(value.to_le_bytes());
                     continue;
                 }
                 let value = if let Some(quantizer) = &mut quantizer {
@@ -366,15 +398,14 @@ pub fn wav_with_preset_and_metadata(
                     buffer.extend_from_slice(&value.to_le_bytes()[4 - width..]);
                 }
             }
-            bytes = bytes
-                .checked_add(buffer.len() as u32)
-                .filter(|&n| n <= u32::MAX - h.len() as u32)
-                .ok_or_else(|| bad("output does not fit RIFF/WAVE"))?;
+            total = total
+                .checked_add(frames as u64)
+                .ok_or_else(|| bad("output frame count overflow"))?;
+            bytes = size.pcm_bytes(total)?;
             file.write_all(&buffer)?;
             pos = pos
                 .checked_add(frames as u64)
                 .ok_or_else(|| bad("source length overflow"))?;
-            total += frames as u64;
             progress(total);
         }
     }
@@ -382,7 +413,7 @@ pub fn wav_with_preset_and_metadata(
         file.write_all(&[0])?;
     }
     file.seek(SeekFrom::Start(4))?;
-    file.write_all(&(bytes + bytes % 2 + h.len() as u32 - 8).to_le_bytes())?;
+    file.write_all(&(size.header_bytes - 8 + (bytes % 2) + bytes).to_le_bytes())?;
     file.seek(SeekFrom::Start(h.len() as u64 - 4))?;
     file.write_all(&bytes.to_le_bytes())?;
     if target.encoding == Encoding::F32 {
@@ -395,11 +426,16 @@ pub fn wav_with_preset_and_metadata(
         return Err(cancelled());
     }
     metadata(&temp.path)?;
-    File::open(&temp.path)?.sync_all()?;
+    let staged = File::open(&temp.path)?;
+    if staged.metadata()?.len() > u64::from(u32::MAX) + 8 {
+        return Err(bad("output with metadata exceeds the RIFF/WAVE size limit"));
+    }
+    staged.sync_all()?;
+    drop(staged);
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled());
     }
-    reject_alias(job)?;
+    check_destinations(std::slice::from_ref(job))?;
     if job.existing == Existing::Replace {
         fs::rename(&temp.path, &job.destination)?;
     } else {
@@ -459,21 +495,9 @@ pub fn batch_wav_with_preset_and_metadata(
     progress: impl Fn(usize, u64) + Sync,
     metadata: impl Fn(usize, &Path) -> io::Result<()> + Sync,
 ) -> io::Result<Vec<io::Result<Outcome>>> {
-    // Equivalent destinations are not independent. Reject duplicates before
-    // spawning workers, including roots joined through existing symlinks.
-    let mut destinations = std::collections::HashSet::new();
-    for job in jobs {
-        let path = job.destination.canonicalize().unwrap_or_else(|_| {
-            job.destination
-                .parent()
-                .and_then(|p| p.canonicalize().ok())
-                .and_then(|p| job.destination.file_name().map(|n| p.join(n)))
-                .unwrap_or_else(|| job.destination.clone())
-        });
-        if !destinations.insert(path) {
-            return Err(bad("duplicate conversion destination"));
-        }
-    }
+    // Reject collisions with all input paths before launching any worker,
+    // including a destination that aliases another job's source.
+    check_destinations(jobs)?;
     let workers = workers
         .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from))
         .clamp(1, 64)

@@ -528,3 +528,350 @@ fn raw_dsd_nonfinite_data_cancel_and_early_eof_do_not_publish_a_narrowed_wave() 
     assert_eq!(fs::read(&job.destination).unwrap(), b"previous");
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
 }
+
+#[test]
+fn explicit_pcm32_and_float32_preserve_or_round_only_as_requested() {
+    use ddb_converter::{DitherMode, WavPreset};
+    let dir = Scratch::new();
+    let source = [i32::MIN, -131_071, -1, 0, 1, 1_073_741_825, i32::MAX];
+    let open = fixture(Samples::Int(32, source.to_vec().into()), 1, 3);
+    let pcm = DitherMode::NoiseShaped;
+    let target = WavPreset::Pcm32(pcm)
+        .inspect(open(&key(0, 7)).unwrap().format())
+        .unwrap();
+    assert!(!target.quantizes_to_integer);
+    assert_eq!(target.dither, DitherMode::Off);
+    let bytes = render_fixture(&dir, "pcm.wav", WavPreset::Pcm32(pcm), &open, 7);
+    assert_eq!(
+        chunk(&bytes, b"data"),
+        source.map(i32::to_le_bytes).concat()
+    );
+
+    let output = render_fixture(&dir, "float.wav", WavPreset::Float32, &open, 7);
+    let expected = [
+        -1.,
+        -131_071.0 / 2_147_483_648.0,
+        -4.656613e-10,
+        0.,
+        4.656613e-10,
+        0.5,
+        1.,
+    ];
+    let actual = chunk(&output, b"data")
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    assert_eq!(chunk(&output, b"fact"), 7u32.to_le_bytes());
+    assert_eq!(&chunk(&output, b"fmt ")[24..28], &3u32.to_le_bytes());
+
+    let f = fixture(Samples::Float(vec![-1.5, -0.75, 0.25, 1.125].into()), 1, 3);
+    let inspected = WavPreset::Pcm32(DitherMode::Tpdf)
+        .inspect(f(&key(0, 4)).unwrap().format())
+        .unwrap();
+    assert!(inspected.quantizes_to_integer);
+    assert_eq!(inspected.dither, DitherMode::Tpdf);
+    let output = render_fixture(&dir, "int.wav", WavPreset::Pcm32(DitherMode::Off), &f, 4);
+    let expected = [i32::MIN, -1_610_612_736, 536_870_912, i32::MAX];
+    assert_eq!(
+        chunk(&output, b"data"),
+        expected.map(i32::to_le_bytes).concat()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wav_preflight_is_read_only_and_rejects_collisions_across_the_batch() {
+    use ddb_converter::{preflight_wav, DitherMode, WavOutputPlan, WavPreset};
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new();
+    let source = dir.0.join("source.flac");
+    fs::write(&source, b"source witness").unwrap();
+    let root = dir.0.join("real");
+    fs::create_dir(&root).unwrap();
+    let link = dir.0.join("root-link");
+    symlink(&root, &link).unwrap();
+
+    let new_output = |dest: PathBuf| WavJob {
+        sources: vec![key(1, 3), key(6, 7)],
+        source_paths: vec![source.clone()],
+        destination: dest,
+        existing: Existing::Error,
+    };
+    let want = root.join("missing/out.wav");
+    let chosen = WavPreset::Pcm24(DitherMode::Tpdf);
+    let job = new_output(want.clone());
+    let plan = preflight_wav(&[job], chosen, &open).unwrap();
+    let WavOutputPlan::Ready {
+        destination,
+        target,
+        frames,
+        pcm_bytes,
+    } = &plan[0]
+    else {
+        panic!("expected ready output");
+    };
+    assert_eq!(destination, &want);
+    assert_eq!((*frames, *pcm_bytes), (3, 54));
+    assert_eq!(target.dither, DitherMode::Off);
+    assert!(!target.quantizes_to_integer);
+    assert_eq!(target.format.encoding, Encoding::S32 { valid_bits: 24 });
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    let never_open = |_: &TrackKey| -> io::Result<Box<dyn Decoder>> {
+        panic!("must fail before opening any input")
+    };
+    let err = preflight_wav(
+        &[new_output(want), new_output(link.join("missing/out.wav"))],
+        WavPreset::Preserve,
+        &never_open,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("duplicate"));
+
+    let alias = root.join("hardlinked.wav");
+    fs::hard_link(&source, &alias).unwrap();
+    let mut other = new_output(alias);
+    other.source_paths.clear();
+    let jobs = [new_output(root.join("another.wav")), other];
+    assert!(preflight_wav(&jobs, WavPreset::Preserve, &never_open)
+        .unwrap_err()
+        .to_string()
+        .contains("aliases a source"));
+    assert!(batch_wav(
+        &jobs,
+        Some(1),
+        never_open,
+        &AtomicBool::new(false),
+        |_, _| {}
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("aliases a source"));
+    assert_eq!(fs::read(&source).unwrap(), b"source witness");
+
+    let occupied = root.join("occupied.wav");
+    fs::write(&occupied, b"previous").unwrap();
+    assert_eq!(
+        preflight_wav(
+            &[new_output(occupied.clone())],
+            WavPreset::Preserve,
+            &never_open
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let mut skip = new_output(occupied.clone());
+    skip.existing = Existing::Skip;
+    assert_eq!(
+        preflight_wav(&[skip], WavPreset::Preserve, &never_open).unwrap(),
+        [WavOutputPlan::Skipped {
+            destination: occupied.clone()
+        }]
+    );
+    assert_eq!(fs::read(&occupied).unwrap(), b"previous");
+}
+
+#[test]
+fn wav_preflight_checks_exact_source_clock_seek_and_riff_limit_without_reading_pcm() {
+    use ddb_converter::{preflight_wav, WavOutputPlan, WavPreset};
+
+    struct Header {
+        format: Format,
+        length: Option<u64>,
+        pos: u64,
+        seekable: bool,
+    }
+    impl Decoder for Header {
+        fn format(&self) -> Format {
+            self.format
+        }
+        fn total_frames(&self) -> Option<u64> {
+            self.length
+        }
+        fn position(&self) -> u64 {
+            self.pos
+        }
+        fn seek(&mut self, pos: u64) -> io::Result<()> {
+            if !self.seekable {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "source does not seek",
+                ));
+            }
+            self.pos = pos;
+            Ok(())
+        }
+        fn read(&mut self, _: AudioMut<'_>) -> io::Result<usize> {
+            panic!("preflight must not read PCM")
+        }
+    }
+
+    let dir = Scratch::new();
+    let make = |start, end| {
+        let mut job = wav_job(dir.0.join("missing/output.wav"), 0);
+        job.existing = Existing::Error;
+        job.sources[0].range = TrackRange { start, end };
+        job
+    };
+    let pcm = Format {
+        rate: 48_000,
+        channels: 1,
+        channel_mask: 4,
+        encoding: Encoding::S32 { valid_bits: 8 },
+    };
+    let header = |format, length, seekable| {
+        move |_: &TrackKey| -> io::Result<Box<dyn Decoder>> {
+            Ok(Box::new(Header {
+                format,
+                length,
+                pos: 0,
+                seekable,
+            }))
+        }
+    };
+    let check = |start, end, total, seekable| {
+        preflight_wav(
+            &[make(start, end)],
+            WavPreset::Preserve,
+            &header(pcm, total, seekable),
+        )
+    };
+    let unknown = check(0, None, None, true).unwrap_err();
+    assert_eq!(unknown.kind(), io::ErrorKind::Unsupported);
+    assert!(unknown.to_string().contains("finite frame range"));
+
+    let plan = check(41, Some(48), None, true).unwrap();
+    assert!(matches!(
+        plan.as_slice(),
+        [WavOutputPlan::Ready {
+            frames: 7,
+            pcm_bytes: 7,
+            ..
+        }]
+    ));
+    let plan = check(41, None, Some(48), true).unwrap();
+    assert!(matches!(
+        plan.as_slice(),
+        [WavOutputPlan::Ready {
+            frames: 7,
+            pcm_bytes: 7,
+            ..
+        }]
+    ));
+    assert_eq!(
+        check(41, Some(48), None, false).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    for range in [(48, Some(41)), (0, Some(49)), (49, None), (48, Some(48))] {
+        assert_eq!(
+            check(range.0, range.1, Some(48), true).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    // Mono 8-bit, plain 44-byte header. RIFF size excludes its first 8 bytes;
+    // an odd payload needs one pad byte. The fixture advertises only a size.
+    let largest = u64::from(u32::MAX) - 37;
+    assert!(check(0, None, Some(largest), true).is_ok());
+    for size in [largest + 1, u64::MAX] {
+        assert_eq!(
+            check(0, None, Some(size), true).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+    let raw = Format {
+        encoding: Encoding::DsdMsb,
+        ..pcm
+    };
+    assert!(preflight_wav(
+        &[make(0, Some(3))],
+        WavPreset::Float32,
+        &header(raw, Some(3), true)
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("convert DSD to PCM"));
+
+    let later = dir.0.join("not-yet-present.wav");
+    fs::write(&later, b"sample").unwrap();
+    let mut replacing = make(0, Some(1));
+    replacing.existing = Existing::Replace;
+    assert!(preflight_wav(&[replacing], WavPreset::Preserve, &open)
+        .unwrap_err()
+        .to_string()
+        .contains("no-overwrite"));
+    assert!(!dir.0.join("missing").exists());
+}
+
+#[test]
+#[ignore = "independent WAVE probe and PCM decode require local ffprobe and ffmpeg"]
+fn explicit_wave_outputs_match_independent_probe_and_pcm() {
+    use ddb_converter::{DitherMode, WavPreset};
+    use std::process::Command;
+
+    let scratch = Scratch::new();
+    let source = [
+        i32::MIN,
+        i32::MAX - 0xffff,
+        -0x0100_0000,
+        0x0240_0000,
+        0x0001_0000,
+        -0x0001_0000,
+        0x4000_0000,
+        -0x4000_0000,
+    ];
+    let presets = [
+        (WavPreset::Preserve, "pcm_s32le", "s32le"),
+        (WavPreset::Pcm16(DitherMode::Off), "pcm_s16le", "s32le"),
+        (WavPreset::Pcm24(DitherMode::Off), "pcm_s24le", "s32le"),
+        (WavPreset::Pcm32(DitherMode::Off), "pcm_s32le", "s32le"),
+        (WavPreset::Float32, "pcm_f32le", "f32le"),
+    ];
+    let pcm = fixture(Samples::Int(32, source.to_vec().into()), 2, 2);
+    for (i, (preset, codec, raw)) in presets.into_iter().enumerate() {
+        let file = format!("oracle-{i}.wav");
+        render_fixture(&scratch, &file, preset, &pcm, 4);
+        let path = scratch.0.join(file);
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,sample_rate,channels",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let meta = String::from_utf8(probe.stdout).unwrap();
+        assert!(meta.contains(&format!("codec_name={codec}\n")));
+        assert!(meta.contains("sample_rate=48000\n") && meta.contains("channels=2\n"));
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&path)
+            .args(["-c:a", &format!("pcm_{raw}"), "-f", raw, "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let expected = if raw == "f32le" {
+            [
+                -1.0_f32,
+                0.999_969_5,
+                -0.007_812_5,
+                0.017_578_125,
+                0.000_030_517_578,
+                -0.000_030_517_578,
+                0.5,
+                -0.5,
+            ]
+            .map(f32::to_le_bytes)
+            .concat()
+        } else {
+            source.map(i32::to_le_bytes).concat()
+        };
+        assert_eq!(decoded.stdout, expected, "{codec} payload differs");
+    }
+}
