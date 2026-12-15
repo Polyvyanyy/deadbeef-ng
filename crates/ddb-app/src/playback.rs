@@ -113,7 +113,9 @@ fn plan(
             }
         }
     }
-    if first.cue.is_none() || first.key.range.end.is_none() {
+    // Finite adjacent ranges also represent embedded chapters. Keep one
+    // decoder/stream when the next range is selected by ordinary gapless order.
+    if first.key.range.end.is_none() {
         return segments;
     }
     let Some(next) = player.continuous_next(id) else {
@@ -548,7 +550,11 @@ pub fn rescale_frames(position: u64, old_rate: u32, new_rate: u32) -> u64 {
 }
 
 pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {
-    let (decoder, _) = open(&ddb_playlist::uri_track(uri))?;
+    probe_track(&ddb_playlist::uri_track(uri))
+}
+
+pub(crate) fn probe_track(track: &Track) -> io::Result<ddb_core::ProbedSource> {
+    let (decoder, _) = open(track)?;
     Ok(ddb_core::ProbedSource {
         sample_rate: decoder.format().rate,
         total_frames: decoder.total_frames(),

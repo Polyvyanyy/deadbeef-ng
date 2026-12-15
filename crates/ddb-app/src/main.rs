@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod audio_probe;
+mod chapters;
 mod files;
 #[cfg(feature = "medialib")]
 mod library;
@@ -489,8 +490,9 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
     } else if local.is_empty() {
         files::add_tracks(player, remote, enqueue)
     } else {
-        let mut localized =
+        let imported =
             ddb_core::import_media_paths(&local, &Default::default(), &playback::probe)?.tracks;
+        let mut localized = chapters::expand(imported);
         localized.extend(remote);
         files::add_tracks(player, localized, enqueue)
     }

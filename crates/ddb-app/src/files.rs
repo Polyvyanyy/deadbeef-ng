@@ -24,7 +24,7 @@ pub fn add(player: &Player, paths: Vec<PathBuf>, append: bool) -> io::Result<()>
         for note in result.warnings.into_iter().take(12) {
             eprintln!("deadbeef-rs: {note}");
         }
-        tracks.extend(result.tracks);
+        tracks.extend(crate::chapters::expand(result.tracks));
     }
     add_tracks(player, tracks, append)
 }
