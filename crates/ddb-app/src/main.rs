@@ -275,6 +275,8 @@ fn run(
             options: audio_options,
             profile: device_profile,
             dither: preferences::dither_mode(&prefs),
+            #[cfg(feature = "dsd")]
+            dsd_pcm_fir: preferences::dsd_pcm_fir(&prefs),
             headless,
             #[cfg(feature = "gtk4")]
             visual: visual_feed,

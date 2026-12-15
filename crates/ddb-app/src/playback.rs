@@ -25,6 +25,8 @@ pub(crate) struct Startup {
     pub options: PlaybackOptions,
     pub profile: ResolvedProfile,
     pub dither: ddb_audio::DitherMode,
+    #[cfg(feature = "dsd")]
+    pub dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
     pub headless: bool,
     #[cfg(feature = "gtk4")]
     pub visual: Option<crate::visualization::Feed>,
@@ -40,6 +42,8 @@ pub fn start(
         options,
         profile,
         dither,
+        #[cfg(feature = "dsd")]
+        dsd_pcm_fir,
         headless,
         #[cfg(feature = "gtk4")]
         visual,
@@ -69,6 +73,8 @@ pub fn start(
                 signal,
                 LoopSettings {
                     profile,
+                    #[cfg(feature = "dsd")]
+                    dsd_pcm_fir,
                     headless,
                     #[cfg(feature = "gtk4")]
                     visual,
@@ -263,6 +269,8 @@ impl SignalReporter {
 
 struct LoopSettings {
     profile: ResolvedProfile,
+    #[cfg(feature = "dsd")]
+    dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
     headless: bool,
     #[cfg(feature = "gtk4")]
     visual: Option<crate::visualization::Feed>,
@@ -278,6 +286,8 @@ fn drive(
 ) {
     let LoopSettings {
         profile,
+        #[cfg(feature = "dsd")]
+        dsd_pcm_fir,
         headless,
         #[cfg(feature = "gtk4")]
         mut visual,
@@ -350,7 +360,13 @@ fn drive(
                         && decoder.format().encoding == ddb_plugin_api::Encoding::DsdMsb
                     {
                         let rate = decoder.format().rate;
-                        let pcm = ddb_dsd::PcmDecoder::for_playback(decoder)?;
+                        let pcm = match dsd_pcm_fir.as_ref() {
+                            Ok(Some(options)) => {
+                                ddb_dsd::PcmDecoder::for_playback_with_options(decoder, *options)?
+                            }
+                            Ok(None) => ddb_dsd::PcmDecoder::for_playback(decoder)?,
+                            Err(error) => return Err(io::Error::other(error.to_string()).into()),
+                        };
                         divisor = u64::from(rate / pcm.format().rate);
                         let mut mapped = segments;
                         for segment in &mut mapped {

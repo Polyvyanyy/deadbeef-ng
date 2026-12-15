@@ -109,6 +109,85 @@ pub fn prevent_sleep(prefs: &Preferences) -> bool {
         == Some(true)
 }
 
+#[cfg(feature = "dsd")]
+const DSD_PCM_COMPONENT: &str = "dsd_pcm";
+
+#[cfg(feature = "dsd")]
+fn checked_fir_options(
+    divisor: u32,
+    cutoff_hz: u32,
+    gain_db: f64,
+) -> io::Result<ddb_dsd::PcmPlaybackOptions> {
+    if !matches!(divisor, 8 | 16 | 32)
+        || !ddb_dsd::PcmPlaybackOptions::CUTOFF_PRESETS_HZ.contains(&cutoff_hz)
+        || !(0.0..=6.0).contains(&gain_db)
+    {
+        return Err(error(
+            "Invalid DSD→PCM FIR settings. Choose Auto or a supported divisor, cutoff and gain in Sound preferences",
+        ));
+    }
+    Ok(ddb_dsd::PcmPlaybackOptions {
+        divisor,
+        cutoff_hz,
+        gain_db,
+    })
+}
+
+#[cfg(feature = "dsd")]
+pub fn dsd_pcm_fir(prefs: &Preferences) -> io::Result<Option<ddb_dsd::PcmPlaybackOptions>> {
+    let Some(fir) = prefs.components.get(DSD_PCM_COMPONENT) else {
+        return Ok(None);
+    };
+    match fir.get("mode") {
+        None => Ok(None),
+        Some(mode) if mode.as_str() == Some("auto") => Ok(None),
+        Some(mode) if mode.as_str() == Some("explicit") => {
+            let int = |key| {
+                fir.get(key)
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or_default()
+            };
+            let gain = fir
+                .get("gain_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(f64::NAN);
+            checked_fir_options(int("divisor"), int("cutoff_hz"), gain).map(Some)
+        }
+        Some(_) => Err(error(
+            "Unknown DSD→PCM FIR mode; choose Auto in Sound preferences",
+        )),
+    }
+}
+
+#[cfg(all(feature = "dsd", test))]
+mod fir_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_supported_pref_values_enter_the_explicit_fir_path() {
+        let mut prefs = Preferences::default();
+        assert_eq!(dsd_pcm_fir(&prefs).unwrap(), None);
+        prefs.set(Some(DSD_PCM_COMPONENT), "mode", "explicit".into());
+        assert!(dsd_pcm_fir(&prefs).is_err());
+        prefs.set(Some(DSD_PCM_COMPONENT), "divisor", 32.into());
+        prefs.set(Some(DSD_PCM_COMPONENT), "gain_db", 4.5.into());
+        prefs.set(Some(DSD_PCM_COMPONENT), "cutoff_hz", 50_000.into());
+        assert_eq!(
+            dsd_pcm_fir(&prefs).unwrap(),
+            Some(ddb_dsd::PcmPlaybackOptions {
+                divisor: 32,
+                cutoff_hz: 50_000,
+                gain_db: 4.5
+            }),
+        );
+        prefs.set(Some(DSD_PCM_COMPONENT), "cutoff_hz", 42_000.into());
+        assert!(dsd_pcm_fir(&prefs).is_err());
+        prefs.set(Some(DSD_PCM_COMPONENT), "mode", "auto".into());
+        assert_eq!(dsd_pcm_fir(&prefs).unwrap(), None);
+    }
+}
+
 pub fn dither_mode(prefs: &Preferences) -> ddb_audio::DitherMode {
     use ddb_audio::DitherMode;
     match prefs
