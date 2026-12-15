@@ -504,6 +504,7 @@ dependencies = [
  "ddb-output-pipewire",
  "ddb-playlist",
  "ddb-plugin-api",
+ "ddb-tags",
  "ddb-vfs",
  "serde_json",
  "signal-hook",

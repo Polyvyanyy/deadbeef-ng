@@ -1,5 +1,5 @@
 use ddb_core::{Control, TabSnapshot};
-use ddb_plugin_api::PlaylistId;
+use ddb_plugin_api::{EntryId, PlaylistId, TagMap};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -22,6 +22,13 @@ pub enum FileRequest {
         backend: AudioBackend,
     },
     PreferencesSave(PreferencesValues),
+    TrackPropertiesLoad {
+        entries: Vec<EntryId>,
+    },
+    TrackPropertiesSave {
+        entries: Vec<EntryId>,
+        changes: TagMap,
+    },
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryGroups {
@@ -61,6 +68,11 @@ pub enum FileReply {
     Loss(usize),
     Preferences(PreferencesSnapshot),
     PreferencesDevices(Vec<DeviceChoice>),
+    TrackProperties(TrackPropertiesSnapshot),
+    TrackPropertiesSaved {
+        updated: usize,
+        failures: Vec<String>,
+    },
     LibraryGroups(Vec<LibraryGroup>),
 }
 
@@ -125,6 +137,22 @@ pub struct PreferencesSnapshot {
 pub struct DeviceChoice {
     pub id: String,
     pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackPropertyValues {
+    Absent,
+    Common(Vec<String>),
+    Mixed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackPropertiesSnapshot {
+    pub entries: Vec<EntryId>,
+    pub fields: Vec<(String, TrackPropertyValues)>,
+    pub technical: Vec<(String, String)>,
+    pub editable: bool,
+    pub read_only_reason: Option<String>,
 }
 
 #[derive(Clone, Debug)]

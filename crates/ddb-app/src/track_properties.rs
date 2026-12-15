@@ -1,0 +1,277 @@
+//! Inspect selected entries and apply explicit edits to whole local files.
+use ddb_core::{Control, Player};
+use ddb_gtk4::files::{TrackPropertiesSnapshot, TrackPropertyValues};
+use ddb_plugin_api::{EntryId, TagMap, Track, TrackRange};
+use ddb_tags::{Edit, FieldValues, Metadata, Options};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io,
+    path::PathBuf,
+    sync::Arc,
+};
+
+const SIMPLE_FIELDS: [&str; 8] = [
+    "title",
+    "artist",
+    "album",
+    "album artist",
+    "track",
+    "date",
+    "genre",
+    "comment",
+];
+
+fn selected(player: &Player, ids: &[EntryId]) -> io::Result<Vec<Arc<Track>>> {
+    if ids.is_empty() || ids.len() > 128 {
+        return Err(io::Error::other("Select one to 128 tracks"));
+    }
+    let wanted: HashSet<_> = ids.iter().copied().collect();
+    let tracks: HashMap<_, _> = player
+        .snapshot()
+        .tabs
+        .iter()
+        .flat_map(|tab| tab.entries.iter())
+        .filter(|row| wanted.contains(&row.id))
+        .map(|row| (row.id, row.track.clone()))
+        .collect();
+    if tracks.len() != wanted.len() {
+        return Err(io::Error::other(
+            "The playlist selection changed; reopen Track Properties",
+        ));
+    }
+    Ok(ids.iter().map(|id| tracks[id].clone()).collect())
+}
+
+fn whole_local(track: &Track) -> Option<(PathBuf, Track)> {
+    if track.cue.is_some() || track.key.stream.is_some() || track.key.range != TrackRange::default()
+    {
+        return None;
+    }
+    let path = ddb_vfs::local_path(&track.key.uri).ok()?;
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    let mut whole = track.clone();
+    whole.key.uri = path.to_str()?.into();
+    Some((path, whole))
+}
+
+fn technical(rows: &[Arc<Track>], local: Option<(&PathBuf, &Metadata)>) -> Vec<(String, String)> {
+    if rows.len() != 1 {
+        return vec![("Selected tracks".into(), rows.len().to_string())];
+    }
+    let [track] = rows else { unreachable!() };
+    let mut info = Vec::new();
+    if let Some((path, tags)) = local {
+        info.push(("File".into(), path.display().to_string()));
+        if let Some(rate) = tags.sample_rate.or(track.sample_rate) {
+            info.push(("Sample rate".into(), format!("{rate} Hz")));
+        }
+        if let Some(channels) = tags.channels {
+            info.push(("Channels".into(), channels.to_string()));
+        }
+        if tags.duration_millis > 0 {
+            let ms = tags.duration_millis;
+            info.push((
+                "Duration".into(),
+                format!("{}:{:02}.{:03}", ms / 60_000, ms / 1_000 % 60, ms % 1_000),
+            ));
+        }
+    } else {
+        let kind = if track.cue.is_some() {
+            "CUE subtrack"
+        } else if track.key.stream.is_some() {
+            "Container stream"
+        } else {
+            "Read-only source"
+        };
+        info.push(("Source".into(), kind.into()));
+        if let Some(rate) = track.sample_rate {
+            info.push(("Sample rate".into(), format!("{rate} Hz")));
+        }
+    }
+    info
+}
+
+pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertiesSnapshot> {
+    let rows = selected(player, &entries)?;
+    let loaded: Vec<_> = rows
+        .iter()
+        .map(|track| {
+            let (path, _) = whole_local(track)?;
+            let value = ddb_tags::read_path(&path, &Options::default()).ok()?;
+            Some((path, value))
+        })
+        .collect();
+    let mut fields = ddb_tags::common_values(
+        rows.iter()
+            .zip(&loaded)
+            .map(|(row, disk)| disk.as_ref().map_or(&row.tags, |(_, value)| &value.tags)),
+    );
+    for field in SIMPLE_FIELDS {
+        fields.entry(field.into()).or_default();
+    }
+    let fields = fields
+        .into_iter()
+        .map(|(field, value)| {
+            let value = match value {
+                FieldValues::Absent => TrackPropertyValues::Absent,
+                FieldValues::Common(values) => TrackPropertyValues::Common(values),
+                FieldValues::Mixed => TrackPropertyValues::Mixed,
+            };
+            (field, value)
+        })
+        .collect();
+    let editable = loaded.iter().all(|value| {
+        value.as_ref().is_some_and(|(path, _)| {
+            std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+        })
+    });
+    let info = loaded.first().and_then(Option::as_ref).map(|(p, m)| (p, m));
+    Ok(TrackPropertiesSnapshot {
+        entries,
+        fields,
+        technical: technical(&rows, info),
+        editable,
+        read_only_reason: (!editable)
+            .then(|| "Only whole local files with readable tags can be edited together".into()),
+    })
+}
+
+pub fn save(player: &Player, ids: &[EntryId], changes: TagMap) -> io::Result<(usize, Vec<String>)> {
+    let tracks = selected(player, ids)?;
+    if changes.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    if changes.len() > 64
+        || changes.iter().any(|(key, values)| {
+            key.trim().is_empty()
+                || key.len() > 128
+                || key.chars().any(char::is_control)
+                || values.len() > 64
+                || values.iter().any(|v| v.len() > 8_192 || v.contains('\0'))
+        })
+    {
+        return Err(io::Error::other(
+            "A tag edit exceeds the field or value limit",
+        ));
+    }
+    let mut by_file = BTreeMap::new();
+    for (id, track) in ids.iter().zip(&tracks) {
+        let (path, source) = whole_local(track)
+            .ok_or_else(|| io::Error::other("The selection includes a read-only track"))?;
+        let (_, entries) = by_file.entry(path).or_insert_with(|| (source, Vec::new()));
+        entries.push(*id);
+    }
+    let edit = Edit {
+        tags: changes,
+        ..Edit::default()
+    };
+    let mut updated = 0;
+    let mut failures = Vec::new();
+    let mut tags = Vec::new();
+    for (path, (track, entries)) in by_file {
+        match ddb_tags::write_local_track(&track, &edit) {
+            Ok(()) => {
+                updated += 1;
+                match ddb_tags::read_path(&path, &Options::default()) {
+                    Ok(metadata) => {
+                        let mut refreshed = metadata.tags;
+                        if let Some(duration) = track.tags.get("duration") {
+                            refreshed
+                                .entry("duration".into())
+                                .or_insert_with(|| duration.clone());
+                        }
+                        if let Some(duration) = track.tags.get("duration_ms") {
+                            refreshed
+                                .entry("duration_ms".into())
+                                .or_insert_with(|| duration.clone());
+                        }
+                        tags.extend(entries.into_iter().map(|id| (id, refreshed.clone())));
+                    }
+                    Err(err) => failures.push(format!(
+                        "{} was saved but could not be refreshed: {err}",
+                        path.display()
+                    )),
+                }
+            }
+            Err(err) => failures.push(format!("{}: {err}", path.display())),
+        }
+    }
+    player.refresh_tags_for_entries(&tags);
+    Ok((updated, failures))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ddb_core::Command;
+
+    fn pcm_wav(samples: &[i16]) -> Vec<u8> {
+        let bytes = 2 * samples.len() as u32;
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&(36 + bytes).to_le_bytes());
+        file.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        file.extend_from_slice(&8_000_u32.to_le_bytes());
+        file.extend_from_slice(&16_000_u32.to_le_bytes());
+        file.extend_from_slice(b"\x02\0\x10\0data");
+        file.extend_from_slice(&bytes.to_le_bytes());
+        file.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        file
+    }
+
+    fn data(file: &[u8]) -> Option<&[u8]> {
+        let mut offset = 12;
+        while let Some(header) = file.get(offset..offset + 8) {
+            let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+            let start = offset + 8;
+            if &header[..4] == b"data" {
+                return file.get(start..start + size);
+            }
+            offset = start + size + (size & 1);
+        }
+        None
+    }
+
+    #[test]
+    fn properties_at_stop_apply_only_changed_metadata_and_keep_pcm() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wav = dir.path().join("fixture.wav");
+        let initial = pcm_wav(&[3, 34, -350, 700]);
+        std::fs::write(&wav, &initial)?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let mut track = ddb_playlist::uri_track(wav.to_str().unwrap());
+        track.tags.insert("duration_ms".into(), vec!["1".into()]);
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track],
+        })?;
+        let before = player.snapshot();
+        let id = before.tabs[0].entries[0].id;
+        let loaded = load(&player, vec![id])?;
+        assert!(loaded.editable);
+        assert!(loaded
+            .fields
+            .iter()
+            .any(|(name, value)| name == "title" && matches!(value, TrackPropertyValues::Absent)));
+        let (updated, failures) = save(
+            &player,
+            &[id],
+            TagMap::from([("title".into(), vec!["Verified fixture".into()])]),
+        )?;
+        assert_eq!((updated, failures.len()), (1, 0));
+        let after = player.snapshot();
+        let tags = &after.tabs[0].entries[0].track.tags;
+        assert_eq!(tags["title"], ["Verified fixture"]);
+        assert_eq!(tags["duration_ms"], ["1"]);
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(data(&std::fs::read(wav)?), data(&initial));
+        Ok(())
+    }
+}

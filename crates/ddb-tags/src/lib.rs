@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod dsf;
+mod selection;
+
+pub use selection::{common_values, write_local_track, FieldValues};
 
 use ddb_plugin_api::{Media, MetadataProvider, TagMap, TrackKey};
 use lofty::{
@@ -480,6 +483,137 @@ mod tests {
         assert_eq!(found.tags["title"], ["Title"]);
         assert_eq!(found.sample_rate, Some(44100));
     }
+    #[test]
+    fn selection_summary_keeps_order_and_distinguishes_missing_fields() {
+        let artists = vec!["A".into(), "B".into(), "A".into()];
+        let a = TagMap::from([
+            ("artist".into(), artists.clone()),
+            ("credits".into(), vec!["A".into(), "B".into()]),
+            ("album".into(), vec!["Collection".into()]),
+            ("comment".into(), vec![]),
+            ("title".into(), vec!["".into()]),
+        ]);
+        let b = TagMap::from([
+            ("artist".into(), artists.clone()),
+            ("credits".into(), vec!["B".into(), "A".into()]),
+            ("genre".into(), vec!["Jazz".into()]),
+            ("comment".into(), vec![]),
+            ("title".into(), vec!["".into()]),
+        ]);
+        let fields = common_values([&a, &b]);
+        assert_eq!(fields["artist"], FieldValues::Common(artists));
+        assert_eq!(fields["credits"], FieldValues::Mixed);
+        assert_eq!(fields["album"], FieldValues::Mixed);
+        assert_eq!(fields["genre"], FieldValues::Mixed);
+        assert_eq!(fields["title"], FieldValues::Common(vec!["".into()]));
+        assert_eq!(
+            fields.get("comment").cloned().unwrap_or_default(),
+            FieldValues::Absent
+        );
+        assert!(common_values([]).is_empty());
+    }
+
+    fn wav_data(bytes: &[u8]) -> &[u8] {
+        let mut chunks = &bytes[12..];
+        while !chunks.is_empty() {
+            let length = u32::from_le_bytes(chunks[4..8].try_into().unwrap()) as usize;
+            if &chunks[..4] == b"data" {
+                return &chunks[8..8 + length];
+            }
+            chunks = &chunks[8 + length + length % 2..];
+        }
+        panic!("WAV data chunk missing");
+    }
+
+    fn local_track(path: &Path) -> ddb_plugin_api::Track {
+        ddb_plugin_api::Track {
+            key: TrackKey {
+                uri: path.to_str().unwrap().into(),
+                stream: None,
+                range: Default::default(),
+            },
+            sample_rate: None,
+            tags: TagMap::new(),
+            cue: None,
+        }
+    }
+
+    #[test]
+    fn local_tag_edits_keep_unedited_mixed_values_and_pcm_bytes() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.wav");
+        let second = directory.path().join("second.wav");
+        for (path, artist) in [(&first, "Artist A"), (&second, "Artist B")] {
+            fs::write(path, wav())?;
+            write_path(
+                path,
+                &Edit {
+                    tags: TagMap::from([("artist".into(), vec![artist.into()])]),
+                    target: Some(TagSource::Riff),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let a = read_path(&first, &Options::default())?;
+        let b = read_path(&second, &Options::default())?;
+        let fields = common_values([&a.tags, &b.tags]);
+        assert_eq!(fields["artist"], FieldValues::Mixed);
+
+        let original = fs::read(&first)?;
+        let other = fs::read(&second)?;
+        let first_track = local_track(&first);
+        write_local_track(&first_track, &Edit::default())?;
+        assert_eq!(fs::read(&first)?, original);
+        write_local_track(
+            &first_track,
+            &Edit {
+                tags: TagMap::from([("title".into(), vec!["Edited title".into()])]),
+                target: Some(TagSource::Riff),
+                ..Default::default()
+            },
+        )?;
+        let changed = read_path(&first, &Options::default())?;
+        assert_eq!(changed.tags["artist"], ["Artist A"]);
+        assert_eq!(changed.tags["title"], ["Edited title"]);
+        assert_eq!(fs::read(&second)?, other);
+        assert_eq!(wav_data(&fs::read(&first)?), wav_data(&original));
+        Ok(())
+    }
+
+    #[test]
+    fn tag_edit_does_not_open_a_cue_image_or_other_virtual_source() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("image.wav");
+        let original = wav();
+        fs::write(&path, &original)?;
+        let whole = local_track(&path);
+        let mut cue = whole.clone();
+        cue.cue = Some(ddb_plugin_api::CueRef {
+            sheet_uri: directory.path().join("image.cue").to_str().unwrap().into(),
+            number: 1,
+            embedded: false,
+        });
+        let mut bounded = whole.clone();
+        bounded.key.range.end = Some(2);
+        let mut stream = whole.clone();
+        stream.key.stream = Some(0);
+        let mut remote = whole.clone();
+        remote.key.uri = "https://example.invalid/image.wav".into();
+        let mut archive = whole;
+        archive.key.uri = "zip://local/".into();
+        let edit = Edit {
+            tags: TagMap::from([("title".into(), vec!["Not applied".into()])]),
+            target: Some(TagSource::Riff),
+            ..Default::default()
+        };
+        for virtual_track in [cue, bounded, stream, remote, archive] {
+            let error = write_local_track(&virtual_track, &edit).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
+
     #[test]
     fn replacing_unmapped_vorbis_field_uses_case_insensitive_identity() {
         let mut tag = Tag::new(TagType::VorbisComments);

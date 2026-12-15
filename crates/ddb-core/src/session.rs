@@ -42,6 +42,8 @@ impl TryFrom<Key> for TrackKey {
 struct SaveOrigin {
     path: PathBuf,
     entries: Vec<Key>,
+    #[serde(default)]
+    tags_dirty: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct SaveTab {
@@ -126,6 +128,7 @@ impl Player {
                     origin: tab.origin.as_ref().map(|origin| SaveOrigin {
                         path: origin.path.clone(),
                         entries: origin.signature.iter().map(Key::from).collect(),
+                        tags_dirty: origin.tags_dirty,
                     }),
                 })
             })
@@ -234,6 +237,7 @@ impl Player {
                     }
                     Ok(Origin {
                         path: origin.path,
+                        tags_dirty: origin.tags_dirty,
                         signature: origin
                             .entries
                             .into_iter()

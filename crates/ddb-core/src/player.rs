@@ -2,7 +2,8 @@
 pub(crate) mod session;
 
 use crate::*;
-use ddb_plugin_api::TrackKey;
+use ddb_playlist::Format as PlaylistFormat;
+use ddb_plugin_api::{TagMap, TrackKey};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
@@ -24,6 +25,7 @@ fn bad(message: &'static str) -> io::Error {
 struct Origin {
     path: PathBuf,
     signature: Vec<TrackKey>,
+    tags_dirty: bool,
 }
 
 #[derive(Clone)]
@@ -82,6 +84,38 @@ impl Tab {
             .collect()
     }
 
+    fn is_dirty(&self) -> bool {
+        self.origin
+            .as_ref()
+            .map_or(!self.data.entries.is_empty(), |origin| {
+                origin.tags_dirty || origin.signature != self.signature()
+            })
+    }
+
+    fn refresh_tracks(&mut self, tracks: &BTreeMap<EntryId, Arc<Track>>) -> bool {
+        if !self
+            .data
+            .entries
+            .iter()
+            .any(|row| tracks.contains_key(&row.id))
+        {
+            return false;
+        }
+        self.data.entries = self
+            .data
+            .entries
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                if let Some(track) = tracks.get(&row.id) {
+                    row.track = track.clone();
+                }
+                row
+            })
+            .collect();
+        true
+    }
+
     fn sort(&mut self, entries: &mut [Entry]) {
         let Some(sort) = &self.sort else { return };
         entries.sort_by_cached_key(|e| {
@@ -99,6 +133,26 @@ impl Tab {
             }
         });
     }
+}
+
+fn exported_tags_changed(format: PlaylistFormat, track: &Track, tags: &TagMap) -> bool {
+    if !ddb_playlist::can_represent(format, track) {
+        return false;
+    }
+    let fields: &[&str] = match format {
+        PlaylistFormat::Json => return track.tags != *tags,
+        PlaylistFormat::M3u | PlaylistFormat::M3u8 | PlaylistFormat::Xspf => {
+            &["title", "artist", "duration"]
+        }
+        PlaylistFormat::Pls => &["title", "duration"],
+        PlaylistFormat::Dbpl => return false,
+    };
+    fn first_value<'a>(map: &'a TagMap, field: &str) -> Option<&'a String> {
+        map.get(field).and_then(|values| values.first())
+    }
+    fields
+        .iter()
+        .any(|field| first_value(&track.tags, field) != first_value(tags, field))
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -997,14 +1051,7 @@ impl Player {
     pub fn close_tab(&self, id: PlaylistId, discard_unsaved: bool) -> io::Result<()> {
         let mut state = self.lock();
         let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
-        if !discard_unsaved
-            && tab
-                .origin
-                .as_ref()
-                .map_or(!tab.data.entries.is_empty(), |origin| {
-                    origin.signature != tab.signature()
-                })
-        {
+        if !discard_unsaved && tab.is_dirty() {
             return Err(io::Error::other("playlist has unsaved changes"));
         }
         state.tabs.remove(&id);
@@ -1072,6 +1119,7 @@ impl Player {
         tab.origin = Some(Origin {
             signature: tab.signature(),
             path,
+            tags_dirty: false,
         });
         state.tabs.insert(id, tab);
         state.active = id;
@@ -1092,12 +1140,7 @@ impl Player {
     pub fn playlist_dirty(&self, id: PlaylistId) -> io::Result<bool> {
         let state = self.lock();
         let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
-        Ok(tab
-            .origin
-            .as_ref()
-            .map_or(!tab.data.entries.is_empty(), |origin| {
-                origin.signature != tab.signature()
-            }))
+        Ok(tab.is_dirty())
     }
 
     pub fn save_playlist(
@@ -1159,9 +1202,19 @@ impl Player {
             .collect();
         let mut state = self.lock();
         if let Some(tab) = state.tabs.get_mut(&id) {
+            let tags_dirty = !Arc::ptr_eq(&snapshot, &tab.data.entries) && {
+                let saved: BTreeMap<_, _> =
+                    snapshot.iter().map(|row| (row.id, &row.track)).collect();
+                tab.data.entries.iter().any(|row| {
+                    saved
+                        .get(&row.id)
+                        .is_some_and(|old| exported_tags_changed(fmt, old, &row.track.tags))
+                })
+            };
             tab.origin = Some(Origin {
                 path: candidate,
                 signature,
+                tags_dirty,
             });
         }
         state.changed();
@@ -1335,6 +1388,69 @@ impl Player {
         state.remember([(id, old)]);
         state.changed();
         Ok(())
+    }
+
+    /// Replace tag maps already reread by the caller without touching the media files.
+    ///
+    /// Only existing IDs are updated. If an ID appears twice, the last map wins.
+    /// Returns the number of changed rows; stale IDs and identical maps are no-ops.
+    pub fn refresh_tags_for_entries(&self, updates: &[(EntryId, TagMap)]) -> usize {
+        if updates.is_empty() {
+            return 0;
+        }
+        let tags: BTreeMap<_, _> = updates.iter().map(|(id, tags)| (*id, tags)).collect();
+        let mut state = self.lock();
+        if state.closed {
+            return 0;
+        }
+        let mut refreshed = BTreeMap::new();
+        for tab in state.tabs.values_mut() {
+            let format = tab.origin.as_ref().and_then(|origin| {
+                origin
+                    .path
+                    .to_str()
+                    .and_then(|path| PlaylistFormat::from_name(path).ok())
+            });
+            let mut tags_dirty = false;
+            for row in tab.data.entries.iter() {
+                let Some(&values) = tags.get(&row.id) else {
+                    continue;
+                };
+                if *values == row.track.tags {
+                    continue;
+                }
+                tags_dirty |=
+                    format.is_some_and(|format| exported_tags_changed(format, &row.track, values));
+                let mut track = (*row.track).clone();
+                track.tags = values.clone();
+                refreshed.insert(row.id, Arc::new(track));
+            }
+            if tags_dirty {
+                if let Some(origin) = &mut tab.origin {
+                    origin.tags_dirty = true;
+                }
+            }
+            if tab.refresh_tracks(&refreshed) {
+                tab.data.revision = tab.data.revision.wrapping_add(1);
+            }
+        }
+        if refreshed.is_empty() {
+            return 0;
+        }
+        if let Some(row) = &mut state.playing {
+            if let Some(track) = refreshed.get(&row.id) {
+                row.track = track.clone();
+            }
+        }
+        // Playlist undo/redo restores structure, not an old view of on-disk tags.
+        let State { undo, redo, .. } = &mut *state;
+        for edit in undo.iter_mut().chain(redo.iter_mut()) {
+            for tab in edit.before.values_mut().chain(edit.after.values_mut()) {
+                tab.refresh_tracks(&refreshed);
+            }
+        }
+        state.changed();
+        refreshed.len()
     }
 
     pub fn history(&self) -> Vec<HistoryEntry> {
@@ -1946,6 +2062,91 @@ mod tests {
             assert!(player.report_error(head.epoch, "unavailable"));
         }
         assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn tag_refresh_updates_now_playing_without_resetting_the_row_or_transport() -> io::Result<()> {
+        use ddb_plugin_api::{CueRef, TrackRange};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("list.json");
+        let session = dir.path().join("session.json");
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let mut track = ddb_playlist::uri_track("album.flac");
+        track.key.range = TrackRange::new(44_100, Some(88_200))?;
+        track.sample_rate = Some(44_100);
+        track.cue = Some(CueRef {
+            sheet_uri: "album.cue".into(),
+            number: 2,
+            embedded: false,
+        });
+        track.tags = TagMap::from([("title".into(), vec!["Before".into()])]);
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track.clone(), track.clone()],
+        })?;
+        let initial = player.snapshot();
+        let a = initial.tabs[0].entries[0].id;
+        let b = initial.tabs[0].entries[1].id;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![a, b],
+        })?;
+        player.apply(Command::PlayEntry(a))?;
+        let head = player.snapshot().playhead;
+        assert!(player.report_ready(head.epoch, 44_100, Some(44_100), true));
+        assert!(player.report_position(head.epoch, 12_345));
+        player.apply(Command::Pause)?;
+        player.enqueue(&[b])?;
+        player.save_playlist(tab, Some(&path), false, false)?;
+        player.rename_tab(tab, "Renamed".into())?;
+        let before = player.snapshot();
+        assert!(!player.playlist_dirty(tab)?);
+
+        let tags = TagMap::from([("title".into(), vec!["After".into(), "Encore".into()])]);
+        assert_eq!(player.refresh_tags_for_entries(&[(a, tags.clone())]), 1);
+        let after = player.snapshot();
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.active, before.active);
+        assert_eq!(after.queue, before.queue);
+        assert_eq!(after.tabs[0].selected, before.tabs[0].selected);
+        assert_eq!(
+            after.tabs[0].revision,
+            before.tabs[0].revision.wrapping_add(1)
+        );
+        assert_eq!(after.version, before.version.wrapping_add(1));
+        let current = &after.tabs[0].entries[0];
+        assert_eq!(current.id, a);
+        assert_eq!(current.track.key, track.key);
+        assert_eq!(current.track.cue, track.cue);
+        assert_eq!(current.track.sample_rate, track.sample_rate);
+        assert_eq!(current.track.tags, tags);
+        assert!(Arc::ptr_eq(after.playing.as_ref().unwrap(), &current.track));
+        assert_eq!(after.tabs[0].entries[1], before.tabs[0].entries[1]);
+        assert_eq!(before.playing.as_ref().unwrap().tags, track.tags);
+        assert!(player.playlist_dirty(tab)?);
+
+        player.apply(Command::Undo)?;
+        let undone = player.snapshot();
+        assert_eq!(undone.tabs[0].title, initial.tabs[0].title);
+        assert_eq!(undone.tabs[0].entries[0].track.tags, tags);
+        player.apply(Command::Redo)?;
+        let redone = player.snapshot();
+        assert_eq!(redone.tabs[0].title, "Renamed");
+        assert_eq!(redone.tabs[0].entries[0].track.tags, tags);
+
+        player.save_session(&session)?;
+        assert!(Player::load_session(&session)?.playlist_dirty(tab)?);
+        player.save_playlist(tab, None, false, false)?;
+        assert!(!player.playlist_dirty(tab)?);
+        assert_eq!(player.refresh_tags_for_entries(&[(a, tags)]), 0);
+        player.remove_entries(tab, &[a])?;
+        let removed = player.snapshot();
+        assert_eq!(player.refresh_tags_for_entries(&[(a, TagMap::new())]), 0);
+        assert_eq!(player.snapshot(), removed);
+        Ok(())
     }
 
     #[test]

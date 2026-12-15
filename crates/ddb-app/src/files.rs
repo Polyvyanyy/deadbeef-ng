@@ -134,6 +134,15 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         let p = self.player.as_ref();
         let operation = || -> io::Result<FileReply> {
             match request {
+                FileRequest::TrackPropertiesLoad { entries } => {
+                    return Ok(FileReply::TrackProperties(crate::track_properties::load(
+                        p, entries,
+                    )?));
+                }
+                FileRequest::TrackPropertiesSave { entries, changes } => {
+                    let (updated, failures) = crate::track_properties::save(p, &entries, changes)?;
+                    return Ok(FileReply::TrackPropertiesSaved { updated, failures });
+                }
                 FileRequest::PreferencesLoad => {
                     let prefs = self
                         .preferences

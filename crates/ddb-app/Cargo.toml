@@ -15,7 +15,7 @@ default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tr
 cli = []
 dsd = ["dep:ddb-dsd"]
 ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
-gtk4 = ["dep:ddb-gtk4"]
+gtk4 = ["dep:ddb-gtk4", "dep:ddb-tags"]
 mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
 hotkeys = ["dep:ddb-desktop", "ddb-desktop/hotkeys"]
@@ -37,6 +37,7 @@ ddb-decoders = { path = "../ddb-decoders" }
 ddb-dsd = { path = "../ddb-dsd", optional = true }
 ddb-cli = { path = "../ddb-cli" }
 ddb-gtk4 = { path = "../ddb-gtk4", optional = true }
+ddb-tags = { path = "../ddb-tags", optional = true }
 ddb-desktop = { path = "../ddb-desktop", optional = true, default-features = false }
 ddb-output-pipewire = { path = "../ddb-output-pipewire", optional = true }
 ddb-output-alsa = { path = "../ddb-output-alsa", optional = true }

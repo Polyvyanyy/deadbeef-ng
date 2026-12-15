@@ -8,6 +8,8 @@ mod playback;
 mod preferences;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
+#[cfg(feature = "gtk4")]
+mod track_properties;
 
 use ddb_cli::{
     ipc::{Address, Reply, Server},
