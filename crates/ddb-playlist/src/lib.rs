@@ -425,6 +425,7 @@ fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
                 tags.insert(key.to_owned(), vec![x.to_string()]);
             }
         }
+        let mut sample_rate = None;
         let flags = if minor == 2 {
             u32::from_le_bytes(*inp.block::<4>()?)
         } else {
@@ -442,6 +443,11 @@ fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
             let value = inp.text(n)?;
             match key {
                 ":URI" => uri = value,
+                ":SAMPLERATE" => {
+                    // A DBPL stores the decoder's reported rate here, not
+                    // in the legacy fixed fields. Unknown rates stay unknown.
+                    sample_rate = value.parse::<u32>().ok().filter(|rate| *rate != 0);
+                }
                 ":STARTSAMPLE" => {
                     start = value
                         .parse()
@@ -473,6 +479,7 @@ fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
             Some(end as u64 + 1)
         };
         track.key.range = TrackRange::new(start, end)?;
+        track.sample_rate = sample_rate;
         track.key.stream = (number > 0 && start == 0 && end.is_none()).then_some(number as u32);
         track.tags = tags;
         if duration.is_finite() && duration >= 0.0 {
@@ -785,6 +792,64 @@ mod tests {
         assert_eq!(result[0].key.uri, "file:///music/%D0%B0%20%26%20b.flac");
         assert_eq!(result[0].tags["title"], ["a < b & c"]);
     }
+    #[test]
+    fn dbpl_retains_valid_sample_rates_for_independent_virtual_ranges() -> io::Result<()> {
+        fn text(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        let rates = [
+            Some("44100"),
+            Some("48000"),
+            Some("0"),
+            Some("-1"),
+            Some("4294967296"),
+            Some("44.1 kHz"),
+            None,
+        ];
+        let mut bytes = b"DBPL\x01\x02".to_vec();
+        bytes.extend_from_slice(&(rates.len() as u32).to_le_bytes());
+        for (i, rate) in rates.iter().enumerate() {
+            text(&mut bytes, if i == 0 { "disc-a.wav" } else { "disc-b.wav" });
+            bytes.push(0); // Decoder ID.
+            bytes.extend_from_slice(&(i as i16 + 1).to_le_bytes());
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&587i32.to_le_bytes()); // Legacy inclusive end.
+            bytes.extend_from_slice(&1.0f32.to_le_bytes());
+            bytes.push(0); // File type.
+            for value in [0.0f32, 1.0, 0.0, 1.0] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // Subtrack.
+            bytes.extend_from_slice(&(1 + u16::from(rate.is_some())).to_le_bytes());
+            text(&mut bytes, "artist");
+            text(&mut bytes, "First\0Second");
+            if let Some(rate) = rate {
+                text(&mut bytes, ":SAMPLERATE");
+                text(&mut bytes, rate);
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // Playlist metadata count.
+
+        let tracks = Format::Dbpl.import(&bytes, "/fixture/two-images.dbpl")?;
+        assert_eq!(tracks[0].key.uri, "/fixture/disc-a.wav");
+        assert_eq!(tracks[1].key.uri, "/fixture/disc-b.wav");
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.sample_rate)
+                .collect::<Vec<_>>(),
+            [Some(44_100), Some(48_000), None, None, None, None, None]
+        );
+        for track in tracks {
+            assert_eq!(track.key.range, TrackRange::new(0, Some(588))?);
+            assert_eq!(track.tags["artist"], ["First", "Second"]);
+            assert!(!track.tags.contains_key(":samplerate"));
+            assert!(track.key.stream.is_none() && track.cue.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn truncated_dbpl_is_rejected() {
         assert!(Format::Dbpl
