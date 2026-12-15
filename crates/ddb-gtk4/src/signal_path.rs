@@ -1,5 +1,8 @@
 //! Read-only playback diagnostics with separate source, transport and graph observations.
-use ddb_core::{PlaybackStatus, SignalPath, SignalPathFailure, SignalProcessing, Snapshot};
+use ddb_core::{
+    PlaybackStatus, SignalDither, SignalDsp, SignalDspStages, SignalPath, SignalPathFailure,
+    SignalProcessing, Snapshot,
+};
 use ddb_plugin_api::{BitOrder, DsdWord, Encoding, Format, WireEncoding, WireFormat};
 use gtk::{glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
@@ -47,9 +50,7 @@ impl Readout {
             source: path
                 .and_then(|path| path.source)
                 .or_else(|| active.then_some(head.source_format).flatten()),
-            processing: path
-                .and_then(|path| processing(&path.processing))
-                .map(str::to_owned),
+            processing: path.and_then(processing_text),
             accepted: path
                 .and_then(|path| path.wire)
                 .or_else(|| active.then_some(head.wire_format).flatten()),
@@ -62,17 +63,81 @@ impl Readout {
     }
 }
 
-fn processing(processing: &SignalProcessing) -> Option<&'static str> {
-    match processing {
-        SignalProcessing::Unknown => None,
-        SignalProcessing::Bypassed => {
-            Some("Player DSP bypass reported; this does not verify later stages.")
-        }
-        SignalProcessing::Pcm => {
-            Some("PCM playback pipeline; individual DSP stages were not reported.")
-        }
-        SignalProcessing::DsdToPcm => Some("DSD converted to PCM."),
+fn stage_names(stages: SignalDspStages) -> Vec<&'static str> {
+    let mut names = [
+        (stages.parametric_eq, "Parametric EQ"),
+        (stages.bs2b, "BS2B crossfeed"),
+        (stages.fir_convolver, "FIR convolver"),
+        (stages.pitch_tempo, "Pitch/tempo"),
+        (stages.resampler, "Player resampler"),
+    ]
+    .into_iter()
+    .filter_map(|(reported, name)| reported.then_some(name))
+    .collect::<Vec<_>>();
+    if let Some(mode) = stages.dither {
+        names.push(match mode {
+            SignalDither::Tpdf => "TPDF dither",
+            SignalDither::NoiseShaped => "Noise-shaped dither",
+        });
     }
+    names
+}
+
+fn dsp_text(mut dsp: SignalDsp, wire: WireFormat) -> String {
+    // Dither is only evidence of application-side integer precision reduction.
+    let floating = wire.encoding == WireEncoding::F32Le;
+    if floating {
+        dsp.prepared.dither = None;
+        dsp.submitted.dither = None;
+    }
+    let reported = stage_names(dsp.submitted);
+    let pending = stage_names(SignalDspStages {
+        parametric_eq: dsp.prepared.parametric_eq && !dsp.submitted.parametric_eq,
+        bs2b: dsp.prepared.bs2b && !dsp.submitted.bs2b,
+        fir_convolver: dsp.prepared.fir_convolver && !dsp.submitted.fir_convolver,
+        pitch_tempo: dsp.prepared.pitch_tempo && !dsp.submitted.pitch_tempo,
+        resampler: dsp.prepared.resampler && !dsp.submitted.resampler,
+        dither: dsp
+            .prepared
+            .dither
+            .filter(|mode| Some(*mode) != dsp.submitted.dither),
+    });
+    let mut lines = vec![if reported.is_empty() {
+        "No listed stages reported in submitted PCM.".to_owned()
+    } else {
+        format!("Reported in submitted PCM: {}.", reported.join(", "))
+    }];
+    if !pending.is_empty() {
+        lines.push(format!(
+            "Prepared, not reported in submitted PCM: {}.",
+            pending.join(", ")
+        ));
+    }
+    if floating {
+        lines.push("Dither is not used for this floating-point transport.".to_owned());
+    } else if dsp.submitted.dither.is_none() {
+        lines.push("No dither reported in submitted PCM.".to_owned());
+    }
+    lines.push(
+        "Only the listed player stages are tracked; this is not a complete DSP chain.".to_owned(),
+    );
+    lines.join("\n")
+}
+
+fn processing_text(path: &SignalPath) -> Option<String> {
+    let summary = match path.processing {
+        SignalProcessing::Unknown => return None,
+        SignalProcessing::Bypassed => {
+            return Some("Player DSP bypass reported; this does not verify later stages.".into())
+        }
+        SignalProcessing::Pcm => "PCM playback pipeline.",
+        SignalProcessing::DsdToPcm => "DSD converted to PCM.",
+    };
+    let details = match (path.wire, path.dsp) {
+        (Some(wire), Some(dsp)) if !wire.is_passthrough() => dsp_text(dsp, wire),
+        _ => "Individual player DSP stages were not reported for this path.".to_owned(),
+    };
+    Some(format!("{summary}\n{details}"))
 }
 
 impl GraphView {
@@ -117,6 +182,17 @@ fn failure_text(failure: &SignalPathFailure) -> String {
     let mut lines = vec![failure.reason.clone()];
     if let Some(source) = attempt.source {
         lines.push(format!("Attempted source: {}", source_format(source)));
+    }
+    if let Some(wire) = attempt.wire {
+        lines.push(format!(
+            "Output accepted during the attempt: {}",
+            wire_format(wire)
+        ));
+    }
+    if let Some(processing) = processing_text(attempt) {
+        lines.push(format!(
+            "Player processing during the attempt: {processing}"
+        ));
     }
     if let Some(rate) = attempt.expected_dop_rate_hz {
         lines.push(format!("Required DoP carrier: {rate} Hz"));
@@ -280,7 +356,7 @@ impl Dialog {
             .title("Signal Path")
             .transient_for(owner)
             .default_width(660)
-            .default_height(385)
+            .default_height(470)
             .build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -518,6 +594,162 @@ mod tests {
         assert!(example.contains("default.clock.allowed-rates = [ 44100 48000 176400 ]"));
         assert!(!example.contains("force-rate"));
         assert_eq!(rate_hint(0), None);
+    }
+
+    fn pcm(encoding: WireEncoding, observed: SignalDsp) -> SignalPath {
+        SignalPath {
+            epoch: 7,
+            source: Some(Format {
+                rate: 48_000,
+                channels: 2,
+                channel_mask: 3,
+                encoding: Encoding::S32 { valid_bits: 16 },
+            }),
+            wire: Some(WireFormat {
+                rate: 48_000,
+                channels: 2,
+                channel_mask: 3,
+                encoding,
+            }),
+            processing: SignalProcessing::Pcm,
+            dsp: Some(observed),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_submitted_integer_dither_is_listed_as_applied() {
+        let mut path = pcm(
+            WireEncoding::S16Le,
+            SignalDsp {
+                prepared: SignalDspStages {
+                    dither: Some(SignalDither::NoiseShaped),
+                    ..Default::default()
+                },
+                submitted: Default::default(),
+            },
+        );
+        let pending = processing_text(&path).unwrap();
+        assert!(pending.contains("No listed stages reported in submitted PCM."));
+        assert!(pending.contains("Prepared, not reported in submitted PCM: Noise-shaped dither."));
+        assert!(pending.contains("No dither reported in submitted PCM."));
+        assert!(!pending.contains("no effects"));
+
+        path.dsp.as_mut().unwrap().submitted.dither = Some(SignalDither::NoiseShaped);
+        let active = processing_text(&path).unwrap();
+        assert!(active.contains("Reported in submitted PCM: Noise-shaped dither."));
+        assert!(!active.contains("Prepared"));
+        assert!(!active.contains("No dither"));
+
+        // Float cannot claim integer dithering, even with stale stage metadata.
+        path.wire.as_mut().unwrap().encoding = WireEncoding::F32Le;
+        let float = processing_text(&path).unwrap();
+        assert!(float.contains("Dither is not used for this floating-point transport."));
+        assert!(!float.contains("Noise-shaped"));
+    }
+
+    #[test]
+    fn actual_signal_path_dialog_keeps_submitted_prepared_and_rejected_separate() {
+        use ddb_core::Playhead;
+        use ddb_plugin_api::EntryId;
+        use std::sync::Arc;
+
+        if std::env::var("DDB_TEST_SIGNAL_DSP_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.deadbeef_rs.signal_test")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let owner = gtk::ApplicationWindow::new(&app);
+        let (window, dialog) = Dialog::new(&owner);
+        window.present();
+
+        let submitted = SignalDspStages {
+            bs2b: true,
+            fir_convolver: true,
+            ..Default::default()
+        };
+        let path = pcm(
+            WireEncoding::F32Le,
+            SignalDsp {
+                prepared: SignalDspStages {
+                    parametric_eq: true,
+                    pitch_tempo: true,
+                    resampler: true,
+                    ..submitted
+                },
+                submitted,
+            },
+        );
+        let mut snapshot = Snapshot {
+            playhead: Playhead {
+                entry: Some(EntryId(3)),
+                epoch: 7,
+                status: PlaybackStatus::Playing,
+                ..Default::default()
+            },
+            signal_path: Some(Arc::new(path.clone())),
+            ..Default::default()
+        };
+        dialog.show(&Readout::from_snapshot(&snapshot));
+        let text = dialog.processing.text();
+        assert!(text.contains("Reported in submitted PCM: BS2B crossfeed, FIR convolver."));
+        assert!(text.contains(
+            "Prepared, not reported in submitted PCM: Parametric EQ, Pitch/tempo, Player resampler."
+        ));
+        assert!(text.contains("Dither is not used for this floating-point transport."));
+        assert!(dialog.current.is_visible());
+        assert!(!dialog.last_failure.is_visible());
+        assert!(dialog
+            .graph
+            .text()
+            .contains("PipeWire graph clock: not measured"));
+
+        // An output release or unobserved path cannot keep an applied stage.
+        let stale = Arc::make_mut(snapshot.signal_path.as_mut().unwrap());
+        stale.dsp = None;
+        stale.wire = None;
+        dialog.show(&Readout::from_snapshot(&snapshot));
+        assert!(dialog.processing.text().contains("were not reported"));
+        assert!(!dialog.processing.text().contains("BS2B"));
+
+        let raw = Arc::make_mut(snapshot.signal_path.as_mut().unwrap());
+        raw.processing = SignalProcessing::Bypassed;
+        raw.wire = Some(WireFormat {
+            encoding: WireEncoding::DopS32Le,
+            ..path.wire.unwrap()
+        });
+        dialog.show(&Readout::from_snapshot(&snapshot));
+        assert!(dialog
+            .processing
+            .text()
+            .contains("Player DSP bypass reported"));
+        assert!(!dialog.processing.text().contains("Dither"));
+
+        snapshot.playhead.status = PlaybackStatus::Stopped;
+        snapshot.playhead.epoch = 8;
+        snapshot.signal_path_failure = Some(Arc::new(SignalPathFailure {
+            attempted: path,
+            reason: "Synthetic transport rejected".into(),
+        }));
+        dialog.show(&Readout::from_snapshot(&snapshot));
+        assert!(!dialog.current.is_visible());
+        assert!(dialog.inactive.is_visible());
+        assert!(dialog.last_failure.is_visible());
+        assert!(dialog
+            .failure_text
+            .text()
+            .contains("Synthetic transport rejected"));
+        assert!(dialog
+            .failure_text
+            .text()
+            .contains("Player processing during the attempt"));
+        assert!(dialog.failure_text.text().contains("BS2B crossfeed"));
+        assert!(!dialog.processing.text().contains("BS2B"));
+        window.close();
     }
 
     #[test]
