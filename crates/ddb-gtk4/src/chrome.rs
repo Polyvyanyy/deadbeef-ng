@@ -1,5 +1,7 @@
 //! Menu, transport, tabs, and status around the configurable central layout.
+use crate::playlist::TrackLength;
 use ddb_core::{Command, Control, LoopMode, PlaybackStatus, SeekTarget, ShuffleMode, Snapshot};
+use ddb_plugin_api::Entry;
 use gtk::{gio, glib, prelude::*};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -433,9 +435,39 @@ pub fn clock_text(seconds: u64) -> String {
     }
 }
 
+fn track_summary(entries: &[Entry], length: &TrackLength) -> String {
+    let count = entries.len();
+    let mut known = 0;
+    let mut millisecond = 0_u128;
+    for entry in entries {
+        if let Some(duration) = length.millis(&entry.track) {
+            known += 1;
+            millisecond += u128::from(duration);
+        }
+    }
+    let secs = (millisecond + 500) / 1000;
+    let tracks = track_count(count);
+    let time = format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+    let scope = if known == count {
+        "total playtime"
+    } else {
+        "known playtime"
+    };
+    format!("{tracks} | {time} {scope}")
+}
+
+fn track_count(count: usize) -> String {
+    if count == 1 {
+        "1 track".into()
+    } else {
+        format!("{count} tracks")
+    }
+}
+
 pub fn track_totals(model: &crate::model::PlaylistModel, label: &gtk::Label) {
     let weak = label.downgrade();
     let sequence = Rc::new(Cell::new(0_u64));
+    let length = TrackLength::new();
     model.connect_items_changed(move |model, _, _, _| {
         let Some(label) = weak.upgrade() else {
             return;
@@ -443,54 +475,88 @@ pub fn track_totals(model: &crate::model::PlaylistModel, label: &gtk::Label) {
         let current = sequence.get().wrapping_add(1);
         sequence.set(current);
         let data = model.snapshot();
-        let count = data.entries.len();
         let weak = label.downgrade();
         let sequence = sequence.clone();
-        label.set_label(&format!("{count} tracks"));
+        let length = length.clone();
+        label.set_label(&track_count(data.entries.len()));
         glib::MainContext::default().spawn_local(async move {
-            let summary = gio::spawn_blocking(move || {
-                let mut known = 0;
-                let mut millisecond = 0_u128;
-                for entry in data.entries.iter() {
-                    let track = &entry.track;
-                    let duration = track
-                        .key
-                        .range
-                        .len()
-                        .zip(track.sample_rate.filter(|&rate| rate != 0))
-                        .map(|(frames, rate)| u128::from(frames) * 1000 / u128::from(rate))
-                        .or_else(|| {
-                            track
-                                .tags
-                                .get("duration_ms")
-                                .and_then(|values| values.first())
-                                .and_then(|value| value.parse().ok())
-                        });
-                    if let Some(duration) = duration {
-                        known += 1;
-                        millisecond = millisecond.saturating_add(duration);
-                    }
+            let summary = gio::spawn_blocking(move || track_summary(&data.entries, &length)).await;
+            if sequence.get() == current {
+                if let (Some(label), Ok(summary)) = (weak.upgrade(), summary) {
+                    label.set_label(&summary);
                 }
-                (known, millisecond.saturating_add(500) / 1000)
-            })
-            .await;
-            if sequence.get() != current {
-                return;
-            }
-            if let (Some(label), Ok((known, secs))) = (weak.upgrade(), summary) {
-                let tracks = if count == 1 {
-                    "1 track".into()
-                } else {
-                    format!("{count} tracks")
-                };
-                let time = format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-                let scope = if known == count {
-                    "total playtime"
-                } else {
-                    "known playtime"
-                };
-                label.set_label(&format!("{tracks} | {time} {scope}"));
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ddb_core::tf::{Context, Program};
+    use ddb_plugin_api::{EntryId, Track, TrackKey, TrackRange};
+    use std::collections::BTreeMap;
+
+    fn row(id: u64, range: TrackRange, tags: &[(&str, &str)]) -> Entry {
+        Entry {
+            id: EntryId(id),
+            track: Arc::new(Track {
+                key: TrackKey {
+                    uri: format!("/synthetic/{id}.wav"),
+                    stream: None,
+                    range,
+                },
+                sample_rate: Some(8_000),
+                tags: tags
+                    .iter()
+                    .map(|&(key, value)| (key.to_owned(), vec![value.to_owned()]))
+                    .collect::<BTreeMap<_, _>>(),
+                cue: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn playlist_status_matches_the_duration_column_for_known_and_mixed_rows() {
+        let length = TrackLength::new();
+        let duration_column = Program::compile("%length%").unwrap();
+        let mut entries = [
+            row(1, TrackRange::default(), &[("duration", "1")]),
+            row(2, TrackRange::default(), &[("DURATION_MS", "1000")]),
+            row(
+                3,
+                TrackRange {
+                    start: 8_000,
+                    end: Some(16_000),
+                },
+                &[("duration", "5")],
+            ),
+        ];
+        for entry in &entries {
+            let shown = duration_column
+                .render(&Context {
+                    track: Some(&entry.track),
+                    ..Context::default()
+                })
+                .unwrap();
+            assert_eq!(shown.text, "0:01");
+        }
+        assert_eq!(
+            track_summary(&entries, &length),
+            "3 tracks | 0:00:03 total playtime"
+        );
+        entries[1] = row(4, TrackRange::default(), &[]);
+        assert_eq!(
+            track_summary(&entries, &length),
+            "3 tracks | 0:00:02 known playtime"
+        );
+        assert_eq!(
+            track_summary(&entries[..1], &length),
+            "1 track | 0:00:01 total playtime"
+        );
+        assert_eq!(
+            track_summary(&[], &length),
+            "0 tracks | 0:00:00 total playtime"
+        );
+    }
 }

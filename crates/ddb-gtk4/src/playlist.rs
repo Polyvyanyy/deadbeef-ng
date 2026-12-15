@@ -4,7 +4,7 @@ use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
 };
-use ddb_plugin_api::Entry;
+use ddb_plugin_api::{Entry, Track};
 use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,10 +113,28 @@ impl PlaylistSettings {
 }
 
 #[derive(Clone)]
+pub(crate) struct TrackLength(Program);
+
+impl TrackLength {
+    pub(crate) fn new() -> Self {
+        Self(Program::compile("%length_seconds_fp%").expect("valid track length format"))
+    }
+
+    pub(crate) fn millis(&self, track: &Track) -> Option<u64> {
+        // Use the same length fields and fallbacks as the Duration column.
+        let ctx = Context {
+            track: Some(track),
+            ..Context::default()
+        };
+        self.0.render(&ctx).ok().and_then(|r| parse_millis(&r.text))
+    }
+}
+
+#[derive(Clone)]
 struct GroupFormats {
     key: Program,
     label: Program,
-    length: Program,
+    length: TrackLength,
 }
 
 impl GroupFormats {
@@ -124,7 +142,7 @@ impl GroupFormats {
         Ok(Self {
             key: compile(&group.key)?,
             label: compile(&group.label)?,
-            length: compile("%length_seconds_fp%")?,
+            length: TrackLength::new(),
         })
     }
 }
@@ -176,12 +194,7 @@ impl GroupStats {
                 self.labels.entry(title).or_insert((0, index)).0 += 1;
             }
         }
-        if let Some(known) = formats
-            .length
-            .render(ctx)
-            .ok()
-            .and_then(|r| parse_millis(&r.text))
-        {
+        if let Some(known) = ctx.track.and_then(|track| formats.length.millis(track)) {
             self.known += 1;
             self.millis = self.millis.saturating_add(known);
         }
