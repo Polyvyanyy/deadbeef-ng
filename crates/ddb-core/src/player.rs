@@ -509,6 +509,79 @@ impl State {
         Ok(())
     }
 
+    fn sort_playlist(&mut self, id: PlaylistId, sort: &PlaylistSort) -> io::Result<bool> {
+        let old = self.editable(id)?.clone();
+        let rows: Vec<_> = match sort {
+            PlaylistSort::TitleFormat {
+                expression,
+                direction,
+            } => {
+                if expression.trim().is_empty() {
+                    return Err(bad("empty playlist sort expression"));
+                }
+                if old.sort.is_some() {
+                    return Err(bad("disable automatic sorting before sorting once"));
+                }
+                let expression = crate::tf::Program::compile(expression)?;
+                let mut rows: Vec<_> = old
+                    .data
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let text = expression.render_sort_key(&crate::tf::Context {
+                            track: Some(&row.track),
+                            playlist: Some(&old.data.title),
+                            list_index: Some(index + 1),
+                            list_total: Some(old.data.entries.len()),
+                            suppress_dynamic: true,
+                            ..Default::default()
+                        })?;
+                        Ok((
+                            SortKey {
+                                parts: sort_parts(&text),
+                                ascending: *direction == SortDirection::Ascending,
+                            },
+                            row.clone(),
+                        ))
+                    })
+                    .collect::<io::Result<_>>()?;
+                rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+                rows.into_iter().map(|(_, row)| row).collect()
+            }
+            PlaylistSort::OriginalOrder => {
+                let order: BTreeMap<_, _> = old
+                    .manual
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (*id, i))
+                    .collect();
+                let mut rows = old.data.entries.to_vec();
+                rows.sort_by_cached_key(|row| order.get(&row.id).copied().unwrap_or(usize::MAX));
+                rows
+            }
+        };
+        if old.sort.is_none()
+            && old
+                .data
+                .entries
+                .iter()
+                .zip(&rows)
+                .all(|(old, new)| old.id == new.id)
+        {
+            return Ok(false);
+        }
+
+        let tab = self
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        tab.sort = None;
+        tab.replace(rows);
+        self.remember([(id, old)]);
+        Ok(true)
+    }
+
     fn move_entries(
         &mut self,
         src: PlaylistId,
@@ -545,6 +618,7 @@ impl State {
         let at = before
             .and_then(|id| dest.iter().position(|e| e.id == id))
             .unwrap_or(dest.len());
+        let moved_ids: Vec<_> = moved.iter().map(|row| row.id).collect();
         dest.splice(at..at, moved);
         if src != dst {
             let from = self
@@ -558,7 +632,13 @@ impl State {
             .tabs
             .get_mut(&dst)
             .ok_or_else(|| bad("unknown destination playlist"))?;
-        to.manual = dest.iter().map(|e| e.id).collect();
+        // Apply the drag to the saved baseline by identity too, without
+        // folding unrelated rows' temporary display order into that baseline.
+        to.manual.retain(|id| !requested.contains(id));
+        let manual_at = before
+            .and_then(|anchor| to.manual.iter().position(|id| *id == anchor))
+            .unwrap_or(to.manual.len());
+        to.manual.splice(manual_at..manual_at, moved_ids);
         if src != dst {
             to.sort(&mut dest);
         }
@@ -992,6 +1072,9 @@ impl State {
                 }
                 self.stop_after = mode;
             }
+            Command::SortPlaylist { tab, sort } => {
+                self.sort_playlist(tab, &sort)?;
+            }
             Command::Insert { tab, at, tracks } => self.insert(tab, at, tracks, false)?,
             Command::Replace { tab, tracks } => self.insert(tab, None, tracks, true)?,
             Command::Move {
@@ -1385,69 +1468,19 @@ impl Player {
         Ok(())
     }
 
-    /// Sort the playlist once without changing its manual baseline or enabling autosort.
-    ///
-    /// Equal keys keep their existing order. A syntax or evaluation error leaves
-    /// the playlist intact. Disable an existing autosort rule before sorting once.
+    /// Sort once without changing the manual baseline or enabling autosort.
     pub fn sort_playlist(&self, id: PlaylistId, pattern: &str, ascending: bool) -> io::Result<()> {
-        if pattern.trim().is_empty() {
-            return Err(bad("empty playlist sort expression"));
-        }
-        let expression = crate::tf::Program::compile(pattern)?;
-        let mut state = self.lock();
-        if state.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "player has shut down",
-            ));
-        }
-        let old = state.editable(id)?.clone();
-        if old.sort.is_some() {
-            return Err(bad("disable automatic sorting before sorting once"));
-        }
-
-        let mut rows: Vec<_> = old
-            .data
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let text = expression.render_sort_key(&crate::tf::Context {
-                    track: Some(&row.track),
-                    playlist: Some(&old.data.title),
-                    list_index: Some(index + 1),
-                    list_total: Some(old.data.entries.len()),
-                    suppress_dynamic: true,
-                    ..Default::default()
-                })?;
-                Ok((
-                    SortKey {
-                        parts: sort_parts(&text),
-                        ascending,
-                    },
-                    row.clone(),
-                ))
-            })
-            .collect::<io::Result<_>>()?;
-        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
-        if old
-            .data
-            .entries
-            .iter()
-            .zip(&rows)
-            .all(|(old, (_, new))| old.id == new.id)
-        {
-            return Ok(());
-        }
-
-        let tab = state
-            .tabs
-            .get_mut(&id)
-            .ok_or_else(|| bad("unknown playlist"))?;
-        tab.replace(rows.into_iter().map(|(_, row)| row).collect());
-        state.remember([(id, old)]);
-        state.changed();
-        Ok(())
+        self.change_playlist_sort(
+            id,
+            PlaylistSort::TitleFormat {
+                expression: pattern.to_owned(),
+                direction: if ascending {
+                    SortDirection::Ascending
+                } else {
+                    SortDirection::Descending
+                },
+            },
+        )
     }
 
     pub fn set_autosort(
@@ -1477,24 +1510,20 @@ impl Player {
     }
 
     pub fn restore_manual_order(&self, id: PlaylistId) -> io::Result<()> {
+        self.change_playlist_sort(id, PlaylistSort::OriginalOrder)
+    }
+
+    fn change_playlist_sort(&self, id: PlaylistId, sort: PlaylistSort) -> io::Result<()> {
         let mut state = self.lock();
-        let old = state.editable(id)?.clone();
-        let tab = state
-            .tabs
-            .get_mut(&id)
-            .ok_or_else(|| bad("unknown playlist"))?;
-        let order: BTreeMap<_, _> = tab
-            .manual
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (*id, i))
-            .collect();
-        let mut rows = tab.data.entries.to_vec();
-        rows.sort_by_cached_key(|e| order.get(&e.id).copied().unwrap_or(usize::MAX));
-        tab.sort = None;
-        tab.replace(rows);
-        state.remember([(id, old)]);
-        state.changed();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "player has shut down",
+            ));
+        }
+        if state.sort_playlist(id, &sort)? {
+            state.changed();
+        }
         Ok(())
     }
 
@@ -2748,9 +2777,23 @@ mod tests {
         })?;
         let initial = player.snapshot();
 
-        player.sort_playlist(tab, "%title%", true)?;
+        player
+            .try_command(Command::SortPlaylist {
+                tab,
+                sort: PlaylistSort::TitleFormat {
+                    expression: "%title%".into(),
+                    direction: SortDirection::Ascending,
+                },
+            })
+            .unwrap();
         assert_eq!(order(tab), [ids[3], ids[1], ids[2], ids[0]]);
-        player.sort_playlist(tab, "$lower(%title%)", false)?;
+        player.apply(Command::SortPlaylist {
+            tab,
+            sort: PlaylistSort::TitleFormat {
+                expression: "$lower(%title%)".into(),
+                direction: SortDirection::Descending,
+            },
+        })?;
         assert_eq!(order(tab), [ids[0], ids[1], ids[2], ids[3]]);
         let sorted = player.snapshot();
         assert_eq!(sorted.playhead, initial.playhead);
@@ -2768,6 +2811,20 @@ mod tests {
             assert!(player.sort_playlist(tab, invalid, true).is_err());
             assert_eq!(player.snapshot(), sorted);
         }
+        let events = player.subscribe(2);
+        let request_id = player
+            .try_command(Command::SortPlaylist {
+                tab,
+                sort: PlaylistSort::TitleFormat {
+                    expression: "%title".into(),
+                    direction: SortDirection::Ascending,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Failure { request_id: id, .. }) if id == request_id
+        ));
         player.sort_playlist(tab, "%title%", false)?;
         assert_eq!(player.snapshot(), sorted);
 
@@ -2795,6 +2852,104 @@ mod tests {
         let auto = player.snapshot();
         assert!(player.sort_playlist(tab, "%title%", false).is_err());
         assert_eq!(player.snapshot(), auto);
+        Ok(())
+    }
+
+    #[test]
+    fn playlist_manual_order_survives_sorted_drags_and_session_reload() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let ids = insert_named(&player, tab, &["C.flac", "A.flac", "D.flac", "B.flac"]);
+        let [c, a, d, b] = ids.try_into().unwrap();
+        let other = player.create_tab("Requests")?;
+        let requests = insert_named(&player, other, &["X.flac", "Y.flac"]);
+        let [x, y] = requests.try_into().unwrap();
+        let view = |player: &Player, playlist| {
+            player
+                .snapshot()
+                .tabs
+                .iter()
+                .find(|row| row.id == playlist)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let move_before = |src, entry, before| {
+            player.apply(Command::Move {
+                src,
+                dst: tab,
+                entries: vec![entry],
+                before: Some(before),
+            })
+        };
+        let sort_by_title = || Command::SortPlaylist {
+            tab,
+            sort: PlaylistSort::TitleFormat {
+                expression: "%title%".into(),
+                direction: SortDirection::Ascending,
+            },
+        };
+        let restore = || Command::SortPlaylist {
+            tab,
+            sort: PlaylistSort::OriginalOrder,
+        };
+
+        move_before(tab, b, a)?;
+        assert_eq!(view(&player, tab), [c, b, a, d]);
+        player.apply(Command::PlayEntry(d))?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![b, d],
+        })?;
+        player.enqueue(&[x, a])?;
+        let before = player.snapshot();
+        player.apply(sort_by_title())?;
+        assert_eq!(view(&player, tab), [a, b, c, d]);
+
+        move_before(other, x, a)?;
+        move_before(tab, d, c)?;
+        player.apply(Command::Insert {
+            tab,
+            at: Some(b),
+            tracks: vec![ddb_playlist::uri_track("M.flac")],
+        })?;
+        let inserted = view(&player, tab)[2];
+        assert_eq!(view(&player, tab), [x, a, inserted, b, d, c]);
+        player.apply(sort_by_title())?;
+        let sorted = [a, b, c, d, inserted, x];
+        assert_eq!(view(&player, tab), sorted);
+        assert_eq!(view(&player, other), [y]);
+        assert_eq!(player.snapshot().queue, before.queue);
+        assert_eq!(player.snapshot().playhead, before.playhead);
+        assert_eq!(player.snapshot().tabs[0].selected, before.tabs[0].selected);
+        assert_eq!(player.snapshot().active, before.active);
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        player.save_session(&file)?;
+        let restored = Player::load_session(&file)?;
+        assert_eq!(view(&restored, tab), sorted);
+        assert_eq!(restored.snapshot().playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(restored.snapshot().queue, before.queue);
+
+        restored.try_command(restore()).unwrap();
+        let original = [d, c, inserted, b, x, a];
+        assert_eq!(view(&restored, tab), original);
+        assert_eq!(view(&restored, other), [y]);
+        assert_eq!(
+            restored.snapshot().tabs[0].selected,
+            before.tabs[0].selected
+        );
+        restored.apply(Command::Undo)?;
+        assert_eq!(view(&restored, tab), sorted);
+        restored.apply(Command::Redo)?;
+        assert_eq!(view(&restored, tab), original);
+        assert_eq!(restored.snapshot().queue, before.queue);
+        assert!(restored.resume_saved(true)?);
+        assert_eq!(restored.snapshot().playhead.entry, Some(d));
+        assert_eq!(restored.snapshot().playhead.status, PlaybackStatus::Paused);
         Ok(())
     }
 

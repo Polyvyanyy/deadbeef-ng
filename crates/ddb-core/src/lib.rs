@@ -55,6 +55,23 @@ pub enum SeekTarget {
     RelativeFrames(i64),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlaylistSort {
+    /// A stable, one-time sort; the playlist's manual order stays available.
+    TitleFormat {
+        expression: String,
+        direction: SortDirection,
+    },
+    /// Restore the playlist's saved manual order and turn off autosort.
+    OriginalOrder,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Play,
@@ -73,6 +90,10 @@ pub enum Command {
     SetShuffle(ShuffleMode),
     /// Arm or clear Stop After without starting or interrupting playback.
     SetStopAfter(StopAfter),
+    SortPlaylist {
+        tab: PlaylistId,
+        sort: PlaylistSort,
+    },
     Insert {
         tab: PlaylistId,
         at: Option<EntryId>,
