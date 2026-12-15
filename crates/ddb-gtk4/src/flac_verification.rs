@@ -197,6 +197,7 @@ mod tests {
             can_verify_flac,
             analysis_track: None,
             cue_reload_track: None,
+            artwork_track: None,
         }
     }
 

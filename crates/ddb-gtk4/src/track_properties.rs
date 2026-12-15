@@ -457,12 +457,28 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
+    let artwork = snapshot
+        .artwork_track
+        .map(|target| crate::artwork::CoverPane::new(&window, service.clone(), target));
+    if let Some(artwork) = artwork.clone() {
+        window.connect_close_request(move |_| {
+            artwork.close();
+            glib::Propagation::Proceed
+        });
+    }
     let (metadata, fields) = metadata(snapshot.editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
         &technical(snapshot.technical, flac.as_deref()),
         Some(&gtk::Label::new(Some("Technical"))),
     );
+    if let Some(artwork) = artwork {
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&artwork.widget)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Artwork"))));
+    }
     if let Some(cue_reload) = cue_reload {
         let scroll = gtk::ScrolledWindow::builder()
             .child(&cue_reload.widget)

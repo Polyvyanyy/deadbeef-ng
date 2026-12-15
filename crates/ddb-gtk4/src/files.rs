@@ -71,6 +71,19 @@ pub enum FileRequest {
         target: TrackActionTarget,
         cancel: Arc<AtomicBool>,
     },
+    LoadFrontCover {
+        target: TrackActionTarget,
+    },
+    PreviewFrontCover {
+        target: TrackActionTarget,
+        edit: FrontCoverEditRequest,
+    },
+    ApplyFrontCover {
+        ticket: u64,
+    },
+    DiscardFrontCover {
+        ticket: u64,
+    },
     PreviewCueReload {
         target: TrackActionTarget,
         charset: CueReloadCharset,
@@ -164,6 +177,11 @@ pub enum FileReply {
     },
     FlacVerification(FlacVerification),
     TrackAnalysis(TrackAnalysis),
+    FrontCoverCurrent(FrontCoverView),
+    FrontCoverPreview(FrontCoverSummary),
+    FrontCoverSaved {
+        changed: bool,
+    },
     CueReloadPreview(CueReloadSummary),
     CueReloaded {
         rows: usize,
@@ -440,12 +458,69 @@ pub struct TrackPropertiesSnapshot {
     pub can_verify_flac: bool,
     pub analysis_track: Option<TrackActionTarget>,
     pub cue_reload_track: Option<TrackActionTarget>,
+    pub artwork_track: Option<TrackActionTarget>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrackActionTarget {
     pub entry: EntryId,
     pub key: TrackKey,
+}
+
+#[derive(Clone, Debug)]
+pub enum FrontCoverEditRequest {
+    Image(PathBuf),
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrontCoverAction {
+    Add,
+    Replace,
+    Remove,
+    Unchanged,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrontCoverDetails {
+    pub format: Option<&'static str>,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+}
+
+#[derive(Clone)]
+pub struct FrontCoverThumbnail {
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for FrontCoverThumbnail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrontCoverThumbnail")
+            .field("mime", &self.mime)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("byte_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FrontCoverView {
+    pub file_name: String,
+    pub existing: Option<FrontCoverDetails>,
+    pub thumbnail: Option<FrontCoverThumbnail>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrontCoverSummary {
+    pub ticket: u64,
+    pub action: FrontCoverAction,
+    pub current: FrontCoverView,
+    pub proposed: Option<FrontCoverThumbnail>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -11,6 +11,8 @@ mod conversion;
 mod cue_reload;
 mod dsp_settings;
 mod files;
+#[cfg(all(feature = "gtk4", target_os = "linux"))]
+mod front_cover;
 #[cfg(feature = "medialib")]
 mod library;
 mod network;

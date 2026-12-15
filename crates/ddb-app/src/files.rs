@@ -121,6 +121,8 @@ pub struct GtkFiles {
     bookmarks: Option<crate::bookmarks::Requester>,
     converter: crate::conversion::Converter,
     cue_reload: crate::cue_reload::CueReloader,
+    #[cfg(target_os = "linux")]
+    front_cover: crate::front_cover::CoverEditor,
     startup_output: Option<ddb_cli::Output>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
@@ -143,6 +145,8 @@ impl GtkFiles {
             bookmarks: None,
             converter: crate::conversion::Converter::default(),
             cue_reload: crate::cue_reload::CueReloader::default(),
+            #[cfg(target_os = "linux")]
+            front_cover: crate::front_cover::CoverEditor::default(),
             startup_output: None,
             preferences: None,
             active_layout: None,
@@ -403,6 +407,36 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     })?;
                     return Ok(FileReply::FlacVerification(
                         crate::track_properties::verify_flac(p, entry, cancel.as_ref())?,
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::LoadFrontCover { target } => {
+                    return Ok(FileReply::FrontCoverCurrent(
+                        self.front_cover.load(p, target)?,
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::PreviewFrontCover { target, edit } => {
+                    return Ok(FileReply::FrontCoverPreview(
+                        self.front_cover.preview(p, target, edit)?,
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::ApplyFrontCover { ticket } => {
+                    return Ok(FileReply::FrontCoverSaved {
+                        changed: self.front_cover.apply(p, ticket)?,
+                    });
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::DiscardFrontCover { ticket } => self.front_cover.discard(ticket)?,
+                #[cfg(not(target_os = "linux"))]
+                FileRequest::LoadFrontCover { .. }
+                | FileRequest::PreviewFrontCover { .. }
+                | FileRequest::ApplyFrontCover { .. }
+                | FileRequest::DiscardFrontCover { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Front cover editing is unavailable",
                     ));
                 }
                 FileRequest::PreviewCueReload { target, charset } => {

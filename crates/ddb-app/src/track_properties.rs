@@ -208,6 +208,16 @@ pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertie
         }
         _ => None,
     };
+    let can_verify_flac = flac_capability(&rows);
+    let artwork_track = match (entries.as_slice(), rows.as_slice()) {
+        ([entry], [row]) if cfg!(target_os = "linux") && can_verify_flac => {
+            Some(ddb_gtk4::files::TrackActionTarget {
+                entry: *entry,
+                key: row.key.clone(),
+            })
+        }
+        _ => None,
+    };
     Ok(TrackPropertiesSnapshot {
         entries,
         fields,
@@ -215,9 +225,10 @@ pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertie
         editable,
         read_only_reason: (!editable)
             .then(|| "Only whole local files with readable tags can be edited together".into()),
-        can_verify_flac: flac_capability(&rows),
+        can_verify_flac,
         analysis_track,
         cue_reload_track,
+        artwork_track,
     })
 }
 

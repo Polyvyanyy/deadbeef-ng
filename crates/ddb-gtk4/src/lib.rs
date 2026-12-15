@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod artwork;
 mod bookmarks;
 mod chrome;
 mod converter;
