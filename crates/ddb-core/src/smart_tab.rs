@@ -433,6 +433,25 @@ mod tests {
     }
 
     #[test]
+    fn original_positions_start_at_explicit_conversion_not_dynamic_query() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.create_smart_tab(def("Jazz"))?;
+        let token = player.smart_tab(tab).unwrap().token;
+        let matches = [jazz("first.flac"), jazz("second.flac")];
+        assert!(player.refresh_smart_tab(&token, 1, &matches)?);
+        let dynamic = rows(&player, tab);
+        assert!(player.original_order(&dynamic).is_none());
+        player.convert_smart_tab(tab)?;
+        assert!(player.original_order(&dynamic).is_none());
+        let ordinary = rows(&player, tab);
+        let baseline = player.original_order(&ordinary).unwrap();
+        assert!(baseline.matches(&ordinary));
+        assert_eq!(baseline.position(ordinary.entries[0].id), Some(1));
+        assert_eq!(baseline.position(ordinary.entries[1].id), Some(2));
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_tabs_require_conversion_before_manual_edits_or_file_binding() -> io::Result<()> {
         let player = Player::new();
         let normal = player.snapshot().active.unwrap();

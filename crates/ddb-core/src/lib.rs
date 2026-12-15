@@ -330,6 +330,11 @@ pub trait Control: Send + Sync {
     fn snapshot(&self) -> Arc<Snapshot>;
     fn subscribe(&self, capacity: usize) -> Receiver<Event>;
     /// A bounded, newest-first log from existing in-memory state only.
+    /// Fetch one immutable baseline for this exact row snapshot, not per row.
+    /// A stale snapshot or a dynamic playlist has no manual baseline to read.
+    fn original_order(&self, _tab: &TabSnapshot) -> Option<OriginalOrder> {
+        None
+    }
     fn recent_history(&self, _limit: usize) -> Arc<[RecentTrack]> {
         Arc::from([])
     }
@@ -341,8 +346,8 @@ mod recent_history;
 pub mod tf;
 
 pub use player::{
-    CrossFileCueCompletion, HistoryEntry, Player, SmartTabSnapshot, SmartTabToken, StopAfter,
-    StopAfterPolicy,
+    CrossFileCueCompletion, HistoryEntry, OriginalOrder, Player, SmartTabSnapshot, SmartTabToken,
+    StopAfter, StopAfterPolicy,
 };
 pub use recent_history::{HistoryTarget, RecentTrack};
 

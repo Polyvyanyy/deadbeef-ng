@@ -37,6 +37,9 @@ pub struct Context<'a> {
     pub items: &'a [Track],
     /// One-based visible row index.
     pub list_index: Option<usize>,
+    /// One-based manual baseline position, when the playlist projection
+    /// explicitly provides it. Independent of sort, search and visible index.
+    pub original_index: Option<usize>,
     pub column: Option<Column>,
     pub list_total: Option<usize>,
     /// One-based positions of this row in the queue, in playback order.
@@ -799,6 +802,12 @@ impl Eval<'_, '_> {
                 n = self.ctx.list_index.unwrap_or(0),
                 width = self.ctx.list_total.unwrap_or(1).to_string().len()
             )),
+            "original_index" => self
+                .ctx
+                .original_index
+                .filter(|index| *index != 0)
+                .map(|index| index.to_string())
+                .or_else(|| tag(&["original_index"])),
             "list_total" => self.ctx.list_total.map(|n| n.to_string()),
             "queue_index" => self.ctx.queue_indices.first().map(|n| n.to_string()),
             "queue_indexes" => queue_positions(self.ctx.queue_indices),
@@ -1360,6 +1369,32 @@ mod tests {
             .unwrap()
             .text
     }
+    #[test]
+    fn original_index_is_independent_and_preserves_unsupplied_tag_formatting() -> io::Result<()> {
+        let expression = Program::compile("%list_index%|[%original_index%]")?;
+        let mut track = ddb_playlist::uri_track("example.flac");
+        let mut context = Context {
+            list_index: Some(3),
+            list_total: Some(120),
+            track: Some(&track),
+            ..Context::default()
+        };
+        assert_eq!(expression.render(&context)?.text, "003|");
+        context.original_index = Some(42);
+        assert_eq!(expression.render(&context)?.text, "003|42");
+        track
+            .tags
+            .insert("original_index".into(), vec!["legacy-tag".into()]);
+        let context = Context {
+            track: Some(&track),
+            list_index: Some(3),
+            list_total: Some(120),
+            ..Context::default()
+        };
+        assert_eq!(expression.render(&context)?.text, "003|legacy-tag");
+        Ok(())
+    }
+
     #[test]
     fn conditionals_variables_and_unicode() {
         let mut track = ddb_playlist::uri_track("/music/test.flac");

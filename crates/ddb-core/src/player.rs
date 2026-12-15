@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, SyncSender, TrySendError},
-        Mutex, MutexGuard, TryLockError,
+        Mutex, MutexGuard, TryLockError, Weak,
     },
 };
 
@@ -1451,6 +1451,31 @@ pub enum CrossFileCueCompletion {
     Stale,
 }
 
+/// One-based positions in a playlist's manual baseline, independent of its
+/// current sort or filter. Identical tracks in different rows have separate IDs.
+#[derive(Clone, Debug)]
+pub struct OriginalOrder {
+    playlist: PlaylistId,
+    revision: u64,
+    rows: Weak<[Entry]>,
+    positions: Arc<HashMap<EntryId, usize>>,
+}
+
+impl OriginalOrder {
+    /// Check once when reusing a projection. Selection-only edits do not
+    /// invalidate the baseline; a change of rows or revision does.
+    pub fn matches(&self, tab: &TabSnapshot) -> bool {
+        self.playlist == tab.id
+            && self.revision == tab.revision
+            && self.rows.ptr_eq(&Arc::downgrade(&tab.entries))
+    }
+
+    /// Look up an occurrence in the bound snapshot without locking the player.
+    pub fn position(&self, entry: EntryId) -> Option<usize> {
+        self.positions.get(&entry).copied()
+    }
+}
+
 pub struct Player {
     state: Mutex<State>,
 }
@@ -1906,6 +1931,35 @@ impl Player {
         tab.duplicate_filter = skip_duplicates;
         state.changed();
         Ok(())
+    }
+
+    /// Capture the manual baseline for exactly this snapshot. Build the
+    /// lookup outside the player lock, once per projection of this revision.
+    /// Dynamic playlists lack a manual baseline until explicitly converted.
+    pub fn original_order(&self, tab: &TabSnapshot) -> Option<OriginalOrder> {
+        let ids = {
+            let state = self.lock();
+            let live = state.tabs.get(&tab.id)?;
+            if state.closed
+                || live.smart.is_some()
+                || live.data.revision != tab.revision
+                || !Arc::ptr_eq(&live.data.entries, &tab.entries)
+            {
+                return None;
+            }
+            live.manual.clone()
+        };
+        Some(OriginalOrder {
+            playlist: tab.id,
+            revision: tab.revision,
+            rows: Arc::downgrade(&tab.entries),
+            positions: Arc::new(
+                ids.into_iter()
+                    .enumerate()
+                    .map(|(index, entry)| (entry, index + 1))
+                    .collect(),
+            ),
+        })
     }
 
     /// Sort once without changing the manual baseline or enabling autosort.
@@ -2592,6 +2646,10 @@ impl Control for Player {
 
     fn snapshot(&self) -> Arc<Snapshot> {
         Arc::new(self.lock().snapshot())
+    }
+
+    fn original_order(&self, tab: &TabSnapshot) -> Option<OriginalOrder> {
+        Player::original_order(self, tab)
     }
 
     fn recent_history(&self, limit: usize) -> Arc<[RecentTrack]> {
@@ -4612,6 +4670,107 @@ mod tests {
         let auto = player.snapshot();
         assert!(player.sort_playlist(tab, "%title%", false).is_err());
         assert_eq!(player.snapshot(), auto);
+        Ok(())
+    }
+
+    #[test]
+    fn original_positions_follow_occurrences_across_sort_drag_undo_and_restart() -> io::Result<()> {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = player.snapshot().active.unwrap();
+        let [c1, a, c2, b] = insert_named(&player, tab, &["C.flac", "A.flac", "C.flac", "B.flac"])
+            .try_into()
+            .unwrap();
+        let other = player.create_tab("Other")?;
+        let [x] = insert_named(&player, other, &["X.flac"])
+            .try_into()
+            .unwrap();
+        let view = |control: &dyn Control, id| {
+            control
+                .snapshot()
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .unwrap()
+                .clone()
+        };
+        let indices = |control: &dyn Control, rows: &TabSnapshot| {
+            let order = control.original_order(rows).unwrap();
+            assert!(order.matches(rows));
+            rows.entries
+                .iter()
+                .map(|row| (row.id, order.position(row.id).unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        let start = view(control, tab);
+        let baseline = control.original_order(&start).unwrap();
+        assert_eq!(baseline.position(c1), Some(1));
+        assert_eq!(baseline.position(c2), Some(3));
+        assert_eq!(baseline.position(x), None);
+        assert!(!baseline.matches(&view(control, other)));
+        let mut copied_rows = start.clone();
+        copied_rows.entries = start.entries.to_vec().into();
+        assert!(control.original_order(&copied_rows).is_none());
+        assert!(!baseline.matches(&copied_rows));
+
+        player.apply(Command::Select {
+            tab,
+            entries: vec![c2, c1],
+        })?;
+        assert!(baseline.matches(&view(control, tab)));
+        player.sort_playlist(tab, "%title%", true)?;
+        assert!(control.original_order(&start).is_none());
+        let sorted = view(control, tab);
+        assert_eq!(
+            indices(control, &sorted),
+            [(a, 2), (b, 4), (c1, 1), (c2, 3)]
+        );
+        assert!(!baseline.matches(&sorted));
+        assert_eq!(baseline.position(c2), Some(3)); // Frozen view remains unchanged.
+        assert_eq!(indices(control, &view(control, other)), [(x, 1)]);
+
+        player.apply(Command::Move {
+            src: tab,
+            dst: tab,
+            entries: vec![b],
+            before: Some(c1),
+        })?;
+        let dragged = view(control, tab);
+        assert_eq!(
+            indices(control, &dragged),
+            [(a, 3), (b, 1), (c1, 2), (c2, 4)]
+        );
+        assert!(control.original_order(&sorted).is_none());
+        player.apply(Command::Undo)?;
+        let undone = view(control, tab);
+        assert_eq!(
+            indices(control, &undone),
+            [(a, 2), (b, 4), (c1, 1), (c2, 3)]
+        );
+        assert!(Arc::ptr_eq(&undone.entries, &sorted.entries));
+        assert!(control.original_order(&sorted).is_none()); // Undo advances the revision.
+        player.apply(Command::Redo)?;
+        assert_eq!(
+            indices(control, &view(control, tab)),
+            [(a, 3), (b, 1), (c1, 2), (c2, 4)]
+        );
+
+        player.set_autosort(tab, Some("%title%"), false)?;
+        let saved = view(control, tab);
+        assert_eq!(indices(control, &saved), [(c1, 2), (c2, 4), (b, 1), (a, 3)]);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        player.save_session(&file)?;
+        let restored = Player::load_session(&file)?;
+        assert!(restored.original_order(&saved).is_none());
+        let reloaded = view(&restored, tab);
+        assert_eq!(indices(&restored, &reloaded), indices(control, &saved));
+        restored.restore_manual_order(tab)?;
+        assert_eq!(
+            indices(&restored, &view(&restored, tab)),
+            [(b, 1), (c1, 2), (a, 3), (c2, 4)]
+        );
         Ok(())
     }
 
