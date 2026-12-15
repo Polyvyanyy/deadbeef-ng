@@ -546,6 +546,7 @@ dependencies = [
 name = "ddb-converter"
 version = "0.1.0"
 dependencies = [
+ "ddb-dsp",
  "ddb-plugin-api",
 ]
 

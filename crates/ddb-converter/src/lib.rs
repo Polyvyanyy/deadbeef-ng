@@ -1,8 +1,11 @@
-//! Bounded conversion batches and lossless WAVE export.
+//! Bounded conversion batches and WAVE export.
 #![forbid(unsafe_code)]
+pub use ddb_dsp::DitherMode;
+use ddb_dsp::IntegerDither;
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, TrackKey};
 use std::{
     fs::{self, File, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -61,6 +64,57 @@ pub enum Existing {
     Replace,
     Skip,
     Error,
+}
+
+/// Explicit WAVE output precision. The default preserves integer valid bits
+/// and float PCM bytes; it never quantizes or dithers. The integer choices
+/// apply the selected dither only when converting from greater precision.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WavPreset {
+    #[default]
+    Preserve,
+    Pcm16(DitherMode),
+    Pcm24(DitherMode),
+}
+
+impl WavPreset {
+    fn prepare(
+        self,
+        source: Format,
+        keys: &[TrackKey],
+    ) -> io::Result<(Format, Option<IntegerDither>)> {
+        source.validate()?;
+        let source_bits = match source.encoding {
+            Encoding::S32 { valid_bits } => Some(valid_bits),
+            Encoding::F32 => None,
+            Encoding::DsdMsb => return Err(bad("convert DSD to PCM before WAVE export")),
+        };
+        let (valid_bits, mode) = match self {
+            Self::Preserve => return Ok((source, None)),
+            Self::Pcm16(mode) => (16, mode),
+            Self::Pcm24(mode) => (24, mode),
+        };
+        let output = Format {
+            encoding: Encoding::S32 { valid_bits },
+            ..source
+        };
+        let quantizer = if source_bits.is_none_or(|precision| precision > valid_bits) {
+            // Seed per ordered selection, independent of the decoder's read
+            // sizes and batch scheduling.
+            let mut seed = DefaultHasher::new();
+            keys.hash(&mut seed);
+            valid_bits.hash(&mut seed);
+            Some(IntegerDither::new(
+                mode,
+                valid_bits,
+                usize::from(source.channels),
+                seed.finish(),
+            )?)
+        } else {
+            None
+        };
+        Ok((output, quantizer))
+    }
 }
 
 pub struct WavJob {
@@ -181,10 +235,35 @@ pub fn wav(
     wav_with_metadata(job, open, cancel, progress, &|_| Ok(()))
 }
 
+/// Export using an explicitly chosen precision and dither mode.
+pub fn wav_with_preset(
+    job: &WavJob,
+    preset: WavPreset,
+    open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
+    cancel: &AtomicBool,
+    progress: &(impl Fn(u64) + Sync),
+) -> io::Result<Outcome> {
+    wav_with_preset_and_metadata(job, preset, open, cancel, progress, &|_| Ok(()))
+}
+
 /// Apply tags and artwork to the closed, unpublished WAVE file. A metadata
 /// failure aborts the output and removes staging just like an encode failure.
 pub fn wav_with_metadata(
     job: &WavJob,
+    open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
+    cancel: &AtomicBool,
+    progress: &(impl Fn(u64) + Sync),
+    metadata: &(impl Fn(&Path) -> io::Result<()> + Sync),
+) -> io::Result<Outcome> {
+    wav_with_preset_and_metadata(job, WavPreset::Preserve, open, cancel, progress, metadata)
+}
+
+/// Export the selected PCM precision, then apply tags and artwork before
+/// publishing. Cancellation or any decode/encode/metadata error leaves an
+/// existing destination untouched.
+pub fn wav_with_preset_and_metadata(
+    job: &WavJob,
+    preset: WavPreset,
     open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
     cancel: &AtomicBool,
     progress: &(impl Fn(u64) + Sync),
@@ -201,7 +280,8 @@ pub fn wav_with_metadata(
     let key = keys.next().ok_or_else(|| bad("no source to convert"))?;
     let mut decoder = open(key)?;
     let format = decoder.format();
-    let (h, bits) = wave_header(format)?;
+    let (target, mut quantizer) = preset.prepare(format, &job.sources)?;
+    let (h, bits) = wave_header(target)?;
     let parent = job
         .destination
         .parent()
@@ -261,12 +341,29 @@ pub fn wav_with_metadata(
             }
             buffer.clear();
             for i in 0..frames * ch {
-                if format.encoding == Encoding::F32 {
+                if target.encoding == Encoding::F32 {
                     buffer.extend(float[i].to_le_bytes());
-                } else if width == 1 {
-                    buffer.push(((int[i] >> 24) + 128) as u8);
+                    continue;
+                }
+                let value = if let Some(quantizer) = &mut quantizer {
+                    let sample = match format.encoding {
+                        Encoding::F32 if float[i].is_finite() => f64::from(float[i]),
+                        Encoding::F32 => {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "non-finite PCM in integer WAVE conversion",
+                            ));
+                        }
+                        _ => f64::from(int[i]) / 2_147_483_648.0,
+                    };
+                    quantizer.quantize(sample, i % ch)
                 } else {
-                    buffer.extend_from_slice(&int[i].to_le_bytes()[4 - width..]);
+                    int[i]
+                };
+                if width == 1 {
+                    buffer.push(((value >> 24) + 128) as u8);
+                } else {
+                    buffer.extend_from_slice(&value.to_le_bytes()[4 - width..]);
                 }
             }
             bytes = bytes
@@ -288,7 +385,7 @@ pub fn wav_with_metadata(
     file.write_all(&(bytes + bytes % 2 + h.len() as u32 - 8).to_le_bytes())?;
     file.seek(SeekFrom::Start(h.len() as u64 - 4))?;
     file.write_all(&bytes.to_le_bytes())?;
-    if format.encoding == Encoding::F32 {
+    if target.encoding == Encoding::F32 {
         file.seek(SeekFrom::Start(h.len() as u64 - 12))?;
         file.write_all(&(total as u32).to_le_bytes())?;
     }
@@ -339,6 +436,29 @@ pub fn batch_wav_with_metadata(
     progress: impl Fn(usize, u64) + Sync,
     metadata: impl Fn(usize, &Path) -> io::Result<()> + Sync,
 ) -> io::Result<Vec<io::Result<Outcome>>> {
+    batch_wav_with_preset_and_metadata(
+        jobs,
+        WavPreset::Preserve,
+        workers,
+        open,
+        cancel,
+        progress,
+        metadata,
+    )
+}
+
+/// Export a batch with one explicit precision selection. Quantizer state
+/// belongs to each staged output, not to the pool, and survives short reads
+/// and adjacent concatenated input ranges within that output.
+pub fn batch_wav_with_preset_and_metadata(
+    jobs: &[WavJob],
+    preset: WavPreset,
+    workers: Option<usize>,
+    open: impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize, u64) + Sync,
+    metadata: impl Fn(usize, &Path) -> io::Result<()> + Sync,
+) -> io::Result<Vec<io::Result<Outcome>>> {
     // Equivalent destinations are not independent. Reject duplicates before
     // spawning workers, including roots joined through existing symlinks.
     let mut destinations = std::collections::HashSet::new();
@@ -371,8 +491,9 @@ pub fn batch_wav_with_metadata(
                     };
                     done.push((
                         i,
-                        wav_with_metadata(
+                        wav_with_preset_and_metadata(
                             job,
+                            preset,
                             &open,
                             cancel,
                             &|frames| progress(i, frames),
