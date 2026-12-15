@@ -745,3 +745,195 @@ fn quicktime_only_alac_chapters_match_probe_and_native_cold_seek() {
         io::ErrorKind::Unsupported
     );
 }
+
+#[test]
+#[ignore = "independent AAC PNS and QuickTime-only chapter fixture requires ffmpeg"]
+fn explicit_aac_range_preserves_native_pns_and_refuses_a_rounded_presentation() {
+    use ddb_decoders::{prepare_exact_aac_range, read_chapters};
+    use ddb_plugin_api::TrackRange;
+    use std::sync::atomic::AtomicBool;
+
+    fn read_bits(d: &mut dyn Decoder, frames: usize) -> Vec<u32> {
+        let ch = usize::from(d.format().channels);
+        let mut out = Vec::with_capacity(frames * ch);
+        let mut pcm = [0.0_f32; 2031];
+        while out.len() < frames * ch {
+            let cap = (frames * ch - out.len()).min(pcm.len());
+            let n = d.read(AudioMut::F32(&mut pcm[..cap])).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend(pcm[..n * ch].iter().map(|v| v.to_bits()));
+        }
+        out
+    }
+    let dir = Scratch::new("explicit-aac");
+    let source = dir.0.join("source.wav");
+    let chapters = dir.0.join("chapters.ffmeta");
+    let exact = dir.0.join("exact-clock.m4b");
+    let coarse = dir.0.join("coarse-clock.m4b");
+    let frames = 300_317;
+    let mut pcm = waveform(48_000, frames, 2);
+    let mut state = 17u32;
+    for lane in &mut pcm {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *lane += ((state >> 20) as i32 - 2048) * 256;
+    }
+    wav24(&source, &pcm, 48_000, 2);
+    fs::write(
+        &chapters,
+        concat!(
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/48000\nSTART=0\nEND=59311\ntitle=Intro\n",
+            "[CHAPTER]\nTIMEBASE=1/48000\nSTART=59311\nEND=190619\ntitle=Middle\n",
+            "[CHAPTER]\nTIMEBASE=1/48000\nSTART=190619\nEND=300317\ntitle=End\n",
+        ),
+    )
+    .unwrap();
+    for (clock, out) in [("48000", &exact), ("1000", &coarse)] {
+        let r = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(&source)
+            .arg("-i")
+            .arg(&chapters)
+            .args([
+                "-map",
+                "0:a:0",
+                "-map_chapters",
+                "1",
+                "-c:a",
+                "aac",
+                "-aac_pns",
+                "1",
+                "-movie_timescale",
+                clock,
+                "-movflags",
+                "disable_chpl",
+                "-f",
+                "mp4",
+            ])
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    let encoded = fs::read(&exact).unwrap();
+    assert!(encoded
+        .windows(12)
+        .any(|b| b == b"\0\0\0\x0cchap\0\0\0\x02"));
+    let make = |bytes| {
+        Box::new(Bytes {
+            data: Cursor::new(bytes),
+            dropped: None,
+        })
+    };
+    let media = || make(encoded.clone());
+    let mut d = PcmFactory.open(media(), Some(0)).unwrap();
+    assert_eq!(d.total_frames(), Some(u64::from(frames)));
+    let reference = read_bits(d.as_mut(), frames as usize + 1);
+    assert_eq!(reference.len(), 2 * frames as usize);
+    // Optional reading of an explicitly selected range must not authorize
+    // the ordinary chapter-discovery route for this AAC file.
+    assert_eq!(
+        read_chapters(media().as_mut(), Some(0)).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    let cancel = AtomicBool::new(false);
+    for (from, to) in [(1, 1025), (59_311, 190_619), (190_619, frames as usize)] {
+        let range = TrackRange::new(from as u64, Some(to as u64)).unwrap();
+        let mut cached = prepare_exact_aac_range(media(), Some(0), range, &cancel).unwrap();
+        assert_eq!(cached.format(), d.format());
+        assert_eq!(cached.source_range(), range);
+        assert_eq!(cached.source_total_frames(), u64::from(frames));
+        assert_eq!(cached.total_frames(), Some((to - from) as u64));
+        assert_eq!(cached.position(), 0);
+        let expected = &reference[2 * from..2 * to];
+        assert!(cached
+            .pcm()
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(expected.iter().copied()));
+        assert_eq!(read_bits(&mut cached, to - from + 1), expected);
+        assert_eq!(
+            cached.seek((to - from + 1) as u64).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(cached.position(), (to - from) as u64);
+        for at in [351, 0, to - from - 317, 17] {
+            cached.seek(at as u64).unwrap();
+            assert_eq!(
+                read_bits(&mut cached, 193),
+                expected[at * 2..(at + 193) * 2]
+            );
+        }
+    }
+
+    let selected = TrackRange::new(0, Some(480)).unwrap();
+    let coarse = fs::read(coarse).unwrap();
+    let refusal =
+        prepare_exact_aac_range(make(coarse.clone()), Some(0), selected, &cancel).unwrap_err();
+    assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+    assert!(refusal.to_string().contains("not exact after priming"));
+    let ordinary = PcmFactory.open(make(coarse), Some(0)).unwrap();
+    assert_eq!(ordinary.total_frames(), Some(300_288));
+    assert_eq!(
+        prepare_exact_aac_range(media(), Some(1), selected, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let no_end = TrackRange::new(0, None).unwrap();
+    assert_eq!(
+        prepare_exact_aac_range(media(), None, no_end, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let stopped = AtomicBool::new(true);
+    assert_eq!(
+        prepare_exact_aac_range(media(), None, selected, &stopped)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
+#[ignore = "independent AAC thirty-second boundary fixture requires ffmpeg"]
+fn explicit_aac_range_checks_whole_presentation_budget_not_the_selected_clip() {
+    use ddb_decoders::prepare_exact_aac_range;
+    use ddb_plugin_api::TrackRange;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = Scratch::new("aac-bos-budget");
+    let source = dir.0.join("source.wav");
+    let dest = dir.0.join("budget.m4b");
+    let limit = 30 * 48_000;
+    let range = TrackRange::new(2, Some(10)).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    for n in [limit, limit + 1] {
+        wav24(&source, &vec![0; n], 48_000, 1);
+        ffi_oracle(
+            &source,
+            &["-c:a", "aac", "-movie_timescale", "48000", "-f", "mp4"],
+            &dest,
+        );
+        let media = Box::new(Bytes {
+            data: Cursor::new(fs::read(&dest).unwrap()),
+            dropped: None,
+        });
+        let result = prepare_exact_aac_range(media, None, range, &cancel);
+        if n == limit {
+            let clip = result.unwrap();
+            assert_eq!(clip.source_total_frames(), limit as u64);
+            assert_eq!(clip.total_frames(), Some(8));
+            assert_eq!(clip.format().channels, 1);
+            assert_eq!(clip.pcm().len(), 8);
+        } else {
+            let e = result.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert!(e.to_string().contains("30 seconds"));
+        }
+    }
+}

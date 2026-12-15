@@ -22,18 +22,18 @@ fn unsupported(message: &'static str) -> io::Error {
     err(ErrorKind::Unsupported, message)
 }
 
-fn bytes<const N: usize>(r: &mut dyn Media, a: Atom, at: u64) -> io::Result<[u8; N]> {
+pub(super) fn bytes<const N: usize>(r: &mut dyn Media, a: Atom, at: u64) -> io::Result<[u8; N]> {
     if at > a.end - a.begin || N as u64 > a.end - a.begin - at {
         return Err(bad("short QuickTime chapter atom"));
     }
     get(r, a.begin + at)
 }
 
-fn boxes(r: &mut dyn Media, a: Atom) -> io::Result<Vec<Atom>> {
+pub(super) fn boxes(r: &mut dyn Media, a: Atom) -> io::Result<Vec<Atom>> {
     children(r, a.begin, a.end)
 }
 
-fn find(atoms: &[Atom], id: &[u8; 4]) -> io::Result<Option<Atom>> {
+pub(super) fn find(atoms: &[Atom], id: &[u8; 4]) -> io::Result<Option<Atom>> {
     let mut found = atoms.iter().filter(|a| &a.id == id).copied();
     let one = found.next();
     if found.next().is_some() {
@@ -42,7 +42,7 @@ fn find(atoms: &[Atom], id: &[u8; 4]) -> io::Result<Option<Atom>> {
     Ok(one)
 }
 
-fn require(atoms: &[Atom], id: &[u8; 4]) -> io::Result<Atom> {
+pub(super) fn require(atoms: &[Atom], id: &[u8; 4]) -> io::Result<Atom> {
     find(atoms, id)?.ok_or_else(|| unsupported("missing required QuickTime chapter atom"))
 }
 
@@ -269,7 +269,7 @@ impl TrackMedia {
     }
 }
 
-fn clock(r: &mut dyn Media, a: Atom) -> io::Result<(u32, u64)> {
+pub(super) fn clock(r: &mut dyn Media, a: Atom) -> io::Result<(u32, u64)> {
     let (rate, duration) = match bytes::<1>(r, a, 0)?[0] {
         0 => (
             u32::from_be_bytes(bytes(r, a, 12)?),

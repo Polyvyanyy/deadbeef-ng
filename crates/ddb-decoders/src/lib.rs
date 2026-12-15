@@ -3,7 +3,9 @@
 
 mod aiff;
 mod chapters;
+mod exact_aac;
 pub use chapters::{read_chapters, resolve_chapter_ranges, Chapter, ChapterRange};
+pub use exact_aac::{prepare_exact_aac_range, ExactAacRange};
 mod flac;
 pub use flac::{native_flac as is_native_flac, verify_flac_md5, FlacMd5};
 mod lossless;
