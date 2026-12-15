@@ -213,15 +213,50 @@ fn plan(
     first: &Track,
     natural: bool,
 ) -> Vec<PlaybackSegment> {
+    plan_with_cue_options(
+        player,
+        snapshot,
+        id,
+        first,
+        natural,
+        crate::files::cue_options,
+    )
+}
+
+fn plan_with_cue_options(
+    player: &Player,
+    snapshot: &Snapshot,
+    id: EntryId,
+    first: &Track,
+    natural: bool,
+    load_options: impl Fn() -> io::Result<ddb_core::ImportOptions>,
+) -> Vec<PlaybackSegment> {
+    let cached = std::cell::OnceCell::new();
+    let cue_options = || {
+        cached
+            .get_or_init(|| match load_options() {
+                Ok(options) => Some(options),
+                Err(err) => {
+                    eprintln!("deadbeef-rs: CUE pregap reconstruction unavailable: {err}");
+                    None
+                }
+            })
+            .as_ref()
+    };
     let mut segments = vec![PlaybackSegment {
         entry: id,
         range: first.key.range,
         pregap_frames: 0,
     }];
     if natural && first.cue.is_some() {
-        if let Ok(cue) = ddb_core::reload_cue_track(first, &Default::default(), &probe) {
+        if let Some(cue) = cue_options()
+            .and_then(|options| ddb_core::reload_cue_track(first, options, &probe).ok())
+        {
             segments[0].pregap_frames = cue.pregap_frames;
-            if let Some(index00) = cue.index00 {
+            if let Some(index00) = cue
+                .index00
+                .filter(|key| key.uri == first.key.uri && key.stream == first.key.stream)
+            {
                 segments[0].range.start = index00.range.start;
             }
         }
@@ -240,20 +275,6 @@ fn plan(
     }) else {
         return segments;
     };
-    // The same explicit encoding used for import also applies to local
-    // continuous CUE pregap reconstruction. Do not silently decode a
-    // different charset when prefs are invalid.
-    let cue_options = if rows.iter().take(128).any(|row| row.track.cue.is_some()) {
-        match crate::files::cue_options() {
-            Ok(options) => Some(options),
-            Err(err) => {
-                eprintln!("deadbeef-rs: CUE lookahead disabled: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     for row in rows.iter().take(128) {
         let track = &row.track;
         if track.key.uri != first.key.uri || track.key.stream != first.key.stream {
@@ -263,13 +284,16 @@ fn plan(
         let mut range = track.key.range;
         let mut pregap_frames = 0;
         if track.cue.is_some() {
-            let Some(options) = &cue_options else {
+            let Some(options) = cue_options() else {
                 break;
             };
             if let Ok(cue) = ddb_core::reload_cue_track(track, options, &probe) {
                 pregap_frames = cue.pregap_frames;
                 if let Some(index00) = cue.index00 {
-                    if previous_end == Some(index00.range.start) {
+                    if index00.uri == track.key.uri
+                        && index00.stream == track.key.stream
+                        && previous_end == Some(index00.range.start)
+                    {
                         range.start = index00.range.start;
                     }
                 }
@@ -1158,6 +1182,79 @@ mod playback_start_tests {
         });
         assert_eq!(converted.processing, SignalProcessing::DsdToPcm);
         assert_eq!(converted.expected_dop_rate_hz, None);
+    }
+
+    fn write_pcm(path: &std::path::Path, rate: u32, seconds: u32) -> io::Result<()> {
+        let size = rate * seconds * 2;
+        let mut wave = Vec::with_capacity(44 + size as usize);
+        wave.extend_from_slice(b"RIFF");
+        wave.extend_from_slice(&(36 + size).to_le_bytes());
+        wave.extend_from_slice(b"WAVEfmt ");
+        wave.extend_from_slice(&16u32.to_le_bytes());
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&1u16.to_le_bytes());
+        wave.extend_from_slice(&rate.to_le_bytes());
+        wave.extend_from_slice(&(rate * 2).to_le_bytes());
+        wave.extend_from_slice(&2u16.to_le_bytes());
+        wave.extend_from_slice(&16u16.to_le_bytes());
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&size.to_le_bytes());
+        wave.resize(44 + size as usize, 0);
+        std::fs::write(path, wave)
+    }
+
+    #[test]
+    fn natural_cue_uses_saved_options_and_never_uses_another_files_offset() -> io::Result<()> {
+        use ddb_core::{cue_preferences::CueImportPreferences, Command, CueCharset, ImportOptions};
+        let tmp = tempfile::tempdir()?;
+        write_pcm(&tmp.path().join("disc-a.wav"), 44_100, 2)?;
+        write_pcm(&tmp.path().join("disc-b.wav"), 48_000, 3)?;
+        let cue = tmp.path().join("set.cue");
+        std::fs::write(
+            &cue,
+            b"FILE disc-a.wav WAVE\nTRACK 01 AUDIO\n TITLE \"\xd2\xe8\xf5\xee\"\n INDEX 01 00:00:00\nTRACK 02 AUDIO\n PREGAP 00:00:03\n INDEX 00 00:00:73\nFILE disc-b.wav WAVE\n INDEX 01 00:00:02\nTRACK 03 AUDIO\n INDEX 00 00:00:70\n INDEX 01 00:01:02\n",
+        )?;
+        let mut preferences = CueImportPreferences::default();
+        preferences.set_charset(&cue, CueCharset::named("cp1251")?)?;
+        let mut options = ImportOptions::default();
+        preferences.apply_to(&mut options);
+        let imported = ddb_core::import_media_paths(&[cue], &options, &probe)?;
+        assert_eq!(imported.tracks.len(), 3, "{:?}", imported.warnings);
+        assert_eq!(imported.tracks[0].tags["title"], ["Тихо"]);
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: imported.tracks,
+        })?;
+        let second_id = player.snapshot().tabs[0].entries[1].id;
+        player.apply(Command::PlayEntry(second_id))?;
+        let state = player.snapshot();
+        let second = &state.tabs[0].entries[1];
+        assert_eq!(second.track.key.range.start, 1280);
+        let calls = std::cell::Cell::new(0);
+        let segments =
+            plan_with_cue_options(&player, &state, second.id, &second.track, true, || {
+                calls.set(calls.get() + 1);
+                Ok(options.clone())
+            });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(segments[0].range.start, 1280);
+        assert_eq!(segments[0].pregap_frames, 1920);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].range.start, 44_800);
+        let third = &state.tabs[0].entries[2];
+        let segments = plan_with_cue_options(&player, &state, third.id, &third.track, true, || {
+            Ok(options.clone())
+        });
+        assert_eq!(segments[0].range.start, 44_800);
+        let segments =
+            plan_with_cue_options(&player, &state, third.id, &third.track, false, || {
+                panic!("an explicit start without CUE lookahead must not load options")
+            });
+        assert_eq!(segments[0].range.start, 49_280);
+        Ok(())
     }
 
     #[test]
