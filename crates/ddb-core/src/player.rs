@@ -1,9 +1,12 @@
 #[path = "session.rs"]
 pub(crate) mod session;
+#[path = "smart_tab.rs"]
+mod smart_tab;
 
 use crate::*;
 use ddb_playlist::Format as PlaylistFormat;
 use ddb_plugin_api::{TagMap, TrackKey};
+use smart_tab::SmartTab;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
@@ -36,6 +39,7 @@ struct Tab {
     sort: Option<Sort>,
     locked: bool,
     duplicate_filter: bool,
+    smart: Option<SmartTab>,
 }
 
 #[derive(Clone)]
@@ -60,6 +64,7 @@ impl Tab {
             sort: None,
             locked: false,
             duplicate_filter: false,
+            smart: None,
         }
     }
 
@@ -85,6 +90,9 @@ impl Tab {
     }
 
     fn is_dirty(&self) -> bool {
+        if self.smart.is_some() {
+            return false;
+        }
         self.origin
             .as_ref()
             .map_or(!self.data.entries.is_empty(), |origin| {
@@ -379,10 +387,15 @@ impl State {
     }
 
     fn editable(&self, id: PlaylistId) -> io::Result<&Tab> {
-        self.tabs
+        let tab = self
+            .tabs
             .get(&id)
             .filter(|tab| !tab.locked)
-            .ok_or_else(|| bad("playlist missing or locked"))
+            .ok_or_else(|| bad("playlist missing or locked"))?;
+        if tab.smart.is_some() {
+            return Err(bad("convert the smart playlist to edit it"));
+        }
+        Ok(tab)
     }
 
     fn new_entries(&mut self, tracks: Vec<Track>) -> io::Result<Vec<Entry>> {
@@ -1177,6 +1190,14 @@ impl Player {
     pub fn close_tab(&self, id: PlaylistId, discard_unsaved: bool) -> io::Result<()> {
         let mut state = self.lock();
         let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
+        if tab.smart.is_some()
+            && state
+                .playhead
+                .entry
+                .is_some_and(|id| tab.data.entries.iter().any(|row| row.id == id))
+        {
+            return Err(bad("stop playback before closing this smart playlist"));
+        }
         if !discard_unsaved && tab.is_dirty() {
             return Err(io::Error::other("playlist has unsaved changes"));
         }
@@ -1227,7 +1248,12 @@ impl Player {
             return Ok(id);
         }
         let id = match state.tabs.get(&state.active) {
-            Some(tab) if tab.data.entries.is_empty() && tab.origin.is_none() && !tab.locked => {
+            Some(tab)
+                if tab.data.entries.is_empty()
+                    && tab.origin.is_none()
+                    && !tab.locked
+                    && tab.smart.is_none() =>
+            {
                 state.active
             }
             _ => PlaylistId(state.id()?),
@@ -1279,6 +1305,9 @@ impl Player {
         let (path, snapshot) = {
             let state = self.lock();
             let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
+            if tab.smart.is_some() {
+                return Err(bad("convert the smart playlist before saving it as a file"));
+            }
             let path = path
                 .map(Path::to_path_buf)
                 .or_else(|| tab.origin.as_ref().map(|origin| origin.path.clone()))
@@ -1462,6 +1491,9 @@ impl Player {
             .tabs
             .get_mut(&id)
             .ok_or_else(|| bad("unknown playlist"))?;
+        if tab.smart.is_some() {
+            return Err(bad("convert the smart playlist to edit its rules"));
+        }
         tab.locked = locked;
         tab.duplicate_filter = skip_duplicates;
         state.changed();
@@ -1542,6 +1574,9 @@ impl Player {
         }
         let mut refreshed = BTreeMap::new();
         for tab in state.tabs.values_mut() {
+            if tab.smart.is_some() {
+                continue;
+            }
             let format = tab.origin.as_ref().and_then(|origin| {
                 origin
                     .path

@@ -1,6 +1,9 @@
 use super::*;
+use crate::smart_playlist::Definition;
 use ddb_plugin_api::{PlaylistFormat, TrackRange};
 use serde::{Deserialize, Serialize};
+use smart_tab::{MAX_SMART_ROWS, MAX_SMART_TABS};
+use std::collections::HashSet;
 use std::{
     fs,
     io::{Read, Write},
@@ -57,6 +60,8 @@ struct SaveTab {
     locked: bool,
     duplicate_filter: bool,
     sort: Option<(String, bool)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    smart: Option<Definition>,
 }
 #[derive(Serialize, Deserialize)]
 struct PlaybackHint {
@@ -125,6 +130,7 @@ impl Player {
                     locked: tab.locked,
                     duplicate_filter: tab.duplicate_filter,
                     sort: tab.sort.as_ref().map(|s| (s.raw.clone(), s.ascending)),
+                    smart: tab.smart.as_ref().map(|smart| smart.definition.clone()),
                     origin: tab.origin.as_ref().map(|origin| SaveOrigin {
                         path: origin.path.clone(),
                         entries: origin.signature.iter().map(Key::from).collect(),
@@ -189,12 +195,29 @@ impl Player {
         let mut ids = BTreeSet::new();
         let mut claimed_paths = BTreeSet::new();
         let mut highest = 1;
+        let mut smart_tabs = 0;
         for row in session.tabs {
             let id = PlaylistId(row.id);
             let mut tab = Tab::new(id, row.name);
             let tracks = unpack_tracks(&row.tracks)?;
             if id.0 == 0 || state.tabs.contains_key(&id) || row.ids.len() != tracks.len() {
                 return Err(bad("invalid session playlist"));
+            }
+            if let Some(definition) = row.smart {
+                smart_tabs += 1;
+                let mut keys = HashSet::new();
+                if smart_tabs > MAX_SMART_TABS
+                    || definition.name() != tab.data.title
+                    || row.origin.is_some()
+                    || row.sort.is_some()
+                    || row.locked
+                    || row.duplicate_filter
+                    || tracks.len() > MAX_SMART_ROWS + 1
+                    || tracks.iter().any(|track| !keys.insert(&track.key))
+                {
+                    return Err(bad("invalid smart playlist session data"));
+                }
+                tab.smart = Some(SmartTab::new(definition));
             }
             highest = highest.max(id.0);
             let mut entries = Vec::with_capacity(tracks.len());
