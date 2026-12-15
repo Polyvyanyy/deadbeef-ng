@@ -1,7 +1,13 @@
 //! Playback preparation and the real-time transport timeline.
 #![forbid(unsafe_code)]
 
+mod abx;
 mod timeline;
+
+pub use abx::{
+    abx_binomial_p, AbxAnswer, AbxExcerpt, AbxListen, AbxProgress, AbxRender, AbxResult,
+    AbxSession, MAX_ABX_PAIR_BYTES, MAX_ABX_SECONDS, MAX_ABX_TRIALS,
+};
 
 pub use ddb_dsp::{
     Bs2bPreset, DitherMode, FirImpulse, PeqBand, PeqKind, PeqParseError, PeqPreset, ReplayGain,
