@@ -224,10 +224,13 @@ impl AnalysisPane {
                         pane.tag_preview.set_visible(false);
                         pane.tag_apply.set_visible(true);
                         pane.tag_apply.set_sensitive(true);
-                        let file = match revision.destination {
-                            ReplayGainDestination::Flac => "FLAC",
-                            ReplayGainDestination::CueSheet => "external CUE sheet only",
+                        let (file, action) = match revision.destination {
+                            ReplayGainDestination::Flac => ("FLAC", "Write Track Gain to FLAC"),
+                            ReplayGainDestination::CueSheet => {
+                                ("external CUE sheet only", "Write Track Gain to CUE Sheet")
+                            }
                         };
+                        pane.tag_apply.set_label(action);
                         pane.tag_details.set_label(&format!(
                             "Preview for {} ({}): track gain {:+.2} dB, peak {:.8}. Album values are unchanged. Stop playback before writing.",
                             revision.file_name, file, revision.gain_db, revision.peak,
