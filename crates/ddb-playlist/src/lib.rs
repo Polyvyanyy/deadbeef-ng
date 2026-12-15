@@ -770,6 +770,12 @@ pub fn save(path: &Path, tracks: &[Track], relative: bool, allow_lossy: bool) ->
             format!("playlist format cannot represent {loss} subtrack(s)"),
         ));
     }
+    if loss != 0 && loss == tracks.len() && Format::WRITABLE.contains(&format) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "none of these tracks can be saved in this format; choose JSON",
+        ));
+    }
     let bytes = format.export(tracks, filename, relative)?;
     let mut temp = tempfile::NamedTempFile::new_in(
         path.parent()

@@ -4165,6 +4165,69 @@ mod tests {
     }
 
     #[test]
+    fn save_as_refuses_to_replace_a_destination_when_every_row_would_be_omitted() -> io::Result<()>
+    {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("исходный.json");
+        let mut cue = ddb_playlist::uri_track(dir.path().join("аудио.wav").to_str().unwrap());
+        cue.key.range = ddb_plugin_api::TrackRange::new(588, Some(44_100))?;
+        cue.cue = Some(ddb_plugin_api::CueRef {
+            sheet_uri: dir.path().join("раскладка.cue").to_str().unwrap().into(),
+            number: 1,
+            embedded: false,
+        });
+        let mut chapter = cue.clone();
+        chapter.cue = None;
+        chapter.key.range = ddb_plugin_api::TrackRange::new(0, Some(588))?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![cue, chapter],
+        })?;
+        player.save_playlist(tab, Some(&source), true, false)?;
+        let stored = fs::read(&source)?;
+        let snapshot = player.snapshot();
+        for ext in ["m3u", "m3u8", "pls", "xspf"] {
+            let existing = dir.path().join(format!("не заменять.{ext}"));
+            let fresh = dir.path().join(format!("не создавать.{ext}"));
+            let sentinel = b"existing destination must survive";
+            fs::write(&existing, sentinel)?;
+            for path in [&existing, &fresh] {
+                let refused = player
+                    .save_playlist(tab, Some(path), true, false)
+                    .unwrap_err();
+                assert_eq!(
+                    refused.to_string(),
+                    "playlist format cannot represent 2 subtrack(s)"
+                );
+                let still_refused = player
+                    .save_playlist(tab, Some(path), true, true)
+                    .unwrap_err();
+                assert_eq!(still_refused.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(
+                    still_refused.to_string(),
+                    "none of these tracks can be saved in this format; choose JSON"
+                );
+            }
+            assert_eq!(fs::read(existing)?, sentinel);
+            assert!(!fresh.exists());
+            assert_eq!(player.snapshot(), snapshot);
+            assert_eq!(player.playlist_path(tab), Some(source.clone()));
+            assert!(!player.playlist_dirty(tab)?);
+            assert_eq!(fs::read(&source)?, stored);
+        }
+
+        let empty = player.create_tab("Intentionally empty")?;
+        let empty_path = dir.path().join("пустой.m3u8");
+        player.save_playlist(empty, Some(&empty_path), true, false)?;
+        assert!(ddb_playlist::load(&empty_path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn save_as_origins_and_undo_clean_state() {
         let (player, tab, ids) = loaded();
         let folder = tempfile::tempdir().unwrap();
