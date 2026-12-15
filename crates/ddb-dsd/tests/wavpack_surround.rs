@@ -103,7 +103,8 @@ fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 fn write_dff(path: &Path, pcm: &[u8], names: &[u8]) {
-    let mut channels = (CHANNELS as u16).to_be_bytes().to_vec();
+    assert_eq!(names.len() % 4, 0);
+    let mut channels = (names.len() as u16 / 4).to_be_bytes().to_vec();
     channels.extend(names);
     let mut p = b"SND ".to_vec();
     p.extend(chunk(b"FS  ", &RATE.to_be_bytes()));
@@ -116,7 +117,7 @@ fn write_dff(path: &Path, pcm: &[u8], names: &[u8]) {
     fs::write(path, chunk(b"FRM8", &form)).unwrap();
 }
 
-fn encoded_modes(mut file: &[u8]) -> Vec<(bool, u8)> {
+fn encoded_blocks(mut file: &[u8]) -> Vec<(u32, u32, u8)> {
     let mut output = Vec::new();
     while file.starts_with(b"wvpk") {
         let size = 8 + u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
@@ -136,10 +137,18 @@ fn encoded_modes(mut file: &[u8]) -> Vec<(bool, u8)> {
             }
             metadata = &metadata[n * 2..];
         }
-        output.push((flags & 4 != 0, native.unwrap()));
+        let frames = u32::from_le_bytes(head[20..24].try_into().unwrap());
+        output.push((flags, frames, native.unwrap()));
         file = rest;
     }
     output
+}
+
+fn encoded_modes(file: &[u8]) -> Vec<(bool, u8)> {
+    encoded_blocks(file)
+        .into_iter()
+        .map(|(flags, _, mode)| (flags & 4 != 0, mode))
+        .collect()
 }
 
 fn encode(input: &Path, output: &Path, mode: &str) {
@@ -175,21 +184,22 @@ fn open(bytes: &[u8]) -> Box<dyn Decoder> {
 }
 
 fn compare_seek(d: &mut dyn Decoder, reference: &[u8], start: usize) {
-    let total = reference.len() * 8 / CHANNELS;
-    let mut got = [0x55; 11 * CHANNELS];
+    let ch = usize::from(d.format().channels);
+    let total = reference.len() * 8 / ch;
+    let mut got = vec![0x55; 11 * ch];
     d.seek(start as u64).unwrap();
     let n = (total - start).min(88);
     assert_eq!(d.read(AudioMut::Dsd(&mut got)).unwrap(), n);
     for i in 0..n {
-        for c in 0..CHANNELS {
+        for c in 0..ch {
             let source = start + i;
-            let expected = (reference[source / 8 * CHANNELS + c] >> (7 - source % 8)) & 1;
-            assert_eq!((got[i / 8 * CHANNELS + c] >> (7 - i % 8)) & 1, expected);
+            let expected = (reference[source / 8 * ch + c] >> (7 - source % 8)) & 1;
+            assert_eq!((got[i / 8 * ch + c] >> (7 - i % 8)) & 1, expected);
         }
     }
     if n % 8 != 0 {
         let mask = 0xff >> (n % 8);
-        assert!(got[n / 8 * CHANNELS..n.div_ceil(8) * CHANNELS]
+        assert!(got[n / 8 * ch..n.div_ceil(8) * ch]
             .iter()
             .all(|&b| b & mask == 0x69 & mask));
     }
@@ -280,4 +290,98 @@ fn wavpack_dsd256_surround_very_high_and_fast_match_native_bytes_and_seeks() {
     let mut decoder = open(&fs::read(wv).unwrap());
     assert_eq!(decoder.format().channel_mask, 0);
     compare_seek(decoder.as_mut(), &reverse, BLOCK * 8 - 7);
+}
+
+#[test]
+#[ignore = "independent quad DSD256 fixtures require wavpack and wvunpack"]
+fn wavpack_dsd256_quad_crosses_alternating_false_stereo_and_partial_final_blocks() {
+    const QUAD: usize = 4;
+    const TAIL: usize = 37;
+    let scratch = Scratch::new();
+    let wave = waveform();
+    let four = wave
+        .chunks_exact(CHANNELS)
+        .take(5 * BLOCK - TAIL)
+        .enumerate()
+        .flat_map(|(i, lanes)| {
+            if i / BLOCK % 2 == 0 {
+                [0x69, 0x69, lanes[2], lanes[5]]
+            } else {
+                [lanes[0], lanes[1], 0x69, 0x69]
+            }
+        })
+        .collect::<Vec<_>>();
+    let dff = scratch.0.join("quad.dff");
+    write_dff(&dff, &four, b"MLFTMRGTLS  RS  ");
+    let frames = 8 * (5 * BLOCK - TAIL);
+    assert_eq!(four.len() * 8 / QUAD, frames);
+
+    for mode in ["-f", "-h", "-hh"] {
+        let wv = scratch.0.join(format!("quad{mode}.wv"));
+        encode(&dff, &wv, mode);
+        let expected = unpack(&wv, "-r");
+        assert_eq!(expected, four);
+        let bytes = fs::read(wv).unwrap();
+        let receipt = encoded_blocks(&bytes);
+        assert_eq!(receipt.len(), 10);
+        let mut modes = Vec::new();
+        for (i, pair) in receipt.chunks_exact(2).enumerate() {
+            let want = if i == 4 { BLOCK - TAIL } else { BLOCK } as u32;
+            assert_eq!((pair[0].1, pair[1].1), (want, want));
+            for (lane, &(flags, _, compression)) in pair.iter().enumerate() {
+                assert_eq!(flags & 0x1804, if lane == 0 { 0x800 } else { 0x1000 });
+                assert_eq!(flags & 0x4000_0000 != 0, i % 2 == lane);
+                modes.push(compression);
+            }
+        }
+        assert!(modes.contains(&0) && modes.contains(&1));
+        assert_eq!(modes.contains(&3), mode != "-f");
+
+        // A valid compressed payload from a mismatched group cannot be
+        // silently interleaved into the neighboring channel pair.
+        let next =
+            |at| at + 8 + u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let next_group = next(next(0));
+        let late_pair = next(next_group);
+        let mut misplaced = bytes.clone();
+        misplaced[late_pair + 16] ^= 1;
+        let mut mismatched = open(&misplaced);
+        assert_eq!(
+            mismatched.seek((BLOCK * 8) as u64).unwrap_err().to_string(),
+            "WavPack DSD group mismatch"
+        );
+        assert_eq!(mismatched.position(), 0);
+        compare_seek(mismatched.as_mut(), &expected, 1);
+
+        let mut d = open(&bytes);
+        assert_eq!(d.format().rate, RATE);
+        assert_eq!(d.format().encoding, Encoding::DsdMsb);
+        assert_eq!(d.format().channels, QUAD as u16);
+        assert_eq!(d.format().channel_mask, 0);
+        assert_eq!(d.total_frames(), Some(frames as u64));
+        let mut out = [0u8; 139];
+        let mut pos = 0;
+        while pos < expected.len() {
+            let n = d.read(AudioMut::Dsd(&mut out)).unwrap();
+            assert!(n > 0 && n % 8 == 0);
+            let limit = n / 8 * QUAD;
+            assert_eq!(out[..limit], expected[pos..pos + limit]);
+            pos += limit;
+        }
+        assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), 0);
+        for position in [
+            3,
+            BLOCK * 8 - 7,
+            BLOCK * 16 - 1,
+            BLOCK * 24 + 5,
+            BLOCK * 32 - 5,
+            frames - 5,
+            frames,
+        ] {
+            compare_seek(open(&bytes).as_mut(), &expected, position);
+        }
+        for position in [BLOCK * 32 - 3, 13, BLOCK * 16 - 3, BLOCK * 8 + 5] {
+            compare_seek(d.as_mut(), &expected, position);
+        }
+    }
 }
