@@ -5,7 +5,7 @@ use ddb_plugin_api::Media;
 use std::{
     collections::BTreeMap,
     io::{self, ErrorKind, Read},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_PREFIX_BYTES: usize = 2 * 1024 * 1024;
@@ -64,7 +64,6 @@ pub(super) struct Page {
     pub flags: u8,
     pub serial: u32,
     pub sequence: u32,
-    #[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
     pub granule: u64,
     pub laces: Vec<u8>,
     pub bytes: Vec<u8>,
@@ -112,12 +111,86 @@ impl Page {
             flags: h[5],
             serial: u32::from_le_bytes(h[14..18].try_into().unwrap()),
             sequence: u32::from_le_bytes(h[18..22].try_into().unwrap()),
-            #[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
             granule: u64::from_le_bytes(h[6..14].try_into().unwrap()),
             laces,
             bytes,
         })
     }
+}
+
+/// A first-link comment packet is not evidence that the file's audio
+/// ends with that link. Only complete, checksummed single-link Vorbis is
+/// eligible for automatic native chapter ranges.
+pub(super) fn vorbis_chapter_end(r: &mut dyn Media, stream: Option<u32>) -> io::Result<u64> {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_PAGES: usize = 131_072;
+    let mut left = r
+        .byte_len()
+        .filter(|&n| n != 0 && n <= MAX_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::Unsupported,
+                "Ogg chapter link exceeds the verification budget",
+            )
+        })? as usize;
+    let mut pages = MAX_PAGES;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    r.rewind()?;
+    let head = Page::read(r, &mut left, &mut pages)?;
+    if head.flags != 2
+        || head.sequence != 0
+        || head.granule != 0
+        || head.laces != [30]
+        || !matches!(codec(&head.bytes)?, Some(Codec::Vorbis))
+    {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "native Ogg chapters require a single Vorbis link",
+        ));
+    }
+    if stream.is_some_and(|id| id != head.serial) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unknown Vorbis chapter stream",
+        ));
+    }
+    let mut sequence = 1;
+    let mut continued = false;
+    while left != 0 {
+        if pages == 0 || Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "Ogg chapter link exceeds the verification budget",
+            ));
+        }
+        let page = Page::read(r, &mut left, &mut pages)?;
+        if page.serial != head.serial || page.flags & 2 != 0 {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "chained or multiplexed Ogg chapters are not supported",
+            ));
+        }
+        if page.sequence != sequence || (page.flags & 1 != 0) != continued || page.laces.is_empty()
+        {
+            return Err(bad("discontinuous Vorbis chapter link"));
+        }
+        sequence += 1;
+        continued = page.laces.last() == Some(&255);
+        if page.flags & 4 == 0 {
+            continue;
+        }
+        if left != 0 {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "content follows the Vorbis chapter link",
+            ));
+        }
+        if continued || page.granule == 0 || page.granule == u64::MAX {
+            return Err(bad("missing Vorbis chapter EOS granule"));
+        }
+        return Ok(page.granule);
+    }
+    Err(bad("missing Vorbis chapter EOS page"))
 }
 
 pub(super) fn read(r: &mut dyn Media, stream: Option<u32>) -> io::Result<Vec<Chapter>> {

@@ -105,9 +105,9 @@ impl DecoderFactory for PcmFactory {
 }
 
 impl PcmFactory {
-    /// Use only the exact native Matroska FLAC route for automatic chapters.
-    /// The PCM factory can open other containers for linear playback, but
-    /// they must not be expanded if their range seeks are not verified.
+    /// Use the exact native Matroska FLAC route or verified single-link
+    /// Vorbis for chapters in those containers. Whole-file opening does not
+    /// require a bounded, complete Vorbis link census.
     pub fn open_for_chapters(
         &self,
         source: Box<dyn Media>,
@@ -120,7 +120,7 @@ impl PcmFactory {
         &self,
         mut source: Box<dyn Media>,
         stream: Option<u32>,
-        require_verified_matroska_seek: bool,
+        require_verified_chapter_seek: bool,
     ) -> io::Result<Box<dyn Decoder>> {
         if flac::native_flac(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
@@ -145,12 +145,21 @@ impl PcmFactory {
         }
         let seekable = source.is_seekable();
         let source_bytes = source.byte_len();
-        let matroska = seekable
-            && match mp4_trim::get::<4>(source.as_mut(), 0) {
-                Ok(magic) => magic == [0x1a, 0x45, 0xdf, 0xa3],
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+        let magic = if seekable {
+            match mp4_trim::get::<4>(source.as_mut(), 0) {
+                Ok(magic) => Some(magic),
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => None,
                 Err(e) => return Err(e),
-            };
+            }
+        } else {
+            None
+        };
+        let matroska = magic == Some([0x1a, 0x45, 0xdf, 0xa3]);
+        let vorbis_end = if require_verified_chapter_seek && magic == Some(*b"OggS") {
+            Some(ogg_chapters::vorbis_chapter_end(source.as_mut(), stream)?)
+        } else {
+            None
+        };
         let complete_pcm_bytes = source_bytes.filter(|&bytes| {
             matroska
                 && bytes <= matroska_pcm::MAX_CENSUS_FILE_BYTES
@@ -184,7 +193,7 @@ impl PcmFactory {
                 .find(|t| t.codec_params.codec != CODEC_TYPE_NULL),
         }
         .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
-        if require_verified_matroska_seek && matroska && track.codec_params.codec != CODEC_TYPE_FLAC
+        if require_verified_chapter_seek && matroska && track.codec_params.codec != CODEC_TYPE_FLAC
         {
             return Err(err(
                 ErrorKind::Unsupported,
@@ -248,6 +257,14 @@ impl PcmFactory {
             .filter(|&n| n != 0)
             .map(|n| timestamp_to_frame(params.time_base, n, source_rate))
             .transpose()?;
+        if vorbis_end.is_some_and(|end| {
+            params.codec != CODEC_TYPE_VORBIS || params.start_ts != 0 || result.total != Some(end)
+        }) {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "Vorbis playback length does not match the verified chapter link",
+            ));
+        }
         if matches!(params.codec, CODEC_TYPE_AAC | CODEC_TYPE_ALAC) {
             if let Some(edit) = edits.get(track_id as usize).copied().flatten() {
                 let (start, length) = match edit {

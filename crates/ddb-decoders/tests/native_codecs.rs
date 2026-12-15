@@ -344,3 +344,232 @@ fn failed_open_releases_media() {
     assert!(failure.is_err());
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+#[ignore = "independent Ogg Vorbis encode and PCM oracle require ffmpeg with libvorbis"]
+fn vorbis_chapter_boundaries_are_cold_backward_and_warm_sample_exact() {
+    use ddb_decoders::{read_chapters, resolve_chapter_ranges};
+    fn read_stereo(d: &mut dyn Decoder, limit: usize) -> Vec<f32> {
+        let mut samples = Vec::new();
+        let mut buffer = [0.0; 1241];
+        while samples.len() / 2 < limit {
+            let avail = (2 * limit - samples.len()).min(buffer.len());
+            let n = d.read(AudioMut::F32(&mut buffer[..avail])).unwrap();
+            if n == 0 {
+                break;
+            }
+            samples.extend_from_slice(&buffer[..2 * n]);
+        }
+        samples
+    }
+    fn exact(a: &[f32], b: &[f32], frame: usize) {
+        assert_eq!(a.len(), b.len(), "length at {frame}");
+        if let Some(i) = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x.to_bits() != y.to_bits())
+        {
+            panic!(
+                "frame {}, channel {} differs: got {:08x} ({:?}), want {:08x} ({:?})",
+                frame + i / 2,
+                i % 2,
+                a[i].to_bits(),
+                a[i],
+                b[i].to_bits(),
+                b[i]
+            );
+        }
+    }
+
+    let dir = Scratch::new("vorbis-chapters");
+    let source = dir.0.join("source.wav");
+    let encoded = dir.0.join("chapters.oga");
+    let rate = 48_000;
+    let frames = 432_317;
+    let mut pcm = waveform(rate, frames, 2);
+    let mut state = 0x7b21_a63f_u32;
+    for sample in &mut pcm {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *sample += ((state >> 16) as i32 - 32_768) * 11;
+    }
+    wav24(&source, &pcm, rate, 2);
+    ffi_oracle(
+        &source,
+        &[
+            "-c:a",
+            "libvorbis",
+            "-q:a",
+            "5",
+            "-metadata:s:a:0",
+            "CHAPTER001=00:00:00.000000000",
+            "-metadata:s:a:0",
+            "CHAPTER001NAME=Start",
+            "-metadata:s:a:0",
+            "CHAPTER002=00:00:00.081235111",
+            "-metadata:s:a:0",
+            "CHAPTER002NAME=Early",
+            "-metadata:s:a:0",
+            "CHAPTER003=00:00:04.123456000",
+            "-metadata:s:a:0",
+            "CHAPTER003NAME=Middle",
+            "-metadata:s:a:0",
+            "CHAPTER004=00:00:08.776543210",
+            "-metadata:s:a:0",
+            "CHAPTER004NAME=Tail",
+        ],
+        &encoded,
+    );
+    let bytes = fs::read(&encoded).unwrap();
+    let serial = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+    let new_source = || {
+        Box::new(Bytes {
+            data: Cursor::new(bytes.clone()),
+            dropped: None,
+        })
+    };
+    let mut tags = new_source();
+    tags.seek(SeekFrom::Start(17)).unwrap();
+    let chapters = read_chapters(tags.as_mut(), Some(serial)).unwrap();
+    assert_eq!(tags.stream_position().unwrap(), 17);
+    assert_eq!(
+        chapters
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Start", "Early", "Middle", "Tail"]
+    );
+    let open = || {
+        PcmFactory
+            .open_for_chapters(new_source(), Some(serial))
+            .unwrap()
+    };
+    let mut linear = open();
+    assert_eq!(linear.format().channels, 2);
+    assert_eq!(linear.format().rate, rate);
+    assert_eq!(linear.total_frames(), Some(u64::from(frames)));
+    let ranges = resolve_chapter_ranges(&chapters, rate, linear.total_frames()).unwrap();
+    let native = read_stereo(linear.as_mut(), frames as usize + 1);
+    assert_eq!(native.len(), 2 * frames as usize);
+    let mut joined = Vec::new();
+    for (chapter, (start, end)) in ranges.iter().zip([
+        (0, 3899),
+        (3899, 197_926),
+        (197_926, 421_274),
+        (421_274, frames as usize),
+    ]) {
+        assert_eq!(
+            (chapter.range.start, chapter.range.end),
+            (start as u64, Some(end as u64))
+        );
+        let mut cold = open();
+        cold.seek(start as u64)
+            .unwrap_or_else(|e| panic!("cold seek {start}: {e}"));
+        assert_eq!(cold.position(), start as u64);
+        let here = read_stereo(cold.as_mut(), end - start);
+        exact(&here, &native[2 * start..2 * end], start);
+        joined.extend(here);
+
+        let mut cold_end = open();
+        cold_end
+            .seek(end as u64)
+            .unwrap_or_else(|e| panic!("cold seek end {end}: {e}"));
+        let cap = (frames as usize - end).min(1067);
+        exact(
+            &read_stereo(cold_end.as_mut(), cap.max(1)),
+            &native[2 * end..2 * (end + cap)],
+            end,
+        );
+    }
+    exact(&joined, &native, 0);
+    for start in [
+        421_274, 887, 0, 8191, 8192, 197_926, 47_999, 48_001, 3, 432_310,
+    ] {
+        linear
+            .seek(start as u64)
+            .unwrap_or_else(|e| panic!("warm/back seek {start}: {e}"));
+        let end = (start + 2839).min(frames as usize);
+        exact(
+            &read_stereo(linear.as_mut(), end - start),
+            &native[start * 2..end * 2],
+            start,
+        );
+    }
+
+    let ff_pcm = dir.0.join("reference.f32le");
+    ffi_oracle(&encoded, &["-c:a", "pcm_f32le", "-f", "f32le"], &ff_pcm);
+    let reference = fs::read(ff_pcm).unwrap();
+    assert_eq!(reference.len(), native.len() * 4);
+    let ff_samples = reference
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_close(&native, &ff_samples, 35.0);
+    for chapter in ranges {
+        let from = chapter.range.start as usize;
+        assert_close(
+            &native[2 * from..2 * (from + 4096)],
+            &ff_samples[2 * from..2 * (from + 4096)],
+            35.0,
+        );
+    }
+}
+
+#[test]
+#[ignore = "independent chained Ogg fixture requires ffmpeg with libvorbis"]
+fn vorbis_chapters_never_hide_a_second_logical_link() {
+    let dir = Scratch::new("vorbis-chained");
+    let mut links = Vec::new();
+    for (number, frames) in [(1, 81_531), (2, 96_337)] {
+        let source = dir.0.join(format!("source-{number}.wav"));
+        let encoded = dir.0.join(format!("link-{number}.ogg"));
+        wav24(&source, &waveform(48_000, frames, 2), 48_000, 2);
+        ffi_oracle(
+            &source,
+            &[
+                "-c:a",
+                "libvorbis",
+                "-q:a",
+                "5",
+                "-metadata:s:a:0",
+                "CHAPTER001=00:00:00.000",
+                "-metadata:s:a:0",
+                "CHAPTER002=00:00:01.000",
+            ],
+            &encoded,
+        );
+        links.push(fs::read(&encoded).unwrap());
+    }
+    assert_ne!(&links[0][14..18], &links[1][14..18]);
+    let combined = links.concat();
+    let open = |bytes| {
+        Box::new(Bytes {
+            data: Cursor::new(bytes),
+            dropped: None,
+        })
+    };
+    let mut media = open(combined.clone());
+    // Header inspection may still describe the first link; that is not
+    // evidence that its native chapter ranges cover the entire Ogg file.
+    assert_eq!(
+        ddb_decoders::read_chapters(media.as_mut(), None)
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut whole = PcmFactory.open(open(combined.clone()), None).unwrap();
+    let first = &mut [0.0; 146];
+    assert_eq!(whole.read(AudioMut::F32(first)).unwrap(), 73);
+    let mut first_link = PcmFactory.open(open(links[0].clone()), None).unwrap();
+    let expected = &mut [0.0; 146];
+    assert_eq!(first_link.read(AudioMut::F32(expected)).unwrap(), 73);
+    assert_eq!(first.map(f32::to_bits), expected.map(f32::to_bits));
+    let error = match PcmFactory.open_for_chapters(open(combined), None) {
+        Ok(d) => panic!(
+            "chained synopsis incorrectly permits chapters at total {:?}",
+            d.total_frames()
+        ),
+        Err(e) => e,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(!error.to_string().is_empty());
+}
