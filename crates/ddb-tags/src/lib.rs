@@ -2,6 +2,8 @@
 
 mod dsf;
 mod flac_comments;
+#[cfg(target_os = "linux")]
+pub mod front_cover;
 mod selection;
 mod wave_info;
 

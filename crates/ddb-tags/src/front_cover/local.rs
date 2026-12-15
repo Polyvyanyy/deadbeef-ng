@@ -1,0 +1,193 @@
+//! Held-descriptor optimistic replacement for large local FLAC files.
+use std::{
+    ffi::OsString,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Stamp {
+    dev: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    links: u64,
+}
+
+impl From<&Metadata> for Stamp {
+    fn from(value: &Metadata) -> Self {
+        Self {
+            dev: value.dev(),
+            inode: value.ino(),
+            len: value.len(),
+            modified: (value.mtime(), value.mtime_nsec()),
+            changed: (value.ctime(), value.ctime_nsec()),
+            mode: value.mode(),
+            uid: value.uid(),
+            gid: value.gid(),
+            links: value.nlink(),
+        }
+    }
+}
+
+pub(super) struct LocalAudio {
+    parent: PathBuf,
+    directory: File,
+    name: OsString,
+    pub file: File,
+    stamp: Stamp,
+}
+
+impl LocalAudio {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|parent| parent.is_absolute())
+            .ok_or_else(|| invalid("front cover requires an absolute local path"))?
+            .to_owned();
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("front cover requires a local filename"))?
+            .to_owned();
+        let directory = open_directory(&parent)?;
+        let named = fd_path(&directory).join(&name);
+        let before = fs::symlink_metadata(&named)?;
+        if !before.is_file() {
+            return Err(invalid(
+                "front cover target must be a regular file, not a symlink",
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&named)?;
+        let stamp = Stamp::from(&before);
+        let result = Self {
+            parent,
+            directory,
+            name,
+            file,
+            stamp,
+        };
+        result.verify_name()?;
+        Ok(result)
+    }
+
+    pub fn len(&self) -> u64 {
+        self.stamp.len
+    }
+
+    fn name_in_directory(&self) -> PathBuf {
+        fd_path(&self.directory).join(&self.name)
+    }
+
+    fn verify_name(&self) -> io::Result<()> {
+        let directory = directory_identity(&open_directory(&self.parent)?)?;
+        if directory != directory_identity(&self.directory)?
+            || !self.file.metadata()?.is_file()
+            || Stamp::from(&self.file.metadata()?) != self.stamp
+            || Stamp::from(&fs::symlink_metadata(self.name_in_directory())?) != self.stamp
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    pub fn verify_metadata(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.verify_name()?;
+        self.file.rewind()?;
+        let mut buffer = [0; 8192];
+        for chunk in bytes.chunks(buffer.len()) {
+            self.file.read_exact(&mut buffer[..chunk.len()])?;
+            if buffer[..chunk.len()] != *chunk {
+                return Err(stale());
+            }
+        }
+        self.verify_name()
+    }
+
+    pub fn replace_metadata(mut self, original: &[u8], replacement: &[u8]) -> io::Result<()> {
+        self.verify_metadata(original)?;
+        if self.stamp.mode & 0o222 == 0 || self.stamp.links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "front cover update requires a writable file with no other hard links",
+            ));
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(fd_path(&self.directory))?;
+        temp.write_all(replacement)?;
+        let offset = original.len() as u64;
+        self.file.seek(SeekFrom::Start(offset))?;
+        let length = self.stamp.len.checked_sub(offset).ok_or_else(stale)?;
+        if io::copy(&mut (&mut self.file).take(length), &mut temp)? != length {
+            return Err(stale());
+        }
+        let staged = temp.as_file().metadata()?;
+        if (staged.uid(), staged.gid()) != (self.stamp.uid, self.stamp.gid) {
+            fchown(temp.as_file(), Some(self.stamp.uid), Some(self.stamp.gid))?;
+        }
+        let mode = self.stamp.mode & 0o7777;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        let staged = temp.as_file().metadata()?;
+        if (staged.uid(), staged.gid(), staged.mode() & 0o7777)
+            != (self.stamp.uid, self.stamp.gid, mode)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot preserve original cover target ownership and mode",
+            ));
+        }
+        temp.as_file().sync_all()?;
+        self.verify_metadata(original)?;
+        temp.persist(self.name_in_directory())?;
+        Ok(())
+    }
+}
+
+fn fd_path(file: &File) -> PathBuf {
+    Path::new("/proc/self/fd").join(file.as_raw_fd().to_string())
+}
+
+fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
+    let info = file.metadata()?;
+    Ok((info.dev(), info.ino()))
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(invalid("front cover target requires an absolute directory"));
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let mut directory = options.open("/")?;
+    for component in components {
+        let Component::Normal(child) = component else {
+            return Err(invalid(
+                "front cover target does not permit parent traversal",
+            ));
+        };
+        directory = options.open(fd_path(&directory).join(child))?;
+    }
+    Ok(directory)
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+fn stale() -> io::Error {
+    io::Error::other("cover target changed after preview")
+}
