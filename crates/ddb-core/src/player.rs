@@ -2214,6 +2214,8 @@ impl Player {
     /// the same sequential successor. Never use it for direct selection,
     /// manual Next, or after the playback/queue policy changes. Recheck the
     /// epoch, successor and opened source geometry before using the plan.
+    /// The outgoing decoder's open descriptor must also match the plan's
+    /// source revision via `CrossFileCuePrelude::matches_open_tail_source`.
     pub fn preflight_cross_file_cue_prelude(
         &self,
         preview: &CueReloadPreview,

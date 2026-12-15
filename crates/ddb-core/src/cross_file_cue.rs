@@ -1,6 +1,6 @@
 //! Structural proof for cross-FILE stored INDEX 00 ranges.
 
-use super::{CueReloadPreview, SourceRevision};
+use super::{CueReloadPreview, CueSourceStamp, SourceRevision};
 use ddb_cue::{CueSheet, CueTrack};
 use ddb_plugin_api::{EntryId, Track, TrackKey, TrackRange};
 use std::{
@@ -12,9 +12,9 @@ use std::{
 /// Physical continuation for one ordinary sequential CUE transition.
 ///
 /// The incoming lead-in follows the existing CUE segment order: optional
-/// authored silence in the incoming clock, then stored INDEX 00 audio in
-/// the outgoing clock, then the incoming INDEX 01 program. These are
-/// separate ranges; neither source's offsets are valid in the other.
+/// authored silence, then stored INDEX 00 audio in the outgoing clock, then
+/// the incoming INDEX 01 program. Use the outgoing clock for silence played
+/// before the stored tail. Neither source's offsets are valid in the other.
 /// This is a preflight, not a persistent authorization or replay mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrossFileCuePrelude {
@@ -24,11 +24,34 @@ pub struct CrossFileCuePrelude {
     /// Exact finite nonempty source range on the outgoing file.
     pub stored_tail: TrackKey,
     pub tail_rate_hz: u32,
-    /// Independent authored silence, counted at `program_rate_hz`.
+    /// Authored silence at `program_rate_hz` for incoming-clock diagnostics.
     pub authored_pregap_frames: u64,
     /// Direct selection starts at this INDEX 01 range without the lead-in.
     pub program: TrackKey,
     pub program_rate_hz: u32,
+    proof: CrossFilePairProof,
+}
+
+impl CrossFileCuePrelude {
+    /// Authored silence at `tail_rate_hz`, rounded directly from CUE time.
+    /// Do not rescale `authored_pregap_frames` or add it to a source offset.
+    pub fn authored_pregap_tail_frames(&self) -> u64 {
+        self.proof.authored_pregap_tail_frames
+    }
+
+    /// Check the stamp from the same open regular descriptor used to decode
+    /// the outgoing tail. A separate path lookup cannot validate that open.
+    /// The comparison is an observation, not a content hash or file lock.
+    /// Comparison requires Unix file identity; other platforms fail closed.
+    pub fn matches_open_tail_source(&self, opened: &CueSourceStamp) -> bool {
+        cfg!(unix) && &self.proof.tail_source == opened
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CrossFilePairProof {
+    tail_source: CueSourceStamp,
+    authored_pregap_tail_frames: u64,
 }
 
 type Candidate<'a> = (&'a Arc<Track>, &'a Arc<Track>, CrossFileCuePrelude);
@@ -45,8 +68,8 @@ impl CueReloadPreview {
         let before = &previous.after.track;
         let after = &next.after.track;
         let numbers = (before.cue.as_ref()?.number, after.cue.as_ref()?.number);
-        if !self.cross_file_pairs.contains(&numbers)
-            || previous.before.key != before.key
+        let proof = self.cross_file_pairs.get(&numbers)?;
+        if previous.before.key != before.key
             || next.before.key != after.key
             || previous.before.sample_rate != before.sample_rate
             || next.before.sample_rate != after.sample_rate
@@ -65,6 +88,7 @@ impl CueReloadPreview {
                 authored_pregap_frames: next.after.pregap_frames,
                 program: after.key.clone(),
                 program_rate_hz: after.sample_rate?,
+                proof: proof.clone(),
             },
         ))
     }
@@ -75,9 +99,9 @@ pub(super) fn validated_pairs(
     paths: &BTreeMap<String, (PathBuf, SourceRevision)>,
     resolved: &[CueTrack],
     selected: &BTreeSet<u32>,
-) -> BTreeSet<(u32, u32)> {
+) -> BTreeMap<(u32, u32), CrossFilePairProof> {
     if selected.len() < 2 {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let tracks: BTreeMap<_, _> = resolved
         .iter()
@@ -158,7 +182,19 @@ pub(super) fn validated_pairs(
             }) {
                 return None;
             }
-            Some(numbers)
+            let (_, outgoing) = paths.get(&gap_index.file)?;
+            if outgoing.uri != tail.uri {
+                return None;
+            }
+            let authored_pregap_tail_frames =
+                ddb_cue::sample_offset(right.pregap, previous.track.sample_rate?).ok()?;
+            Some((
+                numbers,
+                CrossFilePairProof {
+                    tail_source: outgoing.stamp.clone(),
+                    authored_pregap_tail_frames,
+                },
+            ))
         })
         .collect()
 }
@@ -175,7 +211,7 @@ mod tests {
     use super::*;
     use crate::{
         import_media_paths, preview_cue_reload, Command, Control, CueCharset, ImportOptions,
-        Player, ProbedSource, StopAfter,
+        Player, ProbeSource, ProbedSource, StopAfter,
     };
     use ddb_cue::Segment;
     use ddb_plugin_api::Entry;
@@ -207,16 +243,21 @@ FILE disc-b.wav WAVE
     }
 
     fn fixture(path: &Path, sheet: &str) -> io::Result<(PathBuf, Player, Vec<Entry>)> {
+        fixture_with_probe(path, sheet, &probe)
+    }
+
+    fn fixture_with_probe(
+        path: &Path,
+        sheet: &str,
+        probe: &ProbeSource<'_>,
+    ) -> io::Result<(PathBuf, Player, Vec<Entry>)> {
         for source in ["disc-a.wav", "disc-b.wav", "disc-c.wav"] {
             fs::write(path.join(source), b"synthetic source for the probe")?;
         }
         let cue = path.join("fixture.cue");
         fs::write(&cue, sheet)?;
-        let imported = import_media_paths(
-            std::slice::from_ref(&cue),
-            &ImportOptions::default(),
-            &probe,
-        )?;
+        let imported =
+            import_media_paths(std::slice::from_ref(&cue), &ImportOptions::default(), probe)?;
         assert!(imported.tracks.len() >= 2, "{:?}", imported.warnings);
         let player = Player::new();
         let tab = player.snapshot().active.unwrap();
@@ -245,6 +286,7 @@ FILE disc-b.wav WAVE
         assert_eq!((plan.from_epoch, plan.from, plan.to), (epoch, a, b));
         assert_eq!((plan.tail_rate_hz, plan.program_rate_hz), (44_100, 48_000));
         assert_eq!(plan.authored_pregap_frames, 1_920);
+        assert_eq!(plan.authored_pregap_tail_frames(), 1_764);
         assert_eq!(
             plan.stored_tail.range,
             TrackRange::new(42_924, Some(88_200))?
@@ -324,6 +366,95 @@ FILE disc-b.wav WAVE
         assert_eq!(
             player.snapshot().playing.as_ref().unwrap().key.range.start,
             1_280
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cross_file_authored_pregap_is_rounded_once_in_each_source_clock() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sheet = SPLIT.replace("PREGAP 00:00:03", "PREGAP 00:00:01");
+        let probe = |uri: &str| {
+            let rate = if uri.ends_with("disc-a.wav") {
+                48_000
+            } else {
+                32_000
+            };
+            Ok(ProbedSource {
+                sample_rate: rate,
+                total_frames: Some(u64::from(rate) * 2),
+            })
+        };
+        let (_, player, rows) = fixture_with_probe(dir.path(), &sheet, &probe)?;
+        let [a, b] = [rows[0].id, rows[1].id];
+        let review = preview_cue_reload(&rows, CueCharset::AUTO, &probe)?;
+        let epoch = player.play_entry_matching(a, &rows[0].track.key)?;
+        let plan = player
+            .preflight_cross_file_cue_prelude(&review, epoch, a, b)?
+            .unwrap();
+
+        assert_eq!((plan.tail_rate_hz, plan.program_rate_hz), (48_000, 32_000));
+        assert_eq!(plan.authored_pregap_frames, 427);
+        assert_eq!(plan.authored_pregap_tail_frames(), 640);
+        let double_rounded = (plan.authored_pregap_frames * 48_000 + 16_000) / 32_000;
+        assert_eq!(double_rounded, 641);
+        assert_eq!(
+            plan.stored_tail.range,
+            TrackRange::new(46_720, Some(96_000))?
+        );
+        assert_eq!(plan.program.range, TrackRange::new(853, Some(64_000))?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_file_tail_requires_the_reviewed_open_file_identity() -> io::Result<()> {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+
+        let dir = tempfile::tempdir()?;
+        let (_, player, rows) = fixture(dir.path(), SPLIT)?;
+        let [a, b] = [rows[0].id, rows[1].id];
+        let review = preview_cue_reload(&rows, CueCharset::AUTO, &probe)?;
+        let epoch = player.play_entry_matching(a, &rows[0].track.key)?;
+        let plan = player
+            .preflight_cross_file_cue_prelude(&review, epoch, a, b)?
+            .unwrap();
+
+        let (mut opened_a, metadata_a) = ddb_vfs::open_local_with_metadata(&plan.stored_tail.uri)?;
+        let (_, metadata_b) = ddb_vfs::open_local_with_metadata(&plan.program.uri)?;
+        assert!(plan.matches_open_tail_source(&CueSourceStamp::from_open_metadata(&metadata_a)?));
+        assert!(!plan.matches_open_tail_source(&CueSourceStamp::from_open_metadata(&metadata_b)?));
+        let mut original = Vec::new();
+        opened_a.read_to_end(&mut original)?;
+
+        let replacement_path = dir.path().join("replacement.wav");
+        fs::write(&replacement_path, &original)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement_path)?
+            .set_times(fs::FileTimes::new().set_modified(metadata_a.modified()?))?;
+        fs::rename(replacement_path, &plan.stored_tail.uri)?;
+
+        let (mut opened_replacement, metadata_replacement) =
+            ddb_vfs::open_local_with_metadata(&plan.stored_tail.uri)?;
+        let mut replacement = Vec::new();
+        opened_replacement.read_to_end(&mut replacement)?;
+        assert_eq!(original, replacement);
+        assert_eq!(metadata_a.modified()?, metadata_replacement.modified()?);
+        assert_ne!(metadata_a.ino(), metadata_replacement.ino());
+        let replacement_stamp = CueSourceStamp::from_open_metadata(&metadata_replacement)?;
+        assert!(!plan.matches_open_tail_source(&replacement_stamp));
+        assert!(player
+            .preflight_cross_file_cue_prelude(&review, epoch, a, b)
+            .is_err());
+
+        let reviewed_again = preview_cue_reload(&rows, CueCharset::AUTO, &probe)?;
+        let refreshed = player
+            .preflight_cross_file_cue_prelude(&reviewed_again, epoch, a, b)?
+            .unwrap();
+        assert!(refreshed.matches_open_tail_source(&replacement_stamp));
+        assert!(
+            !refreshed.matches_open_tail_source(&CueSourceStamp::from_open_metadata(&metadata_a)?)
         );
         Ok(())
     }

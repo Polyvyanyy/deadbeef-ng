@@ -18,7 +18,7 @@ pub struct CueReloadPreview {
     sheet_stamp: CueSourceStamp,
     sources: Vec<(PathBuf, SourceRevision)>,
     pub(crate) rows: Vec<CueReloadRow>,
-    cross_file_pairs: BTreeSet<(u32, u32)>,
+    cross_file_pairs: BTreeMap<(u32, u32), cross_file_cue::CrossFilePairProof>,
 }
 
 #[path = "cross_file_cue.rs"]
