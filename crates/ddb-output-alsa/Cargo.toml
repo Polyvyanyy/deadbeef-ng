@@ -8,5 +8,5 @@ license.workspace = true
 
 [dependencies]
 ddb-plugin-api.workspace = true
-alsa = "=0.9.1"
+alsa = "=0.12.2"
 libc = "0.2"

@@ -1,10 +1,10 @@
-//! Direct ALSA output. All device calls, including recovery, live outside
-//! the pull source; frame conversion and resampling are never implicit.
+//! ALSA output. Device calls, including recovery, live outside the pull source.
+//! Native DSD, DoP, and hardware-only PCM require a direct kernel PCM.
 #![forbid(unsafe_code)]
 
 use alsa::{
     device_name::HintIter,
-    pcm::{Access, Format, HwParams, State, PCM},
+    pcm::{Access, Format, HwParams, State, Type, PCM},
     Direction, ValueOr,
 };
 use ddb_plugin_api::{
@@ -38,6 +38,7 @@ pub struct AlsaOutput {
     control: Option<Sender<Control>>,
     faults: Option<Receiver<OutputError>>,
     delay: Arc<AtomicU64>,
+    /// Require a direct kernel PCM for all formats, not only Native DSD and DoP.
     pub hardware_only: bool,
 }
 
@@ -89,18 +90,38 @@ fn device_error(err: alsa::Error) -> OutputError {
     }
 }
 
-fn open_pcm(name: &str, format: WireFormat) -> Result<Opened, OutputError> {
+fn verify_hardware_pcm(name: &str, kind: alsa::Result<Type>) -> Result<(), OutputError> {
+    match kind {
+        Ok(Type::Hw) => Ok(()),
+        Ok(kind) => Err(OutputError::Unavailable(format!(
+            "ALSA device {name:?} uses {kind:?}, not a direct hardware PCM"
+        ))),
+        Err(error) => Err(OutputError::Unavailable(format!(
+            "could not verify ALSA device {name:?} as direct hardware: {error}"
+        ))),
+    }
+}
+
+fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opened, OutputError> {
     let unsupported = || OutputError::Unsupported(format);
     let raw = format_alsa(format.encoding).ok_or_else(unsupported)?;
-    if format.rate == 0
-        || format.channels == 0
-        || (format.is_passthrough() && !name.starts_with("hw:"))
-    {
+    if format.rate == 0 || format.channels == 0 {
         return Err(unsupported());
     }
-    let name = CString::new(name)
+    let strict = hardware_only || format.is_passthrough();
+    if strict && !name.starts_with("hw:") {
+        return Err(OutputError::Unavailable(
+            "select a direct ALSA hw: device for this mode".into(),
+        ));
+    }
+    let c_name = CString::new(name)
         .map_err(|_| OutputError::Unavailable("invalid ALSA device name".into()))?;
-    let pcm = PCM::open(&name, Direction::Playback, true).map_err(device_error)?;
+    let pcm = PCM::open(&c_name, Direction::Playback, true).map_err(device_error)?;
+    if strict {
+        // ALSA configuration may redefine an hw: name as a software plugin.
+        // Inspect the same handle that will be configured and used for samples.
+        verify_hardware_pcm(name, pcm.get_type())?;
+    }
     {
         let hw = HwParams::any(&pcm).map_err(device_error)?;
         hw.set_access(Access::RWInterleaved)
@@ -321,12 +342,7 @@ impl AudioOutput for AlsaOutput {
     fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
         self.stop()?;
         let name = device.unwrap_or("default");
-        if self.hardware_only && !name.starts_with("hw:") {
-            return Err(OutputError::Unavailable(
-                "select a direct hw: device".into(),
-            ));
-        }
-        self.opened = Some(open_pcm(name, requested)?);
+        self.opened = Some(open_pcm(name, requested, self.hardware_only)?);
         Ok(())
     }
 
@@ -414,7 +430,7 @@ mod tests {
             channel_mask: 3,
             encoding: WireEncoding::S24PackedLe,
         };
-        let opened = open_pcm("null", wire).unwrap();
+        let opened = open_pcm("null", wire, false).unwrap();
         assert_eq!(opened.pcm.frames_to_bytes(1), 6);
         assert!(opened.period_frames > 0);
     }
@@ -471,7 +487,17 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_refuses_converting_device() {
+    fn only_known_hardware_pcm_type_passes_strict_check() {
+        assert_eq!(verify_hardware_pcm("hw:0,0", Ok(Type::Hw)), Ok(()));
+        let unknown = alsa::Error::unsupported("snd_pcm_type");
+        assert!(matches!(
+            verify_hardware_pcm("hw:0,0", Err(unknown)),
+            Err(OutputError::Unavailable(message)) if message.contains("could not verify")
+        ));
+    }
+
+    #[test]
+    fn passthrough_refuses_converting_device_names() {
         let wire = WireFormat {
             rate: 176_400,
             channels: 2,
@@ -479,12 +505,12 @@ mod tests {
             encoding: WireEncoding::DopS32Le,
         };
         assert!(matches!(
-            open_pcm("null", wire),
-            Err(OutputError::Unsupported(_))
+            open_pcm("null", wire, false),
+            Err(OutputError::Unavailable(_))
         ));
         assert!(matches!(
-            open_pcm("plughw:0,0", wire),
-            Err(OutputError::Unsupported(_))
+            open_pcm("plughw:0,0", wire, false),
+            Err(OutputError::Unavailable(_))
         ));
     }
 }
