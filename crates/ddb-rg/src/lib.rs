@@ -1,9 +1,15 @@
 //! Track and album ReplayGain 2.0 measurements and audio analysis.
 #![forbid(unsafe_code)]
 
+mod batch;
 mod dynamic_range;
 
-use ddb_plugin_api::{AudioMut, Decoder, Encoding, TagMap, TrackKey};
+pub use batch::{
+    preflight_scan, run_scan, PlannedScan, ScanInput, ScanMode, ScanOutcome, ScanPlan,
+    ScanProgress, ScanReport, ScanRow, ScanState,
+};
+
+use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, TagMap, TrackKey};
 use dynamic_range::DynamicRange;
 use ebur128::{Channel, EbuR128, Mode};
 use std::{
@@ -88,24 +94,66 @@ fn gain(lufs: f64, peak: f64) -> Gain {
     }
 }
 
-fn scan_one(
-    job: &ScanJob,
-    open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
-    cancel: &AtomicBool,
-) -> io::Result<(EbuR128, Measurement)> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(cancelled());
-    }
-    let mut decoder = open(&job.key)?;
-    if job.key.range.start != 0 {
-        decoder.seek(job.key.range.start)?;
-    }
-    let spec = decoder.format();
+type Scanned = (EbuR128, Measurement);
+
+fn check_format(spec: Format) -> io::Result<()> {
     spec.validate()?;
-    let ch = usize::from(spec.channels);
-    if ch > 32 {
+    if spec.channels > 32 {
         return Err(failure("ReplayGain channel count exceeds 32"));
     }
+    if spec.encoding == Encoding::DsdMsb {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "decode DSD to PCM before ReplayGain scanning",
+        ));
+    }
+    Ok(())
+}
+
+fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+fn scan_one(
+    key: &TrackKey,
+    prepared: Option<(Format, Option<u64>, u64)>,
+    open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
+    cancel: &AtomicBool,
+    mut add_progress: impl FnMut(u64),
+) -> io::Result<Scanned> {
+    checkpoint(cancel)?;
+    let mut decoder = open(key)?;
+    checkpoint(cancel)?;
+    let spec = decoder.format();
+    check_format(spec)?;
+    let start = key.range.start;
+    let end = if let Some((expected, declared, end)) = prepared {
+        if spec != expected || decoder.total_frames() != declared {
+            return Err(failure(
+                "ReplayGain source format or length changed after planning",
+            ));
+        }
+        Some(end)
+    } else {
+        key.range.end
+    };
+    if end.is_some_and(|end| end < start) {
+        return Err(failure("reversed ReplayGain range"));
+    }
+    if decoder.position() != start {
+        decoder.seek(start)?;
+        if decoder.position() != start {
+            return Err(failure(
+                "ReplayGain decoder did not reach the exact start frame",
+            ));
+        }
+    }
+    checkpoint(cancel)?;
+    let ch = usize::from(spec.channels);
     let mut meter = EbuR128::new(
         u32::from(spec.channels),
         spec.rate,
@@ -143,31 +191,21 @@ fn scan_one(
     let mut dr = DynamicRange::new(ch, spec.rate);
     let mut int = Vec::new();
     let mut float = Vec::new();
-    match spec.encoding {
-        Encoding::S32 { .. } => int.resize(4096 * ch, 0),
-        Encoding::F32 => float.resize(4096 * ch, 0.0),
-        Encoding::DsdMsb => {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "decode DSD to PCM before ReplayGain scanning",
-            ))
-        }
+    if spec.encoding == Encoding::F32 {
+        float.resize(4096 * ch, 0.0);
+    } else {
+        int.resize(4096 * ch, 0);
     }
-    let mut pos = job.key.range.start;
-    let end = job.key.range.end;
-    if end.is_some_and(|n| n < pos) {
-        return Err(failure("reversed ReplayGain range"));
-    }
+    let mut pos = start;
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
-        }
+        checkpoint(cancel)?;
         let limit = end.map_or(4096, |x| (x - pos).min(4096) as usize);
         if limit == 0 {
             break;
         }
         let count = if int.is_empty() {
             let count = decoder.read(AudioMut::F32(&mut float[..limit * ch]))?;
+            checkpoint(cancel)?;
             if count > limit || float[..count * ch].iter().any(|v| !v.is_finite()) {
                 return Err(failure("invalid PCM from decoder"));
             }
@@ -180,6 +218,7 @@ fn scan_one(
             count
         } else {
             let count = decoder.read(AudioMut::S32(&mut int[..limit * ch]))?;
+            checkpoint(cancel)?;
             if count > limit {
                 return Err(failure("invalid PCM frame count"));
             }
@@ -203,14 +242,13 @@ fn scan_one(
         pos = pos
             .checked_add(count as u64)
             .ok_or_else(|| failure("ReplayGain duration overflow"))?;
+        add_progress(count as u64);
     }
     let mut peak = 0.0f64;
     for c in 0..u32::from(spec.channels) {
         peak = peak.max(meter.sample_peak(c).map_err(io::Error::other)?);
     }
-    if cancel.load(Ordering::Relaxed) {
-        return Err(cancelled());
-    }
+    checkpoint(cancel)?;
     let loudness = meter.loudness_global().map_err(io::Error::other)?;
     let true_peak_dbtp = if let Some(tp) = &mut true_peak {
         // 32 input frames cover the polyphase FIR's tail at both ratios.
@@ -224,6 +262,8 @@ fn scan_one(
     } else {
         None
     };
+    let dynamic_range_db = dr.finish();
+    checkpoint(cancel)?;
     Ok((
         meter,
         Measurement {
@@ -232,7 +272,7 @@ fn scan_one(
             track_metrics: AudioMetrics {
                 integrated_lufs: loudness.is_finite().then_some(loudness),
                 true_peak_dbtp,
-                dynamic_range_db: dr.finish(),
+                dynamic_range_db,
             },
             album_metrics: None,
         },
@@ -263,7 +303,7 @@ pub fn scan(
                     let Some(job) = jobs.get(i) else {
                         break;
                     };
-                    done.push((i, scan_one(job, &open, cancel)));
+                    done.push((i, scan_one(&job.key, None, &open, cancel, |_| {})));
                 }
                 done
             })?);
@@ -289,43 +329,12 @@ pub fn scan(
         if group.iter().any(|&i| measured[i].1.is_err()) {
             continue;
         }
-        let integrated = EbuR128::loudness_global_multiple(
-            group
-                .iter()
-                .filter_map(|&i| measured[i].1.as_ref().ok().map(|(meter, _)| meter)),
-        )
-        .map_err(io::Error::other)?;
-        let mut peak = 0.0_f64;
-        let (mut dr_sum, mut dr_count) = (0.0, 0);
-        let mut true_peak_dbtp = None::<f64>;
-        let mut missing_true_peak = false;
-        for m in group
-            .iter()
-            .filter_map(|&i| measured[i].1.as_ref().ok().map(|(_, m)| m))
-        {
-            peak = peak.max(m.track.peak);
-            if let Some(v) = m.track_metrics.true_peak_dbtp {
-                true_peak_dbtp = Some(true_peak_dbtp.map_or(v, |p| p.max(v)));
-            } else if m.track.peak > 0.0 {
-                missing_true_peak = true;
-            }
-            if let Some(v) = m.track_metrics.dynamic_range_db {
-                dr_sum += v;
-                dr_count += 1;
-            }
-        }
+        let (gain, metrics) =
+            measure_album(group.iter().filter_map(|&i| measured[i].1.as_ref().ok()))?;
         for &i in group {
             if let Ok((_, m)) = &mut measured[i].1 {
-                m.album = Some(gain(integrated, peak));
-                m.album_metrics = Some(AudioMetrics {
-                    integrated_lufs: integrated.is_finite().then_some(integrated),
-                    true_peak_dbtp: if missing_true_peak {
-                        None
-                    } else {
-                        true_peak_dbtp
-                    },
-                    dynamic_range_db: (dr_count > 0).then(|| dr_sum / f64::from(dr_count)),
-                });
+                m.album = Some(gain);
+                m.album_metrics = Some(metrics);
             }
         }
     }
@@ -333,4 +342,39 @@ pub fn scan(
         .into_iter()
         .map(|(_, scan)| scan.map(|(_, m)| m))
         .collect())
+}
+
+fn measure_album<'a>(
+    tracks: impl Iterator<Item = &'a Scanned> + Clone,
+) -> io::Result<(Gain, AudioMetrics)> {
+    let integrated = EbuR128::loudness_global_multiple(tracks.clone().map(|(meter, _)| meter))
+        .map_err(io::Error::other)?;
+    let mut peak = 0.0_f64;
+    let (mut dr_sum, mut dr_count) = (0.0, 0);
+    let mut true_peak_dbtp = None::<f64>;
+    let mut missing_true_peak = false;
+    for (_, m) in tracks {
+        peak = peak.max(m.track.peak);
+        if let Some(v) = m.track_metrics.true_peak_dbtp {
+            true_peak_dbtp = Some(true_peak_dbtp.map_or(v, |p| p.max(v)));
+        } else if m.track.peak > 0.0 {
+            missing_true_peak = true;
+        }
+        if let Some(v) = m.track_metrics.dynamic_range_db {
+            dr_sum += v;
+            dr_count += 1;
+        }
+    }
+    Ok((
+        gain(integrated, peak),
+        AudioMetrics {
+            integrated_lufs: integrated.is_finite().then_some(integrated),
+            true_peak_dbtp: if missing_true_peak {
+                None
+            } else {
+                true_peak_dbtp
+            },
+            dynamic_range_db: (dr_count > 0).then(|| dr_sum / f64::from(dr_count)),
+        },
+    ))
 }
