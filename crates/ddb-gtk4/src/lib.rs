@@ -26,6 +26,7 @@ mod playlist_clipboard;
 mod plugins;
 mod preferences;
 mod signal_path;
+mod smart_playlists;
 mod spectrogram;
 mod track_analysis;
 mod track_properties;
@@ -131,12 +132,18 @@ pub fn run_with_desktop_settings(
         if let Some(files) = &files {
             files::install(&window, control.clone(), files.clone(), &notice);
             preferences::install(&window, files.clone(), &notice, hotkeys.clone());
+            if files.can_edit_smart_playlists() {
+                smart_playlists::install(&window, control.clone(), files.clone(), &notice);
+            }
         }
         panel.append(&chrome::menu(
             &window,
             &control,
             files.as_ref().is_some_and(|files| files.can_convert()),
             files.is_some(),
+            files
+                .as_ref()
+                .is_some_and(|files| files.can_edit_smart_playlists()),
         ));
         hotkeys.install(&window);
         let transport = chrome::Transport::new(control.clone());

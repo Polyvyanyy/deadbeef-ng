@@ -1,13 +1,18 @@
 //! Own the local library state and its background scans.
-use crate::playback;
+use crate::{
+    playback,
+    smart_playlists::{Drafts, Reconciler},
+};
 use ddb_core::{
     config::{Paths, Preferences},
     Command, Control, Player,
 };
 use ddb_gtk4::files::{LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection};
-use ddb_medialib::{AlbumKey, Group, GroupKey, Library, Root};
-use ddb_plugin_api::PlaylistId;
+use ddb_medialib::{AlbumKey, Group, GroupKey, Library, ProbedTrack, Root};
+use ddb_plugin_api::{Format, PlaylistId};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -27,6 +32,7 @@ pub struct MediaLibrary {
     scanning: Mutex<()>,
     roots_revision: AtomicU64,
     selection: Mutex<Option<PlaylistId>>,
+    pub drafts: Mutex<Drafts>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -36,7 +42,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl MediaLibrary {
-    pub fn start(paths: Paths, prefs: &Preferences, stop: Arc<AtomicBool>) -> Arc<Self> {
+    pub fn start(
+        paths: Paths,
+        prefs: &Preferences,
+        stop: Arc<AtomicBool>,
+        player: Arc<Player>,
+    ) -> Arc<Self> {
         let settings = prefs.components.get("medialib");
         let follow_links = settings
             .and_then(|cfg| cfg.get("follow_links"))
@@ -70,11 +81,12 @@ impl MediaLibrary {
             scanning: Mutex::new(()),
             roots_revision: AtomicU64::new(0),
             selection: Mutex::new(selection),
+            drafts: Mutex::default(),
         });
         let worker = library.clone();
         let _ = std::thread::Builder::new()
             .name("media-library".into())
-            .spawn(move || worker.watch(stop, startup));
+            .spawn(move || worker.watch(stop, startup, &player));
         library
     }
 
@@ -104,8 +116,26 @@ impl MediaLibrary {
             self.roots_revision.fetch_add(1, Ordering::Release);
         }
         drop(roots);
-        self.scan();
-        Ok(())
+        self.scan()
+    }
+
+    pub fn index(&self) -> Arc<Library> {
+        lock(&self.index).clone()
+    }
+
+    /// Commit a preview only while the matching index publication is current.
+    pub fn with_current_index<T>(
+        &self,
+        expected: &Arc<Library>,
+        run: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let index = lock(&self.index);
+        if !Arc::ptr_eq(expected, &index) {
+            return Err(io::Error::other(
+                "The library changed after Preview. Preview again.",
+            ));
+        }
+        run()
     }
 
     pub fn revision(&self) -> u64 {
@@ -260,22 +290,15 @@ impl MediaLibrary {
         Ok(())
     }
 
-    pub fn scan(&self) {
+    pub fn scan(&self) -> io::Result<()> {
         let _guard = lock(&self.scanning);
         let roots = lock(&self.roots).clone();
         let previous = lock(&self.index).clone();
         let mut index = (*previous).clone();
-        let options = match crate::files::cue_options() {
-            Ok(options) => options,
-            Err(error) => {
-                eprintln!("deadbeef-rs: media library scan was not changed: {error}");
-                return;
-            }
-        };
-        index.refresh(&roots, &|path| {
-            ddb_core::import_media_paths(&[path.to_path_buf()], &options, &playback::probe)
-                .map(|result| result.tracks)
-        });
+        let options = crate::files::cue_options().map_err(|error| {
+            io::Error::other(format!("Media Library scan was not changed: {error}"))
+        })?;
+        index.refresh_with_formats(&roots, &|path| probe_file(path, &options));
         if &index != previous.as_ref() {
             let cache = self.paths.session.with_file_name("library.json");
             if let Some(parent) = cache.parent() {
@@ -286,17 +309,26 @@ impl MediaLibrary {
             }
             *lock(&self.index) = Arc::new(index);
         }
+        Ok(())
     }
 
-    fn watch(&self, stop: Arc<AtomicBool>, startup: bool) {
+    fn scan_watched(&self) {
+        if let Err(error) = self.scan() {
+            eprintln!("deadbeef-rs: {error}");
+        }
+    }
+
+    fn watch(&self, stop: Arc<AtomicBool>, startup: bool, player: &Player) {
         let mut roots = lock(&self.roots).clone();
         let mut watch = ddb_medialib::watch(&roots).ok();
         let mut revision = self.roots_revision.load(Ordering::Acquire);
         let mut retry = std::time::Instant::now();
         if startup && !roots.is_empty() {
-            self.scan();
+            self.scan_watched();
         }
+        let mut reconcile = Reconciler::default();
         while !stop.load(Ordering::Acquire) {
+            reconcile.update(self, player);
             let requested = self.roots_revision.load(Ordering::Acquire);
             if revision != requested
                 || retry.elapsed() >= Duration::from_secs(5)
@@ -306,19 +338,61 @@ impl MediaLibrary {
                 watch = ddb_medialib::watch(&roots).ok();
                 revision = requested;
                 retry = std::time::Instant::now();
-                self.scan();
+                self.scan_watched();
             }
             if let Some((_, events)) = &watch {
                 if events.recv_timeout(Duration::from_millis(250)).is_ok() {
                     std::thread::sleep(Duration::from_millis(200));
                     for _ in events.try_iter().take(8) {}
-                    self.scan();
+                    self.scan_watched();
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
     }
+}
+
+/// Import and index the format from the same native decoder open. Each
+/// imported image is probed once even when it yields several CUE ranges.
+fn probe_file(path: &Path, options: &ddb_core::ImportOptions) -> io::Result<Vec<ProbedTrack>> {
+    let formats = RefCell::new(BTreeMap::<String, Format>::new());
+    let imported = ddb_core::import_media_paths(&[path.to_path_buf()], options, &|uri| {
+        // A library scan is local, including a local ZIP member, not a
+        // reason to open a network URI passed by playlist or tag content.
+        let source = ddb_vfs::local_path(uri).or_else(|_| {
+            let (archive, _) = ddb_vfs::zip_parts(uri)?;
+            Ok::<_, io::Error>(archive)
+        })?;
+        if !source.is_absolute() {
+            return Err(io::Error::other("Library media must be local"));
+        }
+        let (decoder, _) = playback::open(&ddb_playlist::uri_track(uri))?;
+        let format = decoder.format();
+        if format.validate().is_ok() {
+            formats.borrow_mut().insert(uri.to_owned(), format);
+        }
+        Ok(ddb_core::ProbedSource {
+            sample_rate: format.rate,
+            total_frames: decoder.total_frames(),
+        })
+    })?;
+    let formats = formats.into_inner();
+    Ok(imported
+        .tracks
+        .into_iter()
+        .map(|track| ProbedTrack {
+            // This path does not discover alternate streams. Don't apply a
+            // default stream's observed format to another logical stream.
+            source_format: track
+                .key
+                .stream
+                .is_none()
+                .then(|| formats.get(&track.key.uri).copied())
+                .flatten(),
+            track,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -369,6 +443,7 @@ mod tests {
             scanning: Mutex::new(()),
             roots_revision: AtomicU64::new(0),
             selection: Mutex::new(None),
+            drafts: Mutex::default(),
         };
         let player = Player::new();
         let default = player.snapshot().active.unwrap();
@@ -402,6 +477,189 @@ mod tests {
         assert!(library.select(&player, selection, true).is_err());
         assert_eq!(player.snapshot().tabs[1].entries, selected.tabs[1].entries);
         assert!(player.snapshot().playing.is_none());
+        Ok(())
+    }
+
+    fn write_wave(path: &Path, rate: u32) -> io::Result<()> {
+        let samples = 240u32;
+        let size = samples * 2;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + size).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.resize(44 + size as usize, 0);
+        std::fs::write(path, bytes)
+    }
+
+    #[test]
+    fn smart_playlists_preview_apply_edit_reconcile_and_restore_confirmed_sources() -> io::Result<()>
+    {
+        use ddb_gtk4::files::{FileControl, FileReply, FileRequest};
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("music");
+        std::fs::create_dir(&root)?;
+        let confirmed = root.join("this-is-actually-pcm.dsf");
+        write_wave(&confirmed, 96_000)?;
+        write_wave(&root.join("low.wav"), 44_100)?;
+        std::fs::write(root.join("not-really-audio.dsf"), b"not a DSD file")?;
+
+        let library = Arc::new(MediaLibrary {
+            paths: Paths {
+                preferences: scratch.path().join("preferences.json"),
+                session: scratch.path().join("session.json"),
+            },
+            roots: Mutex::new(vec![Root {
+                path: root.clone(),
+                follow_links: false,
+            }]),
+            index: Mutex::new(Arc::new(Library::default())),
+            scanning: Mutex::new(()),
+            roots_revision: AtomicU64::new(0),
+            selection: Mutex::new(None),
+            drafts: Mutex::default(),
+        });
+        let player = Arc::new(Player::new());
+        let service = crate::files::GtkFiles::new(player.clone()).with_library(library.clone());
+        let ask = |request| service.execute(request).map_err(io::Error::other);
+        assert!(service.can_edit_smart_playlists());
+        ask(FileRequest::LibraryRescan)?;
+        let state_path = library.paths.session.clone();
+        let confirmed_on_disk = Library::load(&state_path.with_file_name("library.json"))?;
+        assert_eq!(
+            confirmed_on_disk
+                .smart_entries(10, |facts| matches!(
+                    facts.source_format,
+                    Some(Format {
+                        rate: 96_000,
+                        encoding: ddb_plugin_api::Encoding::S32 { valid_bits: 16 },
+                        ..
+                    })
+                ))
+                .tracks
+                .len(),
+            1
+        );
+
+        let preview = |target, name: &str, query: &str| -> io::Result<_> {
+            match ask(FileRequest::SmartPlaylistPreview {
+                target,
+                name: name.into(),
+                expression: query.into(),
+            })? {
+                FileReply::SmartPlaylistPreview(preview) => Ok(preview),
+                other => panic!("unexpected preview reply: {other:?}"),
+            }
+        };
+        let apply = |ticket| ask(FileRequest::SmartPlaylistApply { ticket });
+        let original = player.snapshot();
+        assert!(preview(None, "Broken", "format IS \"WAV\"").is_err());
+        assert_eq!(
+            preview(None, "Not a suffix test", r#"format IS "DSD""#)?.matches,
+            0
+        );
+        let draft = preview(
+            None,
+            "High Rate",
+            r#"format IS "PCM" AND sample_rate >= 96000"#,
+        )?;
+        assert_eq!(draft.matches, 1);
+        assert_eq!(
+            player.snapshot(),
+            original,
+            "Preview must not change playback or tabs"
+        );
+
+        write_wave(&root.join("new.wav"), 192_000)?;
+        ask(FileRequest::LibraryRescan)?;
+        let error = apply(draft.ticket).unwrap_err();
+        assert!(error.to_string().contains("library changed"));
+        assert_eq!(player.snapshot(), original);
+
+        let draft = preview(
+            None,
+            "High Rate",
+            r#"format IS "PCM" AND sample_rate >= 96000"#,
+        )?;
+        let FileReply::SmartPlaylistApplied { tab, matches: 2 } = apply(draft.ticket)? else {
+            panic!("the fresh preview must create the Smart Playlist");
+        };
+        assert!(
+            apply(draft.ticket).is_err(),
+            "a consumed ticket may not add a duplicate tab"
+        );
+        let first_view = player.snapshot();
+        assert_eq!(first_view.active, Some(tab));
+        let first_entry = first_view
+            .tabs
+            .iter()
+            .find(|row| row.id == tab)
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| Path::new(&entry.track.key.uri) == confirmed)
+            .unwrap()
+            .id;
+        assert_eq!(first_view.tabs[0], original.tabs[0]);
+        assert!(first_view.queue.is_empty());
+        assert!(first_view.playing.is_none());
+        assert!(player
+            .apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: vec![ddb_playlist::uri_track("anything.wav")],
+            })
+            .is_err());
+
+        let FileReply::SmartPlaylistDraft(current) = ask(FileRequest::SmartPlaylistEdit(tab))?
+        else {
+            panic!("the exact Smart Playlist should have an editable definition");
+        };
+        let draft = preview(
+            Some(current.token.clone()),
+            "High Rate Revised",
+            "sample_rate >= 96000",
+        )?;
+        let FileReply::SmartPlaylistApplied {
+            tab: same,
+            matches: 2,
+        } = apply(draft.ticket)?
+        else {
+            panic!("valid edit should succeed");
+        };
+        assert_eq!(same, tab);
+        assert!(preview(Some(current.token), "Stale", "sample_rate >= 96000").is_err());
+
+        std::fs::remove_file(root.join("new.wav"))?;
+        ask(FileRequest::LibraryRescan)?;
+        let mut refresh = Reconciler::default();
+        refresh.update(&library, &player);
+        let updated = player.snapshot();
+        let smart = updated.tabs.iter().find(|row| row.id == tab).unwrap();
+        assert_eq!(smart.title, "High Rate Revised");
+        assert_eq!(smart.entries.len(), 1);
+        assert_eq!(smart.entries[0].id, first_entry);
+        assert!(updated.queue.is_empty());
+        assert!(updated.playing.is_none());
+
+        player.save_session(&state_path)?;
+        let restored = Player::load_session(&state_path)?;
+        assert_eq!(restored.smart_definition(tab), player.smart_definition(tab));
+        let mut refresh = Reconciler::default();
+        refresh.update(&library, &restored);
+        let view = restored.snapshot();
+        let rows = &view.tabs.iter().find(|row| row.id == tab).unwrap().entries;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, first_entry);
+        assert!(view.playing.is_none());
         Ok(())
     }
 }

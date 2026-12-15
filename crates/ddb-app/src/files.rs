@@ -208,6 +208,17 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         true
     }
 
+    fn can_edit_smart_playlists(&self) -> bool {
+        #[cfg(feature = "medialib")]
+        {
+            self.library.is_some()
+        }
+        #[cfg(not(feature = "medialib"))]
+        {
+            false
+        }
+    }
+
     fn live_visual(&self) -> Option<std::sync::Arc<dyn ddb_gtk4::files::LiveVisualControl>> {
         self.live_visual
             .clone()
@@ -225,6 +236,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::TrackSpectrogram { .. }
                 | FileRequest::AnalyzeTrack { .. }
                 | FileRequest::LibraryRevision
+                | FileRequest::SmartPlaylistEdit(_)
+                | FileRequest::SmartPlaylistPreview { .. }
+                | FileRequest::SmartPlaylistApply { .. }
         ) {
             None
         } else {
@@ -587,6 +601,43 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 }
                 FileRequest::Add(paths) => add(p, paths, true)?,
                 #[cfg(feature = "medialib")]
+                FileRequest::SmartPlaylistEdit(tab) => {
+                    if self.library.is_none() {
+                        return Err(io::Error::other("Media Library is unavailable."));
+                    }
+                    return Ok(FileReply::SmartPlaylistDraft(p.smart_tab(tab).ok_or_else(
+                        || io::Error::other("The current tab is not a Smart Playlist."),
+                    )?));
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::SmartPlaylistPreview {
+                    target,
+                    name,
+                    expression,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Media Library is unavailable."))?;
+                    return crate::smart_playlists::preview(library, p, target, name, expression)
+                        .map(FileReply::SmartPlaylistPreview);
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::SmartPlaylistApply { ticket } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Media Library is unavailable."))?;
+                    let (tab, matches) = crate::smart_playlists::apply(library, p, ticket)?;
+                    return Ok(FileReply::SmartPlaylistApplied { tab, matches });
+                }
+                #[cfg(not(feature = "medialib"))]
+                FileRequest::SmartPlaylistEdit(_)
+                | FileRequest::SmartPlaylistPreview { .. }
+                | FileRequest::SmartPlaylistApply { .. } => {
+                    return Err(io::Error::other("Media Library is unavailable."));
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryAdd(path) => self
                     .library
                     .as_ref()
@@ -597,7 +648,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     .library
                     .as_ref()
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
-                    .scan(),
+                    .scan()?,
                 #[cfg(feature = "medialib")]
                 FileRequest::LibraryRevision => {
                     let library = self

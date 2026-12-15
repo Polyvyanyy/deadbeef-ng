@@ -28,6 +28,8 @@ mod replaygain_write;
 mod shortcuts;
 #[cfg(feature = "sleep-inhibition")]
 mod sleep;
+#[cfg(feature = "medialib")]
+mod smart_playlists;
 #[cfg(feature = "gtk4")]
 mod spectrogram;
 #[cfg(feature = "gtk4")]
@@ -361,7 +363,12 @@ fn run(
             #[cfg(feature = "medialib")]
             let front = if let Some(paths) = paths.filter(|_| preferences::library_enabled(&prefs))
             {
-                front.with_library(library::MediaLibrary::start(paths, &prefs, stop.clone()))
+                front.with_library(library::MediaLibrary::start(
+                    paths,
+                    &prefs,
+                    stop.clone(),
+                    player.clone(),
+                ))
             } else {
                 front
             };

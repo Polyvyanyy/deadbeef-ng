@@ -1,6 +1,9 @@
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
-use ddb_core::{playlist_paste::PasteTarget, Control, StopAfterPolicy, TabSnapshot};
+use ddb_core::{
+    playlist_paste::PasteTarget, Control, SmartTabSnapshot, SmartTabToken, StopAfterPolicy,
+    TabSnapshot,
+};
 use ddb_plugin_api::{EntryId, PlaylistId, TagMap, TrackKey, WireFormat};
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -124,6 +127,15 @@ pub enum FileRequest {
         ticket: u64,
         cancel: Arc<AtomicBool>,
     },
+    SmartPlaylistEdit(PlaylistId),
+    SmartPlaylistPreview {
+        target: Option<SmartTabToken>,
+        name: String,
+        expression: String,
+    },
+    SmartPlaylistApply {
+        ticket: u64,
+    },
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryRevision,
@@ -218,6 +230,12 @@ pub enum FileReply {
         written: Vec<PathBuf>,
         failures: Vec<String>,
         cancelled: bool,
+    },
+    SmartPlaylistDraft(SmartTabSnapshot),
+    SmartPlaylistPreview(SmartPlaylistPreview),
+    SmartPlaylistApplied {
+        tab: PlaylistId,
+        matches: usize,
     },
     LibraryGroups(LibraryPage),
     LibraryRevision(u64),
@@ -736,12 +754,26 @@ pub trait LiveVisualControl: Send + Sync {
     fn latest(&self) -> Option<Arc<LiveVisualState>>;
 }
 
+/// Preview of one validated query against one immutable index; no playlist was changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartPlaylistPreview {
+    pub ticket: u64,
+    pub matches: usize,
+    pub title_sample: Vec<String>,
+    pub offline_roots: usize,
+}
+
 pub trait FileControl: Send + Sync {
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
 
     /// Reports whether this build has a WAVE preview/run service. Must not perform I/O.
     fn can_convert(&self) -> bool {
+        false
+    }
+
+    /// Reports whether Smart Playlist editing and rescan are connected. Does no I/O.
+    fn can_edit_smart_playlists(&self) -> bool {
         false
     }
 

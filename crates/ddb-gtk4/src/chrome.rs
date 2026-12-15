@@ -86,6 +86,7 @@ pub fn menu(
     control: &Arc<dyn Control>,
     can_convert: bool,
     playlist_clipboard: bool,
+    smart_playlists: bool,
 ) -> gtk::PopoverMenuBar {
     let weak = window.downgrade();
     action(window, "quit-player", move || {
@@ -214,6 +215,16 @@ pub fn menu(
             ("Close playlist", "win.close-playlist"),
         ],
     );
+    if smart_playlists {
+        section(
+            &file,
+            &[
+                ("New Smart Playlist…", "win.new-smart-playlist"),
+                ("Edit Current Smart Playlist…", "win.edit-smart-playlist"),
+                ("Rescan Media Library", "win.rescan-smart-library"),
+            ],
+        );
+    }
     section(&file, &[("Quit", "win.quit-player")]);
     let edit = gio::Menu::new();
     section(
