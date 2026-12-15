@@ -1,6 +1,6 @@
 //! Read-only previews for an explicitly selected external CUE sheet.
 use super::*;
-use ddb_plugin_api::{Entry, EntryId};
+use ddb_plugin_api::{CueRef, Entry, EntryId};
 use std::sync::Arc;
 
 pub use ddb_cue::CueCharset;
@@ -207,6 +207,77 @@ pub fn preview_cue_reload(
     })
 }
 
+/// A write proposal, not a permission to write. Keep the exact original
+/// bytes available for the caller's stale-file check.
+#[derive(Clone)]
+pub struct CueReplayGainPlan {
+    sheet_uri: String,
+    original: Vec<u8>,
+    proposed: Vec<u8>,
+}
+
+impl CueReplayGainPlan {
+    pub fn sheet_uri(&self) -> &str {
+        &self.sheet_uri
+    }
+
+    pub fn original_bytes(&self) -> &[u8] {
+        &self.original
+    }
+
+    pub fn proposed_bytes(&self) -> &[u8] {
+        &self.proposed
+    }
+}
+
+/// Propose only the explicitly named gains for rows from one exact local
+/// sheet. Source bytes are supplied by the caller; this performs no file I/O.
+pub fn plan_cue_replaygain(
+    selected: &[CueRef],
+    original: &[u8],
+    charset: CueCharset,
+    album: Option<Gain>,
+    gains: &BTreeMap<u32, Gain>,
+) -> io::Result<CueReplayGainPlan> {
+    let origin = selected
+        .first()
+        .filter(|origin| !origin.embedded)
+        .ok_or_else(|| invalid("select one external local CUE sheet"))?;
+    let path = local_path(&origin.sheet_uri)?;
+    if !path.is_absolute() || !cue_file(&path) || selected.len() > MAX_RELOAD_ROWS {
+        return Err(invalid(
+            "ReplayGain plan requires a bounded local .cue selection",
+        ));
+    }
+    let mut numbers = BTreeSet::new();
+    for reference in selected {
+        if reference.embedded || reference.sheet_uri != origin.sheet_uri {
+            return Err(invalid(
+                "ReplayGain targets must come from the same CUE sheet",
+            ));
+        }
+        numbers.insert(reference.number);
+    }
+    let sheet = ddb_cue::parse(original, charset.label())?;
+    let audio: BTreeSet<_> = sheet
+        .entries
+        .iter()
+        .filter(|track| track.kind == "AUDIO" && track.indices.contains_key(&1))
+        .map(|track| track.number)
+        .collect();
+    if !numbers.is_subset(&audio) || gains.keys().any(|number| !numbers.contains(number)) {
+        return Err(invalid(
+            "ReplayGain target is not a selected CUE audio track",
+        ));
+    }
+    let proposed = ddb_cue::plan_replaygain(original, charset, album, gains)?;
+    Ok(CueReplayGainPlan {
+        sheet_uri: origin.sheet_uri.clone(),
+        original: original.to_vec(),
+        proposed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +453,47 @@ mod tests {
         assert!(player.apply_cue_reload(&preview).is_err());
         assert_eq!(player.snapshot(), reloaded);
         assert_eq!(fs::read(&file)?, altered.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn replaygain_preview_affects_only_explicitly_selected_track_numbers() -> io::Result<()> {
+        let first = CueRef {
+            sheet_uri: "/synthetic/missing-on-purpose.cue".into(),
+            number: 1,
+            embedded: false,
+        };
+        let second = CueRef {
+            number: 2,
+            ..first.clone()
+        };
+        let different = CueRef {
+            sheet_uri: "/synthetic/different.cue".into(),
+            ..second.clone()
+        };
+        let data = sheet(b"Fixture");
+        let gain = Gain {
+            db: -2.25,
+            peak: 0.6,
+        };
+        let selected = std::slice::from_ref(&second);
+        let edits = BTreeMap::from([(2, gain)]);
+        let proposed = plan_cue_replaygain(selected, &data, CueCharset::AUTO, None, &edits)?;
+        assert_eq!(proposed.sheet_uri(), second.sheet_uri);
+        assert_eq!(proposed.original_bytes(), data);
+        let preview = ddb_cue::parse(proposed.proposed_bytes(), None)?;
+        assert!(!preview.entries[0]
+            .tags
+            .contains_key("replaygain_track_gain"));
+        assert_eq!(
+            preview.entries[1].tags["replaygain_track_gain"],
+            ["-2.25 dB"]
+        );
+        assert!(plan_cue_replaygain(&[first], &data, CueCharset::AUTO, None, &edits).is_err());
+        assert!(
+            plan_cue_replaygain(&[second, different], &data, CueCharset::AUTO, None, &edits)
+                .is_err()
+        );
         Ok(())
     }
 

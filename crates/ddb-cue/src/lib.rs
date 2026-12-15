@@ -165,6 +165,10 @@ pub fn sample_offset(cue_frames: u64, sample_rate: u32) -> io::Result<u64> {
 
 pub fn parse(bytes: &[u8], encoding: Option<&str>) -> io::Result<CueSheet> {
     let (text, _, _) = decode(bytes, encoding)?;
+    parse_text(&text)
+}
+
+fn parse_text(text: &str) -> io::Result<CueSheet> {
     let mut sheet = CueSheet::default();
     let mut file: Option<String> = None;
     for (line_no, line) in text.lines().enumerate() {
@@ -424,9 +428,12 @@ pub struct Gain {
 
 fn gains_text(
     original: &str,
+    sheet: &CueSheet,
     album: Option<Gain>,
     tracks: &BTreeMap<u32, Gain>,
 ) -> io::Result<String> {
+    use std::collections::BTreeSet;
+
     if album
         .iter()
         .chain(tracks.values())
@@ -434,59 +441,112 @@ fn gains_text(
     {
         return Err(invalid("invalid ReplayGain value"));
     }
+    let mut desired = BTreeMap::new();
+    if let Some(gain) = album {
+        desired.insert(None, gain_fields("ALBUM", gain));
+    }
+    for (&number, &gain) in tracks {
+        if !sheet.entries.iter().any(|entry| {
+            entry.number == number && entry.kind == "AUDIO" && entry.indices.contains_key(&1)
+        }) {
+            return Err(invalid(
+                "ReplayGain target is not an indexed CUE audio track",
+            ));
+        }
+        desired.insert(Some(number), gain_fields("TRACK", gain));
+    }
     let newline = if original.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let mut result = String::new();
-    let mut pending = tracks.clone();
-    if let Some(gain) = album {
-        result.push_str(&format!(
-            "REM REPLAYGAIN_ALBUM_GAIN {:+.2} dB{newline}REM REPLAYGAIN_ALBUM_PEAK {:.8}{newline}",
-            gain.db, gain.peak
-        ));
-    }
+    let mut present = BTreeMap::<_, BTreeSet<_>>::new();
     let mut current = None;
-    for line in original.split_inclusive('\n') {
+    for line in original.lines() {
         let (cmd, rest) = word(line);
         if cmd.eq_ignore_ascii_case("track") {
             current = word(rest).0.parse::<u32>().ok();
-        }
-        let (rem, _) = word(rest);
-        let rem = rem.to_ascii_uppercase();
-        if cmd.eq_ignore_ascii_case("rem")
-            && ((album.is_some()
-                && matches!(
-                    rem.as_str(),
-                    "REPLAYGAIN_ALBUM_GAIN" | "REPLAYGAIN_ALBUM_PEAK"
-                ))
-                || (current.is_some_and(|number| tracks.contains_key(&number))
-                    && matches!(
-                        rem.as_str(),
-                        "REPLAYGAIN_TRACK_GAIN" | "REPLAYGAIN_TRACK_PEAK"
-                    )))
-        {
-            continue;
-        }
-        result.push_str(line);
-        if cmd.eq_ignore_ascii_case("track") {
-            if let Some(gain) = current.and_then(|number| pending.remove(&number)) {
-                if !result.ends_with('\n') {
-                    result.push_str(newline);
-                }
-                let indent: String = line
-                    .chars()
-                    .take_while(|c| matches!(c, ' ' | '\t'))
-                    .collect();
-                result.push_str(&format!("{indent}  REM REPLAYGAIN_TRACK_GAIN {:+.2} dB{newline}{indent}  REM REPLAYGAIN_TRACK_PEAK {:.8}{newline}", gain.db, gain.peak));
+        } else if cmd.eq_ignore_ascii_case("rem") {
+            let field = word(rest).0.to_ascii_uppercase();
+            if desired
+                .get(&current)
+                .is_some_and(|keys| keys.iter().any(|(key, _)| *key == field))
+            {
+                present.entry(current).or_default().insert(field);
             }
         }
     }
-    if !pending.is_empty() {
-        return Err(invalid("unknown track in ReplayGain update"));
+
+    let insert_missing = |out: &mut String, scope, indent: &str| {
+        if let Some(fields) = desired.get(&scope) {
+            for (field, value) in fields {
+                if !present.get(&scope).is_some_and(|keys| keys.contains(field)) {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push_str(newline);
+                    }
+                    out.push_str(&format!("{indent}REM {field} {value}{newline}"));
+                }
+            }
+        }
+    };
+    let mut result = String::with_capacity(original.len());
+    current = None;
+    insert_missing(&mut result, None, "");
+    for line in original.split_inclusive('\n') {
+        let value_line = line.trim_end_matches(['\r', '\n']);
+        let (cmd, rest) = word(value_line);
+        if cmd.eq_ignore_ascii_case("track") {
+            current = word(rest).0.parse::<u32>().ok();
+            let indent: String = line
+                .chars()
+                .take_while(|ch| matches!(ch, ' ' | '\t'))
+                .collect();
+            result.push_str(line);
+            insert_missing(&mut result, current, &format!("{indent}  "));
+            continue;
+        }
+        if cmd.eq_ignore_ascii_case("rem") {
+            let (key, value) = word(rest);
+            if let Some((_, replacement)) = desired.get(&current).and_then(|fields| {
+                fields
+                    .iter()
+                    .find(|(field, _)| field.eq_ignore_ascii_case(key))
+            }) {
+                let start = value_line.len() - value.len();
+                let old = value.trim_end();
+                let end = start + old.len();
+                let quoted = old.len() >= 2 && old.starts_with('"') && old.ends_with('"');
+                result.push_str(&line[..start]);
+                if value.is_empty() && !value_line.ends_with(char::is_whitespace) {
+                    result.push(' ');
+                }
+                if quoted {
+                    result.push('"');
+                }
+                result.push_str(replacement);
+                if quoted {
+                    result.push('"');
+                }
+                result.push_str(&line[end..]);
+                continue;
+            }
+        }
+        result.push_str(line);
     }
     Ok(result)
+}
+
+fn gain_fields(scope: &str, gain: Gain) -> [(String, String); 2] {
+    [
+        (
+            format!("REPLAYGAIN_{scope}_GAIN"),
+            format!("{:+.2} dB", gain.db),
+        ),
+        (
+            format!("REPLAYGAIN_{scope}_PEAK"),
+            format!("{:.8}", gain.peak),
+        ),
+    ]
 }
 
 pub fn update_embedded_text(
@@ -494,8 +554,57 @@ pub fn update_embedded_text(
     album: Option<Gain>,
     tracks: &BTreeMap<u32, Gain>,
 ) -> io::Result<String> {
-    parse(text.as_bytes(), Some("utf-8"))?;
-    gains_text(text, album, tracks)
+    let sheet = parse(text.as_bytes(), Some("utf-8"))?;
+    gains_text(text, &sheet, album, tracks)
+}
+
+/// Return proposed CUE bytes only. Keep the source codec and BOM, preserve
+/// unrelated lines exactly, and replace existing requested REM values in
+/// place. Refuse codecs whose original bytes cannot be round-tripped.
+pub fn plan_replaygain(
+    original: &[u8],
+    charset: CueCharset,
+    album: Option<Gain>,
+    tracks: &BTreeMap<u32, Gain>,
+) -> io::Result<Vec<u8>> {
+    let (decoded, codec, bom) = decode(original, charset.label())?;
+    let sheet = parse_text(&decoded)?;
+    if album.is_none() && tracks.is_empty() {
+        return Ok(original.to_vec());
+    }
+    if encode_text(&decoded, codec)? != original[bom..] {
+        return Err(invalid(
+            "ReplayGain edit cannot preserve the original CUE bytes",
+        ));
+    }
+    let result = gains_text(&decoded, &sheet, album, tracks)?;
+    let encoded = encode_text(&result, codec)?;
+    if bom + encoded.len() > MAX_SHEET_BYTES {
+        return Err(invalid("edited CUE exceeds size limit"));
+    }
+    let mut proposal = original[..bom].to_vec();
+    proposal.extend(encoded);
+    Ok(proposal)
+}
+
+fn encode_text(text: &str, codec: &'static Encoding) -> io::Result<Vec<u8>> {
+    if codec == encoding_rs::UTF_16LE || codec == encoding_rs::UTF_16BE {
+        return Ok(text
+            .encode_utf16()
+            .flat_map(|c| {
+                if codec == encoding_rs::UTF_16LE {
+                    c.to_le_bytes()
+                } else {
+                    c.to_be_bytes()
+                }
+            })
+            .collect());
+    }
+    let (bytes, _, errors) = codec.encode(text);
+    if errors {
+        return Err(invalid("ReplayGain edit cannot preserve CUE encoding"));
+    }
+    Ok(bytes.into_owned())
 }
 
 pub fn write_replaygain(
@@ -532,35 +641,21 @@ pub fn write_replaygain_with_encoding(
         Ok(bytes)
     };
     let original = read()?;
-    let (decoded, codec, bom) = decode(&original, encoding)?;
-    parse(&original, encoding)?;
-    let result = gains_text(&decoded, album, tracks)?;
-    let encoded = if codec == encoding_rs::UTF_16LE || codec == encoding_rs::UTF_16BE {
-        result
-            .encode_utf16()
-            .flat_map(|c| {
-                if codec == encoding_rs::UTF_16LE {
-                    c.to_le_bytes()
-                } else {
-                    c.to_be_bytes()
-                }
-            })
-            .collect::<Vec<_>>()
-    } else {
-        let (bytes, _, errors) = codec.encode(&result);
-        if errors {
-            return Err(invalid("ReplayGain edit cannot preserve CUE encoding"));
-        }
-        bytes.into_owned()
-    };
+    let charset = encoding
+        .map(CueCharset::named)
+        .transpose()?
+        .unwrap_or_default();
+    let proposal = plan_replaygain(&original, charset, album, tracks)?;
+    if proposal == original {
+        return Ok(());
+    }
     let mut temp = tempfile::NamedTempFile::new_in(
         path.parent()
             .ok_or_else(|| invalid("no CUE parent directory"))?,
     )?;
     temp.as_file()
         .set_permissions(fs::metadata(&path)?.permissions())?;
-    temp.write_all(&original[..bom])?;
-    temp.write_all(&encoded)?;
+    temp.write_all(&proposal)?;
     temp.as_file().sync_all()?;
     if read()? != original {
         return Err(io::Error::other("CUE changed during update"));
@@ -649,6 +744,54 @@ mod tests {
             ["-2.15 dB"]
         );
         assert!(saved.windows(2).any(|b| b == b"\r\n"));
+    }
+
+    #[test]
+    fn pure_replaygain_plan_keeps_encoding_bom_and_rem_formatting() -> io::Result<()> {
+        let gain = Gain {
+            db: -2.5,
+            peak: 0.75,
+        };
+        let selected = BTreeMap::from([(2, gain)]);
+        for (codec, bom, literal) in [
+            (encoding_rs::WINDOWS_1251, &[][..], "Тихо"),
+            (encoding_rs::GBK, &[][..], "中文"),
+            (encoding_rs::UTF_16BE, &[0xfe, 0xff][..], "夜光"),
+        ] {
+            let text = format!(
+                concat!(
+                    "REM REPLAYGAIN_ALBUM_GAIN +2.0 dB\r\n",
+                    "FILE album.flac WAVE\r\n",
+                    "TRACK 01 AUDIO\r\n",
+                    "  REM REPLAYGAIN_TRACK_GAIN +3.5 dB\r\n",
+                    "  INDEX 01 00:00:00\r\n",
+                    "TRACK 02 AUDIO\r\n",
+                    "  REM CUSTOM_ORIGINAL \"{}\"\r\n",
+                    "  rEm\tReplayGain_Track_Gain   \"-7.0 dB\" \t\r\n",
+                    "  REM REPLAYGAIN_TRACK_PEAK  0.625    \r\n",
+                    "  INDEX 01 00:01:00"
+                ),
+                literal
+            );
+            let mut original = bom.to_vec();
+            original.extend(encode_text(&text, codec)?);
+            let charset = CueCharset::named(codec.name())?;
+            let result = plan_replaygain(&original, charset, None, &selected)?;
+            let expected = text
+                .replace("\"-7.0 dB\"", "\"-2.50 dB\"")
+                .replace("0.625", "0.75000000");
+            let mut expected_bytes = bom.to_vec();
+            expected_bytes.extend(encode_text(&expected, codec)?);
+            assert_eq!(result, expected_bytes);
+            assert_eq!(plan_replaygain(&result, charset, None, &selected)?, result);
+            assert_eq!(
+                plan_replaygain(&original, charset, None, &BTreeMap::new())?,
+                original
+            );
+        }
+        let data_track = b"FILE album.flac WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\nTRACK 02 MODE1/2352\n INDEX 01 00:02:00";
+        assert!(plan_replaygain(data_track, CueCharset::AUTO, None, &selected).is_err());
+        Ok(())
     }
 
     #[test]

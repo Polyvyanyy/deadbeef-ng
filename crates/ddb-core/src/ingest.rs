@@ -12,7 +12,10 @@ use std::{
 
 #[path = "cue_reload.rs"]
 mod cue_reload;
-pub use cue_reload::{preview_cue_reload, CueCharset, CueReloadPreview, CueReloadRow};
+pub use cue_reload::{
+    plan_cue_replaygain, preview_cue_reload, CueCharset, CueReloadPreview, CueReloadRow,
+    CueReplayGainPlan,
+};
 
 const CUE_LIMIT: u64 = 8 * 1024 * 1024;
 const IMPORT_LIMIT: usize = 1_000_000;
