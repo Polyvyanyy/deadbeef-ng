@@ -9,6 +9,11 @@ use std::{
 };
 use url::Url;
 
+#[cfg(target_os = "linux")]
+mod guarded_file;
+#[cfg(target_os = "linux")]
+pub use guarded_file::GuardedLocalFile;
+
 const ARCHIVE_MAX: u64 = 1024 * 1024 * 1024;
 const ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_USER_AGENT_BYTES: usize = 256;
