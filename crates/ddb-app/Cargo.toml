@@ -9,3 +9,29 @@ license.workspace = true
 [[bin]]
 name = "deadbeef-rs"
 path = "src/main.rs"
+
+[features]
+default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray"]
+cli = []
+dsd = ["dep:ddb-dsd"]
+gtk4 = ["dep:ddb-gtk4"]
+mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
+tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
+pipewire = ["dep:ddb-output-pipewire"]
+alsa = ["dep:ddb-output-alsa"]
+null-output = ["dep:ddb-output-null"]
+
+[dependencies]
+ddb-core = { path = "../ddb-core" }
+ddb-vfs = { path = "../ddb-vfs" }
+ddb-plugin-api.workspace = true
+ddb-audio = { path = "../ddb-audio" }
+ddb-decoders = { path = "../ddb-decoders" }
+ddb-dsd = { path = "../ddb-dsd", optional = true }
+ddb-cli = { path = "../ddb-cli" }
+ddb-gtk4 = { path = "../ddb-gtk4", optional = true }
+ddb-desktop = { path = "../ddb-desktop", optional = true, default-features = false }
+ddb-output-pipewire = { path = "../ddb-output-pipewire", optional = true }
+ddb-output-alsa = { path = "../ddb-output-alsa", optional = true }
+ddb-output-null = { path = "../ddb-output-null", optional = true }
+signal-hook = "=0.3.18"

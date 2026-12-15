@@ -1,6 +1,438 @@
-use std::process::ExitCode;
+#![forbid(unsafe_code)]
+
+mod playback;
+
+use ddb_cli::{
+    ipc::{Address, Reply, Server},
+    Invocation, Output, Request, Volume,
+};
+use ddb_core::{
+    tf::{Context, Program},
+    Command, Control, PlaybackStatus, Player, SeekTarget,
+};
+use ddb_plugin_api::{Track, TrackKey, TrackRange};
+use std::{
+    env, io,
+    path::Path,
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 
 fn main() -> ExitCode {
-    eprintln!("deadbeef-rs: application is not yet assembled");
-    ExitCode::FAILURE
+    match entry() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("deadbeef-rs: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn error(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+
+fn entry() -> io::Result<()> {
+    let argv = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| error("arguments must be UTF-8"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    match ddb_cli::parse(argv).map_err(io::Error::other)? {
+        Invocation::Help => print!("{}", ddb_cli::HELP),
+        Invocation::Version => println!("deadbeef-rs {}", env!("CARGO_PKG_VERSION")),
+        Invocation::Client(mut request) => {
+            if let Request::Open { items, .. } = &mut request {
+                qualify(items)?;
+            }
+            receive(Address::current()?.send(request)?)?;
+        }
+        Invocation::Start {
+            headless,
+            output,
+            mut paths,
+        } => {
+            qualify(&mut paths)?;
+            let addr = Address::current()?;
+            let server = match addr.listen() {
+                Ok(server) => server,
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && !headless => {
+                    let request = if paths.is_empty() {
+                        Request::Raise
+                    } else {
+                        Request::Open {
+                            items: paths,
+                            enqueue: false,
+                        }
+                    };
+                    for attempt in 0..20 {
+                        match addr.send(request.clone()) {
+                            Ok(reply) => return receive(reply),
+                            Err(e)
+                                if attempt < 19
+                                    && matches!(
+                                        e.kind(),
+                                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                                    ) =>
+                            {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Err(error("running instance did not answer"));
+                }
+                Err(e) => return Err(e),
+            };
+            run(server, headless || !cfg!(feature = "gtk4"), output, paths)?;
+        }
+    }
+    Ok(())
+}
+
+fn qualify(paths: &mut [String]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    ddb_cli::qualify_inputs(&env::current_dir()?, paths).map_err(io::Error::other)
+}
+
+fn receive(reply: Reply) -> io::Result<()> {
+    match reply {
+        Reply::Text(value) => {
+            if !value.is_empty() {
+                println!("{value}");
+            }
+            Ok(())
+        }
+        Reply::Error(reason) => Err(error(reason)),
+    }
+}
+
+fn output_kind(selection: Option<Output>) -> io::Result<Output> {
+    let selected = selection
+        .or({
+            if cfg!(feature = "pipewire") {
+                Some(Output::PipeWire)
+            } else if cfg!(feature = "alsa") {
+                Some(Output::Alsa)
+            } else if cfg!(feature = "null-output") {
+                Some(Output::Null)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| error("no output backend was built"))?;
+    let available = match selected {
+        Output::PipeWire => cfg!(feature = "pipewire"),
+        Output::Alsa => cfg!(feature = "alsa"),
+        Output::Null => cfg!(feature = "null-output"),
+    };
+    if available {
+        Ok(selected)
+    } else {
+        Err(error(format!("{selected:?} output was not built")))
+    }
+}
+
+fn run(
+    server: Server,
+    headless: bool,
+    selection: Option<Output>,
+    inputs: Vec<String>,
+) -> io::Result<()> {
+    #[cfg(feature = "gtk4")]
+    if !headless {
+        ddb_gtk4::initialize().map_err(|err| error(format!("cannot initialize GTK: {err}")))?;
+    }
+    let selected = output_kind(selection)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let raise = Arc::new(AtomicBool::new(false));
+    let player = Arc::new(Player::new());
+    let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
+    let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
+    if !inputs.is_empty() {
+        open(&player, inputs, false)?;
+    }
+
+    #[cfg(any(feature = "mpris", feature = "tray"))]
+    let desktop = start_desktop(player.clone(), stop.clone(), raise.clone(), headless);
+    let audio = playback::start(player.clone(), stop.clone(), selected)?;
+    let stop_ipc = stop.clone();
+    let raise_ipc = raise.clone();
+    let ipc_player = player.clone();
+    let ipc = thread::Builder::new()
+        .name("local-control".into())
+        .spawn(move || serve(server, &ipc_player, &stop_ipc, &raise_ipc))?;
+
+    let result = if headless {
+        while !stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    } else {
+        #[cfg(feature = "gtk4")]
+        {
+            let code = ddb_gtk4::run(player.clone(), stop.clone(), raise);
+            if code.value() == 0 {
+                Ok(())
+            } else {
+                Err(error("GTK application did not start"))
+            }
+        }
+        #[cfg(not(feature = "gtk4"))]
+        {
+            Err(error("GTK front end was not built"))
+        }
+    };
+
+    stop.store(true, Ordering::Release);
+    let _ = ipc.join();
+    let _ = audio.join();
+    #[cfg(any(feature = "mpris", feature = "tray"))]
+    if let Ok(desktop) = desktop {
+        let until = std::time::Instant::now() + Duration::from_millis(250);
+        while !desktop.is_finished() && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if desktop.is_finished() {
+            let _ = desktop.join();
+        }
+    }
+    let _ = player.apply(Command::Shutdown);
+    signal_hook::low_level::unregister(term);
+    signal_hook::low_level::unregister(int);
+    result
+}
+
+fn serve(server: Server, player: &Player, stop: &AtomicBool, raise: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        match server.accept() {
+            Ok(Some(mut client)) => {
+                let reply = match client
+                    .request()
+                    .and_then(|req| handle(player, req, stop, raise))
+                {
+                    Ok(text) => Reply::Text(text),
+                    Err(err) => Reply::Error(err.to_string()),
+                };
+                let _ = client.reply(reply);
+            }
+            Ok(None) | Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn handle(
+    player: &Player,
+    request: Request,
+    stop: &AtomicBool,
+    raise: &AtomicBool,
+) -> io::Result<String> {
+    let state = player.snapshot();
+    let head = state.playhead;
+    let command = match request {
+        Request::Status => {
+            return Ok(match head.status {
+                PlaybackStatus::Playing | PlaybackStatus::Buffering => "playing",
+                PlaybackStatus::Paused => "paused",
+                PlaybackStatus::Stopped => "stopped",
+            }
+            .into())
+        }
+        Request::Play => Command::Play,
+        Request::Pause => Command::Pause,
+        Request::Toggle => Command::Toggle,
+        Request::Stop => Command::Stop,
+        Request::Next => Command::Next,
+        Request::Previous => Command::Prev,
+        Request::Quit => {
+            stop.store(true, Ordering::Release);
+            return Ok(String::new());
+        }
+        Request::Raise => {
+            raise.store(true, Ordering::Release);
+            return Ok(String::new());
+        }
+        Request::Open { items, enqueue } => {
+            open(player, items, enqueue)?;
+            if !enqueue {
+                raise.store(true, Ordering::Release);
+            }
+            return Ok(String::new());
+        }
+        Request::Seek { seconds, relative } => {
+            if !head.seekable || head.rate_hz == 0 {
+                return Err(error("current track cannot be seeked"));
+            }
+            let frames = seconds * f64::from(head.rate_hz);
+            let target = if relative {
+                SeekTarget::RelativeFrames(frames.round() as i64)
+            } else {
+                SeekTarget::AbsoluteFrames(frames.round() as u64)
+            };
+            Command::Seek {
+                epoch: head.epoch,
+                target,
+            }
+        }
+        Request::Volume(Volume::Read) => {
+            let percent = (head.linear_gain * 100.0).round();
+            let db = 20.0 * head.linear_gain.log10();
+            return Ok(format!("{percent:.0}% ({db:.2} dB)"));
+        }
+        Request::Volume(value) => {
+            if !head.volume_writable {
+                return Err(error("gain is locked for this output"));
+            }
+            let gain = match value {
+                Volume::Read => unreachable!(),
+                Volume::Percent(percent) => percent / 100.0,
+                Volume::OffsetPercent(percent) => head.linear_gain + percent / 100.0,
+                Volume::Decibels(db) => 10_f64.powf(db.min(0.0) / 20.0),
+            };
+            Command::SetGain(gain.clamp(0.0, 1.0))
+        }
+        Request::NowPlaying(format) => {
+            if state.playing.is_none() {
+                return Ok(String::new());
+            }
+            let context = Context {
+                track: state.playing.as_deref(),
+                playing: head.status == PlaybackStatus::Playing,
+                paused: head.status == PlaybackStatus::Paused,
+                position_frames: Some(head.position_frames),
+                rate: head.rate_hz,
+                ..Context::default()
+            };
+            return Ok(Program::compile(&format)?.render(&context)?.text);
+        }
+    };
+    player.apply(command)?;
+    Ok(String::new())
+}
+
+fn playlist(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["json", "m3u", "m3u8", "pls", "xspf", "dbpl"]
+                .iter()
+                .any(|name| ext.eq_ignore_ascii_case(name))
+        })
+}
+
+fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
+    if paths.is_empty() {
+        return Err(error("no input files"));
+    }
+    if !enqueue && paths.len() == 1 && playlist(Path::new(&paths[0])) {
+        player.open_playlist(Path::new(&paths[0]))?;
+        player.apply(Command::Play)?;
+        return Ok(());
+    }
+    let tracks = paths
+        .into_iter()
+        .map(|uri| {
+            if uri.starts_with('/') && !Path::new(&uri).is_file() {
+                return Err(error(format!("cannot read {uri}")));
+            }
+            Ok(Track {
+                key: TrackKey {
+                    uri,
+                    stream: None,
+                    range: TrackRange::default(),
+                },
+                sample_rate: None,
+                tags: Default::default(),
+                cue: None,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    let tab = player
+        .snapshot()
+        .active
+        .ok_or_else(|| error("no active playlist"))?;
+    if enqueue {
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks,
+        })
+    } else {
+        player.apply(Command::Replace { tab, tracks })?;
+        player.apply(Command::Play)
+    }
+}
+
+#[cfg(any(feature = "mpris", feature = "tray"))]
+fn start_desktop(
+    player: Arc<Player>,
+    stop: Arc<AtomicBool>,
+    raise: Arc<AtomicBool>,
+    headless: bool,
+) -> io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("desktop-services".into())
+        .spawn(move || {
+            let raised = raise.clone();
+            let stopped = stop.clone();
+            let raise = Arc::new(move || raised.store(true, Ordering::Release));
+            let quit = Arc::new(move || stopped.store(true, Ordering::Release));
+
+            #[cfg(feature = "mpris")]
+            let mpris =
+                ddb_desktop::mpris::start(player.clone(), raise.clone(), quit.clone(), !headless)
+                    .ok();
+            #[cfg(feature = "tray")]
+            let tray = if headless || !ddb_desktop::tray::watcher_present() {
+                None
+            } else {
+                ddb_desktop::tray::Service::start(player.clone(), Default::default(), raise, quit)
+                    .ok()
+            };
+
+            let events = player.subscribe(32);
+            let mut previous = player.snapshot();
+            while !stop.load(Ordering::Acquire) {
+                let first = events.recv_timeout(Duration::from_millis(40)).ok();
+                let next = player.snapshot();
+                #[cfg(feature = "mpris")]
+                if let Some(connection) = &mpris {
+                    let _ = ddb_desktop::mpris::publish(connection, &previous, &next);
+                    for event in first.into_iter().chain(events.try_iter().take(32)) {
+                        if let ddb_core::Event::Seeked {
+                            epoch,
+                            position_frames,
+                        } = event
+                        {
+                            let head = next.playhead;
+                            if epoch == head.epoch {
+                                let _ = ddb_desktop::mpris::seeked(
+                                    connection,
+                                    position_frames,
+                                    head.rate_hz,
+                                );
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "mpris"))]
+                let _ = first;
+                #[cfg(feature = "tray")]
+                if let Some(tray) = &tray {
+                    if previous.playhead.status != next.playhead.status {
+                        tray.set_playback(next.playhead.status);
+                    }
+                }
+                previous = next;
+            }
+        })
 }
