@@ -17,6 +17,8 @@ pub enum FileRequest {
     OpenPlaylist(PathBuf),
     Add(Vec<PathBuf>),
     NewTab,
+    LoadActiveLayout,
+    SaveActiveLayout(String),
     PreferencesLoad,
     PreferencesDevices {
         backend: AudioBackend,
@@ -61,6 +63,7 @@ pub struct SaveRequest {
 #[derive(Clone, Debug)]
 pub enum FileReply {
     Done,
+    ActiveLayout(Option<String>),
     Info {
         source: Option<PathBuf>,
         dirty: bool,

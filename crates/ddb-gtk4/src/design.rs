@@ -1,5 +1,6 @@
 use crate::{
     chrome,
+    files::{ask, FileReply, FileRequest},
     layout::{Editor, Kind, Layout, Node, Preset},
     model::PlaylistModel,
     playlist::{PlaylistPane, PlaylistSettings},
@@ -7,7 +8,12 @@ use crate::{
 use ddb_core::{Command, Control};
 use ddb_plugin_api::EntryId;
 use gtk::{gio, glib, prelude::*};
-use std::{cell::RefCell, io::Read, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    io::Read,
+    rc::Rc,
+    sync::Arc,
+};
 
 struct SearchTarget {
     bar: glib::WeakRef<gtk::SearchBar>,
@@ -27,6 +33,9 @@ struct View {
     panel_ids: RefCell<Vec<u32>>,
     notice: glib::WeakRef<gtk::Label>,
     search_targets: RefCell<Vec<SearchTarget>>,
+    layout_revision: Cell<u64>,
+    pending_layout: RefCell<Option<String>>,
+    saving_layout: Cell<bool>,
 }
 
 impl View {
@@ -61,7 +70,7 @@ impl View {
         other
     }
 
-    fn rebuild(&self) {
+    fn rebuild(self: &Rc<Self>) {
         let (Some(content), Some(choices)) = (self.content.upgrade(), self.choices.upgrade())
         else {
             return;
@@ -88,7 +97,7 @@ impl View {
         content.append(&render(&layout.root, self));
     }
 
-    fn edit(&self, action: impl FnOnce(&mut Editor, u32) -> Result<(), &'static str>) {
+    fn edit(self: &Rc<Self>, action: impl FnOnce(&mut Editor, u32) -> Result<(), &'static str>) {
         let picked = self
             .choices
             .upgrade()
@@ -99,14 +108,92 @@ impl View {
                     .copied()
             })
             .unwrap_or_else(|| self.editor.borrow().layout().root.id);
+        let before = self.editor.borrow().layout().clone();
         let result = action(&mut self.editor.borrow_mut(), picked);
         match result {
             Ok(()) => {
                 self.notice("");
-                self.rebuild();
+                if self.editor.borrow().layout() != &before {
+                    self.rebuild();
+                    self.persist_layout();
+                }
             }
             Err(message) => self.notice(message),
         }
+    }
+
+    fn restore_layout(self: &Rc<Self>) {
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let revision = self.layout_revision.get();
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(files, FileRequest::LoadActiveLayout).await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            if view.layout_revision.get() != revision {
+                return;
+            }
+            match result {
+                Ok(FileReply::ActiveLayout(Some(text))) => {
+                    match Layout::from_json(text.as_bytes()).and_then(Editor::new) {
+                        Ok(editor) => {
+                            *view.editor.borrow_mut() = editor;
+                            view.rebuild();
+                        }
+                        Err(reason) => {
+                            view.notice(&format!("Active layout was not restored: {reason}"))
+                        }
+                    }
+                }
+                Err(reason) => view.notice(&format!("Active layout was not restored: {reason}")),
+                _ => {}
+            }
+        });
+    }
+
+    fn persist_layout(self: &Rc<Self>) {
+        self.layout_revision
+            .set(self.layout_revision.get().wrapping_add(1));
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        let doc = match self.editor.borrow().layout().to_json() {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(doc) => doc,
+                Err(_) => {
+                    self.notice("Active layout was not saved: invalid text");
+                    return;
+                }
+            },
+            Err(reason) => {
+                self.notice(&format!("Active layout was not saved: {reason}"));
+                return;
+            }
+        };
+        self.pending_layout.replace(Some(doc));
+        if self.saving_layout.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            loop {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                let Some(doc) = view.pending_layout.borrow_mut().take() else {
+                    view.saving_layout.set(false);
+                    return;
+                };
+                drop(view);
+                let result = ask(files.clone(), FileRequest::SaveActiveLayout(doc)).await;
+                if let (Some(view), Err(reason)) = (weak.upgrade(), result) {
+                    view.notice(&format!("Active layout was not saved: {reason}"));
+                }
+            }
+        });
     }
 }
 
@@ -132,7 +219,7 @@ fn split_extent(pane: &gtk::Paned) -> i32 {
     }
 }
 
-fn render(node: &Node, view: &View) -> gtk::Widget {
+fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
     match &node.kind {
         Kind::Split {
             vertical,
@@ -152,7 +239,7 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
             pane.set_end_child(Some(&render(&children[1], view)));
             let ratio = f64::from(*ratio);
             let id = node.id;
-            let weak_editor = Rc::downgrade(&view.editor);
+            let weak_view = Rc::downgrade(view);
             pane.add_tick_callback(move |pane, _| {
                 // Before the first allocation GTK can report G_MAXINT as the
                 // position limit. Applying a ratio to that value pins the
@@ -163,15 +250,19 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
                 let minimum = pane.min_position().clamp(0, size);
                 let position = (f64::from(size) * ratio).round() as i32;
                 pane.set_position(position.clamp(minimum, size));
-                let weak_editor = weak_editor.clone();
+                let weak_view = weak_view.clone();
+                let last_extent = Cell::new(size);
                 pane.connect_position_notify(move |pane| {
-                    if let (Some(size), Some(editor)) = (
+                    if let (Some(size), Some(view)) = (
                         split_limit(split_extent(pane), pane.max_position()),
-                        weak_editor.upgrade(),
+                        weak_view.upgrade(),
                     ) {
-                        editor
-                            .borrow_mut()
-                            .adjust_ratio(id, pane.position() as f32 / size as f32);
+                        if pane.is_mapped() && last_extent.replace(size) == size {
+                            view.editor
+                                .borrow_mut()
+                                .adjust_ratio(id, pane.position() as f32 / size as f32);
+                            view.persist_layout();
+                        }
                     }
                 });
                 glib::ControlFlow::Break
@@ -386,6 +477,9 @@ pub fn surface(
         panel_ids: RefCell::new(Vec::new()),
         notice: notice.downgrade(),
         search_targets: RefCell::new(Vec::new()),
+        layout_revision: Cell::new(0),
+        pending_layout: RefCell::new(None),
+        saving_layout: Cell::new(false),
     });
     let find = gio::SimpleAction::new("find-playlist", None);
     let weak = Rc::downgrade(&view);
@@ -414,6 +508,7 @@ pub fn surface(
         });
     }
     view.rebuild();
+    view.restore_layout();
 
     let choice_view = view.clone();
     let preset = gio::SimpleAction::new("layout-preset", Some(glib::VariantTy::STRING));

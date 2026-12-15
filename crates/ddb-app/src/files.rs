@@ -93,6 +93,7 @@ pub struct GtkFiles {
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
     preferences: Option<crate::preferences::Settings>,
+    active_layout: Option<PathBuf>,
     #[cfg(feature = "medialib")]
     library: Option<std::sync::Arc<crate::library::MediaLibrary>>,
 }
@@ -104,6 +105,7 @@ impl GtkFiles {
             player,
             files: std::sync::Mutex::new(()),
             preferences: None,
+            active_layout: None,
             #[cfg(feature = "medialib")]
             library: None,
         }
@@ -111,6 +113,11 @@ impl GtkFiles {
 
     pub fn with_preferences(mut self, settings: crate::preferences::Settings) -> Self {
         self.preferences = Some(settings);
+        self
+    }
+
+    pub fn with_active_layout(mut self, path: PathBuf) -> Self {
+        self.active_layout = Some(path);
         self
     }
     #[cfg(feature = "medialib")]
@@ -134,6 +141,23 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         let p = self.player.as_ref();
         let operation = || -> io::Result<FileReply> {
             match request {
+                FileRequest::LoadActiveLayout => {
+                    let Some(path) = &self.active_layout else {
+                        return Ok(FileReply::ActiveLayout(None));
+                    };
+                    return Ok(FileReply::ActiveLayout(
+                        ddb_core::config::load_active_layout(path)?,
+                    ));
+                }
+                FileRequest::SaveActiveLayout(layout) => {
+                    let path = self
+                        .active_layout
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Layout storage is unavailable"))?;
+                    ddb_gtk4::layout::Layout::from_json(layout.as_bytes())
+                        .map_err(io::Error::other)?;
+                    ddb_core::config::save_active_layout(path, &layout)?;
+                }
                 FileRequest::TrackPropertiesLoad { entries } => {
                     return Ok(FileReply::TrackProperties(crate::track_properties::load(
                         p, entries,

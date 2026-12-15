@@ -229,10 +229,12 @@ fn run(
         {
             let front = files::GtkFiles::new(player.clone());
             let front = if let Some(paths) = &paths {
-                front.with_preferences(preferences::Settings::new(
-                    paths.preferences.clone(),
-                    selected,
-                ))
+                front
+                    .with_active_layout(paths.active_layout())
+                    .with_preferences(preferences::Settings::new(
+                        paths.preferences.clone(),
+                        selected,
+                    ))
             } else {
                 front
             };
