@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ddb-plugin-api",
+    "crates/ddb-core",
+    "crates/ddb-tags",
+    "crates/ddb-cue",
+    "crates/ddb-vfs",
+    "crates/ddb-playlist",
+    "crates/ddb-decoders",
+    "crates/ddb-dsd",
+    "crates/ddb-rg",
+    "crates/ddb-converter",
+    "crates/ddb-audio",
+    "crates/ddb-dsp",
+    "crates/ddb-output-pipewire",
+    "crates/ddb-output-alsa",
+    "crates/ddb-output-null",
+    "crates/ddb-gtk4",
+    "crates/ddb-medialib",
+    "crates/ddb-desktop",
+    "crates/ddb-cli",
+    "crates/ddb-app",
+    "tests",
+]
+default-members = ["crates/ddb-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[workspace.dependencies]
+ddb-plugin-api = { path = "crates/ddb-plugin-api" }

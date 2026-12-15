@@ -1,0 +1,148 @@
+//! Playback commands and immutable snapshots shared by player front ends.
+#![forbid(unsafe_code)]
+
+use ddb_plugin_api::{Entry, EntryId, PlaylistId, Track};
+use std::sync::{mpsc::Receiver, Arc};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaybackStatus {
+    #[default]
+    Stopped,
+    Buffering,
+    Playing,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LoopMode {
+    #[default]
+    None,
+    Track,
+    Album,
+    Playlist,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShuffleMode {
+    #[default]
+    None,
+    Tracks,
+    Albums,
+    Folders,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Playhead {
+    pub epoch: u64,
+    pub entry: Option<EntryId>,
+    /// Relative to the beginning of the selected track, not the containing file.
+    pub position_frames: u64,
+    pub length_frames: Option<u64>,
+    pub rate_hz: u32,
+    pub seekable: bool,
+    pub status: PlaybackStatus,
+    pub linear_gain: f64,
+    pub volume_writable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeekTarget {
+    AbsoluteFrames(u64),
+    RelativeFrames(i64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Play,
+    PlayEntry(EntryId),
+    Pause,
+    Toggle,
+    Stop,
+    Next,
+    Prev,
+    Seek {
+        epoch: u64,
+        target: SeekTarget,
+    },
+    SetGain(f64),
+    SetLoop(LoopMode),
+    SetShuffle(ShuffleMode),
+    Insert {
+        tab: PlaylistId,
+        at: Option<EntryId>,
+        tracks: Vec<Track>,
+    },
+    Move {
+        src: PlaylistId,
+        dst: PlaylistId,
+        entries: Vec<EntryId>,
+        before: Option<EntryId>,
+    },
+    Replace {
+        tab: PlaylistId,
+        tracks: Vec<Track>,
+    },
+    Select {
+        tab: PlaylistId,
+        entries: Vec<EntryId>,
+    },
+    Undo,
+    Redo,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabSnapshot {
+    pub id: PlaylistId,
+    pub revision: u64,
+    pub title: String,
+    pub entries: Arc<[Entry]>,
+    pub selected: Arc<[EntryId]>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub version: u64,
+    pub playhead: Playhead,
+    pub tabs: Arc<[TabSnapshot]>,
+    pub active: Option<PlaylistId>,
+    pub queue: Arc<[EntryId]>,
+    pub playing: Option<Arc<Track>>,
+    pub loop_mode: LoopMode,
+    pub shuffle: ShuffleMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BusyOrClosed {
+    Busy,
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Changed {
+        version: u64,
+    },
+    Seeked {
+        epoch: u64,
+        position_frames: u64,
+    },
+    Failure {
+        request_id: RequestId,
+        reason: String,
+    },
+    Ended {
+        epoch: u64,
+    },
+    Shutdown,
+}
+
+/// Control-plane interface only. A lagging subscriber can always fetch the latest snapshot.
+pub trait Control: Send + Sync {
+    fn try_command(&self, cmd: Command) -> Result<RequestId, BusyOrClosed>;
+    fn snapshot(&self) -> Arc<Snapshot>;
+    fn subscribe(&self, capacity: usize) -> Receiver<Event>;
+}
