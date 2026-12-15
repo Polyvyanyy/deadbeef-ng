@@ -1,3 +1,4 @@
+use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
 use ddb_core::{Control, StopAfterPolicy, TabSnapshot};
 use ddb_plugin_api::{EntryId, PlaylistId, TagMap};
 use gtk::{gio, glib, prelude::*};
@@ -24,6 +25,24 @@ pub enum FileRequest {
         backend: AudioBackend,
     },
     PreferencesSave(PreferencesValues),
+    DeviceProfileLoad {
+        backend: AudioBackend,
+        device: String,
+    },
+    DeviceProfileSave {
+        backend: AudioBackend,
+        device: String,
+        profile: DeviceProfile,
+        dop_confirmed: bool,
+    },
+    DeviceProfileRemove {
+        backend: AudioBackend,
+        device: String,
+    },
+    /// Parse a local preset; this request neither saves the profile nor opens an output.
+    DeviceProfileImportPeq {
+        path: PathBuf,
+    },
     TrackPropertiesLoad {
         entries: Vec<EntryId>,
     },
@@ -79,6 +98,12 @@ pub enum FileReply {
     Loss(usize),
     Preferences(PreferencesSnapshot),
     PreferencesDevices(Vec<DeviceChoice>),
+    DeviceProfile {
+        profile: DeviceProfile,
+        dop_confirmed: bool,
+        exists: bool,
+    },
+    DeviceProfilePeq(PeqProfile),
     TrackProperties(TrackPropertiesSnapshot),
     TrackPropertiesSaved {
         updated: usize,

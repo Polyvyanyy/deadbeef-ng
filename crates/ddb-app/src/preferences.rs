@@ -343,6 +343,22 @@ mod gtk_settings {
         }
     }
 
+    fn profile_key(
+        backend: AudioBackend,
+        device: String,
+    ) -> io::Result<device_profiles::DeviceKey> {
+        let backend = match backend {
+            AudioBackend::PipeWire => OutputBackend::PipeWire,
+            AudioBackend::Alsa => OutputBackend::Alsa,
+            AudioBackend::Auto | AudioBackend::Null => {
+                return Err(error(
+                    "Select an explicit PipeWire sink or direct ALSA device",
+                ));
+            }
+        };
+        device_profiles::DeviceKey::new(backend, device)
+    }
+
     impl Settings {
         pub fn new(path: PathBuf, current: Output) -> Self {
             Self { path, current }
@@ -603,6 +619,106 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub fn load_device_profile(
+            &self,
+            backend: AudioBackend,
+            device: String,
+        ) -> io::Result<(device_profiles::DeviceProfile, bool, bool)> {
+            let key = profile_key(backend, device)?;
+            let mut prefs = Preferences::load(&self.path)?;
+            let profiles = DeviceProfiles::from_preferences(&prefs)?;
+            if let Some(profile) = profiles.get(&key) {
+                return Ok((profile.clone(), profiles.dop_confirmed(&key), true));
+            }
+            // Use the legacy settings only to seed a draft, never to copy
+            // a grant. An unconfirmed legacy mode cannot open a new route.
+            let draft = profiles
+                .resolve(key.backend(), Some(key.id()), &prefs)
+                .or_else(|_| {
+                    prefs.set(Some("output"), "dsd_mode", "auto".into());
+                    profiles.resolve(key.backend(), Some(key.id()), &prefs)
+                })
+                .map_err(io::Error::other)?;
+            Ok((draft.profile().clone(), false, false))
+        }
+
+        pub fn save_device_profile(
+            &self,
+            backend: AudioBackend,
+            device: String,
+            profile: device_profiles::DeviceProfile,
+            dop_confirmed: bool,
+        ) -> io::Result<()> {
+            let key = profile_key(backend, device)?;
+            if profile.dsd_mode == DsdOutputMode::Dop && !dop_confirmed {
+                return Err(error(
+                    "Confirm DoP for this exact output device before saving",
+                ));
+            }
+            let grant = profile.dsd_mode == DsdOutputMode::Dop && dop_confirmed;
+            let mut prefs = Preferences::load(&self.path)?;
+            let mut profiles = DeviceProfiles::from_preferences(&prefs)?;
+            profiles.set_profile(key.clone(), profile)?;
+            profiles.set_dop_confirmed(&key, grant)?;
+            profiles.write_preferences(&mut prefs)?;
+            prefs.save(&self.path)
+        }
+
+        pub fn remove_device_profile(
+            &self,
+            backend: AudioBackend,
+            device: String,
+        ) -> io::Result<()> {
+            let key = profile_key(backend, device)?;
+            let mut prefs = Preferences::load(&self.path)?;
+            let mut profiles = DeviceProfiles::from_preferences(&prefs)?;
+            if profiles.remove(&key) {
+                profiles.write_preferences(&mut prefs)?;
+                prefs.save(&self.path)?;
+            }
+            Ok(())
+        }
+
+        pub fn import_device_peq(
+            path: &std::path::Path,
+        ) -> io::Result<device_profiles::PeqProfile> {
+            use std::{io::Read, time::Duration};
+            if !path.is_absolute() || !path.is_file() {
+                return Err(error(
+                    "Select an existing local EqualizerAPO/AutoEq text file",
+                ));
+            }
+            let canonical = path.canonicalize()?;
+            let filename = canonical
+                .to_str()
+                .ok_or_else(|| error("The PEQ path is not valid UTF-8"))?;
+            let mut text = String::new();
+            ddb_vfs::Vfs::new(Duration::ZERO)
+                .open(filename)?
+                .take(64 * 1024 + 1)
+                .read_to_string(&mut text)?;
+            let preset = ddb_audio::PeqPreset::parse_apo(&text).map_err(io::Error::other)?;
+            Ok(device_profiles::PeqProfile {
+                origin: device_profiles::PeqOrigin::AutoEq,
+                preamp_db: preset.preamp_db,
+                bands: preset
+                    .bands
+                    .into_iter()
+                    .map(|band| device_profiles::PeqBand {
+                        kind: match band.kind {
+                            ddb_audio::PeqKind::Peaking => device_profiles::PeqKind::Peaking,
+                            ddb_audio::PeqKind::LowShelf => device_profiles::PeqKind::LowShelf,
+                            ddb_audio::PeqKind::HighShelf => device_profiles::PeqKind::HighShelf,
+                        },
+                        enabled: band.enabled,
+                        frequency_hz: band.frequency_hz,
+                        gain_db: band.gain_db,
+                        q: band.q,
+                    })
+                    .collect(),
+            })
+        }
+
         pub fn devices(backend: AudioBackend) -> io::Result<Vec<DeviceChoice>> {
             match output_kind(requested(backend))? {
                 #[cfg(feature = "pipewire")]
@@ -681,6 +797,63 @@ mod gtk_settings {
                 })
             })
             .collect())
+    }
+
+    #[cfg(test)]
+    mod profile_tests {
+        use super::*;
+
+        #[test]
+        fn saves_and_removes_only_the_exact_profile_and_imports_without_applying() -> io::Result<()>
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("preferences.json");
+            let filter = dir.path().join("eq.txt");
+            std::fs::write(
+                &filter,
+                "Preamp: -3 dB\nFilter 1: ON PK Fc 1000 Hz Gain 4 dB Q 1\n",
+            )?;
+            let mut prefs = Preferences::default();
+            prefs.set(Some("output"), "device", "legacy".into());
+            prefs.set(Some("output"), "backend", "pipewire".into());
+            prefs.save(&path)?;
+            let settings = Settings::new(path.clone(), Output::PipeWire);
+            let key = "test.named.sink".to_owned();
+            let (mut profile, grant, exists) =
+                settings.load_device_profile(AudioBackend::PipeWire, key.clone())?;
+            assert!(!grant && !exists);
+            let original = std::fs::read(&path)?;
+            profile.peq = Some(Settings::import_device_peq(&filter)?);
+            assert_eq!(std::fs::read(&path)?, original);
+            profile.pre_roll_ms = 219;
+            profile.dsd_mode = DsdOutputMode::Dop;
+            assert!(settings
+                .save_device_profile(AudioBackend::PipeWire, key.clone(), profile.clone(), false)
+                .is_err());
+            assert_eq!(std::fs::read(&path)?, original);
+
+            settings.save_device_profile(
+                AudioBackend::PipeWire,
+                key.clone(),
+                profile.clone(),
+                true,
+            )?;
+            assert_eq!(
+                settings.load_device_profile(AudioBackend::PipeWire, key.clone())?,
+                (profile, true, true)
+            );
+            let (_, next_grant, next_exists) =
+                settings.load_device_profile(AudioBackend::PipeWire, "other.sink".into())?;
+            assert!(!next_grant && !next_exists);
+            settings.remove_device_profile(AudioBackend::PipeWire, key.clone())?;
+            assert!(!settings.load_device_profile(AudioBackend::PipeWire, key)?.2);
+            let saved = Preferences::load(&path)?;
+            assert_eq!(
+                saved.components["output"]["device"].as_str(),
+                Some("legacy")
+            );
+            Ok(())
+        }
     }
 
     #[cfg(all(test, feature = "alsa"))]
