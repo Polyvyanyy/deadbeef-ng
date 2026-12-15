@@ -95,6 +95,8 @@ pub struct GtkFiles {
     flac_scan: std::sync::Mutex<()>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
+    #[cfg(feature = "sleep-inhibition")]
+    sleep_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "medialib")]
     library: Option<std::sync::Arc<crate::library::MediaLibrary>>,
 }
@@ -108,6 +110,8 @@ impl GtkFiles {
             flac_scan: std::sync::Mutex::new(()),
             preferences: None,
             active_layout: None,
+            #[cfg(feature = "sleep-inhibition")]
+            sleep_enabled: None,
             #[cfg(feature = "medialib")]
             library: None,
         }
@@ -122,6 +126,15 @@ impl GtkFiles {
         self.active_layout = Some(path);
         self
     }
+    #[cfg(feature = "sleep-inhibition")]
+    pub fn with_sleep_control(
+        mut self,
+        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.sleep_enabled = Some(enabled);
+        self
+    }
+
     #[cfg(feature = "medialib")]
     pub fn with_library(mut self, library: std::sync::Arc<crate::library::MediaLibrary>) -> Self {
         self.library = Some(library);
@@ -200,8 +213,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     let stop_after = values.stop_after_policy;
+                    #[cfg(feature = "sleep-inhibition")]
+                    let prevent_sleep = values.prevent_sleep_while_playing;
                     prefs.save(values)?;
                     p.set_stop_after_policy(stop_after);
+                    #[cfg(feature = "sleep-inhibition")]
+                    if let Some(enabled) = &self.sleep_enabled {
+                        enabled.store(prevent_sleep, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 FileRequest::Inspect { tab } => {
                     return Ok(FileReply::Info {

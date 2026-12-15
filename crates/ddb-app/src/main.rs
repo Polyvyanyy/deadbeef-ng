@@ -12,6 +12,8 @@ mod preferences;
 mod remote;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
+#[cfg(feature = "sleep-inhibition")]
+mod sleep;
 #[cfg(feature = "gtk4")]
 mod track_properties;
 
@@ -264,6 +266,17 @@ fn run(
             }
         });
 
+    #[cfg(feature = "sleep-inhibition")]
+    let sleep_enabled = Arc::new(AtomicBool::new(preferences::prevent_sleep(&prefs)));
+    #[cfg(feature = "sleep-inhibition")]
+    let sleep_worker = match sleep::start(player.clone(), stop.clone(), sleep_enabled.clone()) {
+        Ok(worker) => Some(worker),
+        Err(err) => {
+            eprintln!("deadbeef-rs: sleep inhibition unavailable: {err}");
+            None
+        }
+    };
+
     let result = if headless {
         while !stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(15));
@@ -273,6 +286,8 @@ fn run(
         #[cfg(feature = "gtk4")]
         {
             let front = files::GtkFiles::new(player.clone());
+            #[cfg(feature = "sleep-inhibition")]
+            let front = front.with_sleep_control(sleep_enabled.clone());
             let front = if let Some(paths) = &paths {
                 front
                     .with_active_layout(paths.active_layout())
@@ -307,6 +322,10 @@ fn run(
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
     let _ = audio.join();
+    #[cfg(feature = "sleep-inhibition")]
+    if let Some(worker) = sleep_worker {
+        let _ = worker.join();
+    }
     #[cfg(feature = "remote-api")]
     if let Some(remote) = remote_worker {
         let _ = remote.join();

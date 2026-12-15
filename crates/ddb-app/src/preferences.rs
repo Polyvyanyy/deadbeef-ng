@@ -99,6 +99,16 @@ pub fn resume_requested(prefs: &Preferences) -> Option<bool> {
     resume.then_some(force_paused)
 }
 
+#[cfg(any(feature = "gtk4", feature = "sleep-inhibition"))]
+pub fn prevent_sleep(prefs: &Preferences) -> bool {
+    prefs
+        .components
+        .get("desktop")
+        .and_then(|desktop| desktop.get("prevent_sleep_while_playing"))
+        .and_then(|value| value.as_bool())
+        == Some(true)
+}
+
 pub fn stop_after_policy(prefs: &Preferences) -> ddb_core::StopAfterPolicy {
     let once = |key| {
         prefs
@@ -388,11 +398,13 @@ mod gtk_settings {
                     scan_library_on_startup: enabled("medialib", "scan_on_startup", true),
                     follow_library_links: enabled("medialib", "follow_links", false),
                     notifications: enabled("desktop", "notifications", false),
+                    prevent_sleep_while_playing: prevent_sleep(&prefs),
                 },
                 backends,
                 current_backend: model(Some(self.current)),
                 medialib_available: cfg!(feature = "medialib"),
                 notifications_available: cfg!(feature = "notifications"),
+                sleep_inhibition_available: cfg!(feature = "sleep-inhibition"),
             })
         }
 
@@ -545,6 +557,13 @@ mod gtk_settings {
                     Some("desktop"),
                     "notifications",
                     values.notifications.into(),
+                );
+            }
+            if cfg!(feature = "sleep-inhibition") {
+                prefs.set(
+                    Some("desktop"),
+                    "prevent_sleep_while_playing",
+                    values.prevent_sleep_while_playing.into(),
                 );
             }
             prefs.save(&self.path)

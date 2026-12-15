@@ -16,3 +16,6 @@ pub mod hotkeys;
 
 #[cfg(feature = "notifications")]
 pub mod notify;
+
+#[cfg(feature = "sleep-inhibition")]
+pub mod inhibit;

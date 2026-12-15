@@ -11,6 +11,7 @@ default = ["mpris"]
 mpris = ["dep:zbus"]
 tray = ["dep:ksni", "dep:zbus"]
 notifications = ["dep:zbus"]
+sleep-inhibition = ["dep:zbus", "dep:async-io", "dep:futures-lite"]
 hotkeys = ["dep:ashpd", "dep:async-io", "dep:futures-lite", "dep:futures-util", "dep:zbus", "dep:x11rb"]
 
 [dependencies]

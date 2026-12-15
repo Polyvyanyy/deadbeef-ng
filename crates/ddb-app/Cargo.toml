@@ -11,7 +11,7 @@ name = "deadbeef-rs"
 path = "src/main.rs"
 
 [features]
-default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray", "medialib", "hotkeys", "notifications"]
+default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray", "medialib", "hotkeys", "notifications", "sleep-inhibition"]
 cli = []
 dsd = ["dep:ddb-dsd"]
 ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
@@ -20,6 +20,7 @@ mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
 hotkeys = ["dep:ddb-desktop", "ddb-desktop/hotkeys"]
 notifications = ["dep:ddb-desktop", "ddb-desktop/notifications"]
+sleep-inhibition = ["dep:ddb-desktop", "ddb-desktop/sleep-inhibition"]
 medialib = ["gtk4", "dep:ddb-medialib", "dep:ddb-desktop", "dep:serde_json"]
 pipewire = ["dep:ddb-output-pipewire"]
 alsa = ["dep:ddb-output-alsa"]

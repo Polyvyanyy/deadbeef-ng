@@ -582,6 +582,7 @@ struct Form {
     library: Option<LibraryPage>,
     original: PreferencesValues,
     notifications: gtk::CheckButton,
+    prevent_sleep: gtk::CheckButton,
     status: gtk::Label,
     listed: RefCell<Vec<DeviceChoice>>,
     updating: Cell<bool>,
@@ -678,7 +679,7 @@ impl Form {
                     page.links.is_active()
                 }),
             notifications: self.notifications.is_active(),
-            prevent_sleep_while_playing: self.original.prevent_sleep_while_playing,
+            prevent_sleep_while_playing: self.prevent_sleep.is_active(),
         }
     }
 
@@ -856,10 +857,18 @@ fn build(
     let notifications =
         gtk::CheckButton::with_label("Show a desktop notification when the track changes");
     notifications.set_active(snapshot.values.notifications);
-    if snapshot.notifications_available {
+    let prevent_sleep = gtk::CheckButton::with_label("Prevent sleep while playing");
+    prevent_sleep.set_active(snapshot.values.prevent_sleep_while_playing);
+    if snapshot.notifications_available || snapshot.sleep_inhibition_available {
         let interface = page();
         interface.append(&heading("Interface"));
-        interface.append(&notifications);
+        if snapshot.notifications_available {
+            interface.append(&notifications);
+        }
+        if snapshot.sleep_inhibition_available {
+            interface.append(&prevent_sleep);
+            interface.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
+        }
         interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
         tabs.append_page(
             &scroll_page(&interface),
@@ -910,6 +919,7 @@ fn build(
         network,
         library,
         notifications,
+        prevent_sleep,
         status,
         listed: RefCell::new(Vec::new()),
         updating: Cell::new(false),
@@ -1231,7 +1241,7 @@ mod tests {
                 current_backend: AudioBackend::Null,
                 medialib_available: true,
                 notifications_available: true,
-                sleep_inhibition_available: false,
+                sleep_inhibition_available: true,
             },
         );
         window.present();
@@ -1400,6 +1410,11 @@ mod tests {
         assert!(local.remove_selected());
         assert_eq!(local.labels.n_items(), 1);
 
+        let interface = notebook.nth_page(Some(2)).unwrap();
+        let sleep = check_button(&interface, "Prevent sleep while playing");
+        assert!(!sleep.is_active());
+        sleep.set_active(true);
+
         let network = notebook.nth_page(Some(4)).unwrap();
         let proxy = check_button(&network, "Use an HTTP proxy for plain HTTP streams");
         let grids = descendants::<gtk::Grid>(&network);
@@ -1453,6 +1468,7 @@ mod tests {
             scan_library_on_startup: false,
             follow_library_links: true,
             notifications: true,
+            prevent_sleep_while_playing: true,
             ..seed
         };
         loop {
