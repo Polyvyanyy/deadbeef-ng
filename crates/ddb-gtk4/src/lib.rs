@@ -26,6 +26,7 @@ mod migration;
 pub mod model;
 pub mod playlist;
 mod playlist_clipboard;
+mod playlist_edit;
 mod plugins;
 mod preferences;
 mod signal_path;

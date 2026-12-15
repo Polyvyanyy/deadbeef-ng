@@ -993,6 +993,14 @@ fn make_columns(
 }
 
 pub(crate) const MAX_PROPERTIES_SELECTION: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionEdit {
+    All,
+    None,
+    Invert,
+}
+
 const SELECTION_LIMIT_NOTICE: &str = "Select at most 128 tracks at a time.";
 
 struct Live {
@@ -1393,6 +1401,53 @@ impl PlaylistPane {
         Some((selection, projection))
     }
 
+    /// Apply a mark-only action to the same projected rows the menu was
+    /// opened for. No command changes the active tab or starts playback.
+    pub(crate) fn adjust_selection(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+        edit: SelectionEdit,
+    ) -> Result<(), String> {
+        let (selection, projection) = Self::visible_selection(view, active_entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        match edit {
+            SelectionEdit::All => {
+                if projection.select_all_bounded(&selection) {
+                    Ok(())
+                } else {
+                    Err(SELECTION_LIMIT_NOTICE.to_owned())
+                }
+            }
+            SelectionEdit::None => {
+                selection.unselect_all();
+                projection.explain("");
+                Ok(())
+            }
+            SelectionEdit::Invert => {
+                let data = projection.results();
+                let current = selection.selection();
+                // A bounded current selection cannot leave at most 128
+                // marks after inversion if the visible population exceeds
+                // 256. Refuse large cases without visiting individual rows.
+                if data.tracks.len() > 2 * MAX_PROPERTIES_SELECTION {
+                    return Err(SELECTION_LIMIT_NOTICE.to_owned());
+                }
+                let marks = gtk::Bitset::new_empty();
+                for &position in &data.tracks {
+                    if !current.contains(position) {
+                        marks.add(position);
+                    }
+                }
+                if marks.size() > MAX_PROPERTIES_SELECTION as u64 {
+                    return Err(SELECTION_LIMIT_NOTICE.to_owned());
+                }
+                selection.set_selection(&marks, &gtk::Bitset::new_range(0, projection.n_items()));
+                projection.explain("");
+                Ok(())
+            }
+        }
+    }
+
     fn bounded_selected(
         selection: &gtk::MultiSelection,
         data: &Results,
@@ -1676,6 +1731,21 @@ mod tests {
             PlaylistPane::property_selection(&pane.view, &tab.entries),
             Ok(vec![EntryId(10), EntryId(12)])
         );
+        PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::Invert).unwrap();
+        assert_eq!(
+            PlaylistPane::property_selection(&pane.view, &tab.entries),
+            Ok(vec![EntryId(11), EntryId(13)])
+        );
+        assert!(!selection.is_selected(0), "group headings are not tracks");
+        PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::None).unwrap();
+        assert!(selection.selection().is_empty());
+        PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::All).unwrap();
+        assert_eq!(
+            PlaylistPane::property_selection(&pane.view, &tab.entries),
+            Ok(vec![EntryId(10), EntryId(11), EntryId(12), EntryId(13)])
+        );
+        assert!(!selection.is_selected(0));
+        selection.set_selection(&marked, &mask);
         let before_comparison = pane.materialized_rows();
         let abx = PlaylistPane::comparison_targets(&pane.view, &tab.entries).unwrap();
         assert_eq!([abx[0].entry, abx[1].entry], [EntryId(10), EntryId(12)]);
@@ -1740,6 +1810,13 @@ mod tests {
         model().primary(EntryId(1000), true);
         let before = pane.materialized_rows();
         assert!(!model().select_all_bounded(&selection));
+        assert!(
+            PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::All).is_err()
+        );
+        assert!(
+            PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::Invert)
+                .is_err()
+        );
         assert!(!model().range(&selection, 99_999, false));
         assert!(!model().range(&selection, 99_999, true));
         assert_eq!(pane.materialized_rows(), before);

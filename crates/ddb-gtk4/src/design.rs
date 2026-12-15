@@ -609,6 +609,20 @@ pub fn surface(
     if let Some(app) = window.application() {
         app.set_accels_for_action("win.find-playlist", &["<Control>f"]);
     }
+    let weak = Rc::downgrade(&view);
+    crate::playlist_edit::install(window, notice, view.player.clone(), move |operation| {
+        let view = weak.upgrade().ok_or("The playlist has closed.")?;
+        let snapshot = view.player.snapshot();
+        let tab = snapshot
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == snapshot.active)
+            .ok_or("No active playlist.")?;
+        let list = view
+            .playlist_with_focus()
+            .ok_or("Show the active playlist first.")?;
+        PlaylistPane::adjust_selection(&list, &tab.entries, operation)
+    });
     if let Some(service) = &view.files {
         let weak = Rc::downgrade(&view);
         crate::track_properties::install(window, service.clone(), notice, move || {

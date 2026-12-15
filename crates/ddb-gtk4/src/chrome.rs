@@ -240,6 +240,15 @@ pub fn menu(
             ("Find…", "win.find-playlist"),
         ],
     );
+    section(
+        &edit,
+        &[
+            ("Select All", "win.playlist-select-all"),
+            ("Deselect All", "win.playlist-deselect-all"),
+            ("Invert Selection", "win.playlist-invert-selection"),
+        ],
+    );
+    crate::playlist_edit::append_sort(&edit);
     if playlist_clipboard {
         section(
             &edit,
