@@ -1,0 +1,278 @@
+//! Private Unix listener with a bounded request and response per connection.
+
+use crate::Request;
+use nix::{
+    fcntl::{Flock, FlockArg},
+    sys::socket::{getsockopt, sockopt::PeerCredentials},
+    unistd::geteuid,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const VERSION: u8 = 1;
+const LIMIT: usize = 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_millis(600);
+
+#[derive(Serialize, Deserialize)]
+struct Envelope<T> {
+    version: u8,
+    value: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reply {
+    Text(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Address {
+    socket: PathBuf,
+    lock: PathBuf,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl Address {
+    pub fn current() -> io::Result<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
+        Self::under(Path::new(&runtime))
+    }
+
+    pub fn under(runtime: &Path) -> io::Result<Self> {
+        if !runtime.is_absolute() {
+            return Err(invalid("runtime directory must be absolute"));
+        }
+        ensure_private_directory(runtime)?;
+        let directory = runtime.join("deadbeef-rs");
+        match DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        ensure_private_directory(&directory)?;
+        Ok(Self {
+            socket: directory.join("control.sock"),
+            lock: directory.join("instance.lock"),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn send(&self, request: Request) -> io::Result<Reply> {
+        let mut stream = UnixStream::connect(&self.socket)?;
+        prepare(&stream)?;
+        write_frame(&mut stream, request)?;
+        read_frame(&mut stream)
+    }
+
+    pub fn listen(&self) -> io::Result<Server> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.lock)?;
+        let meta = lock.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+        {
+            return Err(invalid("unsafe instance lock"));
+        }
+        let lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| {
+            if err == nix::errno::Errno::EWOULDBLOCK {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another instance is starting or running",
+                )
+            } else {
+                io::Error::from_raw_os_error(err as i32)
+            }
+        })?;
+        match fs::symlink_metadata(&self.socket) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == geteuid().as_raw() => {
+                match UnixStream::connect(&self.socket) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                        fs::remove_file(&self.socket)?
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            "another control socket is active",
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(_) => return Err(invalid("unsafe control socket path")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let listener = UnixListener::bind(&self.socket)?;
+        let server = Server {
+            listener,
+            socket: self.socket.clone(),
+            _lock: lock,
+        };
+        fs::set_permissions(&server.socket, fs::Permissions::from_mode(0o600))?;
+        server.listener.set_nonblocking(true)?;
+        Ok(server)
+    }
+}
+
+fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe runtime directory",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare(stream: &UnixStream) -> io::Result<()> {
+    let peer =
+        getsockopt(stream, PeerCredentials).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+    if peer.uid() != geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected peer",
+        ));
+    }
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))
+}
+
+fn write_frame<T: Serialize>(stream: &mut UnixStream, value: T) -> io::Result<()> {
+    let payload = serde_json::to_vec(&Envelope {
+        version: VERSION,
+        value,
+    })?;
+    if payload.len() > LIMIT {
+        return Err(invalid("control frame too large"));
+    }
+    stream.write_all(&(payload.len() as u32).to_be_bytes())?;
+    stream.write_all(&payload)
+}
+
+fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
+    let mut header = [0u8; 4];
+    read_bounded(stream, &mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > LIMIT {
+        return Err(invalid("invalid control frame length"));
+    }
+    let mut bytes = vec![0; len];
+    read_bounded(stream, &mut bytes)?;
+    let frame: Envelope<T> = serde_json::from_slice(&bytes)?;
+    if frame.version != VERSION {
+        return Err(invalid("unsupported control protocol version"));
+    }
+    Ok(frame.value)
+}
+
+fn read_bounded(stream: &mut UnixStream, mut buf: &mut [u8]) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    while !buf.is_empty() {
+        let remaining = TIMEOUT
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "control frame timed out"))?;
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub struct Server {
+    listener: UnixListener,
+    socket: PathBuf,
+    _lock: Flock<File>,
+}
+
+impl Server {
+    pub fn accept(&self) -> io::Result<Option<Connection>> {
+        match self.listener.accept() {
+            Ok((stream, _)) => {
+                prepare(&stream)?;
+                Ok(Some(Connection(stream)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+pub struct Connection(UnixStream);
+
+impl Connection {
+    pub fn request(&mut self) -> io::Result<Request> {
+        read_frame(&mut self.0)
+    }
+    pub fn reply(&mut self, reply: Reply) -> io::Result<()> {
+        write_frame(&mut self.0, reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn socket_round_trip_and_single_owner() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("ddb-ipc-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let address = Address::under(&dir)?;
+        let server = address.listen()?;
+        assert!(matches!(address.listen(), Err(e) if e.kind() == io::ErrorKind::AddrInUse));
+        let thread = std::thread::spawn(move || -> io::Result<()> {
+            for _ in 0..100 {
+                if let Some(mut client) = server.accept()? {
+                    assert_eq!(client.request()?, Request::Status);
+                    client.reply(Reply::Text("stopped".into()))?;
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(io::Error::other("no request arrived"))
+        });
+        assert_eq!(
+            address.send(Request::Status)?,
+            Reply::Text("stopped".into())
+        );
+        thread.join().unwrap()?;
+        assert!(!address.path().exists());
+        drop(address.listen()?);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
