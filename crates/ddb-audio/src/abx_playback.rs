@@ -69,8 +69,9 @@ pub struct AbxPlayback {
 impl AbxPlayback {
     /// Start from the first frame, opening only the supplied endpoint and the
     /// prepared F32LE wire format. The caller should release ordinary playback
-    /// before handing over an output. Accepted wire format is not a claim
-    /// about a downstream graph, mixer or DAC.
+    /// before handing over an output. This comparison never resumes ordinary
+    /// playback. Accepted wire format is not a claim about a downstream
+    /// graph, mixer or DAC.
     pub fn start(
         session: AbxSession,
         output: Box<dyn AudioOutput>,
@@ -96,15 +97,15 @@ impl AbxPlayback {
             state: AbxPlaybackState::Stopped,
             owned_stream: false,
         };
-        playback.connect()?;
+        playback.connect_from(0)?;
         Ok(playback)
     }
 
-    fn connect(&mut self) -> Result<(), AbxPlaybackError> {
+    fn connect_from(&mut self, frame: u64) -> Result<(), AbxPlaybackError> {
         if self.session.progress().result.is_some() {
             return Err(bad("ABX trials are complete"));
         }
-        let render = self.session.renderer_from_start()?;
+        let render = self.session.renderer_from_frame(frame)?;
         // The supplied backend might partially open before it reports a
         // failure. Cleanup owns this attempt from here onward.
         self.owned_stream = true;
@@ -191,6 +192,9 @@ impl AbxPlayback {
             return Err(bad("replay the excerpt from its beginning after EOF"));
         }
         if self.state == AbxPlaybackState::Paused {
+            if !self.owned_stream {
+                return self.connect_from(self.session.progress().position_frames);
+            }
             self.session.set_paused(false);
             if let Err(error) = self.output.set_active(true) {
                 return Err(self.abort(error));
@@ -200,13 +204,33 @@ impl AbxPlayback {
         Ok(())
     }
 
+    /// Seek to an audible frame in the common excerpt (`0..length_frames`).
+    /// Preserve the trial and A/B/X/Y selection, but discard queued sound.
+    /// A playing stream reopens the same endpoint once, at the new frame.
+    /// A paused or exhausted comparison stays silent at the new frame until
+    /// explicit resume or replay. Choosing A/B/X/Y alone never reopens.
+    pub fn seek_frame(&mut self, frame: u64) -> Result<(), AbxPlaybackError> {
+        self.ensure_comparing()?;
+        self.session.check_audible_frame(frame)?;
+        let playing = self.state == AbxPlaybackState::Playing;
+        self.set_inactive_state(AbxPlaybackState::Paused)?;
+        if playing {
+            self.connect_from(frame)
+        } else {
+            // No backend owns the cursor while parked. Claim the same lease
+            // used by a live renderer before replacing its position.
+            drop(self.session.renderer_from_frame(frame)?);
+            Ok(())
+        }
+    }
+
     /// Explicitly discard queued sound and start again on the same endpoint
-    /// and format. This is not part of switching A/B/X/Y, pause or resume.
+    /// and format. Choosing A/B/X/Y and an ordinary cork/resume do not reopen.
     /// The current trial and its blind assignment are unchanged.
     pub fn replay(&mut self) -> Result<(), AbxPlaybackError> {
         self.ensure_comparing()?;
         self.set_inactive_state(AbxPlaybackState::Exhausted)?;
-        self.connect()
+        self.connect_from(0)
     }
 
     pub fn answer(&mut self, answer: AbxAnswer) -> Result<(), AbxPlaybackError> {

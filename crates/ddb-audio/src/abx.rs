@@ -287,13 +287,21 @@ impl AbxSession {
         })
     }
 
+    pub(crate) fn check_audible_frame(&self, frame: u64) -> io::Result<()> {
+        if frame >= self.pair.frames {
+            return Err(bad("ABX seek needs a frame inside the common excerpt"));
+        }
+        Ok(())
+    }
+
     // Acquire the lease before replacing the public cursor, so a render
-    // that was already attached to another output can never be rewound.
-    pub(crate) fn renderer_from_start(&self) -> io::Result<AbxRender> {
+    // already attached to another output can never be repositioned here.
+    pub(crate) fn renderer_from_frame(&self, frame: u64) -> io::Result<AbxRender> {
+        self.check_audible_frame(frame)?;
         let mut render = self.renderer()?;
-        render.cursor = 0;
+        render.cursor = frame as usize;
         self.control.pending_seek.store(NO_SEEK, Ordering::Release);
-        self.control.cursor.store(0, Ordering::Release);
+        self.control.cursor.store(frame, Ordering::Release);
         Ok(render)
     }
 

@@ -292,6 +292,83 @@ fn explicit_stop_drop_and_failed_eof_release_the_one_renderer_without_reporting_
 }
 
 #[test]
+fn excerpt_seek_keeps_one_blind_cursor_and_waits_for_explicit_resume() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let mut output = AbxPlayback::start(session(2), sink(&probe), DEVICE).unwrap();
+    output.select(AbxListen::Y).unwrap();
+    assert!(output.seek_frame(WIRE.rate.into()).is_err());
+    assert!(output.seek_frame(A.len() as u64).is_err());
+    assert_eq!(output.progress().position_frames, 0);
+    assert_eq!(probe.lock().unwrap().requests.len(), 1);
+
+    output.seek_frame(4).unwrap();
+    assert_eq!(output.state(), AbxPlaybackState::Playing);
+    assert_eq!(output.progress().position_frames, 4);
+    assert_eq!(output.progress().listening, AbxListen::Y);
+    let y = probe.lock().unwrap().pump(1).1[0];
+    assert_eq!(y.abs(), A[4]);
+    assert!(output.answer(AbxAnswer::A).is_err());
+    output.select(AbxListen::X).unwrap();
+    assert_eq!(probe.lock().unwrap().pump(1).1, [-y.signum() * A[5]]);
+    assert_eq!(probe.lock().unwrap().requests.len(), 2);
+
+    output.pause().unwrap();
+    output.seek_frame(2).unwrap();
+    output.seek_frame(3).unwrap();
+    assert_eq!(output.state(), AbxPlaybackState::Paused);
+    assert!(output.progress().paused);
+    assert_eq!(output.progress().position_frames, 3);
+    assert_eq!(output.progress().listening, AbxListen::X);
+    assert_eq!(output.poll().unwrap(), AbxPlaybackState::Paused);
+    {
+        let mut state = probe.lock().unwrap();
+        assert_eq!(state.requests.len(), 2);
+        assert_eq!(state.stops, 2);
+        assert!(state.source.is_none());
+        assert_eq!(state.pump(8).0, RenderReport::default());
+    }
+    // Listening to X earlier in this trial is not undone by seeking.
+    output.answer(AbxAnswer::A).unwrap();
+    assert_eq!(output.progress().answered, 1);
+    assert_eq!(output.progress().result, None);
+    assert_eq!(output.progress().listening, AbxListen::A);
+
+    output.select(AbxListen::B).unwrap();
+    output.resume().unwrap();
+    assert_eq!(probe.lock().unwrap().pump(1).1, B[3..4]);
+    output.select(AbxListen::A).unwrap();
+    assert_eq!(probe.lock().unwrap().pump(8).1, A[4..]);
+    assert_eq!(output.poll().unwrap(), AbxPlaybackState::Exhausted);
+    output.seek_frame(1).unwrap();
+    assert_eq!(output.state(), AbxPlaybackState::Paused);
+    assert_eq!(output.progress().position_frames, 1);
+    assert_eq!(probe.lock().unwrap().requests.len(), 3);
+    assert!(probe.lock().unwrap().source.is_none());
+    output.stop().unwrap();
+    assert!(output.seek_frame(0).is_err());
+    assert!(output.resume().is_err());
+}
+
+#[test]
+fn failed_abx_seek_reopen_is_terminal_without_using_another_endpoint() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let mut output = AbxPlayback::start(session(1), sink(&probe), DEVICE).unwrap();
+    probe.lock().unwrap().fail_open = Some(OutputError::Unavailable("endpoint gone".into()));
+    assert!(matches!(
+        output.seek_frame(1),
+        Err(AbxPlaybackError::Output(OutputError::Unavailable(_)))
+    ));
+    assert_eq!(output.state(), AbxPlaybackState::Stopped);
+    assert_eq!(output.progress().result, None);
+    assert!(output.resume().is_err());
+    let state = probe.lock().unwrap();
+    assert_eq!(state.requests, vec![(Some(DEVICE.to_owned()), WIRE); 2]);
+    assert_eq!(state.started, 1);
+    assert_eq!(state.stops, 2);
+    assert!(state.source.is_none());
+}
+
+#[test]
 fn a_session_with_an_existing_render_lease_is_refused_without_opening() {
     let probe: Arc<Mutex<Probe>> = Arc::default();
     let session = session(1);
