@@ -94,8 +94,11 @@ impl DspPage {
         buttons.append(&choose);
         buttons.append(&clear);
         content.append(&buttons);
-        let feedback = note("");
-        feedback.set_selectable(true);
+        let feedback = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .selectable(true)
+            .build();
         feedback.set_visible(false);
         content.append(&feedback);
         content.append(&note("Use a local mono or stereo WAV. Its rate must match the PCM rate before output resampling; a stereo response requires stereo playback. An incompatible response causes an error, not silent resampling."));
@@ -160,9 +163,9 @@ impl DspPage {
         self.feedback.set_label(value);
         self.feedback.set_visible(!value.is_empty());
         if error {
-            self.feedback.add_css_class("error");
+            self.feedback.add_css_class("heading");
         } else {
-            self.feedback.remove_css_class("error");
+            self.feedback.remove_css_class("heading");
         }
     }
 
