@@ -386,6 +386,10 @@ impl State {
         })
     }
 
+    fn entry_matching(&self, id: EntryId, key: &TrackKey) -> Option<(PlaylistId, Entry)> {
+        self.entry(id).filter(|(_, entry)| &entry.track.key == key)
+    }
+
     fn recent_view(&self, limit: usize) -> Arc<[RecentTrack]> {
         let recent: Vec<_> = self
             .recent
@@ -708,6 +712,19 @@ impl State {
         Ok(())
     }
 
+    fn start_entry(&mut self, tab: PlaylistId, entry: Entry) -> u64 {
+        self.failed.clear();
+        self.resume = None;
+        self.queue_return = None;
+        self.from_queue = false;
+        if self.active != tab {
+            self.order.clear();
+        }
+        self.active = tab;
+        self.play(entry, true);
+        self.playhead.epoch
+    }
+
     fn play(&mut self, entry: Entry, note: bool) {
         self.stopped_at = None;
         self.terminal_retry = None;
@@ -1011,7 +1028,7 @@ impl State {
     fn apply(&mut self, command: Command) -> io::Result<()> {
         if matches!(
             command,
-            Command::Play | Command::PlayEntry(_) | Command::Stop | Command::Next | Command::Prev
+            Command::Play | Command::Stop | Command::Next | Command::Prev
         ) {
             self.failed.clear();
         }
@@ -1049,28 +1066,24 @@ impl State {
                 _ => {}
             },
             Command::PlayEntry(id) => {
-                let (tab, entry) = self.entry(id).ok_or_else(|| bad("unknown entry"))?;
-                self.resume = None;
-                self.queue_return = None;
-                self.from_queue = false;
-                if self.active != tab {
-                    self.order.clear();
-                }
-                self.active = tab;
-                self.play(entry, true);
+                let Some((tab, entry)) = self.entry(id) else {
+                    self.failed.clear();
+                    return Err(bad("unknown entry"));
+                };
+                self.start_entry(tab, entry);
             }
             Command::PlayHistoryEntry { entry, key } => {
                 if !self
                     .recent
                     .iter()
                     .any(|row| row.entry.id == entry && row.entry.track.key == key)
-                    || !self
-                        .entry(entry)
-                        .is_some_and(|(_, row)| row.track.key == key)
                 {
                     return Err(bad("played track no longer has this playlist entry"));
                 }
-                return self.apply(Command::PlayEntry(entry));
+                let (tab, target) = self
+                    .entry_matching(entry, &key)
+                    .ok_or_else(|| bad("played track no longer has this playlist entry"))?;
+                self.start_entry(tab, target);
             }
             Command::ClearHistory => {
                 self.recent.clear();
@@ -1209,17 +1222,42 @@ impl Player {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub fn apply(&self, command: Command) -> io::Result<()> {
-        let mut state = self.lock();
+    fn ensure_open(state: &State) -> io::Result<()> {
         if state.closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "player has shut down",
             ));
         }
+        Ok(())
+    }
+
+    pub fn apply(&self, command: Command) -> io::Result<()> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
         state.apply(command)?;
         state.changed();
         Ok(())
+    }
+
+    /// Start an explicit entry only if it still refers to this exact source.
+    ///
+    /// Lookup, playback start and epoch capture occur under the same lock. A
+    /// missing ID or changed URI, stream or range returns `NotFound` without
+    /// changing playback or selection. Moving the same entry between tabs
+    /// does not change its identity. Does not open or check the media file.
+    pub fn play_entry_matching(&self, id: EntryId, key: &TrackKey) -> io::Result<u64> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        let (tab, entry) = state.entry_matching(id, key).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "playlist entry no longer refers to the expected source",
+            )
+        })?;
+        let epoch = state.start_entry(tab, entry);
+        state.changed();
+        Ok(epoch)
     }
 
     pub fn create_tab(&self, title: impl Into<String>) -> io::Result<PlaylistId> {
@@ -2499,6 +2537,92 @@ mod tests {
         assert!(player.report_ready(epoch, 44_100, Some(10_000), true));
         assert!(player.report_position(epoch, 77));
         Ok(epoch)
+    }
+
+    #[test]
+    fn exact_entry_start_refuses_stale_identity_and_returns_the_started_epoch() -> io::Result<()> {
+        let (player, playing_tab, ids) = loaded();
+        let candidate_tab = player.create_tab("Bookmarks")?;
+        let mut candidate = ddb_playlist::uri_track("/synthetic/concert.flac");
+        candidate.key.stream = Some(2);
+        candidate.key.range = ddb_plugin_api::TrackRange::new(441, Some(1_323))?;
+        player.apply(Command::Insert {
+            tab: candidate_tab,
+            at: None,
+            tracks: vec![candidate.clone(), candidate.clone()],
+        })?;
+        let snap = player.snapshot();
+        let candidates = &snap
+            .tabs
+            .iter()
+            .find(|tab| tab.id == candidate_tab)
+            .unwrap()
+            .entries;
+        let removed_id = candidates[0].id;
+        let target = candidates[1].id;
+
+        let old_epoch = play_audibly(&player, ids[0])?;
+        player.apply(Command::Select {
+            tab: playing_tab,
+            entries: vec![ids[0]],
+        })?;
+        player.enqueue(&[ids[1]])?;
+        player.remove_entries(candidate_tab, &[removed_id])?;
+        let before = player.snapshot();
+        let events = player.subscribe(8);
+        assert_eq!(
+            player
+                .play_entry_matching(removed_id, &candidate.key)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        for key in [
+            TrackKey {
+                uri: "/synthetic/other.flac".into(),
+                ..candidate.key.clone()
+            },
+            TrackKey {
+                stream: Some(3),
+                ..candidate.key.clone()
+            },
+            TrackKey {
+                range: ddb_plugin_api::TrackRange::new(441, Some(1_324))?,
+                ..candidate.key.clone()
+            },
+        ] {
+            assert_eq!(
+                player.play_entry_matching(target, &key).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        assert!(player
+            .apply(Command::PlayHistoryEntry {
+                entry: target,
+                key: candidate.key.clone(),
+            })
+            .is_err());
+        assert_eq!(player.snapshot(), before);
+        assert!(events.try_recv().is_err());
+        assert_eq!(player.history().len(), 1);
+
+        let epoch = player.play_entry_matching(target, &candidate.key)?;
+        let started = player.snapshot();
+        assert_ne!(epoch, old_epoch);
+        assert_eq!(started.playhead.epoch, epoch);
+        assert_eq!(started.playhead.entry, Some(target));
+        assert_eq!(started.playhead.status, PlaybackStatus::Buffering);
+        assert_eq!(started.active, Some(candidate_tab));
+        assert_eq!(started.queue, before.queue);
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Changed {
+                version: started.version
+            })
+        );
+        assert!(!player.report_ready(old_epoch, 44_100, Some(882), true));
+        assert!(player.report_ready(epoch, 44_100, Some(882), true));
+        Ok(())
     }
 
     #[test]
