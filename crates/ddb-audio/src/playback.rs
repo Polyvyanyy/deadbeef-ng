@@ -1,5 +1,5 @@
 use crate::{timeline, AudioProducer, AudioRender};
-use ddb_dsp::{EqPreset, ReplayGain, SincResampler, SuperEq};
+use ddb_dsp::{EqPreset, PitchTempo, ReplayGain, SincResampler, SuperEq};
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
     OutputDevice, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
@@ -61,6 +61,16 @@ pub struct PlaybackPosition {
     pub ended: bool,
     pub volume_writable: bool,
     pub underrun_frames: u64,
+}
+
+/// One track's physical frames with independent authored silence before them.
+/// For a stored INDEX 00, include the audio in the surrounding source range;
+/// it does not belong in pregap_frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaybackSegment {
+    pub entry: EntryId,
+    pub range: TrackRange,
+    pub pregap_frames: u64,
 }
 
 #[derive(Debug)]
@@ -271,6 +281,10 @@ struct Session {
     decoder: Box<dyn Decoder>,
     source: Format,
     segments: Vec<(EntryId, TrackRange)>,
+    pregaps: Vec<u64>,
+    written_gaps: Vec<(u64, u64)>,
+    gap_seen: Option<usize>,
+    gap_pending: u64,
     active_segment: usize,
     wire: WireFormat,
     producer: AudioProducer,
@@ -287,6 +301,9 @@ struct Session {
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
+    tempo: Option<PitchTempo>,
+    tempo_samples: Vec<f32>,
+    tempo_ratio: f64,
     pcm: Vec<f32>,
     converted: Vec<f32>,
     finalized: bool,
@@ -297,10 +314,11 @@ impl Session {
     fn start(
         decoder: Box<dyn Decoder>,
         segments: Vec<(EntryId, TrackRange)>,
+        pregaps: Vec<u64>,
         wire: WireFormat,
         epoch: u64,
         buffer_ms: u32,
-        eq_enabled: bool,
+        effects: &Effects,
     ) -> Result<Self, PlaybackError> {
         let source = decoder.format();
         let initial = segments
@@ -316,7 +334,7 @@ impl Session {
         let buffering_frames = frames / 2;
         let mut eq = None;
         let mut eq_delay = 0;
-        if eq_enabled && !wire.is_passthrough() {
+        if effects.needs_eq() && !wire.is_passthrough() && !effects.bit_perfect {
             let mut filter = SuperEq::new(EqPreset::default());
             filter.keep_latency(true);
             filter.prepare(source)?;
@@ -332,10 +350,25 @@ impl Session {
         } else {
             None
         };
+        let tempo = if wire.is_passthrough() || effects.bit_perfect {
+            None
+        } else {
+            effects.tempo
+        };
+        let tempo_ratio = tempo.map_or(1.0, |setting| setting.0);
+        let tempo = tempo
+            .map(|(speed, semitones)| {
+                PitchTempo::new(source.rate, source.channels.into(), speed, semitones)
+            })
+            .transpose()?;
         Ok(Self {
             decoder,
             source,
             segments,
+            pregaps,
+            written_gaps: Vec::new(),
+            gap_seen: None,
+            gap_pending: 0,
             active_segment: 0,
             wire,
             producer,
@@ -352,6 +385,9 @@ impl Session {
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
+            tempo,
+            tempo_samples: Vec::new(),
+            tempo_ratio,
             pcm: Vec::with_capacity(samples),
             converted: Vec::new(),
             finalized: false,
@@ -370,7 +406,28 @@ impl Session {
         effects: &Effects,
     ) -> Result<(), PlaybackError> {
         // Never seek or restart at an adjacent segment in the same image.
-        while self.range().end == Some(self.next) {
+        loop {
+            if self.gap_seen != Some(self.active_segment) {
+                self.gap_seen = Some(self.active_segment);
+                self.gap_pending = self.pregaps[self.active_segment];
+                if self.gap_pending != 0 {
+                    self.written_gaps.push((self.next, self.gap_pending));
+                }
+            }
+            if self.gap_pending > 0 {
+                let n = self.gap_pending.min(BLOCK as u64) as usize;
+                self.gap_pending -= n as u64;
+                if self.eq.is_some() || self.resampler.is_some() || self.tempo.is_some() {
+                    self.pcm.resize(n * usize::from(self.source.channels), 0.0);
+                    self.process_float()?;
+                } else {
+                    self.output.resize(n * self.wire.frame_bytes(), 0);
+                }
+                return Ok(());
+            }
+            if self.range().end != Some(self.next) {
+                break;
+            }
             if self.active_segment + 1 == self.segments.len() {
                 self.finish()?;
                 return Ok(());
@@ -409,8 +466,9 @@ impl Session {
         let requested_gain = requested_gain * replay_factor;
         let ramp = 1.0 / (f64::from(self.source.rate) * 0.012).max(1.0);
         let before = *gain;
-        let adjusted = before != 1.0 || requested_gain != 1.0;
-        let float_processing = self.eq.is_some() || self.resampler.is_some();
+        let adjusted = !effects.bit_perfect && (before != 1.0 || requested_gain != 1.0);
+        let float_processing =
+            self.eq.is_some() || self.resampler.is_some() || self.tempo.is_some();
         match self.source.encoding {
             Encoding::S32 { .. } => {
                 for frame in self.decoded_i32[..count * channels].chunks_exact(channels) {
@@ -501,6 +559,23 @@ impl Session {
         }
     }
 
+    fn feed_float(
+        samples: &[f32],
+        resampler: &mut Option<SincResampler>,
+        converted: &mut Vec<f32>,
+        output: &mut Vec<u8>,
+        encoding: WireEncoding,
+    ) -> io::Result<()> {
+        if let Some(resampler) = resampler {
+            resampler.push(samples, converted)?;
+            Self::format_samples(output, converted, encoding);
+            converted.clear();
+        } else {
+            Self::format_samples(output, samples, encoding);
+        }
+        Ok(())
+    }
+
     fn process_float(&mut self) -> io::Result<()> {
         let channels = self.source.channels as usize;
         if let Some(eq) = &mut self.eq {
@@ -509,14 +584,21 @@ impl Session {
         let skip = self.eq_delay.min(self.pcm.len() / channels);
         self.eq_delay -= skip;
         let valid = &self.pcm[skip * channels..];
-        if let Some(resampler) = &mut self.resampler {
-            resampler.push(valid, &mut self.converted)?;
-            Self::format_samples(&mut self.output, &self.converted, self.wire.encoding);
-            self.converted.clear();
+        let samples = if let Some(tempo) = &mut self.tempo {
+            tempo.push(valid, &mut self.tempo_samples)?;
+            &self.tempo_samples
         } else {
-            Self::format_samples(&mut self.output, valid, self.wire.encoding);
-        }
+            valid
+        };
+        Self::feed_float(
+            samples,
+            &mut self.resampler,
+            &mut self.converted,
+            &mut self.output,
+            self.wire.encoding,
+        )?;
         self.pcm.clear();
+        self.tempo_samples.clear();
         Ok(())
     }
 
@@ -526,6 +608,17 @@ impl Session {
             self.pcm
                 .resize(eq.latency_frames() * self.source.channels as usize, 0.0);
             self.process_float()?;
+        }
+        if let Some(tempo) = &mut self.tempo {
+            tempo.finish(&mut self.tempo_samples)?;
+            Self::feed_float(
+                &self.tempo_samples,
+                &mut self.resampler,
+                &mut self.converted,
+                &mut self.output,
+                self.wire.encoding,
+            )?;
+            self.tempo_samples.clear();
         }
         if let Some(resampler) = &mut self.resampler {
             resampler.finish(&mut self.converted)?;
@@ -571,6 +664,8 @@ struct Effects {
     eq_default: EqPreset,
     eq_per_track: BTreeMap<EntryId, EqPreset>,
     replaygain: BTreeMap<EntryId, f64>,
+    tempo: Option<(f64, f64)>,
+    bit_perfect: bool,
 }
 
 impl Effects {
@@ -620,7 +715,7 @@ impl Playback {
 
     fn negotiate(&mut self, input: Format) -> Result<WireFormat, PlaybackError> {
         let mut unsupported = None;
-        let input = if input.encoding != Encoding::DsdMsb {
+        let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
             Format {
                 rate: self.rate_override.unwrap_or(input.rate),
                 ..input
@@ -629,6 +724,18 @@ impl Playback {
             input
         };
         for candidate in candidates(input, self.options.dsd_mode) {
+            if self.effects.bit_perfect
+                && candidate.encoding == WireEncoding::F32Le
+                && input.encoding != Encoding::F32
+            {
+                continue;
+            }
+            if self.effects.bit_perfect
+                && input.encoding == Encoding::F32
+                && candidate.encoding != WireEncoding::F32Le
+            {
+                continue;
+            }
             match self.output.open(self.options.device.as_deref(), candidate) {
                 Ok(()) => return Ok(candidate),
                 Err(e @ OutputError::Unsupported(_)) => unsupported = Some(e),
@@ -655,13 +762,36 @@ impl Playback {
     /// intermediate bounds and be exactly adjacent in source units.
     pub fn play_sequence(
         &mut self,
-        mut decoder: Box<dyn Decoder>,
+        decoder: Box<dyn Decoder>,
         segments: &[(EntryId, TrackRange)],
     ) -> Result<(), PlaybackError> {
+        let plan: Vec<_> = segments
+            .iter()
+            .map(|&(entry, range)| PlaybackSegment {
+                entry,
+                range,
+                pregap_frames: 0,
+            })
+            .collect();
+        self.play_segments(decoder, &plan)
+    }
+
+    /// Start a same-source plan with explicit zero-valued PCM gaps. Direct
+    /// track selection can use play() with the source's INDEX 01 range.
+    pub fn play_segments(
+        &mut self,
+        mut decoder: Box<dyn Decoder>,
+        plan: &[PlaybackSegment],
+    ) -> Result<(), PlaybackError> {
+        let segments: Vec<_> = plan.iter().map(|p| (p.entry, p.range)).collect();
+        let pregaps: Vec<_> = plan.iter().map(|p| p.pregap_frames).collect();
+        if decoder.format().encoding == Encoding::DsdMsb && pregaps.iter().any(|&n| n != 0) {
+            return Err(invalid("authored pregap requires a PCM source"));
+        }
         let &(first_id, first) = segments
             .first()
             .ok_or_else(|| invalid("empty playback plan"))?;
-        for &(_, range) in segments {
+        for &(_, range) in &segments {
             TrackRange::new(range.start, range.end)?;
         }
         for pair in segments.windows(2) {
@@ -684,15 +814,16 @@ impl Playback {
         self.current.absolute_frames = first.start;
         self.current.length_frames = first.len();
         self.current.rate_hz = source.rate;
-        self.current.volume_writable = !wire.is_passthrough();
+        self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
         self.current.status = PlaybackStatus::Buffering;
         self.session = Some(Session::start(
             decoder,
-            segments.to_vec(),
+            segments,
+            pregaps,
             wire,
             epoch,
             self.options.buffer_ms,
-            self.effects.needs_eq(),
+            &self.effects,
         )?);
         Ok(())
     }
@@ -715,6 +846,7 @@ impl Playback {
             ));
         }
         session.segments.push((entry, range));
+        session.pregaps.push(0);
         Ok(())
     }
 
@@ -753,11 +885,28 @@ impl Playback {
         let (stats, heard) = session.producer.position(self.output.delay_frames())?;
         let offset =
             u128::from(heard) * u128::from(session.source.rate) / u128::from(session.wire.rate);
-        let offset = u64::try_from(offset).unwrap_or(u64::MAX);
+        let offset = if session.tempo_ratio == 1.0 {
+            u64::try_from(offset).unwrap_or(u64::MAX)
+        } else {
+            (offset as f64 * session.tempo_ratio).floor() as u64
+        };
         let absolute = if stats.complete && heard >= stats.media_frames {
             session.next
         } else {
-            session.baseline.saturating_add(offset).min(session.next)
+            let mut source = session.baseline.saturating_add(offset);
+            // Transport consumes authored silence but source position remains at
+            // the next physical sample during the entire virtual segment.
+            for &(start, len) in &session.written_gaps {
+                if source < start {
+                    break;
+                }
+                if source < start.saturating_add(len) {
+                    source = start;
+                    break;
+                }
+                source -= len;
+            }
+            source.min(session.next)
         };
         let &(_, last) = session
             .segments
@@ -842,12 +991,14 @@ impl Playback {
         let mut next = Session::start(
             decoder,
             old.segments,
+            old.pregaps,
             wire,
             self.current.epoch,
             self.options.buffer_ms,
-            self.effects.needs_eq(),
+            &self.effects,
         )?;
         next.active_segment = at;
+        next.gap_seen = Some(at);
         next.baseline = absolute;
         next.next = absolute;
         let range = next.range();
@@ -857,7 +1008,7 @@ impl Playback {
         self.current.length_frames = range.len();
         self.current.status = PlaybackStatus::Buffering;
         self.current.underrun_frames = 0;
-        self.current.volume_writable = !wire.is_passthrough();
+        self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
         self.session = Some(next);
         self.released = false;
         if was_paused.is_some() {
@@ -911,6 +1062,39 @@ impl Playback {
         Ok(())
     }
 
+    /// Disable all PCM modifications, leaving device-side transparency to
+    /// the selected backend (direct ALSA hw device or an exclusive graph).
+    pub fn set_bit_perfect(&mut self, exact: bool) -> Result<(), PlaybackError> {
+        if self.effects.bit_perfect != exact {
+            self.effects.bit_perfect = exact;
+            if self.session.is_some() {
+                self.seek(self.current.absolute_frames)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_pitch_tempo(&mut self, tempo: f64, semitones: f64) -> Result<(), PlaybackError> {
+        if !(0.5..=2.0).contains(&tempo) || !(-12.0..=12.0).contains(&semitones) {
+            return Err(invalid("invalid pitch or tempo"));
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.wire.is_passthrough())
+        {
+            return Err(invalid("pitch and tempo are disabled for DSD passthrough"));
+        }
+        let setting = ((tempo, semitones) != (1.0, 0.0)).then_some((tempo, semitones));
+        if self.effects.tempo != setting {
+            self.effects.tempo = setting;
+            if self.session.is_some() {
+                self.seek(self.current.absolute_frames)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_equalizer(
         &mut self,
         entry: Option<EntryId>,
@@ -923,7 +1107,8 @@ impl Playback {
         } else {
             self.effects.eq_default = preset;
         }
-        if self.effects.needs_eq()
+        if !self.effects.bit_perfect
+            && self.effects.needs_eq()
             && self
                 .session
                 .as_ref()
@@ -1093,6 +1278,86 @@ mod tests {
     }
 
     #[test]
+    fn dsd_packing_preserves_odd_source_octets_through_middle_of_word() {
+        let wire = WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::Dop24PackedLe,
+        };
+        let mut packing = DsdPacking::new(2);
+        let mut bytes = Vec::new();
+        packing.push(wire, &[0x12, 0x34], 8, &mut bytes);
+        assert!(bytes.is_empty());
+        packing.push(wire, &[0x56, 0x78, 0x90, 0xab], 16, &mut bytes);
+        assert_eq!(&bytes, &[0x56, 0x12, 0, 0x78, 0x34, 0]);
+        packing.finish(wire, &mut bytes);
+        assert_eq!(&bytes[6..], &[0x69, 0x90, 0, 0x69, 0xab, 0]);
+        let (mut producer, mut render) = timeline(wire, 2, 1).unwrap();
+        assert_eq!(producer.write(&bytes), 2);
+        producer.finish();
+        let mut rendered = [0; 12];
+        assert_eq!(render.render(&mut rendered).output_frames, 2);
+        assert_eq!(
+            rendered,
+            [0x56, 0x12, 0x05, 0x78, 0x34, 0x05, 0x69, 0x90, 0xfa, 0x69, 0xab, 0xfa]
+        );
+    }
+
+    #[test]
+    fn native_words_preserve_channel_and_bit_order() {
+        let format = WireFormat {
+            rate: 88_200,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::NativeDsd {
+                word: DsdWord::U32Le,
+                order: BitOrder::LsbFirst,
+            },
+        };
+        let mut bytes = Vec::new();
+        DsdPacking::new(2).push(
+            format,
+            &[0x80, 0x40, 0xa0, 0x30, 0x28, 0x02, 0x20, 0x04],
+            32,
+            &mut bytes,
+        );
+        assert_eq!(&bytes, &[0x04, 0x14, 0x05, 0x01, 0x20, 0x40, 0x0c, 0x02]);
+    }
+
+    #[test]
+    fn bitperfect_bypasses_rate_override_gain_and_eq() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        playback.set_rate_override(Some(44_100)).unwrap();
+        playback.set_gain(0.25).unwrap();
+        playback
+            .set_equalizer(
+                None,
+                EqPreset {
+                    preamp_db: -9.0,
+                    ..EqPreset::default()
+                },
+            )
+            .unwrap();
+        playback.set_bit_perfect(true).unwrap();
+        playback
+            .play(
+                EntryId(8),
+                Box::new(Synthetic {
+                    pos: 1,
+                    trace: trace.clone(),
+                }),
+                TrackRange::new(1, Some(41)).unwrap(),
+            )
+            .unwrap();
+        assert!(playback.set_gain(0.1).is_err());
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().wire, expected(1, 41));
+    }
+
+    #[test]
     fn adjacent_image_ranges_are_bit_exact_and_share_one_decoder() {
         let sink = Harness::default();
         let trace = sink.trace.clone();
@@ -1115,6 +1380,51 @@ mod tests {
         assert_eq!(trace.opens, 1);
         assert_eq!(trace.seeks, [3]);
         assert_eq!(trace.wire, expected(3, 199));
+    }
+
+    #[test]
+    fn authored_pregap_is_silence_without_skipping_stored_samples() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        playback
+            .play_segments(
+                Box::new(Synthetic {
+                    pos: 0,
+                    trace: trace.clone(),
+                }),
+                &[
+                    PlaybackSegment {
+                        entry: EntryId(1),
+                        range: TrackRange::new(0, Some(21)).unwrap(),
+                        pregap_frames: 11,
+                    },
+                    PlaybackSegment {
+                        entry: EntryId(2),
+                        range: TrackRange::new(21, Some(42)).unwrap(),
+                        pregap_frames: 13,
+                    },
+                ],
+            )
+            .unwrap();
+        let mut witness = Vec::new();
+        for _ in 0..30 {
+            let state = playback.poll().unwrap();
+            witness.push(state.absolute_frames);
+            if state.ended {
+                break;
+            }
+        }
+        assert_eq!(&witness[..3], &[0, 0, 3]);
+        assert_eq!(witness.last(), Some(&42));
+        let trace = trace.lock().unwrap();
+        let reference: Vec<_> = std::iter::repeat_n(0, 11 * 4)
+            .chain(expected(0, 21))
+            .chain(std::iter::repeat_n(0, 13 * 4))
+            .chain(expected(21, 42))
+            .collect();
+        assert_eq!(trace.seeks, []);
+        assert_eq!(trace.wire, reference);
     }
 
     #[test]

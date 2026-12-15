@@ -393,6 +393,57 @@ mod tests {
         assert!(opened.period_frames > 0);
     }
 
+    struct Finite {
+        format: WireFormat,
+        left: usize,
+        submitted: Arc<AtomicU64>,
+    }
+
+    impl Render for Finite {
+        fn format(&self) -> WireFormat {
+            self.format
+        }
+        fn render(&mut self, buffer: &mut [u8]) -> ddb_plugin_api::RenderReport {
+            let frames = self.left.min(buffer.len() / self.format.frame_bytes());
+            buffer[..frames * self.format.frame_bytes()].fill(0);
+            self.left -= frames;
+            self.submitted.fetch_add(frames as u64, Ordering::Release);
+            ddb_plugin_api::RenderReport {
+                media_frames: frames,
+                output_frames: frames,
+                eof: self.left == 0,
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_alsa_writes_and_drains_a_short_tail_at_high_rate() {
+        let wire = WireFormat {
+            rate: 384_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::S24PackedLe,
+        };
+        let mut device = AlsaOutput::default();
+        device.open(Some("null"), wire).unwrap();
+        let submitted = Arc::new(AtomicU64::new(0));
+        device
+            .start(Box::new(Finite {
+                format: wire,
+                left: 8003,
+                submitted: submitted.clone(),
+            }))
+            .unwrap();
+        let until = Instant::now() + CONTROL_TIMEOUT;
+        while submitted.load(Ordering::Acquire) < 8003 && Instant::now() < until {
+            assert_eq!(device.poll_error(), None);
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(submitted.load(Ordering::Acquire), 8003);
+        device.drain().unwrap();
+        device.stop().unwrap();
+    }
+
     #[test]
     fn passthrough_refuses_converting_device() {
         let wire = WireFormat {

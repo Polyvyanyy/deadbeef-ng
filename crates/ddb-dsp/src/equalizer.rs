@@ -1,5 +1,6 @@
 use ddb_plugin_api::{Dsp, Encoding, Format};
-use std::{f64::consts::PI, io};
+use rustfft::{num_complex::Complex64, Fft, FftPlanner};
+use std::{f64::consts::PI, io, sync::Arc};
 
 pub const EQ_BANDS_HZ: [u32; 18] = [
     55, 77, 110, 156, 220, 311, 440, 622, 880, 1200, 1800, 2500, 3500, 5000, 7000, 10_000, 14_000,
@@ -95,14 +96,99 @@ fn build_kernel(rate: u32, preset: EqPreset, taps: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Windowed linear-phase graphic equalizer with the original 18-band layout.
-/// All processing buffers live in the decode stage, never the output callback.
+const HOP: usize = 256;
+
+struct Partition {
+    input: Vec<f64>,
+    pending: Vec<f64>,
+    overlap: Vec<f64>,
+    block: Vec<Complex64>,
+    kernel: Vec<Complex64>,
+    forward: Arc<dyn Fft<f64>>,
+    inverse: Arc<dyn Fft<f64>>,
+    scratch: Vec<Complex64>,
+    channels: usize,
+    at: usize,
+    taps: usize,
+}
+
+impl Partition {
+    fn new(channels: usize, impulse: &[f64]) -> Self {
+        let taps = impulse.len();
+        let nfft = (taps + HOP - 1).next_power_of_two();
+        let mut planner = FftPlanner::new();
+        let forward = planner.plan_fft_forward(nfft);
+        let inverse = planner.plan_fft_inverse(nfft);
+        let scratch_len = forward
+            .get_inplace_scratch_len()
+            .max(inverse.get_inplace_scratch_len());
+        let mut engine = Self {
+            input: vec![0.0; channels * HOP],
+            pending: vec![0.0; channels * HOP],
+            overlap: vec![0.0; channels * nfft],
+            block: vec![Complex64::default(); nfft],
+            kernel: vec![Complex64::default(); nfft],
+            forward,
+            inverse,
+            scratch: vec![Complex64::default(); scratch_len],
+            channels,
+            at: 0,
+            taps,
+        };
+        engine.set_impulse(impulse);
+        engine
+    }
+
+    fn set_impulse(&mut self, impulse: &[f64]) {
+        self.kernel.fill(Complex64::default());
+        for (slot, tap) in self.kernel.iter_mut().zip(impulse) {
+            slot.re = *tap;
+        }
+        self.forward
+            .process_with_scratch(&mut self.kernel, &mut self.scratch);
+    }
+
+    fn filter_block(&mut self) {
+        let nfft = self.block.len();
+        let scale = (nfft as f64).recip();
+        for channel in 0..self.channels {
+            let input = &self.input[channel * HOP..(channel + 1) * HOP];
+            let tail = &mut self.overlap[channel * nfft..(channel + 1) * nfft];
+            self.block.fill(Complex64::default());
+            for (slot, sample) in self.block.iter_mut().zip(input) {
+                slot.re = *sample;
+            }
+            self.forward
+                .process_with_scratch(&mut self.block, &mut self.scratch);
+            for (bin, kernel) in self.block.iter_mut().zip(&self.kernel) {
+                *bin *= *kernel;
+            }
+            self.inverse
+                .process_with_scratch(&mut self.block, &mut self.scratch);
+            for (overlap, bin) in tail.iter_mut().zip(&self.block) {
+                *overlap += bin.re * scale;
+            }
+            self.pending[channel * HOP..(channel + 1) * HOP].copy_from_slice(&tail[..HOP]);
+            tail.copy_within(HOP.., 0);
+            tail[nfft - HOP..].fill(0.0);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.at = 0;
+        self.input.fill(0.0);
+        self.pending.fill(0.0);
+        self.overlap.fill(0.0);
+    }
+}
+
+/// Windowed linear-phase graphic equalizer with the 18-band preset layout.
+/// Overlap-add FFT blocks preserve filter state across arbitrary decode
+/// partitions and avoid a multiply for every tap of every output sample.
 pub struct SuperEq {
     preset: EqPreset,
     channels: usize,
-    kernel: Vec<f64>,
-    history: Vec<f64>,
-    cursor: usize,
+    partition: Option<Partition>,
     rate: u32,
     keep_latency: bool,
 }
@@ -112,9 +198,7 @@ impl SuperEq {
         Self {
             preset,
             channels: 0,
-            kernel: Vec::new(),
-            history: Vec::new(),
-            cursor: 0,
+            partition: None,
             rate: 0,
             keep_latency: false,
         }
@@ -139,13 +223,19 @@ impl SuperEq {
         }
         self.preset = preset;
         if self.rate == 0 || (!self.keep_latency && self.is_flat()) {
-            self.kernel.clear();
-            self.history.clear();
-            self.cursor = 0;
+            self.partition = None;
         } else {
             let taps = if self.rate < 96_000 { 1023 } else { 1535 };
-            self.kernel = build_kernel(self.rate, preset, taps);
-            self.history.resize(taps * self.channels, 0.0);
+            let impulse = build_kernel(self.rate, preset, taps);
+            if let Some(partition) = self
+                .partition
+                .as_mut()
+                .filter(|p| p.channels == self.channels && p.taps == taps)
+            {
+                partition.set_impulse(&impulse);
+            } else {
+                self.partition = Some(Partition::new(self.channels, &impulse));
+            }
         }
         Ok(())
     }
@@ -155,7 +245,7 @@ impl SuperEq {
     }
 
     pub fn latency_frames(&self) -> usize {
-        self.kernel.len() / 2
+        self.partition.as_ref().map_or(0, |p| HOP + p.taps / 2)
     }
 }
 
@@ -176,30 +266,27 @@ impl Dsp for SuperEq {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        let len = self.kernel.len();
-        if len == 0 || self.channels == 0 {
+        let Some(p) = self.partition.as_mut() else {
             return;
-        }
+        };
         for frame in samples.chunks_exact_mut(self.channels) {
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let history = &mut self.history[channel * len..(channel + 1) * len];
-                history[self.cursor] = f64::from(*sample);
-                let (old, fresh) = history.split_at(self.cursor + 1);
-                *sample = old
-                    .iter()
-                    .rev()
-                    .chain(fresh.iter().rev())
-                    .zip(&self.kernel)
-                    .map(|(s, tap)| s * tap)
-                    .sum::<f64>() as f32;
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let i = ch * HOP + p.at;
+                p.input[i] = f64::from(*sample);
+                *sample = p.pending[i] as f32;
             }
-            self.cursor = (self.cursor + 1) % len;
+            p.at += 1;
+            if p.at == HOP {
+                p.filter_block();
+                p.at = 0;
+            }
         }
     }
 
     fn reset(&mut self) {
-        self.history.fill(0.0);
-        self.cursor = 0;
+        if let Some(p) = &mut self.partition {
+            p.reset();
+        }
     }
 }
 

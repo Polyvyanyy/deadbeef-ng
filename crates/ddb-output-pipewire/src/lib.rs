@@ -49,6 +49,8 @@ pub struct PipeWireOutput {
     /// DoP is raw PCM to the graph. Only enable it for a known DoP-capable
     /// physical endpoint; it is never inferred from an integer sample width.
     pub allow_dop: bool,
+    /// For unconverted PCM, opt into exact graph rate on a selected sink.
+    pub strict_pcm: bool,
 }
 
 fn backend(e: impl std::fmt::Display) -> OutputError {
@@ -356,16 +358,21 @@ fn process(
     }
 }
 
-fn device_delay(stream: &Stream, rate: u32) -> u64 {
+fn stream_time(stream: &Stream) -> Option<pw::sys::pw_time> {
     // SAFETY: pw_stream_get_time_n writes a bounded ABI-versioned structure;
     // the stream belongs to this control loop and remains alive.
     let mut time: pw::sys::pw_time = unsafe { mem::zeroed() };
     let result = unsafe {
         pw::sys::pw_stream_get_time_n(stream.as_raw_ptr(), &mut time, mem::size_of_val(&time))
     };
-    if result < 0 {
-        return 0;
-    }
+    (result >= 0 && time.now > 0).then_some(time)
+}
+
+fn exact_clock(time: &pw::sys::pw_time, rate: u32) -> bool {
+    time.rate.num != 0 && u64::from(time.rate.num) * u64::from(rate) == u64::from(time.rate.denom)
+}
+
+fn device_delay(time: &pw::sys::pw_time, rate: u32) -> u64 {
     let duration = (time.delay.max(0) as u128 * time.rate.num as u128 * rate as u128)
         .checked_div(time.rate.denom as u128)
         .unwrap_or(0);
@@ -378,6 +385,7 @@ fn device_delay(stream: &Stream, rate: u32) -> u64 {
 struct Task {
     device: Option<String>,
     format: WireFormat,
+    strict_pcm: bool,
     render: Consumer<Box<dyn Render>>,
     control: Receiver<Control>,
     delay: Arc<AtomicU64>,
@@ -387,6 +395,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     let Task {
         device,
         format,
+        strict_pcm,
         mut render,
         control,
         delay,
@@ -406,12 +415,18 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     if let Some(device) = device {
         props.insert("target.object", device);
     }
-    if format.is_passthrough() {
+    let exact_rate = strict_pcm
+        || matches!(
+            format.encoding,
+            WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le
+        );
+    if format.is_passthrough() || strict_pcm {
         props.insert("node.exclusive", "true");
         props.insert("node.dont-fallback", "true");
         props.insert("stream.dont-remix", "true");
         props.insert("resample.disable", "true");
         props.insert("channelmix.disable", "true");
+        props.insert("node.lock-rate", "true");
     }
     let stream = pw::stream::StreamBox::new(&core, "deadbeef-rs", props).map_err(backend)?;
 
@@ -447,13 +462,15 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     let rt_error = Arc::new(AtomicBool::new(false));
     let failed = rt_error.clone();
     let check = negotiated.clone();
+    let clock = Arc::new(AtomicBool::new(!exact_rate));
+    let check_clock = clock.clone();
     let _process = stream
         .add_local_listener_with_user_data(None::<Box<dyn Render>>)
         .process(move |stream, source| {
             if source.is_none() {
                 *source = render.pop().ok();
             }
-            let src = if check.load(Ordering::Acquire) {
+            let src = if check.load(Ordering::Acquire) && check_clock.load(Ordering::Acquire) {
                 source.as_deref_mut()
             } else {
                 None
@@ -464,7 +481,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         .map_err(backend)?;
 
     let mut flags = StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS;
-    if format.is_passthrough() {
+    if format.is_passthrough() || strict_pcm {
         flags |= StreamFlags::NO_CONVERT | StreamFlags::EXCLUSIVE | StreamFlags::DONT_RECONNECT;
     }
     stream
@@ -488,11 +505,19 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     stream.set_active(false).map_err(backend)?;
     let _ = ready.send(Ok(()));
     let mut drain = None::<(Instant, Reply)>;
+    let mut active_at = None;
     loop {
         match control.try_recv() {
             Ok(Control::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(Control::Active(active, reply)) => {
-                let _ = reply.send(stream.set_active(active).map_err(backend));
+                if exact_rate {
+                    clock.store(false, Ordering::Release);
+                }
+                let result = stream.set_active(active).map_err(backend);
+                if result.is_ok() {
+                    active_at = active.then(Instant::now);
+                }
+                let _ = reply.send(result);
             }
             Ok(Control::Drain(reply)) => {
                 drained.set(false);
@@ -524,7 +549,18 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
             return Err(backend("invalid mapped PipeWire buffer or render report"));
         }
         loop_.loop_().iterate(ITERATION);
-        delay.store(device_delay(&stream, format.rate), Ordering::Relaxed);
+        if let Some(time) = stream_time(&stream) {
+            delay.store(device_delay(&time, format.rate), Ordering::Relaxed);
+            if exact_rate && active_at.is_some() {
+                clock.store(exact_clock(&time, format.rate), Ordering::Release);
+            }
+        }
+        if exact_rate
+            && active_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(800))
+            && !clock.load(Ordering::Acquire)
+        {
+            return Err(OutputError::Unsupported(format));
+        }
     }
     let _ = stream.set_active(false);
     let _ = stream.disconnect();
@@ -553,7 +589,7 @@ impl AudioOutput for PipeWireOutput {
 
     fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
         self.stop()?;
-        if requested.is_passthrough() && device.is_none()
+        if (requested.is_passthrough() || self.strict_pcm) && device.is_none()
             || matches!(
                 requested.encoding,
                 WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le
@@ -568,6 +604,7 @@ impl AudioOutput for PipeWireOutput {
         let task = Task {
             device: device.map(str::to_owned),
             format: requested,
+            strict_pcm: self.strict_pcm && !requested.is_passthrough(),
             render,
             control,
             delay: self.delay.clone(),
@@ -709,9 +746,37 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(submitted.load(Ordering::Acquire), 9011);
+            output.drain().unwrap();
             output.set_active(false).unwrap();
             output.stop().unwrap();
         }
+    }
+
+    #[test]
+    fn dop_rejects_unverified_targets_and_wrong_graph_clock() {
+        let format = WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        };
+        let mut output = PipeWireOutput::default();
+        assert!(matches!(
+            output.open(Some("test-sink"), format),
+            Err(OutputError::Unsupported(_))
+        ));
+        output.allow_dop = true;
+        assert!(matches!(
+            output.open(None, format),
+            Err(OutputError::Unsupported(_))
+        ));
+        // SAFETY: pw_time is a plain C time snapshot with numeric fields.
+        let mut time: pw::sys::pw_time = unsafe { mem::zeroed() };
+        time.rate.num = 1;
+        time.rate.denom = 48_000;
+        assert!(!exact_clock(&time, format.rate));
+        time.rate.denom = format.rate;
+        assert!(exact_clock(&time, format.rate));
     }
 
     #[test]

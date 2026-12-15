@@ -236,3 +236,6 @@ mod tests {
 
 mod spectrum;
 pub use spectrum::Spectrum;
+
+mod tempo;
+pub use tempo::PitchTempo;
