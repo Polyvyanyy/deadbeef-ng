@@ -2,8 +2,11 @@
 
 use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment};
 use ddb_cli::Output;
-use ddb_core::{Control, Event, PlaybackStatus, Player, Snapshot};
-use ddb_plugin_api::{AudioOutput, Decoder, DecoderFactory, EntryId, Track};
+use ddb_core::{Control, Event, PlaybackStatus, Player, SignalPath, SignalProcessing, Snapshot};
+use ddb_plugin_api::{
+    AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, OutputDiagnostics, Track,
+    WireFormat,
+};
 use std::{
     collections::HashSet,
     io,
@@ -24,7 +27,7 @@ pub fn start(
     headless: bool,
 ) -> io::Result<JoinHandle<()>> {
     let output = output(kind, &options)?;
-    let dsd_mode = options.dsd_mode;
+    let signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
     let events = player.subscribe(128);
     thread::Builder::new()
         .name("playback-control".into())
@@ -34,7 +37,7 @@ pub fn start(
                 stop,
                 events,
                 Playback::new(output, options),
-                dsd_mode,
+                signal,
                 replaygain,
                 headless,
             );
@@ -121,12 +124,88 @@ fn plan(
     segments
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Observation {
+    epoch: u64,
+    source: Option<Format>,
+    wire: Option<WireFormat>,
+    output: OutputDiagnostics,
+}
+
+struct SignalReporter {
+    backend: Output,
+    mode: DsdMode,
+    device: Option<String>,
+    last: Option<Observation>,
+}
+
+impl SignalReporter {
+    fn new(backend: Output, mode: DsdMode, device: Option<String>) -> Self {
+        Self {
+            backend,
+            mode,
+            device,
+            last: None,
+        }
+    }
+
+    fn describe(&self, observed: Observation) -> SignalPath {
+        let is_dsd = observed
+            .source
+            .is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb);
+        let expected_dop_rate_hz = if self.backend == Output::PipeWire && self.mode == DsdMode::Dop
+        {
+            observed
+                .source
+                .filter(|fmt| is_dsd && fmt.rate % 16 == 0 && fmt.rate != 0)
+                .map(|fmt| fmt.rate / 16)
+        } else {
+            None
+        };
+        let processing = match observed.wire {
+            Some(wire) if wire.is_passthrough() => SignalProcessing::Bypassed,
+            Some(_) if is_dsd && self.mode == DsdMode::Auto => SignalProcessing::DsdToPcm,
+            Some(_) => SignalProcessing::Pcm,
+            None => SignalProcessing::Unknown,
+        };
+        let actual_sink = if self.backend == Output::PipeWire
+            && observed.output.raw_link_verified == Some(true)
+        {
+            // This backend declares true only for a direct link to the exact named logical sink.
+            // It does not certify the hardware or processing after that sink.
+            self.device.clone()
+        } else {
+            None
+        };
+        SignalPath {
+            epoch: observed.epoch,
+            source: observed.source,
+            wire: observed.wire,
+            output: observed.output,
+            requested_sink: self.device.clone(),
+            actual_sink,
+            processing,
+            expected_dop_rate_hz,
+        }
+    }
+
+    fn observe(&mut self, player: &Player, observed: Observation) {
+        if self.last == Some(observed) {
+            return;
+        }
+        let wire_accepted = player.report_wire_format(observed.epoch, observed.wire);
+        if wire_accepted && player.report_signal_path(self.describe(observed)) {
+            self.last = Some(observed);
+        }
+    }
+}
+
 fn drive(
     player: &Player,
     stop: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     mut audio: Playback,
-    dsd_mode: DsdMode,
+    mut signal: SignalReporter,
     replaygain: crate::preferences::ReplayPreferences,
     headless: bool,
 ) {
@@ -163,6 +242,19 @@ fn drive(
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
                     let (decoder, seekable) = open(track)?;
                     source_format = Some(decoder.format());
+                    if signal.mode != DsdMode::Auto
+                        && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb)
+                    {
+                        signal.observe(
+                            player,
+                            Observation {
+                                epoch: head.epoch,
+                                source: source_format,
+                                wire: None,
+                                output: OutputDiagnostics::default(),
+                            },
+                        );
+                    }
                     let segments = plan(
                         player,
                         &snapshot,
@@ -172,7 +264,7 @@ fn drive(
                     );
                     divisor = 1;
                     #[cfg(feature = "dsd")]
-                    let (decoder, segments) = if dsd_mode == DsdMode::Auto
+                    let (decoder, segments) = if signal.mode == DsdMode::Auto
                         && decoder.format().encoding == ddb_plugin_api::Encoding::DsdMsb
                     {
                         let rate = decoder.format().rate;
@@ -247,6 +339,17 @@ fn drive(
                     paused = wants_pause;
                 }
                 let current = audio.poll()?;
+                if !current.ended && (current.entry.is_none() || current.entry == head.entry) {
+                    signal.observe(
+                        player,
+                        Observation {
+                            epoch: head.epoch,
+                            source: source_format,
+                            wire: audio.negotiated_format(),
+                            output: audio.output_diagnostics(),
+                        },
+                    );
+                }
                 if current.volume_writable && gain != Some(head.linear_gain.to_bits()) {
                     audio.set_gain(head.linear_gain)?;
                     gain = Some(head.linear_gain.to_bits());
@@ -290,6 +393,15 @@ fn drive(
                                 if let Some(format) = source_format {
                                     player.report_source_format(expected, format);
                                 }
+                                signal.observe(
+                                    player,
+                                    Observation {
+                                        epoch: expected,
+                                        source: source_format,
+                                        wire: audio.negotiated_format(),
+                                        output: audio.output_diagnostics(),
+                                    },
+                                );
                                 let relative = current
                                     .absolute_frames
                                     .saturating_sub(track.key.range.start.div_ceil(divisor));
@@ -338,12 +450,24 @@ fn drive(
             Ok(())
         })();
         if let Err(error) = result {
+            let forced_dsd = signal.mode != DsdMode::Auto
+                && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb);
+            if forced_dsd {
+                signal.observe(
+                    player,
+                    Observation {
+                        epoch: head.epoch,
+                        source: source_format,
+                        // Playback may have released the session after this error. The
+                        // previous snapshot records its accepted, not requested, carrier.
+                        wire: audio.negotiated_format().or(head.wire_format),
+                        output: audio.last_output_failure_diagnostics(),
+                    },
+                );
+            }
             let _ = audio.stop();
-            let forced_dsd = dsd_mode != DsdMode::Auto
-                && source_format
-                    .is_some_and(|fmt| fmt.encoding == ddb_plugin_api::Encoding::DsdMsb);
             let reason = if forced_dsd {
-                let mode = if dsd_mode == DsdMode::Native {
+                let mode = if signal.mode == DsdMode::Native {
                     "Native DSD"
                 } else {
                     "DoP"
@@ -441,7 +565,67 @@ fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
 
 #[cfg(test)]
 mod playback_start_tests {
-    use super::resume_frame;
+    use super::*;
+    use ddb_plugin_api::WireEncoding;
+
+    #[test]
+    fn signal_path_does_not_confuse_source_wire_graph_or_requested_sink() {
+        let source = Some(Format {
+            rate: 2_822_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::DsdMsb,
+        });
+        let wire = Some(WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        });
+        let reporter =
+            SignalReporter::new(Output::PipeWire, DsdMode::Dop, Some("named.sink".into()));
+        let unknown = reporter.describe(Observation {
+            epoch: 5,
+            source,
+            wire: None,
+            output: OutputDiagnostics::default(),
+        });
+        assert_eq!(unknown.source, source);
+        assert_eq!(unknown.expected_dop_rate_hz, Some(176_400));
+        assert_eq!(unknown.requested_sink.as_deref(), Some("named.sink"));
+        assert!(unknown.wire.is_none() && unknown.actual_sink.is_none());
+        assert_eq!(unknown.processing, SignalProcessing::Unknown);
+
+        let path = reporter.describe(Observation {
+            epoch: 6,
+            source,
+            wire,
+            output: OutputDiagnostics {
+                graph_rate_hz: Some(48_000),
+                sink_volume_unity: Some(false),
+                raw_link_verified: Some(true),
+            },
+        });
+        assert_eq!(path.epoch, 6);
+        assert_eq!(path.wire, wire);
+        assert_eq!(path.output.graph_rate_hz, Some(48_000));
+        assert_eq!(path.actual_sink.as_deref(), Some("named.sink"));
+        assert_eq!(path.processing, SignalProcessing::Bypassed);
+
+        let reporter = SignalReporter::new(Output::Alsa, DsdMode::Auto, None);
+        let converted = reporter.describe(Observation {
+            epoch: 7,
+            source,
+            wire: wire.map(|wire| WireFormat {
+                rate: 88_200,
+                encoding: WireEncoding::F32Le,
+                ..wire
+            }),
+            output: OutputDiagnostics::default(),
+        });
+        assert_eq!(converted.processing, SignalProcessing::DsdToPcm);
+        assert_eq!(converted.expected_dop_rate_hz, None);
+    }
 
     #[test]
     fn resume_maps_saved_time_to_the_new_decoder_clock() {
