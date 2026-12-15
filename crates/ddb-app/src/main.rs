@@ -204,7 +204,7 @@ fn run(
         .unwrap_or_default();
     network::configure(&prefs);
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
-    let (selected, audio_options) = preferences::audio_setup(selection, &prefs)?;
+    let (selected, audio_options, device_profile) = preferences::audio_setup(selection, &prefs)?;
     let (player, state_path) = match state_path {
         Some(path) => match Player::load_session(&path) {
             Ok(player) => (player, Some(path)),
@@ -243,7 +243,7 @@ fn run(
         stop.clone(),
         selected,
         audio_options,
-        preferences::ReplayPreferences::load(&prefs),
+        device_profile,
         headless,
     )?;
     let stop_ipc = stop.clone();

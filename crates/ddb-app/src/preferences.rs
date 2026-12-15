@@ -2,7 +2,11 @@
 use crate::{error, output_kind};
 use ddb_audio::{DsdMode, PlaybackOptions};
 use ddb_cli::Output;
-use ddb_core::{config::Preferences, ShuffleMode};
+use ddb_core::{
+    config::Preferences,
+    device_profiles::{self, DeviceProfiles, DsdOutputMode, OutputBackend, ResolvedProfile},
+    ShuffleMode,
+};
 use std::io;
 
 fn parse_backend(name: &str) -> Option<Output> {
@@ -52,6 +56,7 @@ fn named_pipewire_sink(name: &str) -> bool {
             .any(|alias| name.eq_ignore_ascii_case(alias))
 }
 
+#[cfg(feature = "gtk4")]
 fn confirmed_dop_sink(prefs: &Preferences) -> Option<&str> {
     prefs
         .components
@@ -134,7 +139,32 @@ enum ReplaySource {
     Album,
 }
 
+impl From<device_profiles::ReplayGainProfile> for ReplayPreferences {
+    fn from(profile: device_profiles::ReplayGainProfile) -> Self {
+        use ddb_audio::ReplayGainProcessing as OutputProcessing;
+        use device_profiles::{ReplayGainProcessing, ReplayGainSource};
+        Self {
+            source: match profile.source {
+                ReplayGainSource::PlaybackOrder => ReplaySource::PlaybackOrder,
+                ReplayGainSource::Track => ReplaySource::Track,
+                ReplayGainSource::Album => ReplaySource::Album,
+            },
+            processing: match profile.processing {
+                ReplayGainProcessing::Disabled => None,
+                ReplayGainProcessing::Gain => Some(OutputProcessing::Gain),
+                ReplayGainProcessing::PreventClipping => Some(OutputProcessing::PreventClipping),
+                ReplayGainProcessing::GainAndPreventClipping => {
+                    Some(OutputProcessing::GainAndPreventClipping)
+                }
+            },
+            preamp_db: profile.preamp_db,
+            missing_preamp_db: profile.missing_preamp_db,
+        }
+    }
+}
+
 impl ReplayPreferences {
+    #[cfg(feature = "gtk4")]
     pub fn load(prefs: &Preferences) -> Self {
         let settings = prefs.components.get("replaygain");
         let name = |key| {
@@ -191,7 +221,7 @@ impl ReplayPreferences {
 pub fn audio_setup(
     selection: Option<Output>,
     prefs: &Preferences,
-) -> io::Result<(Output, PlaybackOptions)> {
+) -> io::Result<(Output, PlaybackOptions, ResolvedProfile)> {
     let backend = output_kind(selection.or(configured_output(prefs)))?;
     let bound_to = prefs
         .components
@@ -200,18 +230,31 @@ pub fn audio_setup(
         .and_then(|value| value.as_str())
         .and_then(parse_backend)
         .or(configured_output(prefs));
-    let options = if bound_to.is_some_and(|value| value != backend) {
+    let mut options = if bound_to.is_some_and(|value| value != backend) {
         PlaybackOptions::default()
     } else {
         saved_options(prefs)
+    };
+    let profile_backend = match backend {
+        Output::PipeWire => OutputBackend::PipeWire,
+        Output::Alsa => OutputBackend::Alsa,
+        Output::Null => OutputBackend::Null,
+    };
+    let profile = DeviceProfiles::from_preferences(prefs)?
+        .resolve(profile_backend, options.device.as_deref(), prefs)
+        .map_err(io::Error::other)?;
+    options.dsd_mode = match profile.profile().dsd_mode {
+        DsdOutputMode::Auto | DsdOutputMode::Pcm => DsdMode::Auto,
+        DsdOutputMode::Native => DsdMode::Native,
+        DsdOutputMode::Dop => DsdMode::Dop,
     };
     validate_dsd_choice(
         backend,
         options.dsd_mode,
         options.device.as_deref(),
-        confirmed_dop_sink(prefs).is_some_and(|id| options.device.as_deref() == Some(id)),
+        profile.dop_allowed(),
     )?;
-    Ok((backend, options))
+    Ok((backend, options, profile))
 }
 
 #[cfg(feature = "gtk4")]
@@ -636,6 +679,53 @@ mod gtk_settings {
             Ok(())
         }
 
+        #[cfg(all(feature = "pipewire", feature = "null-output"))]
+        #[test]
+        fn startup_chooses_the_exact_profile_and_never_reuses_dop_confirmation() -> io::Result<()> {
+            use device_profiles::{DeviceKey, DeviceProfile};
+            let mut prefs = Preferences::default();
+            prefs.set(Some("output"), "backend", "pipewire".into());
+            prefs.set(Some("output"), "device", "first.sink".into());
+            let first = DeviceKey::new(OutputBackend::PipeWire, "first.sink")?;
+            let second = DeviceKey::new(OutputBackend::PipeWire, "second.sink")?;
+            let mut profiles = DeviceProfiles::default();
+            profiles.set_profile(
+                first.clone(),
+                DeviceProfile {
+                    dsd_mode: DsdOutputMode::Dop,
+                    bit_perfect: true,
+                    pre_roll_ms: 123,
+                    ..Default::default()
+                },
+            )?;
+            profiles.set_profile(
+                second,
+                DeviceProfile {
+                    dsd_mode: DsdOutputMode::Native,
+                    pre_roll_ms: 417,
+                    ..Default::default()
+                },
+            )?;
+            profiles.write_preferences(&mut prefs)?;
+            assert!(audio_setup(None, &prefs).is_err());
+            profiles.set_dop_confirmed(&first, true)?;
+            profiles.write_preferences(&mut prefs)?;
+            let (_, options, profile) = audio_setup(None, &prefs)?;
+            assert_eq!(options.dsd_mode, DsdMode::Dop);
+            assert_eq!(profile.profile().pre_roll_ms, 123);
+            assert!(profile.dop_allowed() && profile.profile().bit_perfect);
+            prefs.set(Some("output"), "device", "second.sink".into());
+            let (_, options, profile) = audio_setup(None, &prefs)?;
+            assert_eq!(options.dsd_mode, DsdMode::Native);
+            assert_eq!(profile.profile().pre_roll_ms, 417);
+            assert!(!profile.dop_allowed() && !profile.profile().bit_perfect);
+            let (_, options, profile) = audio_setup(Some(Output::Null), &prefs)?;
+            assert_eq!(options.dsd_mode, DsdMode::Auto);
+            assert_eq!(profile.profile().pre_roll_ms, 0);
+            assert!(!profile.is_exact_profile());
+            Ok(())
+        }
+
         #[cfg(all(feature = "null-output", feature = "alsa", feature = "dsd"))]
         #[test]
         fn saves_settings_and_matches_explicit_startup_precedence() -> io::Result<()> {
@@ -691,11 +781,11 @@ mod gtk_settings {
                 prefs.components["future"]["unrelated"].as_bool(),
                 Some(true)
             );
-            let (backend, audio) = audio_setup(None, &prefs)?;
+            let (backend, audio, _) = audio_setup(None, &prefs)?;
             assert_eq!(backend, Output::Alsa);
             assert_eq!(audio.device.as_deref(), Some("hw:CARD=Example,DEV=0"));
             assert_eq!(audio.dsd_mode, DsdMode::Dop);
-            let (backend, overridden) = audio_setup(Some(Output::Null), &prefs)?;
+            let (backend, overridden, _) = audio_setup(Some(Output::Null), &prefs)?;
             assert_eq!(backend, Output::Null);
             assert_eq!(overridden.device, None);
             assert_eq!(overridden.dsd_mode, DsdMode::Auto);
@@ -732,7 +822,7 @@ mod gtk_settings {
             settings.pipewire_dop_confirmed = true;
             store.save(settings.clone())?;
             let mut prefs = Preferences::load(&path)?;
-            let (backend, options) = audio_setup(None, &prefs)?;
+            let (backend, options, _) = audio_setup(None, &prefs)?;
             assert_eq!(backend, Output::PipeWire);
             assert_eq!(options.dsd_mode, DsdMode::Dop);
             assert_eq!(options.device.as_deref(), Some("test.output.dsd"));

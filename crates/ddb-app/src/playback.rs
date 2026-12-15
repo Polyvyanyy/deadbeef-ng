@@ -2,7 +2,10 @@
 
 use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment};
 use ddb_cli::Output;
-use ddb_core::{Control, Event, PlaybackStatus, Player, SignalPath, SignalProcessing, Snapshot};
+use ddb_core::{
+    device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
+    Control, Event, PlaybackStatus, Player, SignalPath, SignalProcessing, Snapshot,
+};
 use ddb_plugin_api::{
     AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, OutputDiagnostics, Track,
     WireFormat,
@@ -23,34 +26,41 @@ pub fn start(
     stop: Arc<AtomicBool>,
     kind: Output,
     options: PlaybackOptions,
-    replaygain: crate::preferences::ReplayPreferences,
+    profile: ResolvedProfile,
     headless: bool,
 ) -> io::Result<JoinHandle<()>> {
-    let output = output(kind, &options)?;
+    let output = output(kind, &options, profile.profile().bit_perfect)?;
     let signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
+    let mut audio = Playback::new(output, options);
+    audio
+        .set_bit_perfect(profile.profile().bit_perfect)
+        .map_err(io::Error::other)?;
+    audio
+        .set_format_preroll_ms(u32::from(profile.profile().pre_roll_ms))
+        .map_err(io::Error::other)?;
+    audio
+        .set_parametric_eq(profile.profile().peq.as_ref().map(peq_preset))
+        .map_err(io::Error::other)?;
     let events = player.subscribe(128);
     thread::Builder::new()
         .name("playback-control".into())
         .spawn(move || {
-            drive(
-                &player,
-                stop,
-                events,
-                Playback::new(output, options),
-                signal,
-                replaygain,
-                headless,
-            );
+            drive(&player, stop, events, audio, signal, profile, headless);
         })
 }
 
-fn output(kind: Output, _options: &PlaybackOptions) -> io::Result<Box<dyn AudioOutput>> {
+fn output(
+    kind: Output,
+    _options: &PlaybackOptions,
+    _exact: bool,
+) -> io::Result<Box<dyn AudioOutput>> {
     Ok(match kind {
         #[cfg(feature = "pipewire")]
         Output::PipeWire => {
             let mut output = ddb_output_pipewire::PipeWireOutput::default();
             // audio_setup has verified the opt-in for this exact sink.
             output.allow_dop = _options.dsd_mode == DsdMode::Dop && _options.device.is_some();
+            output.strict_pcm = _exact;
             Box::new(output)
         }
         #[cfg(feature = "alsa")]
@@ -60,6 +70,27 @@ fn output(kind: Output, _options: &PlaybackOptions) -> io::Result<Box<dyn AudioO
         #[allow(unreachable_patterns)]
         _ => return Err(io::Error::other("selected output was not built")),
     })
+}
+
+fn peq_preset(profile: &PeqProfile) -> ddb_audio::PeqPreset {
+    ddb_audio::PeqPreset {
+        preamp_db: profile.preamp_db,
+        bands: profile
+            .bands
+            .iter()
+            .map(|band| ddb_audio::PeqBand {
+                kind: match band.kind {
+                    PeqKind::Peaking => ddb_audio::PeqKind::Peaking,
+                    PeqKind::LowShelf => ddb_audio::PeqKind::LowShelf,
+                    PeqKind::HighShelf => ddb_audio::PeqKind::HighShelf,
+                },
+                enabled: band.enabled,
+                frequency_hz: band.frequency_hz,
+                gain_db: band.gain_db,
+                q: band.q,
+            })
+            .collect(),
+    }
 }
 
 fn plan(
@@ -206,9 +237,10 @@ fn drive(
     events: mpsc::Receiver<Event>,
     mut audio: Playback,
     mut signal: SignalReporter,
-    replaygain: crate::preferences::ReplayPreferences,
+    profile: ResolvedProfile,
     headless: bool,
 ) {
+    let replaygain = crate::preferences::ReplayPreferences::from(profile.profile().replaygain);
     let mut epoch = None;
     let mut paused = false;
     let mut gain = None;
@@ -254,6 +286,14 @@ fn drive(
                                 output: OutputDiagnostics::default(),
                             },
                         );
+                    }
+                    if profile.profile().bit_perfect
+                        && signal.mode == DsdMode::Auto
+                        && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb)
+                    {
+                        return Err(io::Error::other(
+                            "This bit-perfect profile would convert DSD to PCM. Select Native DSD or confirmed DoP, or disable bit-perfect",
+                        ).into());
                     }
                     let segments = plan(
                         player,
@@ -311,6 +351,9 @@ fn drive(
                         0
                     };
                     audio.play_segments(decoder, &segments)?;
+                    if let (Some(source), Some(wire)) = (source_format, audio.negotiated_format()) {
+                        profile.processing_for(source, wire)?;
+                    }
                     if restored != 0 {
                         audio.seek(origin.saturating_add(restored))?;
                     }
@@ -476,7 +519,7 @@ fn drive(
             } else {
                 error.to_string()
             };
-            let reported = if forced_dsd {
+            let reported = if forced_dsd || profile.profile().bit_perfect {
                 player.report_terminal_error(head.epoch, reason.clone())
             } else {
                 player.report_error(head.epoch, reason.clone())
