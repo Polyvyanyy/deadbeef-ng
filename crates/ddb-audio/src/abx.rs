@@ -115,7 +115,8 @@ pub(crate) fn abx_pcm_format(format: Format) -> io::Result<Format> {
     if format.encoding == Encoding::DsdMsb
         || !matches!(
             (format.channels, format.channel_mask),
-            (1, 0 | 4) | (2, 0 | 3)
+            // Preserve mono WAV's front-left layout without mapping it to center.
+            (1, 0 | 1 | 4) | (2, 0 | 3)
         )
         || !(8_000..=192_000).contains(&format.rate)
     {

@@ -1,6 +1,8 @@
 use ddb_audio::{AbxPcmPair, AbxSession, PeqBand, PeqKind, PeqPreset, MAX_ABX_SECONDS};
 use ddb_dsp::ParametricEq;
-use ddb_plugin_api::{AudioMut, Decoder, Dsp, Encoding, Format, TrackRange};
+use ddb_plugin_api::{
+    AudioMut, Decoder, Dsp, Encoding, Format, Render, TrackRange, WireEncoding, WireFormat,
+};
 use std::{
     io,
     sync::{
@@ -77,17 +79,18 @@ impl Decoder for Memory {
 
     fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
         self.read_count.fetch_add(1, Ordering::Relaxed);
+        let channels = usize::from(self.format.channels);
         let capacity = match &dst {
-            AudioMut::F32(d) => d.len() / 2,
-            AudioMut::S32(d) => d.len() / 2,
+            AudioMut::F32(d) => d.len() / channels,
+            AudioMut::S32(d) => d.len() / channels,
             AudioMut::Dsd(_) => panic!("unexpected ABX DSD read"),
         };
-        let remaining = self.data.len().saturating_sub(self.position as usize * 2) / 2;
+        let offset = self.position as usize * channels;
+        let remaining = self.data.len().saturating_sub(offset) / channels;
         let frames = capacity.min(remaining).min(self.max_read);
-        let offset = self.position as usize * 2;
         let music = self
             .data
-            .get(offset..offset + 2 * frames)
+            .get(offset..offset + channels * frames)
             .unwrap_or_default();
         match (self.format.encoding, dst) {
             (Encoding::F32, AudioMut::F32(dst)) => dst[..music.len()].copy_from_slice(music),
@@ -158,6 +161,68 @@ fn copies_exact_half_open_ranges_from_independent_pcm_clocks() {
     let [a, b] = pair.into_excerpts([-18.0, -20.0]);
     let session = AbxSession::prepare(a, b, 1).unwrap();
     assert_eq!(session.progress().length_frames, length);
+}
+
+#[test]
+fn preserves_mono_front_left_and_rejects_a_different_layout() {
+    let mono = |mask, data: [f32; 4]| {
+        let mut decoder = Memory::new(data, Encoding::S32 { valid_bits: 16 });
+        decoder.format.channels = 1;
+        decoder.format.channel_mask = mask;
+        decoder.length = Some(4);
+        decoder
+    };
+    let mut left_a = mono(1, [0.125, 0.25, -0.5, 0.75]);
+    let mut left_b = mono(1, [0.25, -0.125, 0.5, 0.75]);
+    let pair = AbxPcmPair::from_decoder_ranges(
+        (&mut left_a, range(1, 4)),
+        (&mut left_b, range(0, 3)),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        pair.format(),
+        Format {
+            channels: 1,
+            channel_mask: 1,
+            ..spec(Encoding::F32)
+        }
+    );
+    assert_eq!(pair.samples()[0], &[0.25, -0.5, 0.75]);
+    let [a, b] = pair.into_excerpts([-20.0, -20.0]);
+    let session = AbxSession::prepare(a, b, 2).unwrap();
+    let mut reader = session.renderer().unwrap();
+    assert_eq!(
+        reader.format(),
+        WireFormat {
+            rate: 48_000,
+            channels: 1,
+            channel_mask: 1,
+            encoding: WireEncoding::F32Le,
+        }
+    );
+    let mut out = [0; 12];
+    let report = reader.render(&mut out);
+    assert_eq!(report.media_frames, 3);
+    assert!(report.eof);
+    assert_eq!(
+        out,
+        [0.25_f32, -0.5, 0.75]
+            .map(f32::to_le_bytes)
+            .concat()
+            .as_slice()
+    );
+
+    for other_mask in [0, 4] {
+        let mut other = mono(other_mask, [0.25; 4]);
+        let result = AbxPcmPair::from_decoder_ranges(
+            (&mut left_a, range(0, 3)),
+            (&mut other, range(0, 3)),
+            || false,
+        );
+        assert_eq!(err(result), io::ErrorKind::InvalidInput);
+        assert!(other.seeks.is_empty());
+    }
 }
 
 #[test]
