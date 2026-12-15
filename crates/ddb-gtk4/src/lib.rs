@@ -16,6 +16,7 @@ mod library;
 mod live_visual;
 pub mod model;
 pub mod playlist;
+mod plugins;
 mod preferences;
 mod signal_path;
 mod spectrogram;

@@ -4,9 +4,10 @@ use crate::{
     dsp_preferences::DspPage,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
-        PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
+        PluginSettingsPage, PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
         ReplayGainSourceSetting,
     },
+    plugins,
 };
 use ddb_core::StopAfterPolicy;
 use gtk::{glib, prelude::*};
@@ -929,6 +930,7 @@ fn build(
         .build();
     let tabs = gtk::Notebook::new();
     tabs.set_vexpand(true);
+    let mut module_settings = plugins::SettingsLinks::default();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&tabs);
 
@@ -1006,19 +1008,13 @@ fn build(
     let profile_button = gtk::Button::with_label("Edit Device Profile…");
     profile_button.set_halign(gtk::Align::Start);
     audio.append(&profile_button);
-    tabs.append_page(&scroll_page(&audio), Some(&gtk::Label::new(Some("Sound"))));
+    module_settings.append(&tabs, PluginSettingsPage::Sound, &audio);
 
     let (playback_page, playback) =
         PlaybackPage::new(&snapshot.values, snapshot.bookmarks_available);
-    tabs.append_page(
-        &scroll_page(&playback_page),
-        Some(&gtk::Label::new(Some("Playback"))),
-    );
+    module_settings.append(&tabs, PluginSettingsPage::Playback, &playback_page);
     let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
-    tabs.append_page(
-        &scroll_page(&dsp.widget),
-        Some(&gtk::Label::new(Some("DSP"))),
-    );
+    module_settings.append(&tabs, PluginSettingsPage::Dsp, &dsp.widget);
 
     let notifications =
         gtk::CheckButton::with_label("Show a desktop notification when the track changes");
@@ -1036,25 +1032,17 @@ fn build(
             interface.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
         }
         interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
-        tabs.append_page(
-            &scroll_page(&interface),
-            Some(&gtk::Label::new(Some("GUI/Misc"))),
-        );
+        module_settings.append(&tabs, PluginSettingsPage::Interface, &interface);
     }
     let library = snapshot.medialib_available.then(|| {
         let (library_page, library) = LibraryPage::new(&window, &snapshot.values);
-        tabs.append_page(
-            &scroll_page(&library_page),
-            Some(&gtk::Label::new(Some("Media Library"))),
-        );
+        module_settings.append(&tabs, PluginSettingsPage::Library, &library_page);
         library
     });
 
     let (network_page, network) = NetworkPage::new(&snapshot.values);
-    tabs.append_page(
-        &scroll_page(&network_page),
-        Some(&gtk::Label::new(Some("Network"))),
-    );
+    module_settings.append(&tabs, PluginSettingsPage::Network, &network_page);
+    plugins::append_page(&tabs, service.clone(), module_settings);
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
@@ -1461,7 +1449,8 @@ mod tests {
                 "DSP",
                 "GUI/Misc",
                 "Media Library",
-                "Network"
+                "Network",
+                "Plugins"
             ]
         );
 
