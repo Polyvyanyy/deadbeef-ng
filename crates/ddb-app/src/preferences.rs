@@ -160,6 +160,27 @@ pub fn dsd_pcm_fir(prefs: &Preferences) -> io::Result<Option<ddb_dsd::PcmPlaybac
     }
 }
 
+#[cfg(all(feature = "dsd", feature = "gtk4"))]
+fn save_dsd_pcm_fir(
+    prefs: &mut Preferences,
+    choice: Option<ddb_gtk4::files::PcmFirSetting>,
+) -> io::Result<()> {
+    if let Some(value) = choice {
+        let validated = checked_fir_options(value.divisor, value.cutoff_hz, value.gain_db)?;
+        prefs.set(Some(DSD_PCM_COMPONENT), "mode", "explicit".into());
+        prefs.set(Some(DSD_PCM_COMPONENT), "divisor", validated.divisor.into());
+        prefs.set(
+            Some(DSD_PCM_COMPONENT),
+            "cutoff_hz",
+            validated.cutoff_hz.into(),
+        );
+        prefs.set(Some(DSD_PCM_COMPONENT), "gain_db", validated.gain_db.into());
+    } else {
+        prefs.set(Some(DSD_PCM_COMPONENT), "mode", "auto".into());
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "dsd", test))]
 mod fir_tests {
     use super::*;
@@ -185,6 +206,43 @@ mod fir_tests {
         assert!(dsd_pcm_fir(&prefs).is_err());
         prefs.set(Some(DSD_PCM_COMPONENT), "mode", "auto".into());
         assert_eq!(dsd_pcm_fir(&prefs).unwrap(), None);
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn fir_gui_save_is_typed_durable_and_rejects_invalid_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("preferences.json");
+        let mut prefs = Preferences::default();
+        prefs.set(Some("unrelated"), "keep", true.into());
+        let setting = ddb_gtk4::files::PcmFirSetting {
+            divisor: 16,
+            cutoff_hz: 50_000,
+            gain_db: 3.4,
+        };
+        save_dsd_pcm_fir(&mut prefs, Some(setting)).unwrap();
+        assert!(save_dsd_pcm_fir(
+            &mut prefs,
+            Some(ddb_gtk4::files::PcmFirSetting {
+                gain_db: 6.1,
+                ..setting
+            }),
+        )
+        .is_err());
+        prefs.save(&path).unwrap();
+        let read = Preferences::load(&path).unwrap();
+        assert_eq!(read, prefs);
+        assert_eq!(
+            dsd_pcm_fir(&read).unwrap(),
+            Some(ddb_dsd::PcmPlaybackOptions {
+                divisor: 16,
+                cutoff_hz: 50_000,
+                gain_db: 3.4,
+            })
+        );
+        save_dsd_pcm_fir(&mut prefs, None).unwrap();
+        assert_eq!(dsd_pcm_fir(&prefs).unwrap(), None);
+        assert_eq!(prefs.components["unrelated"]["keep"].as_bool(), Some(true));
     }
 }
 
@@ -483,6 +541,18 @@ mod gtk_settings {
                         DsdMode::Dop => DsdSetting::Dop,
                     },
                     pipewire_dop_confirmed,
+                    // Malformed explicit settings must refuse conversion at runtime, but
+                    // the Sound window must still open so that the user can repair them.
+                    #[cfg(feature = "dsd")]
+                    dsd_pcm_fir: dsd_pcm_fir(&prefs).ok().flatten().map(|value| {
+                        ddb_gtk4::files::PcmFirSetting {
+                            divisor: value.divisor,
+                            cutoff_hz: value.cutoff_hz,
+                            gain_db: value.gain_db,
+                        }
+                    }),
+                    #[cfg(not(feature = "dsd"))]
+                    dsd_pcm_fir: None,
                     resume_previous: resume_requested(&prefs).is_some(),
                     resume_paused: prefs
                         .core
@@ -531,6 +601,7 @@ mod gtk_settings {
                 },
                 backends,
                 current_backend: model(Some(self.current)),
+                dsd_pcm_fir_available: cfg!(feature = "dsd"),
                 medialib_available: cfg!(feature = "medialib"),
                 notifications_available: cfg!(feature = "notifications"),
                 sleep_inhibition_available: cfg!(feature = "sleep-inhibition"),
@@ -576,6 +647,10 @@ mod gtk_settings {
             // Validation constructs only VFS options; opening a connection is a separate operation.
             crate::network::validate(user_agent, values.network_proxy_enabled, proxy_endpoint)?;
             let mut prefs = Preferences::load(&self.path)?;
+            #[cfg(feature = "dsd")]
+            if values.dsd == DsdSetting::Auto {
+                save_dsd_pcm_fir(&mut prefs, values.dsd_pcm_fir)?;
+            }
             let backend = requested(values.backend).map_or("auto", key);
             prefs.set(Some("output"), "backend", backend.into());
             prefs.set(Some("output"), "device_backend", key(output).into());
