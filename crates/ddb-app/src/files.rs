@@ -496,6 +496,20 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     let profile = crate::preferences::Settings::import_device_peq(&path)?;
                     return Ok(FileReply::DeviceProfilePeq(profile));
                 }
+                FileRequest::CueDiscoveryLoad => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return Ok(FileReply::CueDiscovery(prefs.load_cue_discovery()?));
+                }
+                FileRequest::CueDiscoverySave(settings) => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    prefs.save_cue_discovery(settings)?;
+                }
                 FileRequest::PreferencesLoad => {
                     let prefs = self
                         .preferences
@@ -734,6 +748,53 @@ mod tests {
             .is_err());
         player.apply(Command::Undo)?;
         assert_eq!(player.snapshot().tabs[0].entries.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cue_discovery_save_validates_patterns_and_preserves_explicit_sheet_encodings(
+    ) -> io::Result<()> {
+        use ddb_core::{CueCharset, CuePreference};
+        use ddb_gtk4::files::CueDiscoverySettings;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preferences.json");
+        let sheet = dir.path().join("fixed.cue");
+        let mut initial = Preferences::default();
+        let mut cue = CueImportPreferences::default();
+        cue.set_charset(&sheet, CueCharset::named("cp1251")?)?;
+        cue.write_to(&mut initial)?;
+        initial.set(None, "resume_previous_session", true.into());
+        initial.save(&path)?;
+        let player = Arc::new(Player::new());
+        let settings = crate::preferences::Settings::new(path.clone(), ddb_cli::Output::Null);
+        let files = GtkFiles::new(player).with_preferences(settings);
+        let values = CueDiscoverySettings {
+            policy: CuePreference::ExternalOnly,
+            auto_pair: false,
+            allow: vec!["Music*.cue".into()],
+            deny: vec!["*.bak.cue".into()],
+        };
+        assert!(matches!(
+            files.execute(FileRequest::CueDiscoverySave(values.clone())),
+            Ok(FileReply::Done)
+        ));
+        assert!(
+            matches!(files.execute(FileRequest::CueDiscoveryLoad), Ok(FileReply::CueDiscovery(actual)) if actual == values)
+        );
+        let after = Preferences::load(&path)?;
+        let cue = CueImportPreferences::from_preferences(&after)?;
+        assert_eq!(cue.charset_for(&sheet), CueCharset::named("cp1251")?);
+        assert_eq!(after.core["resume_previous_session"].as_bool(), Some(true));
+        let bytes = std::fs::read(&path)?;
+        let invalid = CueDiscoverySettings {
+            allow: vec!["folder/*.cue".into()],
+            ..values
+        };
+        assert!(files
+            .execute(FileRequest::CueDiscoverySave(invalid))
+            .is_err());
+        assert_eq!(std::fs::read(path)?, bytes);
         Ok(())
     }
 

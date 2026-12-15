@@ -694,6 +694,32 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub fn load_cue_discovery(&self) -> io::Result<ddb_gtk4::files::CueDiscoverySettings> {
+            let prefs = Preferences::load(&self.path)?;
+            let cue = ddb_core::cue_preferences::CueImportPreferences::from_preferences(&prefs)?;
+            Ok(ddb_gtk4::files::CueDiscoverySettings {
+                policy: cue.preference,
+                auto_pair: cue.auto_pair,
+                allow: cue.rules.allow().to_vec(),
+                deny: cue.rules.deny().to_vec(),
+            })
+        }
+
+        pub fn save_cue_discovery(
+            &self,
+            settings: ddb_gtk4::files::CueDiscoverySettings,
+        ) -> io::Result<()> {
+            use ddb_core::cue_preferences::{CueDiscoveryRules, CueImportPreferences};
+            let rules = CueDiscoveryRules::new(settings.allow, settings.deny)?;
+            let mut prefs = Preferences::load(&self.path)?;
+            let mut cue = CueImportPreferences::from_preferences(&prefs)?;
+            cue.preference = settings.policy;
+            cue.auto_pair = settings.auto_pair;
+            cue.rules = rules;
+            cue.write_to(&mut prefs)?;
+            prefs.save(&self.path)
+        }
+
         pub fn save(&self, values: PreferencesValues) -> io::Result<()> {
             let output = output_kind(requested(values.backend))?;
             let device = values.device.as_deref().filter(|name| !name.is_empty());

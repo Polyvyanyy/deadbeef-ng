@@ -1018,6 +1018,18 @@ fn build(
 
     let (playback_page, playback) =
         PlaybackPage::new(&snapshot.values, snapshot.bookmarks_available);
+    let cue_settings = gtk::Button::with_label("CUE Import Settings…");
+    cue_settings.set_halign(gtk::Align::Start);
+    let prefs_window = window.downgrade();
+    let cue_service = service.clone();
+    cue_settings.connect_clicked(move |_| {
+        if let Some(window) = prefs_window.upgrade() {
+            crate::cue_settings::show(&window, cue_service.clone());
+        }
+    });
+    playback_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    playback_page.append(&heading("CUE Sheets"));
+    playback_page.append(&cue_settings);
     module_settings.append(&tabs, PluginSettingsPage::Playback, &playback_page);
     let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
     module_settings.append(&tabs, PluginSettingsPage::Dsp, &dsp.widget);

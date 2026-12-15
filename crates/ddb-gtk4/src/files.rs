@@ -22,6 +22,8 @@ pub enum FileRequest {
     LoadActiveLayout,
     SaveActiveLayout(String),
     PreferencesLoad,
+    CueDiscoveryLoad,
+    CueDiscoverySave(CueDiscoverySettings),
     PreferencesDevices {
         backend: AudioBackend,
     },
@@ -157,6 +159,7 @@ pub enum FileReply {
     },
     Loss(usize),
     Preferences(PreferencesSnapshot),
+    CueDiscovery(CueDiscoverySettings),
     Hotkeys(HotkeysSnapshot),
     PluginInventory(PluginInventory),
     ClipboardPasted {
@@ -419,6 +422,14 @@ pub struct PreferencesValues {
     pub follow_library_links: bool,
     pub notifications: bool,
     pub prevent_sleep_while_playing: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CueDiscoverySettings {
+    pub policy: ddb_core::CuePreference,
+    pub auto_pair: bool,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

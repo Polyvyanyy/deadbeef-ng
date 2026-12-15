@@ -265,13 +265,16 @@ impl MediaLibrary {
         let roots = lock(&self.roots).clone();
         let previous = lock(&self.index).clone();
         let mut index = (*previous).clone();
+        let options = match crate::files::cue_options() {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("deadbeef-rs: media library scan was not changed: {error}");
+                return;
+            }
+        };
         index.refresh(&roots, &|path| {
-            ddb_core::import_media_paths(
-                &[path.to_path_buf()],
-                &Default::default(),
-                &playback::probe,
-            )
-            .map(|result| result.tracks)
+            ddb_core::import_media_paths(&[path.to_path_buf()], &options, &playback::probe)
+                .map(|result| result.tracks)
         });
         if &index != previous.as_ref() {
             let cache = self.paths.session.with_file_name("library.json");

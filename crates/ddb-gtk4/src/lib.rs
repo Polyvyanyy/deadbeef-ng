@@ -7,6 +7,7 @@ mod bookmarks;
 mod chrome;
 mod converter;
 mod cue_reload;
+mod cue_settings;
 mod design;
 mod device_profile;
 mod dsd_fir;
