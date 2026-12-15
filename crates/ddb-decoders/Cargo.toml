@@ -15,5 +15,9 @@ ape-decoder = "=0.3.2"
 oxideav-tta = { version = "=0.0.4", default-features = false }
 crc32fast = "=1.5.0"
 
+oxideav-musepack = "=0.0.4"
+# Keep the Musepack framework dependency within the supported Rust version.
+oxideav-core = "=0.1.41"
+
 [features]
 ffmpeg-extra = []

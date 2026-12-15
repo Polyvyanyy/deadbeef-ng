@@ -1039,7 +1039,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | mono2stereo | ddb-dsp | default-feature | Verify the corresponding supported capability and user entry point. | Planned |
 | mp3 | ddb-decoders | default-feature | Verify the corresponding supported capability and user entry point. | Planned |
 | mpris | ddb-desktop | default-feature | Verify the corresponding supported capability and user entry point. | Planned |
-| musepack | ddb-decoders | default-feature | Verify the corresponding supported capability and user entry point. | Planned |
+| musepack | ddb-decoders | default-feature | Native SV7 stereo and SV8 mono/stereo produce verified frame counts and match an independent FFmpeg PCM oracle after codec priming. Exact seek replays decoder state; older variants and all UI/package paths are not verified. | Implemented |
 | notify | ddb-desktop | default-feature | Verify the corresponding supported capability and user entry point. | Planned |
 | nullout | ddb-output-null | default-feature | Verify the corresponding supported capability and user entry point. | Planned |
 | opus | ddb-decoders | default-feature | Verify the corresponding supported capability and user entry point. | Planned |

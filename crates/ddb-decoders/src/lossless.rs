@@ -1,4 +1,4 @@
-//! Streaming lossless adapters for standalone APE and TTA.
+//! Identify standalone audio formats and stream APE and TTA.
 use crate::{err, Source};
 use ape_decoder::ApeDecoder;
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, Media};
@@ -52,6 +52,8 @@ pub(crate) fn open(source: &mut Box<dyn Media>) -> io::Result<Option<Kind>> {
     Ok(match &signature {
         b"MAC " => Some(Kind::Ape),
         b"TTA1" => Some(Kind::Tta(off)),
+        b"MPCK" => Some(Kind::MusepackSv8(off)),
+        _ if crate::musepack_sv7::is_signature(&signature) => Some(Kind::MusepackSv7(off)),
         _ => None,
     })
 }
@@ -67,10 +69,14 @@ fn checked_ape<T>(f: impl FnOnce() -> ape_decoder::ApeResult<T>) -> io::Result<T
 pub enum Kind {
     Ape,
     Tta(u64),
+    MusepackSv8(u64),
+    MusepackSv7(u64),
 }
 
 pub fn decoder(kind: Kind, source: Box<dyn Media>) -> io::Result<Box<dyn Decoder>> {
     let (codec, format, block, total) = match kind {
+        Kind::MusepackSv8(off) => return crate::musepack::open(source, off),
+        Kind::MusepackSv7(off) => return crate::musepack_sv7::open(source, off),
         Kind::Ape => {
             let ape = checked_ape(|| ApeDecoder::new(BufReader::new(Source(source))))?;
             let i = ape.info();

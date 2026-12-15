@@ -5,6 +5,8 @@ mod aiff;
 mod flac;
 mod lossless;
 mod mp4_trim;
+mod musepack;
+mod musepack_sv7;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -54,16 +56,18 @@ impl MediaSource for Source {
     }
 }
 
-/// Formats enabled by the pinned Symphonia release.
+/// Built-in decoder factory for supported PCM formats.
 pub struct PcmFactory;
 
 impl DecoderFactory for PcmFactory {
     fn probe(&self, prefix: &[u8], _hint: Option<&str>) -> u8 {
         match prefix {
+            _ if musepack_sv7::is_signature(prefix) => 100,
             [b'f', b'L', b'a', b'C', ..]
             | [b'O', b'g', b'g', b'S', ..]
             | [b'T', b'T', b'A', b'1', ..]
-            | [b'M', b'A', b'C', b' ', ..] => 100,
+            | [b'M', b'A', b'C', b' ', ..]
+            | [b'M', b'P', b'C', b'K', ..] => 100,
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..]
             | [b'F', b'O', b'R', b'M', _, _, _, _, b'A', b'I', b'F', b'F' | b'C', ..] => 100,
             [_, _, _, _, b'f', b't', b'y', b'p', ..] | [0x1a, 0x45, 0xdf, 0xa3, ..] => 90,
@@ -85,7 +89,10 @@ impl DecoderFactory for PcmFactory {
         }
         if let Some(kind) = lossless::open(&mut source)? {
             if stream.is_some_and(|id| id != 0) {
-                return Err(err(ErrorKind::InvalidInput, "unknown lossless stream"));
+                return Err(err(
+                    ErrorKind::InvalidInput,
+                    "unknown standalone audio stream",
+                ));
             }
             return lossless::decoder(kind, source);
         }

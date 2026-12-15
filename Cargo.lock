@@ -569,6 +569,8 @@ dependencies = [
  "crc32fast",
  "ddb-plugin-api",
  "encoding_rs",
+ "oxideav-core",
+ "oxideav-musepack",
  "oxideav-tta",
  "symphonia",
 ]
@@ -1787,6 +1789,26 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.1.41"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3be7e0bb531e2acacae221b386a6a2892a5dce4ef1ce6b58e48888c568e9139f"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "oxideav-musepack"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "708d7555046637411a3ebe95fc0e4982fa44dba0e2553ce181b7c39756d1eb3b"
+dependencies = [
+ "oxideav-core",
 ]
 
 [[package]]
