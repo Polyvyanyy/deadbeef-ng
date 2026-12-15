@@ -64,6 +64,10 @@ pub enum FileRequest {
         entry: EntryId,
         cancel: Arc<AtomicBool>,
     },
+    AnalyzeTrack {
+        target: TrackAnalysisTarget,
+        cancel: Arc<AtomicBool>,
+    },
     TrackSpectrogram {
         entry: EntryId,
         cancel: Arc<AtomicBool>,
@@ -145,6 +149,7 @@ pub enum FileReply {
         failures: Vec<String>,
     },
     FlacVerification(FlacVerification),
+    TrackAnalysis(TrackAnalysis),
     Spectrogram(SpectrogramData),
     ConverterPreview {
         ticket: u64,
@@ -415,6 +420,25 @@ pub struct TrackPropertiesSnapshot {
     pub read_only_reason: Option<String>,
     /// A single whole local source was identified as FLAC by the file service.
     pub can_verify_flac: bool,
+    pub analysis_track: Option<TrackAnalysisTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackAnalysisTarget {
+    pub entry: EntryId,
+    pub key: TrackKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackAnalysis {
+    pub start: u64,
+    pub end: u64,
+    pub rate_hz: u32,
+    pub integrated_lufs: Option<f64>,
+    pub true_peak_dbtp: Option<f64>,
+    pub dynamic_range_db: Option<f64>,
+    pub sample_peak: f64,
+    pub track_gain_db: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

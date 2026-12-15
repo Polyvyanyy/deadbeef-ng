@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "gtk4")]
+mod audio_analysis;
 mod audio_probe;
 mod bookmarks;
 mod chapters;

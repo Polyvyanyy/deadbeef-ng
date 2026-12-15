@@ -513,6 +513,7 @@ dependencies = [
  "ddb-output-pipewire",
  "ddb-playlist",
  "ddb-plugin-api",
+ "ddb-rg",
  "ddb-tags",
  "ddb-vfs",
  "hex",

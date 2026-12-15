@@ -438,12 +438,29 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
+    let analysis = snapshot
+        .analysis_track
+        .map(|target| crate::track_analysis::AnalysisPane::new(service.clone(), target));
+    if let Some(analysis) = analysis.clone() {
+        window.connect_close_request(move |_| {
+            analysis.cancel();
+            glib::Propagation::Proceed
+        });
+    }
+
     let (metadata, fields) = metadata(snapshot.editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
         &technical(snapshot.technical, flac.as_deref()),
         Some(&gtk::Label::new(Some("Technical"))),
     );
+    if let Some(analysis) = analysis {
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&analysis.widget)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Audio Analysis"))));
+    }
     root.append(&tabs);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");

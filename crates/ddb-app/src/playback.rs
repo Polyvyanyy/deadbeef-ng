@@ -1036,14 +1036,13 @@ pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
 
 type OpenedDecoder = (Box<dyn Decoder>, bool, Option<Metadata>);
 
-fn open_with_metadata(track: &Track, bookmark: bool) -> io::Result<OpenedDecoder> {
-    let (source, metadata): (Box<dyn Media>, Option<Metadata>) =
-        if bookmark && ddb_vfs::local_path(&track.key.uri).is_ok() {
-            let (source, metadata) = ddb_vfs::open_local_with_metadata(&track.key.uri)?;
-            (source, Some(metadata))
-        } else {
-            (crate::network::open(&track.key.uri)?, None)
-        };
+pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Result<OpenedDecoder> {
+    let (source, metadata): (Box<dyn Media>, Option<Metadata>) = if local_identity {
+        let (source, metadata) = ddb_vfs::open_local_with_metadata(&track.key.uri)?;
+        (source, Some(metadata))
+    } else {
+        (crate::network::open(&track.key.uri)?, None)
+    };
     let seekable = source.is_seekable();
     #[cfg(feature = "dsd")]
     if seekable

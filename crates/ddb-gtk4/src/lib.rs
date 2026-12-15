@@ -22,6 +22,7 @@ mod plugins;
 mod preferences;
 mod signal_path;
 mod spectrogram;
+mod track_analysis;
 mod track_properties;
 
 use ddb_core::{Command, Control, Event};

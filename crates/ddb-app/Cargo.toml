@@ -15,7 +15,7 @@ default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tr
 cli = []
 dsd = ["dep:ddb-dsd"]
 ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
-gtk4 = ["dep:ddb-gtk4", "dep:ddb-tags", "dep:ddb-dsp", "dep:ddb-converter"]
+gtk4 = ["dep:ddb-gtk4", "dep:ddb-tags", "dep:ddb-dsp", "dep:ddb-converter", "dep:ddb-rg"]
 mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
 hotkeys = ["dep:ddb-desktop", "ddb-desktop/hotkeys"]
@@ -38,6 +38,7 @@ ddb-medialib = { path = "../ddb-medialib", optional = true }
 serde_json = { version = "1", optional = true }
 ddb-core = { path = "../ddb-core" }
 ddb-playlist = { path = "../ddb-playlist" }
+ddb-rg = { path = "../ddb-rg", optional = true }
 ddb-converter = { path = "../ddb-converter", optional = true }
 ddb-vfs = { path = "../ddb-vfs" }
 ddb-plugin-api.workspace = true

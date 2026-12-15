@@ -195,6 +195,7 @@ mod tests {
             editable: false,
             read_only_reason: Some("Tags are read-only".into()),
             can_verify_flac,
+            analysis_track: None,
         }
     }
 

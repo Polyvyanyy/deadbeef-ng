@@ -115,6 +115,7 @@ pub struct GtkFiles {
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
+    analysis_scan: std::sync::Mutex<()>,
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
@@ -135,6 +136,7 @@ impl GtkFiles {
             player,
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
+            analysis_scan: std::sync::Mutex::new(()),
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
@@ -213,6 +215,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
             &request,
             FileRequest::TrackVerifyFlac { .. }
                 | FileRequest::TrackSpectrogram { .. }
+                | FileRequest::AnalyzeTrack { .. }
                 | FileRequest::LibraryRevision
         ) {
             None
@@ -380,6 +383,17 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 FileRequest::TrackPropertiesSave { entries, changes } => {
                     let (updated, failures) = crate::track_properties::save(p, &entries, changes)?;
                     return Ok(FileReply::TrackPropertiesSaved { updated, failures });
+                }
+                FileRequest::AnalyzeTrack { target, cancel } => {
+                    let _scan = self
+                        .analysis_scan
+                        .try_lock()
+                        .map_err(|_| io::Error::other("Another track is already being analyzed"))?;
+                    return Ok(FileReply::TrackAnalysis(crate::audio_analysis::analyze(
+                        p,
+                        target,
+                        cancel.as_ref(),
+                    )?));
                 }
                 FileRequest::TrackVerifyFlac { entry, cancel } => {
                     let _scan = self.flac_scan.try_lock().map_err(|_| {
