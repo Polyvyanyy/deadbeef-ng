@@ -196,6 +196,7 @@ mod tests {
             read_only_reason: Some("Tags are read-only".into()),
             can_verify_flac,
             analysis_track: None,
+            cue_reload_track: None,
         }
     }
 

@@ -448,12 +448,28 @@ fn dialog(
         });
     }
 
+    let cue_reload = snapshot
+        .cue_reload_track
+        .map(|target| crate::cue_reload::ReloadPane::new(service.clone(), target));
+    if let Some(pane) = cue_reload.clone() {
+        window.connect_close_request(move |_| {
+            pane.close();
+            glib::Propagation::Proceed
+        });
+    }
     let (metadata, fields) = metadata(snapshot.editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
         &technical(snapshot.technical, flac.as_deref()),
         Some(&gtk::Label::new(Some("Technical"))),
     );
+    if let Some(cue_reload) = cue_reload {
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&cue_reload.widget)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("CUE Sheet"))));
+    }
     if let Some(analysis) = analysis {
         let scroll = gtk::ScrolledWindow::builder()
             .child(&analysis.widget)

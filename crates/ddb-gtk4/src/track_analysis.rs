@@ -1,4 +1,4 @@
-use crate::files::{ask, FileControl, FileReply, FileRequest, TrackAnalysis, TrackAnalysisTarget};
+use crate::files::{ask, FileControl, FileReply, FileRequest, TrackActionTarget, TrackAnalysis};
 use gtk::{glib, prelude::*};
 use std::{
     cell::RefCell,
@@ -49,7 +49,7 @@ fn describe(result: TrackAnalysis) -> String {
 }
 
 impl AnalysisPane {
-    pub fn new(service: Arc<dyn FileControl>, target: TrackAnalysisTarget) -> Rc<Self> {
+    pub fn new(service: Arc<dyn FileControl>, target: TrackActionTarget) -> Rc<Self> {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
         widget.set_margin_top(12);
         widget.set_margin_bottom(12);

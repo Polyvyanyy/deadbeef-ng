@@ -192,7 +192,16 @@ pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertie
     let info = loaded.first().and_then(Option::as_ref).map(|(p, m)| (p, m));
     let analysis_track = match (entries.as_slice(), rows.as_slice()) {
         ([entry], [row]) if crate::audio_analysis::local_media(&row.key).is_ok() => {
-            Some(ddb_gtk4::files::TrackAnalysisTarget {
+            Some(ddb_gtk4::files::TrackActionTarget {
+                entry: *entry,
+                key: row.key.clone(),
+            })
+        }
+        _ => None,
+    };
+    let cue_reload_track = match (entries.as_slice(), rows.as_slice()) {
+        ([entry], [row]) if crate::cue_reload::local_sidecar(row).is_some() => {
+            Some(ddb_gtk4::files::TrackActionTarget {
                 entry: *entry,
                 key: row.key.clone(),
             })
@@ -208,6 +217,7 @@ pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertie
             .then(|| "Only whole local files with readable tags can be edited together".into()),
         can_verify_flac: flac_capability(&rows),
         analysis_track,
+        cue_reload_track,
     })
 }
 

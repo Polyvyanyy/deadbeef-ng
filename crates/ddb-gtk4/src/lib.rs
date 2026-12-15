@@ -5,6 +5,7 @@ mod appearance;
 mod bookmarks;
 mod chrome;
 mod converter;
+mod cue_reload;
 mod design;
 mod device_profile;
 mod dsd_fir;

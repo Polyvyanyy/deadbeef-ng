@@ -65,8 +65,18 @@ pub enum FileRequest {
         cancel: Arc<AtomicBool>,
     },
     AnalyzeTrack {
-        target: TrackAnalysisTarget,
+        target: TrackActionTarget,
         cancel: Arc<AtomicBool>,
+    },
+    PreviewCueReload {
+        target: TrackActionTarget,
+        charset: CueReloadCharset,
+    },
+    ApplyCueReload {
+        ticket: u64,
+    },
+    DiscardCueReload {
+        ticket: u64,
     },
     TrackSpectrogram {
         entry: EntryId,
@@ -150,6 +160,10 @@ pub enum FileReply {
     },
     FlacVerification(FlacVerification),
     TrackAnalysis(TrackAnalysis),
+    CueReloadPreview(CueReloadSummary),
+    CueReloaded {
+        rows: usize,
+    },
     Spectrogram(SpectrogramData),
     ConverterPreview {
         ticket: u64,
@@ -420,13 +434,37 @@ pub struct TrackPropertiesSnapshot {
     pub read_only_reason: Option<String>,
     /// A single whole local source was identified as FLAC by the file service.
     pub can_verify_flac: bool,
-    pub analysis_track: Option<TrackAnalysisTarget>,
+    pub analysis_track: Option<TrackActionTarget>,
+    pub cue_reload_track: Option<TrackActionTarget>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrackAnalysisTarget {
+pub struct TrackActionTarget {
     pub entry: EntryId,
     pub key: TrackKey,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CueReloadCharset {
+    Saved,
+    Auto,
+    Utf8,
+    Windows1251,
+    Windows1252,
+    ShiftJis,
+}
+
+#[derive(Clone, Debug)]
+pub struct CueReloadSummary {
+    pub ticket: u64,
+    pub sheet: String,
+    pub charset: Option<String>,
+    pub before_title: String,
+    pub after_title: String,
+    pub before_range: (u64, Option<u64>),
+    pub after_range: (u64, Option<u64>),
+    pub pregap_frames: u64,
+    pub changed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

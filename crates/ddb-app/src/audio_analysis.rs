@@ -1,6 +1,6 @@
 //! Read-only analysis of an exact, local playlist occurrence.
 use ddb_core::{replaygain_write::FlacSourceStamp, Player};
-use ddb_gtk4::files::{TrackAnalysis, TrackAnalysisTarget};
+use ddb_gtk4::files::{TrackActionTarget, TrackAnalysis};
 use ddb_plugin_api::TrackKey;
 use ddb_rg::{preflight_scan, run_scan, ScanInput, ScanMode, ScanOutcome};
 use std::{
@@ -25,7 +25,7 @@ pub fn local_media(key: &TrackKey) -> io::Result<PathBuf> {
 
 pub fn analyze(
     player: &Player,
-    target: TrackAnalysisTarget,
+    target: TrackActionTarget,
     cancel: &AtomicBool,
 ) -> io::Result<TrackAnalysis> {
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "Track analysis cancelled");
@@ -154,7 +154,7 @@ mod tests {
         })?;
         let before = player.snapshot();
         let row = &before.tabs[0].entries[0];
-        let target = TrackAnalysisTarget {
+        let target = TrackActionTarget {
             entry: row.id,
             key: row.track.key.clone(),
         };

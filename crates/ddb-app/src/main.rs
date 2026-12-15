@@ -7,6 +7,8 @@ mod bookmarks;
 mod chapters;
 #[cfg(feature = "gtk4")]
 mod conversion;
+#[cfg(feature = "gtk4")]
+mod cue_reload;
 mod dsp_settings;
 mod files;
 #[cfg(feature = "medialib")]

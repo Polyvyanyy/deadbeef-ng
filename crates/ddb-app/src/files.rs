@@ -120,6 +120,7 @@ pub struct GtkFiles {
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
     converter: crate::conversion::Converter,
+    cue_reload: crate::cue_reload::CueReloader,
     startup_output: Option<ddb_cli::Output>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
@@ -141,6 +142,7 @@ impl GtkFiles {
             live_visual: None,
             bookmarks: None,
             converter: crate::conversion::Converter::default(),
+            cue_reload: crate::cue_reload::CueReloader::default(),
             startup_output: None,
             preferences: None,
             active_layout: None,
@@ -403,6 +405,17 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         crate::track_properties::verify_flac(p, entry, cancel.as_ref())?,
                     ));
                 }
+                FileRequest::PreviewCueReload { target, charset } => {
+                    return Ok(FileReply::CueReloadPreview(
+                        self.cue_reload.preview(p, target, charset)?,
+                    ));
+                }
+                FileRequest::ApplyCueReload { ticket } => {
+                    return Ok(FileReply::CueReloaded {
+                        rows: self.cue_reload.apply(p, ticket)?,
+                    });
+                }
+                FileRequest::DiscardCueReload { ticket } => self.cue_reload.discard(ticket)?,
                 FileRequest::TrackSpectrogram { entry, cancel } => {
                     let _scan = self.spectrogram_scan.try_lock().map_err(|_| {
                         io::Error::other("Another spectrogram is already being analyzed")
