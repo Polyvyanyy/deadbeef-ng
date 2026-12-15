@@ -370,12 +370,22 @@ fn changed_by_replaygain(before: f64, after: f64, source: Encoding, wire: WireEn
     }
 }
 
+/// Authored silence is counted on a source clock, but does not move the
+/// file position. A resume checkpoint needs both coordinates.
+#[derive(Clone, Copy)]
+struct AuthoredPregap {
+    segment: usize,
+    start: u64,
+    frames: u64,
+}
+
 struct Session {
     decoder: Box<dyn Decoder>,
     source: Format,
     segments: Vec<(EntryId, TrackRange)>,
     pregaps: Vec<u64>,
-    written_gaps: Vec<(u64, u64)>,
+    written_gaps: Vec<AuthoredPregap>,
+    paused_pregap: Option<AuthoredPregap>,
     gap_seen: Option<usize>,
     gap_pending: u64,
     active_segment: usize,
@@ -518,6 +528,7 @@ impl Session {
             segments,
             pregaps,
             written_gaps: Vec::new(),
+            paused_pregap: None,
             gap_seen: None,
             gap_pending: 0,
             active_segment: 0,
@@ -612,6 +623,73 @@ impl Session {
         self.segments[self.active_segment].1
     }
 
+    fn stage_pregap(&mut self, frames: u64) {
+        self.gap_pending = frames;
+        if frames != 0 {
+            self.written_gaps.push(AuthoredPregap {
+                segment: self.active_segment,
+                start: self.next,
+                frames,
+            });
+        }
+    }
+
+    fn source_position(&self, heard: u64) -> (u64, Option<AuthoredPregap>) {
+        let offset = u128::from(heard) * u128::from(self.source.rate) / u128::from(self.wire.rate);
+        let offset = if self.tempo_ratio == 1.0 {
+            u64::try_from(offset).unwrap_or(u64::MAX)
+        } else {
+            (offset as f64 * self.tempo_ratio).floor() as u64
+        };
+        let mut source = self.baseline.saturating_add(offset);
+        // Transport consumes authored silence while the file stays at its
+        // next physical sample during the entire virtual segment.
+        for &gap in &self.written_gaps {
+            if source < gap.start {
+                break;
+            }
+            if source < gap.start.saturating_add(gap.frames) {
+                let frames = gap.frames - (source - gap.start);
+                return (gap.start, Some(AuthoredPregap { frames, ..gap }));
+            }
+            source -= gap.frames;
+        }
+        (source.min(self.next), None)
+    }
+
+    fn can_checkpoint_pregap(&self) -> bool {
+        // A resampler or time stretcher has its own fractional history.
+        // Do not guess a count to restore when its timeline is not 1:1.
+        self.source.encoding != Encoding::DsdMsb
+            && self.source.rate == self.wire.rate
+            && self.tempo.is_none()
+            && self.pregaps.iter().any(|&frames| frames != 0)
+    }
+
+    fn remember_paused_pregap(&mut self, output_delay: u64) {
+        self.paused_pregap = None;
+        let Ok((stats, heard)) = self.producer.position(output_delay) else {
+            return;
+        };
+        if stats.complete {
+            return;
+        }
+        let (source, remaining) = self.source_position(heard);
+        self.paused_pregap = remaining.or_else(|| {
+            // At the exact start, the producer may not have staged even
+            // the first silent frame yet. A direct seek marks the segment
+            // already seen, so it must not accidentally arm that gap.
+            let segment = self.gap_seen.map_or(0, |seen| seen + 1);
+            let (_, range) = self.segments.get(segment)?;
+            let frames = self.pregaps[segment];
+            (source == range.start && frames != 0).then_some(AuthoredPregap {
+                segment,
+                start: range.start,
+                frames,
+            })
+        });
+    }
+
     fn decode(
         &mut self,
         gain: &mut f64,
@@ -622,10 +700,7 @@ impl Session {
         loop {
             if self.gap_seen != Some(self.active_segment) {
                 self.gap_seen = Some(self.active_segment);
-                self.gap_pending = self.pregaps[self.active_segment];
-                if self.gap_pending != 0 {
-                    self.written_gaps.push((self.next, self.gap_pending));
-                }
+                self.stage_pregap(self.pregaps[self.active_segment]);
             }
             if self.gap_pending > 0 {
                 let n = self.gap_pending.min(BLOCK as u64) as usize;
@@ -1298,30 +1373,10 @@ impl Playback {
             // not a guessed zero delay, confirms the final tail has played.
             self.output.drain()?;
         }
-        let offset =
-            u128::from(heard) * u128::from(session.source.rate) / u128::from(session.wire.rate);
-        let offset = if session.tempo_ratio == 1.0 {
-            u64::try_from(offset).unwrap_or(u64::MAX)
-        } else {
-            (offset as f64 * session.tempo_ratio).floor() as u64
-        };
         let absolute = if stats.complete {
             session.next
         } else {
-            let mut source = session.baseline.saturating_add(offset);
-            // Transport consumes authored silence but source position remains at
-            // the next physical sample during the entire virtual segment.
-            for &(start, len) in &session.written_gaps {
-                if source < start {
-                    break;
-                }
-                if source < start.saturating_add(len) {
-                    source = start;
-                    break;
-                }
-                source -= len;
-            }
-            source.min(session.next)
+            session.source_position(heard).0
         };
         let &(_, last) = session
             .segments
@@ -1352,17 +1407,22 @@ impl Playback {
     }
 
     pub fn pause(&mut self) -> Result<(), PlaybackError> {
-        if self.paused_at.is_some() || self.session.is_none() {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        if self.paused_at.is_some() {
             return Ok(());
         }
-        if self.current.status == PlaybackStatus::Playing {
-            if self.output.set_active(false).is_err() {
-                self.output.stop()?;
-                self.released = true;
-            }
-        } else {
-            self.released = true;
+        let release = self.current.status != PlaybackStatus::Playing
+            || self.output.set_active(false).is_err();
+        // Take the checkpoint while corking, before a later release discards
+        // the backend's delay. An unreleased resume keeps the same queue.
+        if session.can_checkpoint_pregap() {
+            session.remember_paused_pregap(self.output.delay_frames());
+        }
+        if release {
             self.output.stop()?;
+            self.released = true;
         }
         self.current.status = PlaybackStatus::Paused;
         self.paused_at = Some(Instant::now());
@@ -1375,7 +1435,9 @@ impl Playback {
         }
         if self.released {
             self.released = false;
-            self.seek(self.current.absolute_frames)?;
+            let pregap = self.session.as_ref().and_then(|s| s.paused_pregap);
+            let absolute = pregap.map_or(self.current.absolute_frames, |gap| gap.start);
+            self.seek_inner(absolute, pregap)?;
         } else {
             self.output.set_active(true)?;
             self.current.status = PlaybackStatus::Playing;
@@ -1384,13 +1446,24 @@ impl Playback {
     }
 
     pub fn seek(&mut self, absolute: u64) -> Result<(), PlaybackError> {
+        self.seek_inner(absolute, None)
+    }
+
+    fn seek_inner(
+        &mut self,
+        absolute: u64,
+        resume_pregap: Option<AuthoredPregap>,
+    ) -> Result<(), PlaybackError> {
         let Some(old) = self.session.take() else {
             return Err(invalid("no track loaded"));
         };
-        let at = old
-            .segments
-            .iter()
-            .rposition(|(_, r)| r.start <= absolute && r.end.is_none_or(|end| absolute <= end));
+        let at = match resume_pregap {
+            Some(gap) => Some(gap.segment),
+            None => old
+                .segments
+                .iter()
+                .rposition(|(_, r)| r.start <= absolute && r.end.is_none_or(|end| absolute <= end)),
+        };
         let Some(at) = at else {
             self.session = Some(old);
             return Err(invalid("seek outside playback plan"));
@@ -1421,6 +1494,9 @@ impl Playback {
         next.gap_seen = Some(at);
         next.baseline = absolute;
         next.next = absolute;
+        if let Some(gap) = resume_pregap {
+            next.stage_pregap(gap.frames);
+        }
         let range = next.range();
         self.current.entry = Some(next.segments[at].0);
         self.current.absolute_frames = absolute;
@@ -3843,6 +3919,204 @@ mod tests {
         assert_eq!(old.devices, [Some("old".into()), Some("old".into())]);
         assert_eq!(old.seeks, [played.absolute_frames]);
         assert_eq!(old.wire, expected(played.absolute_frames as i32, 41));
+    }
+
+    fn session_with_pregap(
+        gap_frames: u64,
+        pause_release: Duration,
+    ) -> (Playback, Arc<Mutex<Trace>>) {
+        let sink = Harness {
+            quantum_frames: Some(10),
+            ..Harness::default()
+        };
+        let trace = sink.trace.clone();
+        let mut player = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                pause_release,
+                ..PlaybackOptions::default()
+            },
+        );
+        player
+            .play_segments(
+                Box::new(Synthetic {
+                    pos: 1,
+                    trace: trace.clone(),
+                }),
+                &[
+                    PlaybackSegment {
+                        entry: EntryId(1),
+                        range: TrackRange::new(1, Some(21)).unwrap(),
+                        pregap_frames: 0,
+                    },
+                    PlaybackSegment {
+                        entry: EntryId(2),
+                        range: TrackRange::new(21, Some(41)).unwrap(),
+                        pregap_frames: gap_frames,
+                    },
+                ],
+            )
+            .unwrap();
+        (player, trace)
+    }
+
+    #[test]
+    fn released_pause_preserves_the_remaining_authored_pregap() {
+        let (mut player, trace) = session_with_pregap(1764, Duration::ZERO);
+        player.poll().unwrap();
+        for _ in 0..12 {
+            player.poll().unwrap();
+        }
+        let before = player.current;
+        assert_eq!(
+            (before.entry, before.absolute_frames),
+            (Some(EntryId(2)), 21)
+        );
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.wire.len(), 120 * 4);
+            assert_eq!(trace.wire[..80], expected(1, 21));
+            assert_eq!(trace.wire[80..], [0; 100 * 4]);
+        }
+        player.pause().unwrap();
+        player.poll().unwrap();
+        assert_eq!(player.negotiated_format(), None);
+        player.resume().unwrap();
+        let after = player.poll().unwrap();
+        assert_ne!(before.epoch, after.epoch);
+        assert_eq!((after.absolute_frames, after.position_frames), (21, 0));
+        wait_eof(&mut player);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 2);
+        assert_eq!(trace.wire.len(), (1664 + 20) * 4, "remaining PREGAP frames");
+        assert!(trace.wire[..1664 * 4].iter().all(|&b| b == 0));
+        assert_eq!(trace.wire[1664 * 4..], expected(21, 41));
+    }
+
+    #[test]
+    fn corked_pause_keeps_the_same_pregap_queue_and_epoch() {
+        let (mut player, trace) = session_with_pregap(60, Duration::from_secs(60));
+        player.poll().unwrap();
+        for _ in 0..4 {
+            player.poll().unwrap();
+        }
+        let before = player.current;
+        player.pause().unwrap();
+        assert_eq!(player.poll().unwrap().absolute_frames, 21);
+        assert!(player.negotiated_format().is_some());
+        player.resume().unwrap();
+        assert_eq!(player.poll().unwrap().epoch, before.epoch);
+        wait_eof(&mut player);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 1);
+        assert!(trace.seeks.is_empty());
+        assert_eq!(trace.wire.len(), (20 + 60 + 20) * 4);
+        assert_eq!(trace.wire[..80], expected(1, 21));
+        assert_eq!(trace.wire[80..(20 + 60) * 4], [0; 60 * 4]);
+        assert_eq!(trace.wire[(20 + 60) * 4..], expected(21, 41));
+    }
+
+    #[test]
+    fn repeated_releases_only_restore_the_current_pregap_remainder() {
+        let (mut player, trace) = session_with_pregap(60, Duration::ZERO);
+        player.poll().unwrap();
+        for _ in 0..4 {
+            player.poll().unwrap();
+        }
+        player.pause().unwrap();
+        player.poll().unwrap();
+        player.resume().unwrap();
+        player.poll().unwrap();
+        player.poll().unwrap();
+        assert_eq!(trace.lock().unwrap().wire, [0; 10 * 4]);
+        player.pause().unwrap();
+        player.poll().unwrap();
+        player.resume().unwrap();
+        wait_eof(&mut player);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 3);
+        assert_eq!(trace.wire.len(), (30 + 20) * 4);
+        assert_eq!(trace.wire[..30 * 4], [0; 30 * 4]);
+        assert_eq!(trace.wire[30 * 4..], expected(21, 41));
+    }
+
+    #[test]
+    fn release_respects_exact_start_and_end_of_authored_pregap() {
+        for (elapsed, remaining) in [(0, 60), (60, 0)] {
+            let (mut player, trace) = session_with_pregap(60, Duration::ZERO);
+            player.poll().unwrap();
+            for _ in 0..(20 + elapsed) / 10 {
+                player.poll().unwrap();
+            }
+            assert_eq!(player.current.absolute_frames, 21);
+            player.pause().unwrap();
+            player.poll().unwrap();
+            player.resume().unwrap();
+            wait_eof(&mut player);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.wire.len(), (remaining + 20) * 4);
+            assert!(trace.wire[..remaining * 4].iter().all(|&byte| byte == 0));
+            assert_eq!(trace.wire[remaining * 4..], expected(21, 41));
+        }
+    }
+
+    #[test]
+    fn release_before_a_first_pregap_was_staged_preserves_it_in_full() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut player = Playback::new(Box::new(sink), PlaybackOptions::default());
+        player
+            .play_segments(
+                Box::new(Synthetic {
+                    pos: 1,
+                    trace: trace.clone(),
+                }),
+                &[PlaybackSegment {
+                    entry: EntryId(2),
+                    range: TrackRange::new(1, Some(21)).unwrap(),
+                    pregap_frames: 60,
+                }],
+            )
+            .unwrap();
+        player.pause().unwrap();
+        assert_eq!(player.negotiated_format(), None);
+        player.resume().unwrap();
+        wait_eof(&mut player);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.wire.len(), (60 + 20) * 4);
+        assert_eq!(trace.wire[..60 * 4], [0; 60 * 4]);
+        assert_eq!(trace.wire[60 * 4..], expected(1, 21));
+    }
+
+    #[test]
+    fn explicit_seek_and_stop_discard_an_old_pause_pregap_checkpoint() {
+        for stop in [false, true] {
+            let (mut player, trace) = session_with_pregap(60, Duration::ZERO);
+            player.poll().unwrap();
+            for _ in 0..4 {
+                player.poll().unwrap();
+            }
+            player.pause().unwrap();
+            player.poll().unwrap();
+            if stop {
+                player.stop().unwrap();
+                player
+                    .play(
+                        EntryId(2),
+                        Box::new(Synthetic {
+                            pos: 21,
+                            trace: trace.clone(),
+                        }),
+                        TrackRange::new(21, Some(41)).unwrap(),
+                    )
+                    .unwrap();
+            } else {
+                player.seek(21).unwrap();
+                player.resume().unwrap();
+            }
+            wait_eof(&mut player);
+            assert_eq!(trace.lock().unwrap().wire, expected(21, 41));
+        }
     }
 
     #[test]
