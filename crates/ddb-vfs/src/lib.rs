@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use ddb_plugin_api::{Media, VfsProvider};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -30,7 +30,19 @@ pub fn local_path(uri: &str) -> io::Result<PathBuf> {
     }
 }
 
+/// Open local media and obtain metadata from the very same open descriptor.
+/// URL schemes other than file are rejected before any network or archive I/O.
+pub fn open_local_with_metadata(uri: &str) -> io::Result<(Box<dyn Media>, Metadata)> {
+    let path = local_path(uri)?;
+    let (media, metadata) = Local::open_with_metadata(&path)?;
+    Ok((Box::new(media), metadata))
+}
+
 fn open_regular(path: &Path) -> io::Result<File> {
+    open_regular_with_metadata(path).map(|(file, _)| file)
+}
+
+fn open_regular_with_metadata(path: &Path) -> io::Result<(File, Metadata)> {
     if !path.metadata()?.is_file() {
         return Err(unsupported("not a regular media file"));
     }
@@ -42,10 +54,11 @@ fn open_regular(path: &Path) -> io::Result<File> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(unsupported("not a regular media file"));
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 struct Local {
@@ -54,15 +67,18 @@ struct Local {
 }
 impl Local {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = open_regular(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(unsupported("not a regular media file"));
-        }
-        Ok(Self {
-            file,
-            len: metadata.len(),
-        })
+        Self::open_with_metadata(path).map(|(media, _)| media)
+    }
+
+    fn open_with_metadata(path: &Path) -> io::Result<(Self, Metadata)> {
+        let (file, metadata) = open_regular_with_metadata(path)?;
+        Ok((
+            Self {
+                file,
+                len: metadata.len(),
+            },
+            metadata,
+        ))
     }
 }
 impl Read for Local {
@@ -641,6 +657,32 @@ impl VfsProvider for Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_metadata_belongs_to_the_open_descriptor() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.flac");
+        std::fs::write(&path, b"original bytes")?;
+        let uri = Url::from_file_path(&path).map_err(|()| invalid("test path not local"))?;
+        let (mut media, metadata) = open_local_with_metadata(uri.as_str())?;
+        let replacement = dir.path().join("new");
+        std::fs::write(&replacement, b"replacement with another size")?;
+        std::fs::rename(replacement, &path)?;
+        let mut bytes = Vec::new();
+        media.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"original bytes");
+        assert_eq!(media.byte_len(), Some(metadata.len()));
+        assert_eq!(metadata.len(), bytes.len() as u64);
+        assert_ne!(std::fs::metadata(&path)?.len(), metadata.len());
+        assert_eq!(
+            open_local_with_metadata("https://example.invalid/audio.flac")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported,
+        );
+        Ok(())
+    }
     use std::{
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
