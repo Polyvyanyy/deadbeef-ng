@@ -123,6 +123,27 @@ impl Field {
             empty,
             values: RefCell::new(Vec::new()),
         });
+        if !editable {
+            if let TrackPropertyValues::Common(values) = &field.original {
+                if !values.is_empty() {
+                    field.empty.set_visible(false);
+                    for value in values {
+                        let label = gtk::Label::builder()
+                            .label(value)
+                            .xalign(0.0)
+                            .selectable(true)
+                            .wrap(true)
+                            .wrap_mode(gtk::pango::WrapMode::WordChar)
+                            .margin_top(6)
+                            .build();
+                        field.list.append(&label);
+                    }
+                    return (row, field);
+                }
+            }
+            field.refresh_note();
+            return (row, field);
+        }
         if let TrackPropertyValues::Common(values) = &field.original {
             for value in values {
                 field.add_value(value);

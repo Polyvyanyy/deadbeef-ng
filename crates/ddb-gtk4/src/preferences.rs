@@ -24,6 +24,37 @@ fn backend_label(backend: AudioBackend) -> &'static str {
     }
 }
 
+fn effective_audio_backend(chosen: AudioBackend, available: &[AudioBackend]) -> AudioBackend {
+    if chosen != AudioBackend::Auto {
+        return chosen;
+    }
+    available
+        .iter()
+        .copied()
+        .find(|&backend| backend != AudioBackend::Auto)
+        .unwrap_or(AudioBackend::Auto)
+}
+
+fn explicit_dsd_device(backend: AudioBackend, id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 255 || id.chars().any(char::is_control) {
+        return false;
+    }
+    match backend {
+        AudioBackend::PipeWire => {
+            !["default", "auto", "sysdefault"]
+                .iter()
+                .any(|alias| id.eq_ignore_ascii_case(alias))
+                && !id.starts_with('@')
+                && !id.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        AudioBackend::Alsa => id
+            .strip_prefix("hw:")
+            .is_some_and(|card| !card.trim().is_empty()),
+        _ => false,
+    }
+}
+
 fn page() -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_start(18);
@@ -381,6 +412,8 @@ struct Form {
     device: gtk::Entry,
     device_note: gtk::Label,
     dsd: gtk::DropDown,
+    dsd_note: gtk::Label,
+    dop_confirm: gtk::CheckButton,
     playback: PlaybackPage,
     library: Option<LibraryPage>,
     original: PreferencesValues,
@@ -399,23 +432,43 @@ impl Form {
             .unwrap_or(AudioBackend::Auto)
     }
 
-    fn sync_dsd(&self) {
-        let direct =
-            self.backend() == AudioBackend::Alsa && self.device.text().trim().starts_with("hw:");
+    fn dsd_mode(&self) -> DsdSetting {
+        match self.dsd.selected() {
+            1 => DsdSetting::Native,
+            2 => DsdSetting::Dop,
+            _ => DsdSetting::Auto,
+        }
+    }
+
+    fn effective_backend(&self) -> AudioBackend {
+        effective_audio_backend(self.backend(), &self.available)
+    }
+
+    fn sync_dsd(&self, invalidate_confirmation: bool) {
+        let backend = self.effective_backend();
+        let direct = explicit_dsd_device(backend, &self.device.text());
         self.dsd.set_sensitive(direct);
-        if !direct {
+        if !direct && self.dsd_mode() != DsdSetting::Auto {
             self.dsd.set_selected(0);
         }
+        let mode = self.dsd_mode();
+        let confirm = direct && backend == AudioBackend::PipeWire && mode == DsdSetting::Dop;
+        if invalidate_confirmation || !confirm {
+            self.dop_confirm.set_active(false);
+        }
+        self.dop_confirm.set_visible(confirm);
+        self.dsd_note.set_label(match mode {
+            DsdSetting::Auto if !direct => "Auto converts DSD to PCM. For Native DSD or DoP, select a named PipeWire sink or an explicit ALSA hw: device.",
+            DsdSetting::Auto => "Auto converts DSD to PCM. Forced Native DSD and DoP require compatible hardware.",
+            DsdSetting::Native => "Requires native DSD support. There is no PCM fallback. Hardware support is not verified here.",
+            DsdSetting::Dop => "Requires a DoP-capable endpoint. There is no PCM fallback. Hardware support is not verified here.",
+        });
     }
 
     fn values(&self) -> PreferencesValues {
         let value = self.device.text();
         let value = value.trim();
-        let dsd = match self.dsd.selected() {
-            1 => DsdSetting::Native,
-            2 => DsdSetting::Dop,
-            _ => DsdSetting::Auto,
-        };
+        let dsd = self.dsd_mode();
         PreferencesValues {
             backend: self.backend(),
             device: if value.is_empty() {
@@ -424,7 +477,10 @@ impl Form {
                 Some(value.to_owned())
             },
             dsd,
-            pipewire_dop_confirmed: false,
+            pipewire_dop_confirmed: self.effective_backend() == AudioBackend::PipeWire
+                && dsd == DsdSetting::Dop
+                && explicit_dsd_device(AudioBackend::PipeWire, value)
+                && self.dop_confirm.is_active(),
             resume_previous: self.playback.resume.is_active(),
             resume_paused: self.playback.pause.is_active(),
             rg_source: selected(&RG_SOURCES, &self.playback.source),
@@ -575,10 +631,14 @@ fn build(
     }
     let device_note = note("");
     let dsd = gtk::DropDown::from_strings(&[
-        "Convert to PCM (default)",
+        "Auto (convert DSD to PCM)",
         "Native DSD",
         "DSD over PCM (DoP)",
     ]);
+    let dsd_note = note("");
+    let dop_confirm =
+        gtk::CheckButton::with_label("I verified that this PipeWire endpoint supports DoP");
+    dop_confirm.set_active(snapshot.values.pipewire_dop_confirmed);
     dsd.set_selected(match snapshot.values.dsd {
         DsdSetting::Auto => 0,
         DsdSetting::Native => 1,
@@ -589,7 +649,8 @@ fn build(
     row(&grid, 2, "Device ID", &device);
     grid.attach(&device_note, 1, 3, 1, 1);
     row(&grid, 4, "DSD playback", &dsd);
-    grid.attach(&note("Native DSD and DoP require an explicit ALSA hw: device. The selected hardware must support the chosen mode."), 1, 5, 1, 1);
+    grid.attach(&dsd_note, 1, 5, 1, 1);
+    grid.attach(&dop_confirm, 1, 6, 1, 1);
     audio.append(&grid);
     tabs.append_page(&audio, Some(&gtk::Label::new(Some("Sound"))));
 
@@ -634,7 +695,9 @@ fn build(
         devices: devices.clone(),
         device: device.clone(),
         device_note,
-        dsd,
+        dsd: dsd.clone(),
+        dsd_note,
+        dop_confirm,
         playback,
         library,
         notifications,
@@ -648,14 +711,20 @@ fn build(
         if let Some(form) = weak.upgrade() {
             form.device.set_text("");
             form.dsd.set_selected(0);
-            form.sync_dsd();
+            form.sync_dsd(true);
             form.devices();
         }
     });
     let weak = Rc::downgrade(&form);
     device.connect_changed(move |_| {
         if let Some(form) = weak.upgrade() {
-            form.sync_dsd();
+            form.sync_dsd(true);
+        }
+    });
+    let weak = Rc::downgrade(&form);
+    dsd.connect_selected_notify(move |_| {
+        if let Some(form) = weak.upgrade() {
+            form.sync_dsd(true);
         }
     });
     let weak = Rc::downgrade(&form);
@@ -683,12 +752,31 @@ fn build(
             window.close();
         }
     });
-    form.sync_dsd();
+    form.sync_dsd(false);
     form.devices();
     save.connect_clicked(move |button| {
         let values = form.values();
         if !form.available.contains(&values.backend) {
             form.status.set_label("Select an available output backend.");
+            return;
+        }
+        let backend = form.effective_backend();
+        if values.dsd != DsdSetting::Auto
+            && !values
+                .device
+                .as_deref()
+                .is_some_and(|id| explicit_dsd_device(backend, id))
+        {
+            form.status
+                .set_label("Choose a named PipeWire sink or an explicit ALSA hw: device.");
+            return;
+        }
+        if backend == AudioBackend::PipeWire
+            && values.dsd == DsdSetting::Dop
+            && !values.pipewire_dop_confirmed
+        {
+            form.status
+                .set_label("Confirm DoP support for the selected PipeWire endpoint before saving.");
             return;
         }
         let form = form.clone();
@@ -814,6 +902,35 @@ mod tests {
     }
 
     #[test]
+    fn forced_dsd_requires_an_exact_named_pipewire_or_direct_alsa_target() {
+        use AudioBackend::*;
+        assert_eq!(
+            effective_audio_backend(Auto, &[Auto, PipeWire, Alsa, Null]),
+            PipeWire
+        );
+        assert_eq!(effective_audio_backend(Auto, &[Auto, Alsa, Null]), Alsa);
+        assert_eq!(effective_audio_backend(Null, &[Auto, PipeWire, Null]), Null);
+        for alias in [
+            "",
+            "default",
+            "AuTo",
+            "sysdefault",
+            "@DEFAULT_AUDIO_SINK@",
+            "149",
+            "pw\nnode",
+        ] {
+            assert!(!explicit_dsd_device(PipeWire, alias), "{alias:?}");
+        }
+        assert!(explicit_dsd_device(PipeWire, "alsa_output.synthetic.dac"));
+        assert!(explicit_dsd_device(PipeWire, "synthetic.Вход"));
+        assert!(explicit_dsd_device(Alsa, "hw:CARD=Test"));
+        for id in ["", "hw:", "default", "plughw:Test"] {
+            assert!(!explicit_dsd_device(Alsa, id));
+        }
+        assert!(!explicit_dsd_device(Null, "alsa_output.synthetic.dac"));
+    }
+
+    #[test]
     fn preferences_save_typed_playback_library_and_interface_values() {
         if std::env::var_os("DDB_TEST_GTK").is_none() {
             return;
@@ -850,7 +967,12 @@ mod tests {
             service.clone(),
             PreferencesSnapshot {
                 values: seed.clone(),
-                backends: vec![AudioBackend::Auto, AudioBackend::Null],
+                backends: vec![
+                    AudioBackend::Auto,
+                    AudioBackend::PipeWire,
+                    AudioBackend::Alsa,
+                    AudioBackend::Null,
+                ],
                 current_backend: AudioBackend::Null,
                 medialib_available: true,
                 notifications_available: true,
@@ -871,6 +993,78 @@ mod tests {
             tab_labels,
             ["Sound", "Playback", "GUI/Misc", "Media Library"]
         );
+
+        let sound = notebook.nth_page(Some(0)).unwrap();
+        let output = descendants::<gtk::Grid>(&sound).remove(0);
+        let backend = output
+            .child_at(1, 0)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap();
+        let target = output.child_at(1, 2).and_downcast::<gtk::Entry>().unwrap();
+        let mode = output
+            .child_at(1, 4)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap();
+        let verified = output
+            .child_at(1, 6)
+            .and_downcast::<gtk::CheckButton>()
+            .unwrap();
+        assert!(!mode.is_sensitive(), "Null always converts to PCM");
+        assert_eq!(mode.selected(), 0);
+        backend.set_selected(1);
+        assert!(!mode.is_sensitive(), "a backend alone is not a device");
+        target.set_text("@DEFAULT_AUDIO_SINK@");
+        assert!(
+            !mode.is_sensitive(),
+            "the routing alias is not an explicit sink"
+        );
+        target.set_text("alsa_output.synthetic.a");
+        assert!(mode.is_sensitive());
+        mode.set_selected(1);
+        assert!(
+            !verified.is_visible(),
+            "Native does not use the DoP assertion"
+        );
+        mode.set_selected(2);
+        assert!(verified.is_visible() && !verified.is_active());
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(descendants::<gtk::Label>(window.upcast_ref())
+            .iter()
+            .any(|label| { label.label().contains("Confirm DoP support") }));
+        verified.set_active(true);
+        target.set_text("alsa_output.synthetic.b");
+        assert!(
+            !verified.is_active(),
+            "new named endpoint invalidates DoP confirmation"
+        );
+        verified.set_active(true);
+        mode.set_selected(1);
+        mode.set_selected(2);
+        assert!(
+            !verified.is_active(),
+            "changing the DSD mode invalidates confirmation"
+        );
+        verified.set_active(true);
+        backend.set_selected(2);
+        assert!(!verified.is_active() && !mode.is_sensitive());
+        assert_eq!(mode.selected(), 0);
+        target.set_text("hw:CARD=Synthetic");
+        assert!(mode.is_sensitive());
+        mode.set_selected(2);
+        assert!(
+            !verified.is_visible(),
+            "ALSA hw does not use the PipeWire confirmation"
+        );
+        backend.set_selected(0);
+        assert!(!mode.is_sensitive(), "Auto still needs an explicit device");
+        target.set_text("alsa_output.synthetic.final");
+        assert!(
+            mode.is_sensitive(),
+            "Auto resolves to the first available backend, not current Null"
+        );
+        mode.set_selected(2);
+        assert!(verified.is_visible() && !verified.is_active());
+        verified.set_active(true);
 
         let playback = notebook.nth_page(Some(1)).unwrap();
         let pause = check_button(&playback, "Always resume in a paused state");
@@ -937,6 +1131,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(4);
         let context = glib::MainContext::default();
         let expected = PreferencesValues {
+            backend: AudioBackend::Auto,
+            device: Some("alsa_output.synthetic.final".into()),
+            dsd: DsdSetting::Dop,
+            pipewire_dop_confirmed: true,
             resume_previous: true,
             resume_paused: false,
             rg_source: ReplayGainSourceSetting::Album,
