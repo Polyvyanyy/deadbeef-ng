@@ -74,6 +74,7 @@ fn entry() -> io::Result<()> {
         Invocation::Start {
             headless,
             output,
+            device,
             mut paths,
             remote,
         } => {
@@ -82,7 +83,13 @@ fn entry() -> io::Result<()> {
             let addr = Address::current()?;
             let server = match addr.listen() {
                 Ok(server) => server,
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse && !headless && remote.is_none() => {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && !headless
+                        && remote.is_none()
+                        && output.is_none()
+                        && device.is_none() =>
+                {
                     let request = if paths.is_empty() {
                         Request::Raise
                     } else {
@@ -114,6 +121,7 @@ fn entry() -> io::Result<()> {
                 server,
                 headless || !cfg!(feature = "gtk4"),
                 output,
+                device,
                 paths,
                 remote,
             )?;
@@ -192,6 +200,7 @@ fn run(
     server: Server,
     headless: bool,
     selection: Option<Output>,
+    device: Option<String>,
     inputs: Vec<String>,
     _remote: Option<PreparedRemote>,
 ) -> io::Result<()> {
@@ -209,7 +218,8 @@ fn run(
         .unwrap_or_default();
     network::configure(&prefs);
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
-    let (selected, audio_options, device_profile) = preferences::audio_setup(selection, &prefs)?;
+    let (selected, audio_options, device_profile) =
+        preferences::audio_setup(selection, device.as_deref(), &prefs)?;
     let (player, state_path) = match state_path {
         Some(path) => match Player::load_session(&path) {
             Ok(player) => (player, Some(path)),

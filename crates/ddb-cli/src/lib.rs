@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
 pub const HELP: &str =
-    "Usage: deadbeef-rs [--headless] [--output pipewire|alsa|null] [FILE|URI ...]
+    "Usage: deadbeef-rs [--headless] [--output pipewire|alsa|null] [--device ID] [FILE|URI ...]
        deadbeef-rs [--status|--play|--pause|--play-pause|--stop|--next|--prev|--quit]
        deadbeef-rs --queue [--] FILE|URI ...
        deadbeef-rs --volume [PERCENT|+PERCENT|-PERCENT|DECIBELSdB]
@@ -66,6 +66,7 @@ pub enum Invocation {
     Start {
         headless: bool,
         output: Option<Output>,
+        device: Option<String>,
         paths: Vec<String>,
         remote: Option<RemoteOptions>,
     },
@@ -128,6 +129,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
     let mut args = args.into_iter().peekable();
     let (mut headless, mut output, mut paths, mut positional) = (false, None, Vec::new(), false);
     let mut client = None;
+    let mut device = None;
     let mut probe_audio = false;
     let mut remote_enabled = false;
     let mut remote_bind = None;
@@ -182,6 +184,22 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
                     Some("null") => Output::Null,
                     _ => return Err(ParseError("--output expects pipewire, alsa or null".into())),
                 });
+                continue;
+            }
+            "--device" if device.is_none() => {
+                let id = args
+                    .next()
+                    .filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= 255
+                            && !id.starts_with("--")
+                            && id == id.trim()
+                            && !id.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| {
+                        ParseError("--device expects an exact output device ID".into())
+                    })?;
+                device = Some(id);
                 continue;
             }
             "--status" => Request::Status,
@@ -249,6 +267,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
         return if client.is_none()
             && !headless
             && output.is_none()
+            && device.is_none()
             && paths.is_empty()
             && remote.is_none()
         {
@@ -261,10 +280,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
         None => Ok(Invocation::Start {
             headless,
             output,
+            device,
             paths,
             remote,
         }),
-        Some(request) if !headless && output.is_none() && paths.is_empty() && remote.is_none() => {
+        Some(request)
+            if !headless
+                && output.is_none()
+                && device.is_none()
+                && paths.is_empty()
+                && remote.is_none() =>
+        {
             Ok(Invocation::Client(request))
         }
         Some(_) => Err(ParseError(
@@ -305,6 +331,17 @@ mod tests {
             p(&["--", "--probe-audio"]),
             Ok(Invocation::Start { .. })
         ));
+    }
+
+    #[test]
+    fn explicit_device_is_a_startup_selection_not_an_ipc_command() {
+        assert!(matches!(
+            p(&["--output", "pipewire", "--device", "named.id"]).unwrap(),
+            Invocation::Start { device: Some(id), output: Some(Output::PipeWire), .. } if id == "named.id"
+        ));
+        assert!(p(&["--device"]).is_err());
+        assert!(p(&["--device", "named.id", "--status"]).is_err());
+        assert!(p(&["--device", "named.id", "--probe-audio"]).is_err());
     }
 
     #[test]

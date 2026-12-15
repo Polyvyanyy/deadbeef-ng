@@ -230,6 +230,7 @@ impl ReplayPreferences {
 
 pub fn audio_setup(
     selection: Option<Output>,
+    device: Option<&str>,
     prefs: &Preferences,
 ) -> io::Result<(Output, PlaybackOptions, ResolvedProfile)> {
     let backend = output_kind(selection.or(configured_output(prefs)))?;
@@ -245,6 +246,9 @@ pub fn audio_setup(
     } else {
         saved_options(prefs)
     };
+    if let Some(device) = device {
+        options.device = Some(device.to_owned());
+    }
     let profile_backend = match backend {
         Output::PipeWire => OutputBackend::PipeWire,
         Output::Alsa => OutputBackend::Alsa,
@@ -726,19 +730,27 @@ mod gtk_settings {
                 },
             )?;
             profiles.write_preferences(&mut prefs)?;
-            assert!(audio_setup(None, &prefs).is_err());
+            assert!(audio_setup(None, None, &prefs).is_err());
             profiles.set_dop_confirmed(&first, true)?;
             profiles.write_preferences(&mut prefs)?;
-            let (_, options, profile) = audio_setup(None, &prefs)?;
+            let (_, options, profile) = audio_setup(None, None, &prefs)?;
             assert_eq!(options.dsd_mode, DsdMode::Dop);
             assert_eq!(profile.profile().pre_roll_ms, 123);
             assert!(profile.dop_allowed() && profile.profile().bit_perfect);
+            let (_, overridden, exact) =
+                audio_setup(Some(Output::PipeWire), Some("second.sink"), &prefs)?;
+            assert_eq!(overridden.dsd_mode, DsdMode::Native);
+            assert_eq!(exact.profile().pre_roll_ms, 417);
+            assert_eq!(
+                prefs.components["output"]["device"].as_str(),
+                Some("first.sink")
+            );
             prefs.set(Some("output"), "device", "second.sink".into());
-            let (_, options, profile) = audio_setup(None, &prefs)?;
+            let (_, options, profile) = audio_setup(None, None, &prefs)?;
             assert_eq!(options.dsd_mode, DsdMode::Native);
             assert_eq!(profile.profile().pre_roll_ms, 417);
             assert!(!profile.dop_allowed() && !profile.profile().bit_perfect);
-            let (_, options, profile) = audio_setup(Some(Output::Null), &prefs)?;
+            let (_, options, profile) = audio_setup(Some(Output::Null), None, &prefs)?;
             assert_eq!(options.dsd_mode, DsdMode::Auto);
             assert_eq!(profile.profile().pre_roll_ms, 0);
             assert!(!profile.is_exact_profile());
@@ -800,11 +812,11 @@ mod gtk_settings {
                 prefs.components["future"]["unrelated"].as_bool(),
                 Some(true)
             );
-            let (backend, audio, _) = audio_setup(None, &prefs)?;
+            let (backend, audio, _) = audio_setup(None, None, &prefs)?;
             assert_eq!(backend, Output::Alsa);
             assert_eq!(audio.device.as_deref(), Some("hw:CARD=Example,DEV=0"));
             assert_eq!(audio.dsd_mode, DsdMode::Dop);
-            let (backend, overridden, _) = audio_setup(Some(Output::Null), &prefs)?;
+            let (backend, overridden, _) = audio_setup(Some(Output::Null), None, &prefs)?;
             assert_eq!(backend, Output::Null);
             assert_eq!(overridden.device, None);
             assert_eq!(overridden.dsd_mode, DsdMode::Auto);
@@ -832,7 +844,9 @@ mod gtk_settings {
             settings.pipewire_dop_confirmed = false;
             store.save(settings.clone())?;
             assert_eq!(
-                audio_setup(None, &Preferences::load(&path)?)?.1.dsd_mode,
+                audio_setup(None, None, &Preferences::load(&path)?)?
+                    .1
+                    .dsd_mode,
                 DsdMode::Native
             );
 
@@ -841,18 +855,20 @@ mod gtk_settings {
             settings.pipewire_dop_confirmed = true;
             store.save(settings.clone())?;
             let mut prefs = Preferences::load(&path)?;
-            let (backend, options, _) = audio_setup(None, &prefs)?;
+            let (backend, options, _) = audio_setup(None, None, &prefs)?;
             assert_eq!(backend, Output::PipeWire);
             assert_eq!(options.dsd_mode, DsdMode::Dop);
             assert_eq!(options.device.as_deref(), Some("test.output.dsd"));
             prefs.set(Some("output"), "device", "changed.output".into());
-            assert!(audio_setup(None, &prefs).is_err());
+            assert!(audio_setup(None, None, &prefs).is_err());
 
             settings.dsd = DsdSetting::Auto;
             store.save(settings)?;
             assert!(!store.load()?.values.pipewire_dop_confirmed);
             assert_eq!(
-                audio_setup(None, &Preferences::load(&path)?)?.1.dsd_mode,
+                audio_setup(None, None, &Preferences::load(&path)?)?
+                    .1
+                    .dsd_mode,
                 DsdMode::Auto
             );
             Ok(())
