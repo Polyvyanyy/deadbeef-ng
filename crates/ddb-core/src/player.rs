@@ -814,6 +814,7 @@ impl State {
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
         self.playhead.source_format = None;
+        self.playhead.source_codec = None;
         self.playhead.wire_format = None;
         self.signal_path = None;
         self.signal_path_failure = None;
@@ -870,6 +871,7 @@ impl State {
         self.playhead.seekable = false;
         self.playhead.entry = None;
         self.playhead.source_format = None;
+        self.playhead.source_codec = None;
         self.playhead.wire_format = None;
         self.signal_path = None;
         self.signal_path_failure = None;
@@ -1231,6 +1233,9 @@ impl State {
                     .length_frames
                     .map_or(target, |limit| target.min(limit));
                 self.playhead.position_frames = target;
+                // Do not carry codec evidence through a seek until the
+                // playback owner confirms the decoder handling it.
+                self.playhead.source_codec = None;
                 if self.history_from.is_some() {
                     self.history_from = Some(target);
                 }
@@ -2039,11 +2044,13 @@ impl Player {
         }
         let entry = state.playhead.entry;
         let source_format = state.playhead.source_format;
+        let source_codec = state.playhead.source_codec;
         let wire_format = state.playhead.wire_format;
         update(&mut state.playhead);
         state.playhead.epoch = epoch;
         state.playhead.entry = entry;
         state.playhead.source_format = source_format;
+        state.playhead.source_codec = source_codec;
         state.playhead.wire_format = wire_format;
         state.changed();
         true
@@ -2215,17 +2222,33 @@ impl Player {
         true
     }
 
-    /// Report the original decoder format, not the negotiated output format.
+    /// Report the original decoder format, without codec evidence.
     pub fn report_source_format(&self, epoch: u64, format: Format) -> bool {
+        self.report_decoded_source(epoch, format, None)
+    }
+
+    /// Report source facts from the accepted decoder before conversion,
+    /// not from the output transport. `None` explicitly clears codec
+    /// evidence; stale epochs or invalid pairs leave the snapshot untouched.
+    pub fn report_decoded_source(
+        &self,
+        epoch: u64,
+        format: Format,
+        codec: Option<SourceCodec>,
+    ) -> bool {
         let mut state = self.lock();
         if state.playhead.epoch != epoch
             || state.playhead.entry.is_none()
             || format.validate().is_err()
+            || (codec == Some(SourceCodec::Tta)
+                && !matches!(format.encoding, ddb_plugin_api::Encoding::S32 { .. }))
         {
             return false;
         }
-        let mut changed = state.playhead.source_format != Some(format);
+        let mut changed =
+            state.playhead.source_format != Some(format) || state.playhead.source_codec != codec;
         state.playhead.source_format = Some(format);
+        state.playhead.source_codec = codec;
         if let Some(path) = &mut state.signal_path {
             if path.source != Some(format) {
                 Arc::make_mut(path).source = Some(format);
@@ -3440,6 +3463,79 @@ mod tests {
         assert_eq!(stopped.source_format, None);
         assert!(!player.report_source_format(recovery.epoch, pcm));
         assert!(!player.report_source_format(stopped.epoch, pcm));
+    }
+
+    #[test]
+    fn verified_source_codec_is_atomic_and_never_carried_to_a_new_seek_or_entry() -> io::Result<()>
+    {
+        use ddb_plugin_api::Encoding;
+
+        let (player, _, ids) = loaded();
+        let native = Format {
+            rate: 96_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::S32 { valid_bits: 24 },
+        };
+        let tta = Some(SourceCodec::Tta);
+        assert!(!player.report_decoded_source(player.snapshot().playhead.epoch, native, tta));
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let opening = player.snapshot();
+        let epoch = opening.playhead.epoch;
+        assert!(!player.report_decoded_source(epoch, Format { rate: 0, ..native }, tta));
+        assert!(!player.report_decoded_source(
+            epoch,
+            Format {
+                encoding: Encoding::F32,
+                ..native
+            },
+            tta
+        ));
+        assert_eq!(player.snapshot(), opening);
+
+        assert!(player.report_decoded_source(epoch, native, tta));
+        let observed = player.snapshot();
+        assert_eq!(observed.playhead.source_format, Some(native));
+        assert_eq!(observed.playhead.source_codec, tta);
+        assert_eq!(observed.version, opening.version + 1);
+        assert!(player.report_decoded_source(epoch, native, tta));
+        assert_eq!(player.snapshot(), observed);
+        assert!(player.update_playhead(epoch, |head| head.source_codec = None));
+        assert_eq!(player.snapshot().playhead.source_codec, tta);
+        assert!(player.report_ready(epoch, 48_000, Some(96_000), true));
+
+        assert!(player
+            .apply(Command::Seek {
+                epoch: epoch.wrapping_add(1),
+                target: SeekTarget::AbsoluteFrames(22),
+            })
+            .is_err());
+        assert_eq!(player.snapshot().playhead.source_codec, tta);
+        player.apply(Command::Seek {
+            epoch,
+            target: SeekTarget::AbsoluteFrames(42),
+        })?;
+        let seeking = player.snapshot().playhead;
+        assert_eq!(seeking.source_codec, None);
+        assert_eq!(seeking.source_format, Some(native));
+        assert_eq!(seeking.epoch, epoch);
+        assert_eq!(seeking.position_frames, 42);
+        assert!(player.report_decoded_source(epoch, native, tta));
+        assert!(player.report_source_format(epoch, native));
+        assert_eq!(player.snapshot().playhead.source_codec, None);
+        assert!(player.report_decoded_source(epoch, native, tta));
+
+        player.apply(Command::PlayEntry(ids[1]))?;
+        let next = player.snapshot().playhead;
+        assert!(next.source_format.is_none() && next.source_codec.is_none());
+        assert!(!player.report_decoded_source(epoch, native, tta));
+        assert_eq!(player.snapshot().playhead, next);
+        assert!(player.report_decoded_source(next.epoch, native, tta));
+        assert!(player.report_terminal_error(next.epoch, "synthetic decoder failure"));
+        let stopped = player.snapshot().playhead;
+        assert!(stopped.source_format.is_none() && stopped.source_codec.is_none());
+        assert!(!player.report_decoded_source(next.epoch, native, tta));
+        Ok(())
     }
 
     #[test]

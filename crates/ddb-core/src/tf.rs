@@ -1,3 +1,4 @@
+use crate::SourceCodec;
 use ddb_plugin_api::Track;
 use std::{borrow::Cow, collections::BTreeMap, io};
 use unicode_width::UnicodeWidthStr;
@@ -300,6 +301,13 @@ enum RenderMode {
     Legacy,
     SortKey,
     ObservedChannels,
+    ObservedMedia(Option<SourceCodec>),
+}
+
+impl RenderMode {
+    fn observed_channels(self) -> bool {
+        matches!(self, Self::ObservedChannels | Self::ObservedMedia(_))
+    }
 }
 
 struct Eval<'a, 'b> {
@@ -336,6 +344,18 @@ impl Program {
     /// fields behave exactly as in [Self::render].
     pub fn render_with_observed_channels(&self, context: &Context<'_>) -> io::Result<Rendered> {
         self.render_in_mode(context, RenderMode::ObservedChannels)
+    }
+
+    /// Render live channels and codec from current decoder observations,
+    /// without falling back to metadata or guessing from the filename.
+    /// The independent container field `%format%` stays unknown.
+    /// All other fields retain their standard interpretation.
+    pub fn render_with_observed_media(
+        &self,
+        context: &Context<'_>,
+        codec: Option<SourceCodec>,
+    ) -> io::Result<Rendered> {
+        self.render_in_mode(context, RenderMode::ObservedMedia(codec))
     }
 
     pub(crate) fn render_sort_key(&self, context: &Context<'_>) -> io::Result<String> {
@@ -588,7 +608,7 @@ impl Eval<'_, '_> {
     }
 
     fn channels(&self) -> Option<String> {
-        let raw = if self.mode == RenderMode::ObservedChannels {
+        let raw = if self.mode.observed_channels() {
             self.ctx.channels.filter(|&n| n != 0)?.to_string()
         } else {
             // Unknown channels use the historic stereo display for real track rows.
@@ -760,7 +780,11 @@ impl Eval<'_, '_> {
             }
             "channels" => self.channels(),
             "bitrate" => tag(&["bitrate", ":bitrate"]),
-            "codec" => tag(&["codec", "filetype", ":filetype"]),
+            "codec" => match self.mode {
+                RenderMode::ObservedMedia(codec) => codec.map(|codec| codec.label().to_owned()),
+                _ => tag(&["codec", "filetype", ":filetype"]),
+            },
+            "format" if matches!(self.mode, RenderMode::ObservedMedia(_)) => None,
             "filesize" => file_size(),
             "filesize_natural" => file_size()
                 .and_then(|size| size.parse().ok())
@@ -1280,7 +1304,7 @@ impl Eval<'_, '_> {
             "channels" if args.is_empty() => {
                 return Ok(match self.channels() {
                     Some(label) => Value::text(label, true),
-                    None if self.mode == RenderMode::ObservedChannels => Value::missing(),
+                    None if self.mode.observed_channels() => Value::missing(),
                     None => Value::default(),
                 });
             }
@@ -1659,6 +1683,46 @@ mod tests {
         assert_eq!(live()?.1, "|");
         assert!(player.report_source_format(second, five));
         assert_eq!(live()?.1, "5|5");
+        Ok(())
+    }
+
+    #[test]
+    fn live_codec_is_neither_a_tag_nor_a_container_or_filename_guess() -> io::Result<()> {
+        let mut track = ddb_playlist::uri_track("/synthetic/looks-like.tta");
+        track.tags.insert("codec".into(), vec!["File tag".into()]);
+        track
+            .tags
+            .insert("format".into(), vec!["Container tag".into()]);
+        track.tags.insert("channels".into(), vec!["6".into()]);
+        let program =
+            Program::compile("%codec%|%format%|%channels%|[codec: %codec%]|$if2(%codec%,unknown)")?;
+        let mut context = Context {
+            track: Some(&track),
+            ..Context::default()
+        };
+        assert_eq!(
+            program.render(&context)?.text,
+            "File tag|Container tag|6|codec: File tag|File tag"
+        );
+        assert_eq!(
+            program.render_with_observed_channels(&context)?.text,
+            "File tag|Container tag||codec: File tag|File tag"
+        );
+        assert_eq!(
+            program.render_with_observed_media(&context, None)?.text,
+            "||||unknown"
+        );
+        context.channels = Some(2);
+        assert_eq!(
+            program
+                .render_with_observed_media(&context, Some(SourceCodec::Tta))?
+                .text,
+            "TTA||stereo|codec: TTA|TTA"
+        );
+        assert_eq!(
+            program.render_with_observed_media(&context, None)?.text,
+            "||stereo||unknown"
+        );
         Ok(())
     }
 

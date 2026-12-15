@@ -33,6 +33,21 @@ pub enum ShuffleMode {
     Folders,
 }
 
+/// A codec positively identified by the native source decoder, not a
+/// filename suffix, container label, metadata tag or output encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceCodec {
+    Tta,
+}
+
+impl SourceCodec {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tta => "TTA",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Playhead {
     pub epoch: u64,
@@ -43,6 +58,8 @@ pub struct Playhead {
     pub rate_hz: u32,
     /// Decoder-reported format before conversion; separate from the playhead clock.
     pub source_format: Option<Format>,
+    /// Codec evidence for this playback epoch, if reported by the decoder.
+    pub source_codec: Option<SourceCodec>,
     /// Transport format accepted by the output; it does not describe the graph or DAC.
     pub wire_format: Option<WireFormat>,
     pub seekable: bool,
