@@ -1,6 +1,7 @@
 //! GTK front end. Only commands and immutable state cross into the player.
 #![forbid(unsafe_code)]
 
+mod appearance;
 mod bookmarks;
 mod chrome;
 mod converter;
@@ -54,6 +55,22 @@ pub fn run_with_files(
     raise: Arc<AtomicBool>,
     files: Option<Arc<dyn files::FileControl>>,
 ) -> glib::ExitCode {
+    run_with_files_and_appearance(
+        control,
+        stop,
+        raise,
+        files,
+        files::AppearanceSettings::default(),
+    )
+}
+
+pub fn run_with_files_and_appearance(
+    control: Arc<dyn Control>,
+    stop: Arc<AtomicBool>,
+    raise: Arc<AtomicBool>,
+    files: Option<Arc<dyn files::FileControl>>,
+    appearance: files::AppearanceSettings,
+) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
         eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
         return glib::ExitCode::FAILURE;
@@ -69,6 +86,7 @@ pub fn run_with_files(
         }
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.add_css_class("ddb-window");
+        appearance::decorate(&panel, appearance);
         let model = PlaylistModel::default();
         let window = gtk::ApplicationWindow::builder()
             .application(app)

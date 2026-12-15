@@ -335,8 +335,23 @@ pub struct DspFirInfo {
     pub frames: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaylistDensity {
+    Compact,
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppearanceSettings {
+    pub playlist_density: PlaylistDensity,
+    pub alternating_rows: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesValues {
+    pub appearance: AppearanceSettings,
     pub backend: AudioBackend,
     pub device: Option<String>,
     pub dsd: DsdSetting,

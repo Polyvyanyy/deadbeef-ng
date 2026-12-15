@@ -442,13 +442,32 @@ pub fn audio_setup(
 mod gtk_settings {
     use super::*;
     use ddb_gtk4::files::{
-        AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting, DspSettings,
-        PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
-        ReplayGainSourceSetting,
+        AppearanceSettings, AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting,
+        DspSettings, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
+        ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
+
+    pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
+        let settings = prefs.components.get("appearance");
+        let playlist_density = settings
+            .and_then(|values| values.get("playlist_density"))
+            .and_then(|value| value.as_str());
+        let alternating_rows = settings
+            .and_then(|values| values.get("alternating_rows"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        AppearanceSettings {
+            playlist_density: match playlist_density {
+                Some("compact") => PlaylistDensity::Compact,
+                Some("relaxed") => PlaylistDensity::Relaxed,
+                _ => PlaylistDensity::Normal,
+            },
+            alternating_rows,
+        }
+    }
 
     pub struct Settings {
         path: PathBuf,
@@ -561,6 +580,7 @@ mod gtk_settings {
             );
             Ok(PreferencesSnapshot {
                 values: PreferencesValues {
+                    appearance: appearance_settings(&prefs),
                     backend: model(configured_output(&prefs)),
                     device: audio.device,
                     dsd: match audio.dsd_mode {
@@ -727,6 +747,17 @@ mod gtk_settings {
                 DitherSetting::Tpdf => "tpdf",
                 DitherSetting::NoiseShaped => "noise_shaped",
             };
+            let density = match values.appearance.playlist_density {
+                PlaylistDensity::Compact => "compact",
+                PlaylistDensity::Normal => "normal",
+                PlaylistDensity::Relaxed => "relaxed",
+            };
+            prefs.set(Some("appearance"), "playlist_density", density.into());
+            prefs.set(
+                Some("appearance"),
+                "alternating_rows",
+                values.appearance.alternating_rows.into(),
+            );
             prefs.set(Some("dsp"), "bs2b", bs2b.into());
             prefs.set(Some("dsp"), "fir_wav", wav.into());
             prefs.set(Some("output"), "dither", dither.into());
@@ -1035,6 +1066,38 @@ mod gtk_settings {
     #[cfg(test)]
     mod profile_tests {
         use super::*;
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn appearance_round_trips_only_supported_playlist_display_settings() -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("preferences.json");
+            let settings = Settings::new(path.clone(), Output::Null);
+            assert_eq!(
+                appearance_settings(&Preferences::default()),
+                AppearanceSettings::default()
+            );
+            let mut values = settings.load()?.values;
+            values.backend = AudioBackend::Null;
+            values.appearance = AppearanceSettings {
+                playlist_density: PlaylistDensity::Compact,
+                alternating_rows: true,
+            };
+            settings.save(values.clone())?;
+            let saved = Preferences::load(&path)?;
+            assert_eq!(appearance_settings(&saved), values.appearance);
+            assert_eq!(settings.load()?.values.appearance, values.appearance);
+
+            let mut unknown = saved;
+            unknown.set(Some("appearance"), "playlist_density", "unknown".into());
+            unknown.set(
+                Some("appearance"),
+                "alternating_rows",
+                "not-a-boolean".into(),
+            );
+            assert_eq!(appearance_settings(&unknown), AppearanceSettings::default());
+            Ok(())
+        }
 
         #[test]
         fn saves_and_removes_only_the_exact_profile_and_imports_without_applying() -> io::Result<()>
@@ -1349,4 +1412,4 @@ mod gtk_settings {
 }
 
 #[cfg(feature = "gtk4")]
-pub use gtk_settings::Settings;
+pub use gtk_settings::{appearance_settings, Settings};

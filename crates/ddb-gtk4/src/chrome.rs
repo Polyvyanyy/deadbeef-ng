@@ -21,6 +21,11 @@ const CSS: &str = "
 .ddb-playlist-header { padding: 3px 7px; border-bottom: 1px solid alpha(currentColor, 0.20); }
 .ddb-playlist row { padding: 0; }
 .ddb-track-cells { padding: 2px 7px; min-height: 21px; }
+.ddb-compact .ddb-track-cells { padding: 1px 7px; min-height: 17px; }
+.ddb-relaxed .ddb-track-cells { padding: 4px 7px; min-height: 27px; }
+.ddb-alternating row:not(:selected) .ddb-track-cells.ddb-odd:not(.ddb-current-track) {
+    background: alpha(currentColor, 0.06);
+}
 .ddb-track-cells.ddb-current-track { background: alpha(currentColor, 0.14); }
 .ddb-playlist-group { padding: 3px 7px; }
 .ddb-status { padding: 5px 9px; border-top: 1px solid alpha(currentColor, 0.15); }

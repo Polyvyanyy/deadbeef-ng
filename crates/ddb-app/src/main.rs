@@ -358,7 +358,13 @@ fn run(
                 front
             };
             let front = Arc::new(front);
-            let code = ddb_gtk4::run_with_files(player.clone(), stop.clone(), raise, Some(front));
+            let code = ddb_gtk4::run_with_files_and_appearance(
+                player.clone(),
+                stop.clone(),
+                raise,
+                Some(front),
+                preferences::appearance_settings(&prefs),
+            );
             if code.value() == 0 {
                 Ok(())
             } else {

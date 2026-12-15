@@ -1,5 +1,6 @@
 //! Persistent application preferences. Requests always go through the player.
 use crate::{
+    appearance::AppearancePage,
     chrome, device_profile, dsd_fir,
     dsp_preferences::DspPage,
     files::{
@@ -633,6 +634,7 @@ struct Form {
     fir: Option<dsd_fir::FirPanel>,
     dop_confirm: gtk::CheckButton,
     playback: PlaybackPage,
+    appearance: AppearancePage,
     dsp: Rc<DspPage>,
     network: NetworkPage,
     library: Option<LibraryPage>,
@@ -781,6 +783,7 @@ impl Form {
                 BookmarkPrefs::values,
             );
         PreferencesValues {
+            appearance: self.appearance.values(),
             backend: self.backend(),
             device: if value.is_empty() {
                 None
@@ -1034,6 +1037,11 @@ fn build(
         interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
         module_settings.append(&tabs, PluginSettingsPage::Interface, &interface);
     }
+    let appearance = AppearancePage::new(snapshot.values.appearance);
+    tabs.append_page(
+        &scroll_page(&appearance.widget),
+        Some(&gtk::Label::new(Some("Appearance"))),
+    );
     let library = snapshot.medialib_available.then(|| {
         let (library_page, library) = LibraryPage::new(&window, &snapshot.values);
         module_settings.append(&tabs, PluginSettingsPage::Library, &library_page);
@@ -1073,6 +1081,7 @@ fn build(
         fir,
         dop_confirm,
         playback,
+        appearance,
         dsp,
         network,
         library,
@@ -1375,6 +1384,7 @@ mod tests {
         let first = PathBuf::from("/synthetic/First Tunes");
         let second = PathBuf::from("/synthetic/More Tunes");
         let seed = PreferencesValues {
+            appearance: Default::default(),
             backend: AudioBackend::Null,
             device: None,
             dsd: DsdSetting::Auto,
@@ -1448,6 +1458,7 @@ mod tests {
                 "Playback",
                 "DSP",
                 "GUI/Misc",
+                "Appearance",
                 "Media Library",
                 "Network",
                 "Plugins"
@@ -1580,7 +1591,15 @@ mod tests {
         dsp_pickers[1].set_selected(2);
         let gui = notebook.nth_page(Some(3)).unwrap();
         check_button(&gui, "Show a desktop notification when the track changes").set_active(true);
-        let library = notebook.nth_page(Some(4)).unwrap();
+        let appearance = notebook.nth_page(Some(4)).unwrap();
+        let appearance_spacing = descendants::<gtk::DropDown>(&appearance).pop().unwrap();
+        assert_eq!(appearance_spacing.selected(), 1);
+        appearance_spacing.set_selected(2);
+        let alternating = check_button(&appearance, "Shade alternating playlist rows");
+        assert!(!alternating.is_active());
+        alternating.set_active(true);
+
+        let library = notebook.nth_page(Some(5)).unwrap();
         let enable = check_button(&library, "Enable Media Library");
         let add = button(&library, "Add Folder…");
         enable.set_active(false);
@@ -1612,7 +1631,7 @@ mod tests {
         assert!(!sleep.is_active());
         sleep.set_active(true);
 
-        let network = notebook.nth_page(Some(5)).unwrap();
+        let network = notebook.nth_page(Some(6)).unwrap();
         let proxy = check_button(&network, "Use an HTTP proxy for plain HTTP streams");
         let grids = descendants::<gtk::Grid>(&network);
         let agent = grids[0]
@@ -1643,6 +1662,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(4);
         let context = glib::MainContext::default();
         let expected = PreferencesValues {
+            appearance: crate::files::AppearanceSettings {
+                playlist_density: crate::files::PlaylistDensity::Relaxed,
+                alternating_rows: true,
+            },
             backend: AudioBackend::Auto,
             device: Some("alsa_output.synthetic.final".into()),
             dsd: DsdSetting::Dop,

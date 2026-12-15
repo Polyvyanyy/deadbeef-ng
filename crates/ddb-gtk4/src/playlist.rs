@@ -564,6 +564,14 @@ fn row_context(
     cells.add_controller(right);
 }
 
+fn paint_row_parity(cells: &gtk::Box, position: u32) {
+    if position != gtk::INVALID_LIST_POSITION && position % 2 != 0 {
+        cells.add_css_class("ddb-odd");
+    } else {
+        cells.remove_css_class("ddb-odd");
+    }
+}
+
 fn make_columns(
     columns: &[Column],
     selection: &gtk::SingleSelection,
@@ -608,6 +616,12 @@ fn make_columns(
         stack.add_named(&group, Some("group"));
         let cells = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         cells.add_css_class("ddb-track-cells");
+        let stripe = cells.downgrade();
+        item.connect_position_notify(move |item| {
+            if let Some(cells) = stripe.upgrade() {
+                paint_row_parity(&cells, item.position());
+            }
+        });
         for (column, size) in columns.iter().zip(&sizes) {
             if column.is_playback_marker() {
                 let icon = gtk::Image::builder().pixel_size(16).build();
@@ -655,6 +669,7 @@ fn make_columns(
                 ) else {
                     return;
                 };
+                paint_row_parity(&cells, item.position());
                 visible
                     .borrow_mut()
                     .0
