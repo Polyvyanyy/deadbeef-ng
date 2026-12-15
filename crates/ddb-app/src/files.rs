@@ -127,6 +127,7 @@ pub struct GtkFiles {
     startup_output: Option<ddb_cli::Output>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
+    migration: Option<crate::migration::Wizard>,
     #[cfg(feature = "sleep-inhibition")]
     sleep_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "medialib")]
@@ -152,6 +153,7 @@ impl GtkFiles {
             startup_output: None,
             preferences: None,
             active_layout: None,
+            migration: None,
             #[cfg(feature = "sleep-inhibition")]
             sleep_enabled: None,
             #[cfg(feature = "medialib")]
@@ -182,6 +184,11 @@ impl GtkFiles {
         self
     }
 
+    pub fn with_migration(mut self, preferences: PathBuf) -> Self {
+        self.migration = Some(crate::migration::Wizard::new(preferences));
+        self
+    }
+
     pub fn with_active_layout(mut self, path: PathBuf) -> Self {
         self.active_layout = Some(path);
         self
@@ -206,6 +213,10 @@ impl GtkFiles {
 impl ddb_gtk4::files::FileControl for GtkFiles {
     fn can_convert(&self) -> bool {
         true
+    }
+
+    fn can_migrate_legacy(&self) -> bool {
+        self.migration.is_some()
     }
 
     fn can_edit_smart_playlists(&self) -> bool {
@@ -605,6 +616,33 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     p.open_playlist(&path)?;
                 }
                 FileRequest::Add(paths) => add(p, paths, true)?,
+                FileRequest::MigrationPreview(inputs) => {
+                    let wizard = self
+                        .migration
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
+                    return wizard.preview(inputs).map(FileReply::MigrationPreview);
+                }
+                FileRequest::MigrationImportPlaylists { ticket, selected } => {
+                    let wizard = self
+                        .migration
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
+                    let (added, skipped_duplicate) =
+                        wizard.import_playlists(p, ticket, selected)?;
+                    return Ok(FileReply::MigrationPlaylistsImported {
+                        added,
+                        skipped_duplicate,
+                    });
+                }
+                FileRequest::MigrationApplyPreferences { ticket, selected } => {
+                    let wizard = self
+                        .migration
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
+                    let changed = wizard.apply_preferences(ticket, selected)?;
+                    return Ok(FileReply::MigrationPreferencesApplied { changed });
+                }
                 #[cfg(feature = "medialib")]
                 FileRequest::SmartPlaylistEdit(tab) => {
                     if self.library.is_none() {

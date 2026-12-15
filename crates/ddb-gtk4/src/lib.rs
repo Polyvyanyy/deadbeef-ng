@@ -20,6 +20,7 @@ pub mod hotkeys;
 pub mod layout;
 mod library;
 mod live_visual;
+mod migration;
 pub mod model;
 pub mod playlist;
 mod playlist_clipboard;
@@ -132,6 +133,9 @@ pub fn run_with_desktop_settings(
         if let Some(files) = &files {
             files::install(&window, control.clone(), files.clone(), &notice);
             preferences::install(&window, files.clone(), &notice, hotkeys.clone());
+            if files.can_migrate_legacy() {
+                migration::install(&window, files.clone());
+            }
             if files.can_edit_smart_playlists() {
                 smart_playlists::install(&window, control.clone(), files.clone(), &notice);
             }
@@ -144,6 +148,9 @@ pub fn run_with_desktop_settings(
             files
                 .as_ref()
                 .is_some_and(|files| files.can_edit_smart_playlists()),
+            files
+                .as_ref()
+                .is_some_and(|files| files.can_migrate_legacy()),
         ));
         hotkeys.install(&window);
         let transport = chrome::Transport::new(control.clone());

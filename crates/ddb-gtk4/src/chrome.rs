@@ -87,6 +87,7 @@ pub fn menu(
     can_convert: bool,
     playlist_clipboard: bool,
     smart_playlists: bool,
+    legacy_migration: bool,
 ) -> gtk::PopoverMenuBar {
     let weak = window.downgrade();
     action(window, "quit-player", move || {
@@ -224,6 +225,9 @@ pub fn menu(
                 ("Rescan Media Library", "win.rescan-smart-library"),
             ],
         );
+    }
+    if legacy_migration {
+        section(&file, &[("Import from DeaDBeeF…", "win.legacy-migration")]);
     }
     section(&file, &[("Quit", "win.quit-player")]);
     let edit = gio::Menu::new();

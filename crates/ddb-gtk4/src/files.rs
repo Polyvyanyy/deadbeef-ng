@@ -1,5 +1,8 @@
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
-use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
+use ddb_core::{
+    device_profiles::{DeviceProfile, PeqProfile},
+    migration::PreferenceField,
+};
 use ddb_core::{
     playlist_paste::PasteTarget, Control, SmartTabSnapshot, SmartTabToken, StopAfterPolicy,
     TabSnapshot,
@@ -127,6 +130,15 @@ pub enum FileRequest {
         ticket: u64,
         cancel: Arc<AtomicBool>,
     },
+    MigrationPreview(MigrationInputs),
+    MigrationImportPlaylists {
+        ticket: u64,
+        selected: Vec<usize>,
+    },
+    MigrationApplyPreferences {
+        ticket: u64,
+        selected: Vec<PreferenceField>,
+    },
     SmartPlaylistEdit(PlaylistId),
     SmartPlaylistPreview {
         target: Option<SmartTabToken>,
@@ -231,6 +243,14 @@ pub enum FileReply {
         written: Vec<PathBuf>,
         failures: Vec<String>,
         cancelled: bool,
+    },
+    MigrationPreview(MigrationPreview),
+    MigrationPlaylistsImported {
+        added: Vec<String>,
+        skipped_duplicate: usize,
+    },
+    MigrationPreferencesApplied {
+        changed: usize,
     },
     SmartPlaylistDraft(SmartTabSnapshot),
     SmartPlaylistPreview(SmartPlaylistPreview),
@@ -771,6 +791,37 @@ pub struct SmartPlaylistPreview {
     pub offline_roots: usize,
 }
 
+/// Files are explicitly chosen by the user. Profile means its config file only.
+#[derive(Clone, Debug)]
+pub enum LegacyConfigSource {
+    File(PathBuf),
+    Profile(PathBuf),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MigrationInputs {
+    pub config: Option<LegacyConfigSource>,
+    pub playlists: Vec<PathBuf>,
+    pub equalizer_preset: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationPlaylist {
+    pub source_index: usize,
+    pub name: String,
+    pub file_name: String,
+    pub tracks: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationPreview {
+    pub ticket: u64,
+    pub playlists: Vec<MigrationPlaylist>,
+    pub preferences: Vec<(PreferenceField, bool)>,
+    pub warnings: Vec<String>,
+    pub review_only: Vec<String>,
+}
+
 pub trait FileControl: Send + Sync {
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
@@ -781,6 +832,11 @@ pub trait FileControl: Send + Sync {
     }
 
     /// Reports whether Smart Playlist editing and rescan are connected. Does no I/O.
+    /// Reports whether both current profile storage and migration are available.
+    fn can_migrate_legacy(&self) -> bool {
+        false
+    }
+
     fn can_edit_smart_playlists(&self) -> bool {
         false
     }

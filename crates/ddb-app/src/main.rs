@@ -15,6 +15,8 @@ mod files;
 mod front_cover;
 #[cfg(feature = "medialib")]
 mod library;
+#[cfg(feature = "gtk4")]
+mod migration;
 mod network;
 mod playback;
 #[cfg(feature = "gtk4")]
@@ -359,6 +361,10 @@ fn run(
                     )
             } else {
                 front
+            };
+            let front = match (&paths, &state_path) {
+                (Some(paths), Some(_)) => front.with_migration(paths.preferences.clone()),
+                _ => front,
             };
             #[cfg(feature = "medialib")]
             let front = if let Some(paths) = paths.filter(|_| preferences::library_enabled(&prefs))
