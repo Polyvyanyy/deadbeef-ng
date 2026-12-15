@@ -1,2 +1,377 @@
-//! ddb-decoders module boundary.
+//! Packet-based PCM decoders.
 #![forbid(unsafe_code)]
+
+mod flac32;
+
+use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use symphonia::core::{
+    audio::{AudioBufferRef, SampleBuffer},
+    codecs::{Decoder as Codec, DecoderOptions, CODEC_TYPE_NULL},
+    errors::Error,
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
+    io::{MediaSource, MediaSourceStream},
+    meta::MetadataOptions,
+    probe::Hint,
+    units::TimeBase,
+};
+
+fn err(kind: ErrorKind, message: &str) -> io::Error {
+    io::Error::new(kind, message)
+}
+
+fn audio_error(e: Error) -> io::Error {
+    match e {
+        Error::IoError(e) => e,
+        Error::Unsupported(reason) => err(ErrorKind::Unsupported, reason),
+        _ => io::Error::new(ErrorKind::InvalidData, e),
+    }
+}
+
+struct Source(Box<dyn Media>);
+impl Read for Source {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Seek for Source {
+    fn seek(&mut self, offset: SeekFrom) -> io::Result<u64> {
+        self.0.seek(offset)
+    }
+}
+impl MediaSource for Source {
+    fn is_seekable(&self) -> bool {
+        self.0.is_seekable()
+    }
+    fn byte_len(&self) -> Option<u64> {
+        self.0.byte_len()
+    }
+}
+
+/// Formats enabled by the pinned Symphonia release.
+pub struct PcmFactory;
+
+impl DecoderFactory for PcmFactory {
+    fn probe(&self, prefix: &[u8], _hint: Option<&str>) -> u8 {
+        match prefix {
+            [b'f', b'L', b'a', b'C', ..] | [b'O', b'g', b'g', b'S', ..] => 100,
+            [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..]
+            | [b'F', b'O', b'R', b'M', _, _, _, _, b'A', b'I', b'F', b'F' | b'C', ..] => 100,
+            [_, _, _, _, b'f', b't', b'y', b'p', ..] | [0x1a, 0x45, 0xdf, 0xa3, ..] => 90,
+            [b'I', b'D', b'3', ..] | [255, 0xe0..=255, ..] => 35,
+            _ => 0,
+        }
+    }
+
+    fn open(
+        &self,
+        mut source: Box<dyn Media>,
+        stream: Option<u32>,
+    ) -> io::Result<Box<dyn Decoder>> {
+        if flac32::requires_wide_path(source.as_mut())? {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown FLAC stream"));
+            }
+            return Ok(Box::new(flac32::WideFlac::open(source)?));
+        }
+        let seekable = source.is_seekable();
+        let mss = MediaSourceStream::new(Box::new(Source(source)), Default::default());
+        let probed = symphonia::default::get_probe()
+            .format(
+                &Hint::new(),
+                mss,
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..Default::default()
+                },
+                &MetadataOptions::default(),
+            )
+            .map_err(audio_error)?;
+        let reader = probed.format;
+        let track = match stream {
+            Some(id) => reader.tracks().iter().find(|t| t.id == id),
+            None => reader
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL),
+        }
+        .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
+        let params = track.codec_params.clone();
+        let track_id = track.id;
+        let codec = symphonia::default::get_codecs()
+            .make(&params, &DecoderOptions::default())
+            .map_err(audio_error)?;
+        let valid_bits = params.bits_per_sample.and_then(|b| u8::try_from(b).ok());
+        let mut result = Pcm {
+            reader,
+            codec,
+            track_id,
+            seekable,
+            time_base: params.time_base,
+            start_ts: params.start_ts,
+            total: params.n_frames,
+            valid_bits,
+            format: Format {
+                rate: params.sample_rate.unwrap_or(0),
+                channels: 0,
+                channel_mask: 0,
+                encoding: Encoding::F32,
+            },
+            block: PcmBlock::Empty,
+            offset: 0,
+            pos: 0,
+        };
+        if !result.decode_packet()? {
+            return Err(err(ErrorKind::UnexpectedEof, "no audio packets"));
+        }
+        Ok(Box::new(result))
+    }
+}
+
+enum PcmBlock {
+    Empty,
+    Int(SampleBuffer<i32>),
+    Float(SampleBuffer<f32>),
+}
+
+impl PcmBlock {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Int(b) => b.len(),
+            Self::Float(b) => b.len(),
+        }
+    }
+}
+
+struct Pcm {
+    reader: Box<dyn FormatReader>,
+    codec: Box<dyn Codec>,
+    track_id: u32,
+    seekable: bool,
+    time_base: Option<TimeBase>,
+    start_ts: u64,
+    total: Option<u64>,
+    valid_bits: Option<u8>,
+    format: Format,
+    block: PcmBlock,
+    offset: usize,
+    pos: u64,
+}
+
+fn timestamp_to_frame(tb: Option<TimeBase>, ts: u64, rate: u32) -> io::Result<u64> {
+    if let Some(tb) = tb {
+        let frame = u128::from(ts) * u128::from(rate) * u128::from(tb.numer) / u128::from(tb.denom);
+        u64::try_from(frame).map_err(|_| err(ErrorKind::InvalidData, "timestamp too large"))
+    } else {
+        Ok(ts)
+    }
+}
+
+impl Pcm {
+    fn decode_packet(&mut self) -> io::Result<bool> {
+        loop {
+            let packet = match self.reader.next_packet() {
+                Ok(packet) => packet,
+                Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(audio_error(e)),
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            let decoded = self.codec.decode(&packet).map_err(audio_error)?;
+            let spec = *decoded.spec();
+            let channels = u16::try_from(spec.channels.count())
+                .map_err(|_| err(ErrorKind::InvalidData, "invalid channel count"))?;
+            let encoding = match &decoded {
+                AudioBufferRef::F32(_) | AudioBufferRef::F64(_) => Encoding::F32,
+                _ => Encoding::S32 {
+                    valid_bits: self.valid_bits.unwrap_or(match &decoded {
+                        AudioBufferRef::U8(_) | AudioBufferRef::S8(_) => 8,
+                        AudioBufferRef::U16(_) | AudioBufferRef::S16(_) => 16,
+                        AudioBufferRef::U24(_) | AudioBufferRef::S24(_) => 24,
+                        _ => 32,
+                    }),
+                },
+            };
+            let format = Format {
+                rate: spec.rate,
+                channels,
+                channel_mask: spec.channels.bits(),
+                encoding,
+            };
+            format.validate()?;
+            if self.format.channels != 0 && format != self.format {
+                return Err(err(
+                    ErrorKind::Unsupported,
+                    "midstream PCM format change requires reopening",
+                ));
+            }
+            self.format = format;
+            match encoding {
+                Encoding::S32 { .. } => {
+                    if !matches!(&self.block, PcmBlock::Int(b) if b.capacity() >= decoded.capacity() * usize::from(channels))
+                    {
+                        self.block =
+                            PcmBlock::Int(SampleBuffer::new(decoded.capacity() as u64, spec));
+                    }
+                    if let PcmBlock::Int(b) = &mut self.block {
+                        b.copy_interleaved_ref(decoded);
+                    }
+                }
+                Encoding::F32 => {
+                    if !matches!(&self.block, PcmBlock::Float(b) if b.capacity() >= decoded.capacity() * usize::from(channels))
+                    {
+                        self.block =
+                            PcmBlock::Float(SampleBuffer::new(decoded.capacity() as u64, spec));
+                    }
+                    if let PcmBlock::Float(b) = &mut self.block {
+                        b.copy_interleaved_ref(decoded);
+                    }
+                }
+                Encoding::DsdMsb => return Err(err(ErrorKind::InvalidData, "unexpected DSD")),
+            }
+            self.offset = 0;
+            if self.block.len() != 0 {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn ensure_block(&mut self) -> io::Result<bool> {
+        if self.offset < self.block.len() {
+            Ok(true)
+        } else {
+            self.decode_packet()
+        }
+    }
+
+    fn discard_until(&mut self, at: u64) -> io::Result<()> {
+        let ch = usize::from(self.format.channels);
+        while self.pos < at {
+            if !self.ensure_block()? {
+                return Err(err(ErrorKind::UnexpectedEof, "seek past available PCM"));
+            }
+            let n = (at - self.pos).min(((self.block.len() - self.offset) / ch) as u64);
+            self.offset += n as usize * ch;
+            self.pos += n;
+        }
+        Ok(())
+    }
+}
+
+impl Decoder for Pcm {
+    fn format(&self) -> Format {
+        self.format
+    }
+    fn total_frames(&self) -> Option<u64> {
+        self.total
+    }
+    fn position(&self) -> u64 {
+        self.pos
+    }
+
+    fn seek(&mut self, absolute: u64) -> io::Result<()> {
+        if absolute == self.pos {
+            return Ok(());
+        }
+        if self.total.is_some_and(|n| absolute > n) {
+            return Err(err(ErrorKind::InvalidInput, "seek beyond known PCM length"));
+        }
+        if !self.seekable {
+            return Err(err(ErrorKind::Unsupported, "source is not seekable"));
+        }
+        if self.total == Some(absolute) {
+            self.pos = absolute;
+            self.block = PcmBlock::Empty;
+            self.offset = 0;
+            return Ok(());
+        }
+        let ts = if let Some(tb) = self.time_base {
+            let ticks = u128::from(absolute) * u128::from(tb.denom)
+                / (u128::from(self.format.rate) * u128::from(tb.numer));
+            u64::try_from(ticks).map_err(|_| err(ErrorKind::InvalidInput, "timestamp overflow"))?
+        } else {
+            absolute
+        };
+        let ts = ts
+            .checked_add(self.start_ts)
+            .ok_or_else(|| err(ErrorKind::InvalidInput, "timestamp overflow"))?;
+        let mut seek = self
+            .reader
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts,
+                    track_id: self.track_id,
+                },
+            )
+            .map_err(audio_error)?;
+        let mut found = timestamp_to_frame(
+            self.time_base,
+            seek.actual_ts.saturating_sub(self.start_ts),
+            self.format.rate,
+        )?;
+        if found > absolute {
+            seek = self
+                .reader
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::TimeStamp {
+                        ts: self.start_ts,
+                        track_id: self.track_id,
+                    },
+                )
+                .map_err(audio_error)?;
+            found = timestamp_to_frame(
+                self.time_base,
+                seek.actual_ts.saturating_sub(self.start_ts),
+                self.format.rate,
+            )?;
+            if found > absolute {
+                return Err(err(ErrorKind::InvalidData, "decoder seek overshot target"));
+            }
+        }
+        self.codec.reset();
+        self.block = PcmBlock::Empty;
+        self.offset = 0;
+        self.pos = found;
+        self.discard_until(absolute)
+    }
+
+    fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+        if self.total == Some(self.pos) {
+            return Ok(0);
+        }
+        let capacity = match (&dst, self.format.encoding) {
+            (AudioMut::S32(b), Encoding::S32 { .. }) => b.len(),
+            (AudioMut::F32(b), Encoding::F32) => b.len(),
+            _ => return Err(err(ErrorKind::InvalidInput, "wrong PCM buffer type")),
+        };
+        let channels = usize::from(self.format.channels);
+        if capacity < channels {
+            return Err(err(ErrorKind::InvalidInput, "no PCM frame fits"));
+        }
+        if !self.ensure_block()? {
+            return Ok(0);
+        }
+        let frames = ((self.block.len() - self.offset) / channels).min(capacity / channels);
+        let frames = self.total.map_or(frames, |n| {
+            (frames as u64).min(n.saturating_sub(self.pos)) as usize
+        });
+        let count = frames * channels;
+        let span = self.offset..self.offset + count;
+        match (&self.block, dst) {
+            (PcmBlock::Int(b), AudioMut::S32(out)) => {
+                out[..count].copy_from_slice(&b.samples()[span])
+            }
+            (PcmBlock::Float(b), AudioMut::F32(out)) => {
+                out[..count].copy_from_slice(&b.samples()[span])
+            }
+            _ => return Err(err(ErrorKind::InvalidData, "PCM buffer format changed")),
+        }
+        self.offset += count;
+        self.pos += frames as u64;
+        Ok(frames)
+    }
+}

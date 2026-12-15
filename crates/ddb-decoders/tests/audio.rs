@@ -1,0 +1,130 @@
+use ddb_decoders::PcmFactory;
+use ddb_plugin_api::{AudioMut, DecoderFactory, Encoding, Media};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+struct Bytes(Cursor<Vec<u8>>);
+impl Read for Bytes {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Seek for Bytes {
+    fn seek(&mut self, s: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(s)
+    }
+}
+impl Media for Bytes {
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.0.get_ref().len() as u64)
+    }
+    fn is_seekable(&self) -> bool {
+        true
+    }
+}
+fn wide_flac() -> (Vec<u8>, Vec<i32>) {
+    let mut info = [0; 34];
+    info[..2].copy_from_slice(&16u16.to_be_bytes());
+    info[2..4].copy_from_slice(&16u16.to_be_bytes());
+    let fields = (44_100u64 << 44) | (1 << 41) | (31 << 36) | 32;
+    info[10..18].copy_from_slice(&fields.to_be_bytes());
+    let mut file = b"fLaC\x80\0\0\x22".to_vec();
+    file.extend(info);
+    let mut expected = Vec::new();
+    for frame in 0..2 {
+        let mut f = vec![0xff, 0xf8, 0x69, 0x8e, frame, 15];
+        let mut crc = 0;
+        for &b in &f {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x80 != 0 { 7 } else { 0 };
+            }
+        }
+        f.push(crc);
+        f.push(0x02);
+        for k in 0..16 {
+            f.extend((i32::MAX - k - i32::from(frame) * 16).to_be_bytes());
+        }
+        f.push(0x02);
+        let mut bit = 0;
+        for k in 0..16 {
+            let left = i32::MAX - k - i32::from(frame) * 16;
+            let right = i32::MIN + k + 1;
+            expected.extend([left, right]);
+            let value = (i64::from(left) - i64::from(right)) as u64;
+            for shift in (0..33).rev() {
+                if bit == 0 {
+                    f.push(0);
+                }
+                *f.last_mut().unwrap() |= (((value >> shift) & 1) as u8) << (7 - bit);
+                bit = (bit + 1) % 8;
+            }
+        }
+        let mut crc = 0u16;
+        for &b in &f {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+            }
+        }
+        f.extend(crc.to_be_bytes());
+        file.extend(f);
+    }
+    (file, expected)
+}
+
+#[test]
+fn flac_32bit_33bit_side_and_exact_seek() {
+    let (file, expected) = wide_flac();
+    let mut d = PcmFactory
+        .open(Box::new(Bytes(Cursor::new(file))), None)
+        .unwrap();
+    assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: 32 });
+    let mut pcm = [0; 64];
+    assert_eq!(d.read(AudioMut::S32(&mut pcm)).unwrap(), 16);
+    assert_eq!(d.read(AudioMut::S32(&mut pcm[32..])).unwrap(), 16);
+    assert_eq!(pcm, expected.as_slice());
+    d.seek(17).unwrap();
+    assert_eq!(d.read(AudioMut::S32(&mut pcm[..6])).unwrap(), 3);
+    assert_eq!(&pcm[..6], &expected[34..40]);
+    d.seek(7).unwrap();
+    assert_eq!(d.read(AudioMut::S32(&mut pcm[..2])).unwrap(), 1);
+    assert_eq!(&pcm[..2], &expected[14..16]);
+}
+
+#[test]
+fn wav_16bit_alignment_and_exact_seek() {
+    let mut b = b"RIFF".to_vec();
+    b.extend(44u32.to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(48_000u32.to_le_bytes());
+    b.extend(96_000u32.to_le_bytes());
+    b.extend(2u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend(b"data");
+    b.extend(8u32.to_le_bytes());
+    for value in [123i16, -1, i16::MIN, i16::MAX] {
+        b.extend(value.to_le_bytes());
+    }
+    let mut d = PcmFactory
+        .open(Box::new(Bytes(Cursor::new(b))), None)
+        .unwrap();
+    assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: 16 });
+    d.seek(2).unwrap();
+    let mut b = [0; 2];
+    assert_eq!(d.read(AudioMut::S32(&mut b)).unwrap(), 2);
+    assert_eq!(b, [i32::MIN, 0x7fff0000]);
+}
+
+#[test]
+fn flac_rejects_a_bad_frame_checksum() {
+    let (mut file, _) = wide_flac();
+    *file.last_mut().unwrap() ^= 1;
+    let mut d = PcmFactory
+        .open(Box::new(Bytes(Cursor::new(file))), None)
+        .unwrap();
+    let mut out = [0; 32];
+    assert_eq!(d.read(AudioMut::S32(&mut out)).unwrap(), 16);
+    assert!(d.read(AudioMut::S32(&mut out)).is_err());
+}
