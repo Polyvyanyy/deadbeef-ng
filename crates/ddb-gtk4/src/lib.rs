@@ -6,6 +6,7 @@ mod chrome;
 mod design;
 mod device_profile;
 mod dsd_fir;
+mod dsp_preferences;
 pub mod files;
 mod flac_verification;
 mod history;

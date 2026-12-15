@@ -1,0 +1,398 @@
+//! Real PCM DSP preferences. Inspect a chosen impulse response on the file worker.
+use crate::{
+    files::{
+        ask, Bs2bSetting, DitherSetting, DspFirInfo, DspSettings, FileControl, FileReply,
+        FileRequest,
+    },
+    preferences::{heading, note, page, picker, row, selected},
+};
+use gtk::{gio, glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+
+const CROSSFEED: [(Bs2bSetting, &str); 4] = [
+    (Bs2bSetting::Off, "Off"),
+    (Bs2bSetting::Default, "BS2B default"),
+    (Bs2bSetting::ChuMoy, "Chu Moy"),
+    (Bs2bSetting::JanMeier, "Jan Meier"),
+];
+
+const DITHER: [(DitherSetting, &str); 3] = [
+    (DitherSetting::Off, "Off"),
+    (DitherSetting::Tpdf, "TPDF"),
+    (DitherSetting::NoiseShaped, "Noise shaped"),
+];
+
+fn fir_details(info: DspFirInfo) -> String {
+    let channels = match info.channels {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        count => format!("{count} channels"),
+    };
+    format!("{} Hz · {channels} · {} frames", info.rate_hz, info.frames)
+}
+
+fn filename(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "Local WAV".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+pub(crate) struct DspPage {
+    pub widget: gtk::Box,
+    service: Arc<dyn FileControl>,
+    crossfeed: gtk::DropDown,
+    dither: gtk::DropDown,
+    impulse: RefCell<Option<PathBuf>>,
+    name: gtk::Label,
+    details: gtk::Label,
+    feedback: gtk::Label,
+    choose: gtk::Button,
+    clear: gtk::Button,
+    loading: Cell<bool>,
+}
+
+impl DspPage {
+    pub(crate) fn new(
+        window: &gtk::Window,
+        service: Arc<dyn FileControl>,
+        settings: &DspSettings,
+    ) -> Rc<Self> {
+        let content = page();
+        content.append(&heading("PCM playback processing"));
+        content.append(&note("Changes take effect after restarting DeaDBeeF. Bit-perfect playback, Native DSD and DoP bypass PCM processing."));
+
+        content.append(&heading("Stereo crossfeed"));
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        let crossfeed = picker(&CROSSFEED, settings.bs2b);
+        row(&grid, 0, "BS2B preset", &crossfeed);
+        content.append(&grid);
+        content.append(&note(
+            "BS2B is a headphone crossfeed for eligible stereo PCM.",
+        ));
+
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&heading("FIR convolver"));
+        let name = note("No impulse response selected.");
+        name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        name.set_selectable(true);
+        content.append(&name);
+        let details = note("");
+        details.set_visible(false);
+        content.append(&details);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let choose = gtk::Button::with_label("Choose WAV…");
+        let clear = gtk::Button::with_label("Clear Impulse Response");
+        buttons.append(&choose);
+        buttons.append(&clear);
+        content.append(&buttons);
+        let feedback = note("");
+        feedback.set_selectable(true);
+        feedback.set_visible(false);
+        content.append(&feedback);
+        content.append(&note("Use a local mono or stereo WAV. Its rate must match the PCM rate before output resampling; a stereo response requires stereo playback. An incompatible response causes an error, not silent resampling."));
+
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&heading("Playback dither"));
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        let dither = picker(&DITHER, settings.dither);
+        row(&grid, 0, "Dither", &dither);
+        content.append(&grid);
+        content.append(&note("Dither applies only when playback reduces precision for integer PCM output. It does not affect WAV exports."));
+
+        let page = Rc::new(Self {
+            widget: content,
+            service,
+            crossfeed,
+            dither,
+            impulse: RefCell::new(settings.fir_wav.clone()),
+            name,
+            details,
+            feedback,
+            choose: choose.clone(),
+            clear: clear.clone(),
+            loading: Cell::new(false),
+        });
+        page.refresh();
+        let weak = Rc::downgrade(&page);
+        clear.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.clear();
+            }
+        });
+        let owner = window.downgrade();
+        let weak = Rc::downgrade(&page);
+        choose.connect_clicked(move |_| {
+            if let (Some(owner), Some(page)) = (owner.upgrade(), weak.upgrade()) {
+                page.choose(&owner);
+            }
+        });
+        if let Some(path) = settings.fir_wav.clone() {
+            page.inspect(path, false);
+        }
+        page
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.loading.get()
+    }
+
+    pub(crate) fn values(&self) -> DspSettings {
+        DspSettings {
+            bs2b: selected(&CROSSFEED, &self.crossfeed),
+            fir_wav: self.impulse.borrow().clone(),
+            dither: selected(&DITHER, &self.dither),
+        }
+    }
+
+    fn status(&self, value: &str, error: bool) {
+        self.feedback.set_label(value);
+        self.feedback.set_visible(!value.is_empty());
+        if error {
+            self.feedback.add_css_class("error");
+        } else {
+            self.feedback.remove_css_class("error");
+        }
+    }
+
+    fn refresh(&self) {
+        let impulse = self.impulse.borrow();
+        self.name.set_label(
+            &impulse
+                .as_deref()
+                .map_or_else(|| "No impulse response selected.".into(), filename),
+        );
+        self.choose.set_sensitive(!self.loading.get());
+        self.clear
+            .set_sensitive(!self.loading.get() && impulse.is_some());
+    }
+
+    fn set_loading(&self, loading: bool) {
+        self.loading.set(loading);
+        self.refresh();
+    }
+
+    fn clear(&self) {
+        if self.loading.get() {
+            return;
+        }
+        self.impulse.replace(None);
+        self.details.set_visible(false);
+        self.refresh();
+        self.status(
+            "Impulse response cleared from the draft. Save and restart to remove it from playback; the WAV is not deleted.",
+            false,
+        );
+    }
+
+    fn choose(self: &Rc<Self>, owner: &gtk::Window) {
+        if self.loading.get() {
+            return;
+        }
+        self.set_loading(true);
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("WAV impulse responses"));
+        filter.add_pattern("*.wav");
+        filter.add_pattern("*.WAV");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let picker = gtk::FileDialog::builder()
+            .title("Choose FIR impulse response")
+            .modal(true)
+            .filters(&filters)
+            .default_filter(&filter)
+            .build();
+        let weak = Rc::downgrade(self);
+        let owner = owner.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = picker.open_future(Some(&owner)).await;
+            let Some(page) = weak.upgrade() else { return };
+            match result {
+                Ok(file) => {
+                    if let Some(path) = file.path() {
+                        page.inspect(path, true);
+                    } else {
+                        page.status("Choose a local WAV file.", true);
+                        page.set_loading(false);
+                    }
+                }
+                Err(error) => {
+                    if !error.matches(gtk::DialogError::Dismissed)
+                        && !error.matches(gtk::DialogError::Cancelled)
+                    {
+                        page.status(&format!("Could not open the file chooser: {error}"), true);
+                    }
+                    page.set_loading(false);
+                }
+            }
+        });
+    }
+
+    fn inspect(self: &Rc<Self>, path: PathBuf, replace: bool) {
+        self.set_loading(true);
+        self.status("Checking the impulse response…", false);
+        let service = self.service.clone();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let reply = ask(service, FileRequest::DspInspectFir(path.clone())).await;
+            let Some(page) = weak.upgrade() else { return };
+            match reply {
+                Ok(FileReply::DspFir(info)) => {
+                    if replace {
+                        page.impulse.replace(Some(path));
+                    }
+                    page.details.set_label(&fir_details(info));
+                    page.details.set_visible(true);
+                    page.status(
+                        if replace {
+                            "Impulse response validated for the draft. Save and restart to use it."
+                        } else {
+                            ""
+                        },
+                        false,
+                    );
+                }
+                Err(reason) => page.status(
+                    &format!("Could not use this impulse response: {reason}"),
+                    true,
+                ),
+                Ok(_) => page.status("The player did not return verified WAV information.", true),
+            }
+            page.set_loading(false);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impulse_details_are_data_not_assumed_defaults() {
+        assert_eq!(
+            fir_details(DspFirInfo {
+                rate_hz: 96000,
+                channels: 2,
+                frames: 2048
+            }),
+            "96000 Hz · stereo · 2048 frames"
+        );
+        assert_eq!(
+            fir_details(DspFirInfo {
+                rate_hz: 44100,
+                channels: 1,
+                frames: 32
+            }),
+            "44100 Hz · mono · 32 frames"
+        );
+    }
+
+    #[test]
+    fn gtk_dsp_inspection_changes_only_the_valid_draft() {
+        if std::env::var_os("DDB_TEST_DSP_GTK").is_none() {
+            return;
+        }
+        use std::{
+            sync::Mutex,
+            time::{Duration, Instant},
+        };
+        gtk::init().expect("run DSP preferences in private Xvfb");
+        #[derive(Default)]
+        struct Inspector(Mutex<Vec<PathBuf>>);
+        impl FileControl for Inspector {
+            fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
+                let FileRequest::DspInspectFir(path) = request else {
+                    return Err("Not an inspection".into());
+                };
+                self.0.lock().unwrap().push(path.clone());
+                match path.file_name().and_then(|name| name.to_str()) {
+                    Some("initial.wav") => Ok(FileReply::DspFir(DspFirInfo {
+                        rate_hz: 48000,
+                        channels: 1,
+                        frames: 32,
+                    })),
+                    Some("replacement.wav") => Ok(FileReply::DspFir(DspFirInfo {
+                        rate_hz: 96000,
+                        channels: 2,
+                        frames: 64,
+                    })),
+                    _ => Err("Invalid FIR impulse: expected PCM WAVE".into()),
+                }
+            }
+        }
+        fn wait(page: &DspPage) {
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while page.loading() {
+                for _ in 0..16 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
+                }
+                assert!(Instant::now() < deadline, "DSP inspection did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let window = gtk::Window::new();
+        let inspector = Arc::new(Inspector::default());
+        let initial = PathBuf::from("/synthetic/initial.wav");
+        let page = DspPage::new(
+            &window,
+            inspector.clone(),
+            &DspSettings {
+                fir_wav: Some(initial.clone()),
+                ..DspSettings::default()
+            },
+        );
+        window.set_child(Some(&page.widget));
+        window.present();
+        assert!(page.loading() && !page.choose.is_sensitive());
+        assert_eq!(page.values().fir_wav, Some(initial.clone()));
+        wait(&page);
+        assert_eq!(page.details.label(), "48000 Hz · mono · 32 frames");
+
+        let invalid = PathBuf::from("/synthetic/invalid.wav");
+        page.inspect(invalid.clone(), true);
+        wait(&page);
+        assert_eq!(page.values().fir_wav, Some(initial.clone()));
+        assert_eq!(page.details.label(), "48000 Hz · mono · 32 frames");
+        assert!(page.feedback.label().contains("expected PCM WAVE"));
+
+        let replacement = PathBuf::from("/synthetic/replacement.wav");
+        page.crossfeed.set_selected(2);
+        page.dither.set_selected(1);
+        page.inspect(replacement.clone(), true);
+        assert_eq!(page.values().fir_wav, Some(initial.clone()));
+        wait(&page);
+        assert_eq!(
+            page.values(),
+            DspSettings {
+                bs2b: Bs2bSetting::ChuMoy,
+                fir_wav: Some(replacement.clone()),
+                dither: DitherSetting::Tpdf,
+            }
+        );
+        assert_eq!(page.details.label(), "96000 Hz · stereo · 64 frames");
+        assert!(page.feedback.label().contains("Save and restart"));
+        page.clear.emit_clicked();
+        assert!(page.values().fir_wav.is_none());
+        assert_eq!(
+            *inspector.0.lock().unwrap(),
+            [initial, invalid, replacement]
+        );
+        window.close();
+    }
+}

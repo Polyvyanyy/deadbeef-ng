@@ -1,6 +1,7 @@
 //! Persistent application preferences. Requests always go through the player.
 use crate::{
     chrome, device_profile, dsd_fir,
+    dsp_preferences::DspPage,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
         PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
@@ -631,6 +632,7 @@ struct Form {
     fir: Option<dsd_fir::FirPanel>,
     dop_confirm: gtk::CheckButton,
     playback: PlaybackPage,
+    dsp: Rc<DspPage>,
     network: NetworkPage,
     library: Option<LibraryPage>,
     original: PreferencesValues,
@@ -793,7 +795,7 @@ impl Form {
             resume_previous: self.playback.resume.is_active(),
             resume_paused: self.playback.pause.is_active(),
             bookmark_autosave,
-            dsp: self.original.dsp.clone(),
+            dsp: self.dsp.values(),
             bookmark_min_duration_seconds,
             stop_after_policy: self.playback.stop_after_policy(),
             network_user_agent: self.network.user_agent(),
@@ -1012,6 +1014,11 @@ fn build(
         &scroll_page(&playback_page),
         Some(&gtk::Label::new(Some("Playback"))),
     );
+    let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
+    tabs.append_page(
+        &scroll_page(&dsp.widget),
+        Some(&gtk::Label::new(Some("DSP"))),
+    );
 
     let notifications =
         gtk::CheckButton::with_label("Show a desktop notification when the track changes");
@@ -1078,6 +1085,7 @@ fn build(
         fir,
         dop_confirm,
         playback,
+        dsp,
         network,
         library,
         notifications,
@@ -1160,6 +1168,10 @@ fn build(
     form.sync_dsd(false);
     form.devices();
     save.connect_clicked(move |button| {
+        if form.dsp.loading() {
+            form.status.set_label("Wait for impulse response validation before saving.");
+            return;
+        }
         let values = form.values();
         if !form.available.contains(&values.backend) {
             form.status.set_label("Select an available output backend.");
@@ -1443,7 +1455,14 @@ mod tests {
             .collect();
         assert_eq!(
             tab_labels,
-            ["Sound", "Playback", "GUI/Misc", "Media Library", "Network"]
+            [
+                "Sound",
+                "Playback",
+                "DSP",
+                "GUI/Misc",
+                "Media Library",
+                "Network"
+            ]
         );
 
         let sound = notebook.nth_page(Some(0)).unwrap();
@@ -1566,9 +1585,13 @@ mod tests {
             .unwrap()
             .set_value(-3.4);
 
-        let gui = notebook.nth_page(Some(2)).unwrap();
+        let dsp = notebook.nth_page(Some(2)).unwrap();
+        let dsp_pickers = descendants::<gtk::DropDown>(&dsp);
+        dsp_pickers[0].set_selected(3);
+        dsp_pickers[1].set_selected(2);
+        let gui = notebook.nth_page(Some(3)).unwrap();
         check_button(&gui, "Show a desktop notification when the track changes").set_active(true);
-        let library = notebook.nth_page(Some(3)).unwrap();
+        let library = notebook.nth_page(Some(4)).unwrap();
         let enable = check_button(&library, "Enable Media Library");
         let add = button(&library, "Add Folder…");
         enable.set_active(false);
@@ -1596,12 +1619,11 @@ mod tests {
         assert!(local.remove_selected());
         assert_eq!(local.labels.n_items(), 1);
 
-        let interface = notebook.nth_page(Some(2)).unwrap();
-        let sleep = check_button(&interface, "Prevent sleep while playing");
+        let sleep = check_button(&gui, "Prevent sleep while playing");
         assert!(!sleep.is_active());
         sleep.set_active(true);
 
-        let network = notebook.nth_page(Some(4)).unwrap();
+        let network = notebook.nth_page(Some(5)).unwrap();
         let proxy = check_button(&network, "Use an HTTP proxy for plain HTTP streams");
         let grids = descendants::<gtk::Grid>(&network);
         let agent = grids[0]
@@ -1640,6 +1662,11 @@ mod tests {
             resume_paused: false,
             bookmark_autosave: true,
             bookmark_min_duration_seconds: 1200,
+            dsp: crate::files::DspSettings {
+                bs2b: crate::files::Bs2bSetting::JanMeier,
+                dither: crate::files::DitherSetting::NoiseShaped,
+                fir_wav: None,
+            },
             stop_after_policy: StopAfterPolicy {
                 track_once: false,
                 album_once: true,
