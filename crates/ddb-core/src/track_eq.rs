@@ -255,6 +255,10 @@ impl TrackEqOverrides {
         self.0.get(key).copied()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Use the exact stored URI, stream and half-open range; no path lookup,
     /// case folding or fallback to another range of the same source is applied.
     pub fn set(&mut self, key: TrackKey, setting: TrackEqOverride) -> io::Result<()> {

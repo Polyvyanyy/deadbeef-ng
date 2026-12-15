@@ -1,6 +1,9 @@
 //! Opt-in PCM DSP choices. FIR parsing is bounded before the audio worker starts.
 use ddb_audio::{Bs2bPreset, FirImpulse, MAX_IR_WAV_BYTES};
-use ddb_core::config::Preferences;
+use ddb_core::{
+    config::Preferences,
+    track_eq::{GlobalSuperEq, SuperEqPreset, TrackEqOverrides},
+};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
@@ -9,6 +12,32 @@ use std::{
 pub(crate) struct Effects {
     pub bs2b: Option<Bs2bPreset>,
     pub fir: io::Result<Option<FirImpulse>>,
+    pub graphic_eq: io::Result<GraphicEq>,
+}
+
+#[derive(Default)]
+pub(crate) struct GraphicEq {
+    pub global: GlobalSuperEq,
+    pub tracks: TrackEqOverrides,
+}
+
+pub(crate) fn eq_preset(preset: SuperEqPreset) -> ddb_audio::EqPreset {
+    ddb_audio::EqPreset {
+        bands_db: *preset.bands_db(),
+        preamp_db: preset.preamp_db(),
+    }
+}
+
+impl Effects {
+    pub fn with_graphic_eq(mut self, prefs: &Preferences) -> Self {
+        self.graphic_eq = (|| {
+            Ok(GraphicEq {
+                global: GlobalSuperEq::from_preferences(prefs)?,
+                tracks: TrackEqOverrides::from_preferences(prefs)?,
+            })
+        })();
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +69,7 @@ impl Settings {
         Effects {
             bs2b: self.bs2b,
             fir: self.fir_wav.as_deref().map(parse_impulse).transpose(),
+            graphic_eq: Ok(GraphicEq::default()),
         }
     }
 }
@@ -184,7 +214,7 @@ mod tests {
                     options,
                     profile,
                     dither: ddb_audio::DitherMode::Off,
-                    dsp: Settings::load(prefs).prepare(),
+                    dsp: Settings::load(prefs).prepare().with_graphic_eq(prefs),
                     bookmarks: None,
                     #[cfg(feature = "dsd")]
                     dsd_pcm_fir: Ok(None),
@@ -253,6 +283,25 @@ mod tests {
         assert!(crossfed[1] > 0.01, "{crossfed:?}");
         assert!(crossfeed_path.prepared.bs2b && crossfeed_path.submitted.bs2b);
         assert!(crossfeed_path.submitted.dither.is_none());
+        prefs.set(Some("dsp"), "bs2b", "off".into());
+        GlobalSuperEq {
+            enabled: true,
+            preset: SuperEqPreset::new([0.0; 18], -6.0)?,
+        }
+        .write_preferences(&mut prefs)?;
+        let (global, _) = measure(&path, &prefs)?;
+        assert!(
+            (global[0] - 0.5 * 10.0_f32.powf(-6.0 / 20.0)).abs() < 0.005,
+            "{global:?}"
+        );
+        let mut per_track = TrackEqOverrides::default();
+        per_track.set(
+            ddb_playlist::uri_track(path.to_str().unwrap()).key,
+            ddb_core::track_eq::TrackEqOverride::Off,
+        )?;
+        per_track.write_preferences(&mut prefs)?;
+        let (off, _) = measure(&path, &prefs)?;
+        assert_eq!(off, dry);
         Ok(())
     }
 }

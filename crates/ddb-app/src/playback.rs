@@ -5,6 +5,7 @@ use ddb_cli::Output;
 use ddb_core::{
     bookmarks::Observation as BookmarkEvent,
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
+    track_eq::{TrackEqOverride, TrackEqOverrides},
     Control, Event, PlaybackStatus, Player, SignalDither, SignalDsp, SignalDspStages, SignalPath,
     SignalProcessing, Snapshot,
 };
@@ -89,13 +90,29 @@ pub fn start(
         .map_err(io::Error::other)?;
     audio.set_dither_mode(dither).map_err(io::Error::other)?;
     audio.set_bs2b(dsp.bs2b).map_err(io::Error::other)?;
-    let dsp_error = match dsp.fir {
-        Ok(fir) => {
-            audio.set_convolver(fir).map_err(io::Error::other)?;
-            None
+    let mut dsp_errors = Vec::new();
+    match dsp.fir {
+        Ok(fir) => audio.set_convolver(fir).map_err(io::Error::other)?,
+        Err(error) => dsp_errors.push(error.to_string()),
+    }
+    let graphic_eq = match dsp.graphic_eq {
+        Ok(eq) => {
+            let preset = eq
+                .global
+                .active_preset()
+                .map(crate::dsp_settings::eq_preset)
+                .unwrap_or_default();
+            audio
+                .set_equalizer(None, preset)
+                .map_err(io::Error::other)?;
+            eq.tracks
         }
-        Err(error) => Some(error.to_string()),
+        Err(error) => {
+            dsp_errors.push(format!("Invalid SuperEQ settings: {error}"));
+            TrackEqOverrides::default()
+        }
     };
+    let dsp_error = (!dsp_errors.is_empty()).then(|| dsp_errors.join("; "));
     let bookmarks =
         bookmarks.and_then(
             |config| match crate::bookmarks::Coordinator::start(config) {
@@ -127,6 +144,7 @@ pub fn start(
                     profile,
                     bookmarks,
                     dsp_error,
+                    graphic_eq,
                     #[cfg(feature = "gtk4")]
                     bookmark_requests,
                     #[cfg(feature = "dsd")]
@@ -385,6 +403,7 @@ struct LoopSettings {
     profile: ResolvedProfile,
     bookmarks: Option<crate::bookmarks::Coordinator>,
     dsp_error: Option<String>,
+    graphic_eq: TrackEqOverrides,
     #[cfg(feature = "gtk4")]
     bookmark_requests: Option<BookmarkRequests>,
     #[cfg(feature = "dsd")]
@@ -406,6 +425,7 @@ fn drive(
         profile,
         mut bookmarks,
         dsp_error,
+        graphic_eq,
         #[cfg(feature = "gtk4")]
         bookmark_requests,
         #[cfg(feature = "dsd")]
@@ -423,6 +443,7 @@ fn drive(
     let mut divisor = 1u64;
     let mut source_format = None;
     let mut bookmark_input = None;
+    let mut configured_overrides = Vec::new();
     #[cfg(feature = "gtk4")]
     let mut requested_resume: Option<BookmarkResume> = None;
     while !stop.load(Ordering::Acquire) {
@@ -455,6 +476,14 @@ fn drive(
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             if epoch != Some(head.epoch) {
                 let _ = audio.stop();
+                if !configured_overrides.is_empty() {
+                    // No session after stop: clear only exact entries configured
+                    // for the old plan. This bounded poll cannot decode frames.
+                    let transport_epoch = audio.poll()?.epoch;
+                    for entry in configured_overrides.drain(..) {
+                        audio.clear_equalizer_override(transport_epoch, entry);
+                    }
+                }
                 if let Some(bookmark) = &mut bookmarks {
                     bookmark.event(BookmarkEvent::Stopped);
                 }
@@ -494,7 +523,7 @@ fn drive(
                     {
                         if let Some(error) = &dsp_error {
                             return Err(io::Error::other(format!(
-                                "{error}. Change or disable the FIR impulse in DSP preferences"
+                                "{error}. Change or disable the affected processing in DSP preferences"
                             ))
                             .into());
                         }
@@ -570,11 +599,24 @@ fn drive(
                     // Configure the whole lookahead plan before it can decode a
                     // frame. Waiting for a visible CUE transition is too late.
                     audio.clear_replaygain();
-                    if let Some(settings) = replaygain.for_playback(snapshot.shuffle) {
+                    let gain_settings = replaygain.for_playback(snapshot.shuffle);
+                    if gain_settings.is_some() || !graphic_eq.is_empty() {
                         let mut pending: HashSet<_> = segments.iter().map(|s| s.entry).collect();
                         for row in snapshot.tabs.iter().flat_map(|tab| tab.entries.iter()) {
                             if pending.remove(&row.id) {
-                                audio.set_replaygain(row.id, settings, &row.track.tags);
+                                if let Some(settings) = gain_settings {
+                                    audio.set_replaygain(row.id, settings, &row.track.tags);
+                                }
+                                if let Some(override_eq) = graphic_eq.get(&row.track.key) {
+                                    let preset = match override_eq {
+                                        TrackEqOverride::Off => ddb_audio::EqPreset::default(),
+                                        TrackEqOverride::Preset(preset) => {
+                                            crate::dsp_settings::eq_preset(preset)
+                                        }
+                                    };
+                                    audio.set_equalizer(Some(row.id), preset)?;
+                                    configured_overrides.push(row.id);
+                                }
                             }
                             if pending.is_empty() {
                                 break;

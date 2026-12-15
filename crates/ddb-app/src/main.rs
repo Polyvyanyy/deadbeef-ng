@@ -282,7 +282,9 @@ fn run(
             options: audio_options,
             profile: device_profile,
             dither: preferences::dither_mode(&prefs),
-            dsp: dsp_settings::Settings::load(&prefs).prepare(),
+            dsp: dsp_settings::Settings::load(&prefs)
+                .prepare()
+                .with_graphic_eq(&prefs),
             bookmarks: bookmarks::Config::from_preferences(
                 &prefs,
                 paths.as_ref(),
