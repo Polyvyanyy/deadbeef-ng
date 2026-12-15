@@ -767,6 +767,8 @@ pub struct Playback {
     gain: f64,
     requested_gain: f64,
     rate_override: Option<u32>,
+    format_preroll_ms: u32,
+    last_started_wire: Option<WireFormat>,
     effects: Effects,
 }
 
@@ -783,7 +785,42 @@ impl Playback {
             gain: 1.0,
             requested_gain: 1.0,
             rate_override: None,
+            format_preroll_ms: 0,
+            last_started_wire: None,
             effects: Effects::default(),
+        }
+    }
+
+    /// Configure 0–1000 ms of transport silence for future accepted rate or
+    /// PCM/DoP/native transitions. The first stream, same-format seeks, and
+    /// uninterrupted gapless boundaries do not insert a new prefix.
+    pub fn set_format_preroll_ms(&mut self, millis: u32) -> Result<(), PlaybackError> {
+        if millis > 1_000 {
+            return Err(invalid("format pre-roll must be between 0 and 1000 ms"));
+        }
+        self.format_preroll_ms = millis;
+        Ok(())
+    }
+
+    fn arm_format_preroll(&self, session: &mut Session) {
+        fn mode(format: WireFormat) -> u8 {
+            match format.encoding {
+                WireEncoding::NativeDsd { .. } => 1,
+                WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le => 2,
+                _ => 0,
+            }
+        }
+        if self.format_preroll_ms > 0
+            && self.last_started_wire.is_some_and(|previous| {
+                previous.rate != session.wire.rate || mode(previous) != mode(session.wire)
+            })
+        {
+            if let Some(render) = &mut session.render {
+                let frames = u64::from(session.wire.rate)
+                    .saturating_mul(u64::from(self.format_preroll_ms))
+                    .div_ceil(1_000);
+                render.prepend_silence(frames);
+            }
         }
     }
 
@@ -922,23 +959,23 @@ impl Playback {
         self.current.rate_hz = source.rate;
         self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
         self.current.status = PlaybackStatus::Buffering;
-        self.session = Some(
-            match Session::start(
-                decoder,
-                segments,
-                pregaps,
-                wire,
-                epoch,
-                self.options.buffer_ms,
-                &self.effects,
-            ) {
-                Ok(session) => session,
-                Err(error) => {
-                    let _ = self.stop();
-                    return Err(error);
-                }
-            },
-        );
+        let mut session = match Session::start(
+            decoder,
+            segments,
+            pregaps,
+            wire,
+            epoch,
+            self.options.buffer_ms,
+            &self.effects,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self.stop();
+                return Err(error);
+            }
+        };
+        self.arm_format_preroll(&mut session);
+        self.session = Some(session);
         Ok(())
     }
 
@@ -995,6 +1032,7 @@ impl Playback {
         {
             if let Some(source) = session.render.take() {
                 self.output.start(Box::new(source))?;
+                self.last_started_wire = Some(session.wire);
             }
             self.current.status = PlaybackStatus::Playing;
         }
@@ -1131,6 +1169,7 @@ impl Playback {
         self.current.status = PlaybackStatus::Buffering;
         self.current.underrun_frames = 0;
         self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
+        self.arm_format_preroll(&mut next);
         self.session = Some(next);
         self.released = false;
         if was_paused.is_some() {
@@ -1738,6 +1777,102 @@ mod tests {
         }
         playback.stop().unwrap();
         assert_eq!(playback.negotiated_format(), None);
+    }
+
+    #[test]
+    fn preroll_on_44k_to_192k_transitions_does_not_move_the_playhead() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        assert!(playback.set_format_preroll_ms(1_001).is_err());
+        playback.set_format_preroll_ms(1).unwrap();
+        let play = |playback: &mut Playback, id, rate| {
+            playback
+                .play(
+                    EntryId(id),
+                    Box::new(FloatPcm {
+                        rate,
+                        channels: 1,
+                        samples: vec![0.5; 14],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+        };
+
+        play(&mut playback, 1, 44_100);
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().wire.len(), 14 * 4);
+        playback.stop().unwrap(); // Controller stops at epoch changes.
+        play(&mut playback, 2, 192_000);
+        assert_eq!(playback.poll().unwrap().absolute_frames, 0);
+        for _ in 0..27 {
+            let position = playback.poll().unwrap();
+            assert_eq!(position.absolute_frames, 0);
+            assert_eq!(position.underrun_frames, 0);
+            assert!(!position.ended);
+        }
+        playback.pause().unwrap();
+        assert_eq!(playback.poll().unwrap().absolute_frames, 0);
+        playback.resume().unwrap();
+        // 28 quanta of seven frames: 192 silent frames, then four media frames.
+        assert_eq!(playback.poll().unwrap().absolute_frames, 4);
+        wait_eof(&mut playback);
+        assert_eq!(playback.poll().unwrap().absolute_frames, 14);
+        {
+            let trace = trace.lock().unwrap();
+            let expected: Vec<_> = std::iter::repeat_n(0, 192 * 4)
+                .chain(std::iter::repeat_n(0.5_f32.to_le_bytes(), 14).flatten())
+                .collect();
+            assert_eq!(trace.wire, expected);
+        }
+
+        // Same-format replacement still renders without a prefix.
+        play(&mut playback, 3, 192_000);
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().wire.len(), 14 * 4);
+    }
+
+    #[test]
+    fn a_same_rate_mode_transition_prerolls_and_seeking_cancels_the_old_epoch() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                dsd_mode: DsdMode::Native,
+                ..PlaybackOptions::default()
+            },
+        );
+        playback.set_format_preroll_ms(1).unwrap();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 88_200,
+                    channels: 1,
+                    samples: vec![0.5; 14],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        wait_eof(&mut playback);
+        playback
+            .play(
+                EntryId(2),
+                Box::new(Dsd64 { octet: 0 }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        playback.poll().unwrap();
+        assert_eq!(playback.poll().unwrap().absolute_frames, 0);
+        assert_eq!(trace.lock().unwrap().wire, vec![0x69; 7 * 4]);
+
+        playback.seek(32).unwrap();
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().wire, [0x98, 0xba, 0xdc, 0xfe]);
     }
 
     #[test]

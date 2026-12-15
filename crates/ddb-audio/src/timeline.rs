@@ -25,6 +25,7 @@ pub struct RenderStats {
 struct RenderSpan {
     before: RenderStats,
     after: RenderStats,
+    preroll: u64,
 }
 
 #[derive(Default)]
@@ -56,6 +57,7 @@ pub struct AudioRender {
     format: WireFormat,
     stats: RenderStats,
     next_marker: u8,
+    preroll_remaining: u64,
 }
 
 pub fn timeline(
@@ -103,6 +105,7 @@ pub fn timeline(
             format,
             stats,
             next_marker: 0x05,
+            preroll_remaining: 0,
         },
     ))
 }
@@ -184,11 +187,14 @@ impl AudioProducer {
         }
         let heard = self.spans.front().map_or(self.stats.media_frames, |span| {
             span.before.media_frames.saturating_add(
-                clock.saturating_sub(span.before.output_frames).min(
-                    span.after
-                        .media_frames
-                        .saturating_sub(span.before.media_frames),
-                ),
+                clock
+                    .saturating_sub(span.before.output_frames)
+                    .saturating_sub(span.preroll)
+                    .min(
+                        span.after
+                            .media_frames
+                            .saturating_sub(span.before.media_frames),
+                    ),
             )
         });
         Ok((self.stats, heard))
@@ -206,22 +212,27 @@ impl AudioRender {
         self.stats
     }
 
-    fn fill_transport(&mut self, dst: &mut [u8], bytes_of_media: usize) {
-        if let Some(gap) = dst.get_mut(bytes_of_media..) {
-            let pattern = match self.format.encoding {
-                WireEncoding::NativeDsd {
-                    order: BitOrder::MsbFirst,
-                    ..
-                } => 0x69,
-                WireEncoding::NativeDsd {
-                    order: BitOrder::LsbFirst,
-                    ..
-                } => 0x96,
-                WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le => 0x69,
-                _ => 0,
-            };
-            gap.fill(pattern);
-        }
+    // Configure before giving the renderer to the backend. No buffer space is
+    // reserved for the prefix; each callback writes only the frames it emits.
+    pub(crate) fn prepend_silence(&mut self, frames: u64) {
+        self.preroll_remaining = frames;
+    }
+
+    fn fill_transport(&mut self, dst: &mut [u8], prefix_bytes: usize, media_bytes: usize) {
+        let pattern = match self.format.encoding {
+            WireEncoding::NativeDsd {
+                order: BitOrder::MsbFirst,
+                ..
+            } => 0x69,
+            WireEncoding::NativeDsd {
+                order: BitOrder::LsbFirst,
+                ..
+            } => 0x96,
+            WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le => 0x69,
+            _ => 0,
+        };
+        dst[..prefix_bytes].fill(pattern);
+        dst[prefix_bytes + media_bytes..].fill(pattern);
         let sample_bytes = match self.format.encoding {
             WireEncoding::Dop24PackedLe => 3,
             WireEncoding::DopS32Le => 4,
@@ -258,12 +269,18 @@ impl Render for AudioRender {
         // is visible even when the last write races this callback.
         let finalized = self.shared.finished.load(Ordering::Acquire);
         let available = self.audio.slots() / frame_bytes;
-        let media = room.min(available);
+        if finalized && available == 0 && self.stats.media_frames == 0 {
+            self.preroll_remaining = 0;
+        }
+        let preroll = self.preroll_remaining.min(room as u64) as usize;
+        self.preroll_remaining -= preroll as u64;
+        let prefix_bytes = preroll * frame_bytes;
+        let media = (room - preroll).min(available);
         let count = media * frame_bytes;
         if count != 0 {
             if let Ok(chunk) = self.audio.read_chunk(count) {
                 let (a, b) = chunk.as_slices();
-                if let Some(out) = dst.get_mut(..count) {
+                if let Some(out) = dst.get_mut(prefix_bytes..prefix_bytes + count) {
                     let (left, right) = out.split_at_mut(a.len());
                     left.copy_from_slice(a);
                     right.copy_from_slice(b);
@@ -271,10 +288,10 @@ impl Render for AudioRender {
                 chunk.commit_all();
             }
         }
-        let eof = finalized && media == available;
-        let output = if eof { media } else { room };
+        let eof = finalized && media == available && self.preroll_remaining == 0;
+        let output = if eof { preroll + media } else { room };
         if let Some(out) = dst.get_mut(..output * frame_bytes) {
-            self.fill_transport(out, count);
+            self.fill_transport(out, prefix_bytes, count);
             if self.shared.visualize.load(Ordering::Relaxed) && !self.format.is_passthrough() {
                 let size = out
                     .len()
@@ -291,7 +308,7 @@ impl Render for AudioRender {
         self.stats.output_frames = before.output_frames.saturating_add(output as u64);
         self.stats.underrun_frames = before
             .underrun_frames
-            .saturating_add((output - media) as u64);
+            .saturating_add((output - preroll - media) as u64);
         self.stats.complete = eof;
         if before != self.stats
             && self
@@ -299,6 +316,7 @@ impl Render for AudioRender {
                 .push(RenderSpan {
                     before,
                     after: self.stats,
+                    preroll: preroll as u64,
                 })
                 .is_err()
         {
@@ -365,6 +383,111 @@ mod tests {
         assert_eq!(w.position(2).unwrap().1, 1);
         assert_eq!(w.position(1).unwrap().1, 1);
         assert_eq!(w.position(0).unwrap().1, 2);
+    }
+
+    #[test]
+    fn deliberate_prefix_does_not_count_as_media_or_underrun_with_device_delay() {
+        let (mut producer, mut render) = timeline(fmt(WireEncoding::S16Le), 2, 1).unwrap();
+        render.prepend_silence(3);
+        assert_eq!(producer.write(&[7; 8]), 2);
+        producer.finish();
+
+        let mut first = [9; 8];
+        let report = render.render(&mut first);
+        assert_eq!(
+            report,
+            RenderReport {
+                media_frames: 0,
+                output_frames: 2,
+                eof: false
+            }
+        );
+        assert_eq!(first, [0; 8]);
+        assert_eq!(producer.position(0).unwrap().1, 0);
+
+        let mut second = [9; 16];
+        let report = render.render(&mut second);
+        assert_eq!(
+            report,
+            RenderReport {
+                media_frames: 2,
+                output_frames: 3,
+                eof: true
+            }
+        );
+        assert_eq!(&second[..4], &[0; 4]);
+        assert_eq!(&second[4..12], &[7; 8]);
+        assert_eq!(&second[12..], &[9; 4]);
+        assert_eq!(producer.position(3).unwrap().1, 0);
+        assert_eq!(producer.position(2).unwrap().1, 0);
+        assert_eq!(producer.position(1).unwrap().1, 1);
+        assert_eq!(producer.position(0).unwrap().1, 2);
+        assert_eq!(render.stats().underrun_frames, 0);
+    }
+
+    #[test]
+    fn dsd_prefix_uses_idle_octets_and_keeps_dop_marker_phase() {
+        use ddb_plugin_api::DsdWord;
+        for (order, idle) in [(BitOrder::MsbFirst, 0x69), (BitOrder::LsbFirst, 0x96)] {
+            let (mut producer, mut render) = timeline(
+                fmt(WireEncoding::NativeDsd {
+                    word: DsdWord::U32Be,
+                    order,
+                }),
+                1,
+                1,
+            )
+            .unwrap();
+            render.prepend_silence(1);
+            producer.write(&[0x23; 8]);
+            producer.finish();
+            let mut bytes = [9; 16];
+            assert_eq!(render.render(&mut bytes).media_frames, 1);
+            assert_eq!(&bytes[..8], &[idle; 8]);
+            assert_eq!(&bytes[8..], &[0x23; 8]);
+        }
+
+        let (mut producer, mut render) = timeline(fmt(WireEncoding::DopS32Le), 2, 1).unwrap();
+        render.prepend_silence(3);
+        producer.write(&[0, 0x21, 0x32, 0, 0, 0x43, 0x54, 0]);
+        let mut before = [0; 16];
+        assert_eq!(render.render(&mut before).media_frames, 0);
+        assert_eq!(
+            before,
+            [0, 0x69, 0x69, 0x05, 0, 0x69, 0x69, 0x05, 0, 0x69, 0x69, 0xfa, 0, 0x69, 0x69, 0xfa,]
+        );
+        let mut after = [0; 24];
+        assert_eq!(render.render(&mut after).media_frames, 1);
+        assert_eq!(
+            after,
+            [
+                0, 0x69, 0x69, 0x05, 0, 0x69, 0x69, 0x05, 0, 0x21, 0x32, 0xfa, 0, 0x43, 0x54, 0xfa,
+                0, 0x69, 0x69, 0x05, 0, 0x69, 0x69, 0x05,
+            ]
+        );
+        producer.write(&[0; 8]);
+        producer.finish();
+        let mut last = [9; 8];
+        assert!(render.render(&mut last).eof);
+        assert_eq!(last, [0, 0, 0, 0xfa, 0, 0, 0, 0xfa]);
+        assert_eq!(render.stats().underrun_frames, 1);
+    }
+
+    #[test]
+    fn empty_decoder_does_not_emit_a_prefix() {
+        let (producer, mut render) = timeline(fmt(WireEncoding::S16Le), 2, 1).unwrap();
+        render.prepend_silence(5);
+        producer.finish();
+        let mut out = [7; 16];
+        assert_eq!(
+            render.render(&mut out),
+            RenderReport {
+                media_frames: 0,
+                output_frames: 0,
+                eof: true
+            }
+        );
+        assert_eq!(out, [7; 16]);
     }
 
     #[test]
