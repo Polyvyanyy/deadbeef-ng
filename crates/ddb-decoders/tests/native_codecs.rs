@@ -1195,3 +1195,143 @@ fn tta_source_identity_uses_the_open_decoder_not_the_filename() {
     assert_eq!(failure.kind(), io::ErrorKind::InvalidData);
     assert!(failure.to_string().contains("TTA header checksum"));
 }
+
+#[test]
+#[ignore = "requires local FFmpeg for embedded Matroska PCM chapter oracles"]
+fn ffmpeg_matroska_signed_pcm_chapter_body_and_cold_seeks_are_exact() {
+    use ddb_decoders::{read_chapters, resolve_chapter_ranges};
+
+    let dir = Scratch::new("mka-pcm-chapters");
+    let tags = dir.0.join("chapters.ffmeta");
+    let encoded = dir.0.join("chaptered.mka");
+    let reference = dir.0.join("reference.s32le");
+    let total = 384_317u64;
+    let rate = 48_000u32;
+    let windows = [
+        (37u64, 96_721),
+        (96_721, 181_317),
+        (181_700, 310_731),
+        (310_731, total),
+    ];
+    let titles = ["First PCM chapter", "Boundary", "Глава", "Partial tail"];
+    let mut metadata = ";FFMETADATA1\n".to_owned();
+    for ((start, end), title) in windows.into_iter().zip(titles) {
+        let nanos = |frame| frame * 1_000_000_000u64 / u64::from(rate);
+        metadata.push_str(&format!(
+            "[CHAPTER]\nTIMEBASE=1/1000000000\nSTART={}\nEND={}\ntitle={title}\n",
+            nanos(start),
+            nanos(end)
+        ));
+    }
+    fs::write(&tags, metadata).unwrap();
+    for bits in [16u8, 24, 32] {
+        let width = usize::from(bits / 8);
+        let raw_format = format!("s{bits}le");
+        let codec = format!("pcm_{raw_format}");
+        let raw = dir.0.join(&raw_format);
+        let mut state = 0xeebb_7674u32;
+        let mut expected = Vec::new();
+        let mut bytes = Vec::new();
+        for _ in 0..total * 2 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = ((state as i32) >> (32 - bits)) << (32 - bits);
+            expected.push(value);
+            bytes.extend_from_slice(&value.to_le_bytes()[4 - width..]);
+        }
+        fs::write(&raw, &bytes).unwrap();
+
+        let out = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-f",
+                &raw_format,
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+            ])
+            .arg(&raw)
+            .args(["-f", "ffmetadata", "-i"])
+            .arg(&tags)
+            .args([
+                "-map",
+                "0:a:0",
+                "-map_chapters",
+                "1",
+                "-threads",
+                "1",
+                "-c:a",
+                &codec,
+                "-f",
+                "matroska",
+            ])
+            .arg(&encoded)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ffi_oracle(&encoded, &["-c:a", "pcm_s32le", "-f", "s32le"], &reference);
+        let decoded = fs::read(&reference).unwrap();
+        assert_eq!(decoded.len(), expected.len() * 4);
+        for (raw, &sample) in decoded.chunks_exact(4).zip(&expected) {
+            assert_eq!(i32::from_le_bytes(raw.try_into().unwrap()), sample);
+        }
+
+        let bytes = fs::read(&encoded).unwrap();
+        let source = || {
+            Box::new(Bytes {
+                data: Cursor::new(bytes.clone()),
+                dropped: None,
+            })
+        };
+        let chapters = read_chapters(source().as_mut(), None).unwrap();
+        assert_eq!(
+            chapters
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            titles
+        );
+        let open = || PcmFactory.open_for_chapters(source(), None).unwrap();
+        let mut linear = open();
+        assert_eq!(linear.format().encoding, Encoding::S32 { valid_bits: bits });
+        assert_eq!((linear.format().rate, linear.format().channels), (rate, 2));
+        assert_eq!(linear.total_frames(), Some(total));
+        let ranges = resolve_chapter_ranges(&chapters, rate, linear.total_frames()).unwrap();
+
+        let match_range = |d: &mut dyn Decoder, start: u64, end: u64| {
+            d.seek(start).unwrap();
+            assert_eq!(d.position(), start);
+            let mut samples = [0; 1138];
+            while d.position() < end {
+                let pos = d.position() as usize;
+                let requested = ((end as usize - pos) * 2).min(samples.len());
+                let n = d.read(AudioMut::S32(&mut samples[..requested])).unwrap();
+                assert!(n > 0 && n * 2 <= requested);
+                assert_eq!(&samples[..n * 2], &expected[pos * 2..(pos + n) * 2]);
+            }
+            if end == total {
+                assert_eq!(d.read(AudioMut::S32(&mut samples)).unwrap(), 0);
+            }
+        };
+        match_range(linear.as_mut(), 0, total);
+        for (range, (start, end)) in ranges.iter().zip(windows) {
+            assert_eq!((range.range.start, range.range.end), (start, Some(end)));
+            match_range(open().as_mut(), start, end);
+            match_range(open().as_mut(), end, (end + 2347).min(total));
+        }
+        let mut normal = PcmFactory.open(source(), None).unwrap();
+        for point in [310731, 181700, 383993, 96721, 37, 181317] {
+            match_range(normal.as_mut(), point, (point + 3023).min(total));
+        }
+    }
+}

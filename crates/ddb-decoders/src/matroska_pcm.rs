@@ -1,7 +1,10 @@
 //! Signed little-endian PCM in Matroska. The packet length, not a decoder
 //! buffer guess or a millisecond timestamp, determines its frame count.
 
-use super::{audio_error, err, matroska_flac::SeekReadLimit, probe};
+use super::{
+    audio_error, err, matroska_chapters::MAX_PCM_CHAPTER_TICK_NS, matroska_flac::SeekReadLimit,
+    probe,
+};
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
 use std::{
     io::{self, ErrorKind, Seek, SeekFrom},
@@ -15,6 +18,7 @@ use symphonia::core::{
     },
     errors::Error,
     formats::{FormatReader, Packet, SeekMode, SeekTo},
+    units::TimeBase,
 };
 
 const MAX_PACKET_BYTES: usize = 1024 * 1024;
@@ -203,6 +207,41 @@ impl MatroskaPcm {
             ));
         }
         Ok(stream)
+    }
+
+    /// Chapter marks use segment time; the seek index itself uses sample
+    /// counts. Admit only streams whose observed clocks agree from zero up
+    /// to the muxer's packet-timestamp quantization (at most one tick).
+    pub(super) fn verify_chapter_clock(&self, time_base: Option<TimeBase>) -> io::Result<()> {
+        let invalid_clock = || {
+            err(
+                ErrorKind::Unsupported,
+                "Matroska PCM chapter timing does not match a continuous indexed sample clock",
+            )
+        };
+        let span = self.total.filter(|&n| n != 0).ok_or_else(invalid_clock)?;
+        let index = self.index.as_ref().ok_or_else(invalid_clock)?;
+        let time_base = time_base
+            .filter(|tb| {
+                tb.denom == 1_000_000_000 && (1..=MAX_PCM_CHAPTER_TICK_NS).contains(&tb.numer)
+            })
+            .ok_or_else(invalid_clock)?;
+        if index.first().is_none_or(|a| a.timestamp != 0)
+            || index
+                .last()
+                .is_none_or(|a| a.first.checked_add(a.frames) != Some(span))
+        {
+            return Err(invalid_clock());
+        }
+        let tick = u128::from(time_base.numer) * u128::from(self.format.rate);
+        if index.iter().any(|a| {
+            let pts = u128::from(a.timestamp) * tick;
+            let sample = u128::from(a.first) * u128::from(time_base.denom);
+            pts.abs_diff(sample) * 2 > tick
+        }) {
+            return Err(invalid_clock());
+        }
+        Ok(())
     }
 
     fn next_packet(

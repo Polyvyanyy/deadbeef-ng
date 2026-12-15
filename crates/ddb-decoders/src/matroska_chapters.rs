@@ -11,6 +11,26 @@ const EBML: u32 = 0x1a45_dfa3;
 const DOC_TYPE: u32 = 0x4282;
 const SEGMENT: u32 = 0x1853_8067;
 const CLUSTER: u32 = 0x1f43_b675;
+const CLUSTER_TIMESTAMP: u32 = 0xe7;
+const INFO: u32 = 0x1549_a966;
+const TIMESTAMP_SCALE: u32 = 0x2a_d7b1;
+const TRACKS: u32 = 0x1654_ae6b;
+const TRACK_ENTRY: u32 = 0xae;
+const TRACK_NUMBER: u32 = 0xd7;
+const TRACK_TYPE: u32 = 0x83;
+const CODEC_ID: u32 = 0x86;
+const AUDIO: u32 = 0xe1;
+const SAMPLING_FREQUENCY: u32 = 0xb5;
+const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78b5;
+const TRACK_TIMESTAMP_SCALE: u32 = 0x23_314f;
+const TRACK_OFFSET: u32 = 0x537f;
+const CODEC_DELAY: u32 = 0x56aa;
+const SEEK_PRE_ROLL: u32 = 0x56bb;
+const CONTENT_ENCODINGS: u32 = 0x6d80;
+const SIMPLE_BLOCK: u32 = 0xa3;
+const BLOCK_GROUP: u32 = 0xa0;
+const ENCRYPTED_BLOCK: u32 = 0xaf;
+const SILENT_TRACKS: u32 = 0x5854;
 const CHAPTERS: u32 = 0x1043_a770;
 const EDITION_ENTRY: u32 = 0x45b9;
 const EDITION_HIDDEN: u32 = 0x45bd;
@@ -28,6 +48,7 @@ const CHAPTER_DISPLAY: u32 = 0x80;
 const CHAPTER_STRING: u32 = 0x85;
 const CHAPTER_PROCESS: u32 = 0x6944;
 
+pub(super) const MAX_PCM_CHAPTER_TICK_NS: u32 = 1_000_000;
 const MAX_ELEMENTS: usize = 65_536;
 const MAX_CHAPTER_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CHAPTERS: usize = 4096;
@@ -146,6 +167,24 @@ impl Parser<'_> {
         Ok(u64::from_be_bytes(value))
     }
 
+    fn float(&mut self, e: Element) -> io::Result<f64> {
+        let (at, end) = e.extent()?;
+        self.source.seek(SeekFrom::Start(at))?;
+        match end - at {
+            4 => {
+                let mut bytes = [0; 4];
+                self.source.read_exact(&mut bytes)?;
+                Ok(f64::from(f32::from_be_bytes(bytes)))
+            }
+            8 => {
+                let mut bytes = [0; 8];
+                self.source.read_exact(&mut bytes)?;
+                Ok(f64::from_be_bytes(bytes))
+            }
+            _ => Err(bad("invalid Matroska floating-point field length")),
+        }
+    }
+
     fn flag(&mut self, e: Element) -> io::Result<bool> {
         match self.uint(e)? {
             0 => Ok(false),
@@ -203,6 +242,167 @@ pub(super) fn complete_segment(source: &mut dyn Media, length: u64) -> bool {
         Ok(false)
     };
     check().unwrap_or(false)
+}
+
+/// Inspect only structure and block headers in an already bounded complete
+/// Segment. The default demuxer does not carry every Matroska timing or trim
+/// field into its packets, so a PCM packet census alone cannot exclude them.
+pub(super) fn simple_pcm_layout(source: &mut dyn Media, length: u64) -> io::Result<bool> {
+    const MAX_PCM_LAYOUT_ELEMENTS: usize = 16_384;
+    let mut p = Parser {
+        source,
+        elements_left: MAX_PCM_LAYOUT_ELEMENTS,
+    };
+    let header = p.element(0, length)?;
+    if header.id != EBML {
+        return Ok(false);
+    }
+    let mut at = header.extent()?.1;
+    let segment = loop {
+        if at == length {
+            return Ok(false);
+        }
+        let e = p.element(at, length)?;
+        match e.id {
+            SEGMENT if e.end == Some(length) => break e,
+            0xec | 0xbf => at = e.extent()?.1,
+            _ => return Ok(false),
+        }
+    };
+    let mut roots = Children::new(segment)?;
+    let track = loop {
+        let Some(e) = roots.next(&mut p)? else {
+            return Ok(false);
+        };
+        if e.id == TRACKS {
+            let Some(number) = simple_pcm_track(&mut p, e)? else {
+                return Ok(false);
+            };
+            break number;
+        }
+    };
+
+    let mut roots = Children::new(segment)?;
+    let (mut tracks_seen, mut info_seen) = (false, false);
+    while let Some(e) = roots.next(&mut p)? {
+        match e.id {
+            INFO => {
+                if info_seen {
+                    return Err(bad("duplicate Matroska PCM Segment Info"));
+                }
+                info_seen = true;
+                let mut tick = None;
+                let mut fields = Children::new(e)?;
+                while let Some(f) = fields.next(&mut p)? {
+                    if f.id == TIMESTAMP_SCALE {
+                        once(&mut tick, p.uint(f)?)?;
+                    }
+                }
+                if tick.is_some_and(|n| !(1..=u64::from(MAX_PCM_CHAPTER_TICK_NS)).contains(&n)) {
+                    return Err(unsupported(
+                        "unsupported Matroska PCM chapter timestamp scale",
+                    ));
+                }
+            }
+            TRACKS => {
+                if tracks_seen {
+                    return Ok(false);
+                }
+                tracks_seen = true;
+            }
+            CLUSTER => {
+                let mut cluster_time = None;
+                let mut fields = Children::new(e)?;
+                while let Some(f) = fields.next(&mut p)? {
+                    match f.id {
+                        CLUSTER_TIMESTAMP => once(&mut cluster_time, p.uint(f)?)?,
+                        BLOCK_GROUP | ENCRYPTED_BLOCK | SILENT_TRACKS => return Ok(false),
+                        SIMPLE_BLOCK => {
+                            let (mut pos, end) = f.extent()?;
+                            p.source.seek(SeekFrom::Start(pos))?;
+                            let (number, marker) = p.vint(&mut pos, end, 8)?;
+                            let number = number - marker;
+                            if number != track || end - pos <= 3 {
+                                return Ok(false);
+                            }
+                            let mut header = [0; 3]; // timestamp, then flags
+                            p.source.read_exact(&mut header)?;
+                            let relative = i16::from_be_bytes([header[0], header[1]]);
+                            let valid_time = cluster_time
+                                .and_then(|ts| ts.checked_add_signed(i64::from(relative)));
+                            if relative < 0 || valid_time.is_none() {
+                                return Err(unsupported(
+                                    "unsupported Matroska PCM block timestamp",
+                                ));
+                            }
+                            if header[2] & 0x06 != 0 {
+                                return Ok(false); // no lacing
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            EBML | SEGMENT => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+fn simple_pcm_track(p: &mut Parser<'_>, e: Element) -> io::Result<Option<u64>> {
+    let mut tracks = Children::new(e)?;
+    let mut entry = None;
+    while let Some(f) = tracks.next(p)? {
+        if f.id == TRACK_ENTRY && entry.replace(f).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    let (mut number, mut kind, mut codec) = (None, None, None);
+    let mut explicit_rate = None;
+    let mut audio_seen = false;
+    let mut fields = Children::new(entry)?;
+    while let Some(f) = fields.next(p)? {
+        match f.id {
+            TRACK_NUMBER => once(&mut number, p.uint(f)?)?,
+            TRACK_TYPE => once(&mut kind, p.uint(f)?)?,
+            CODEC_ID => once(&mut codec, p.text(f, 64)?)?,
+            TRACK_TIMESTAMP_SCALE
+            | TRACK_OFFSET
+            | CODEC_DELAY
+            | SEEK_PRE_ROLL
+            | CONTENT_ENCODINGS => return Ok(None),
+            AUDIO => {
+                if audio_seen {
+                    return Ok(None);
+                }
+                audio_seen = true;
+                let mut audio = Children::new(f)?;
+                while let Some(field) = audio.next(p)? {
+                    match field.id {
+                        OUTPUT_SAMPLING_FREQUENCY => return Ok(None),
+                        SAMPLING_FREQUENCY => {
+                            let rate = p.float(field)?;
+                            if !(1.0..=768_000.0).contains(&rate) || rate.fract() != 0.0 {
+                                return Ok(None);
+                            }
+                            once(&mut explicit_rate, rate)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind == Some(2) && codec.as_deref() == Some("A_PCM/INT/LIT") && explicit_rate.is_some() {
+        Ok(number.filter(|&n| (1..=u64::from(u32::MAX)).contains(&n)))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(super) fn read(source: &mut dyn Media, length: u64) -> io::Result<Vec<Chapter>> {

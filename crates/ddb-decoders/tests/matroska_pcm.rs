@@ -39,6 +39,25 @@ fn mkv_with_step(
     packets: &[Vec<u8>],
     step_ms: usize,
 ) -> Vec<u8> {
+    mkv_with_layout(bits, rate, codec, packets, step_ms, Layout::default())
+}
+
+#[derive(Default)]
+struct Layout {
+    track_extra: Vec<u8>,
+    laced: bool,
+    unknown_segment: bool,
+    padding: usize,
+}
+
+fn mkv_with_layout(
+    bits: u8,
+    rate: f64,
+    codec: &[u8],
+    packets: &[Vec<u8>],
+    step_ms: usize,
+    layout: Layout,
+) -> Vec<u8> {
     let header = put(
         &[0x1a, 0x45, 0xdf, 0xa3],
         &[
@@ -69,6 +88,7 @@ fn mkv_with_step(
             put(&[0x83], &[2]),
             put(&[0x86], codec),
             audio,
+            layout.track_extra,
         ]
         .concat(),
     );
@@ -87,11 +107,20 @@ fn mkv_with_step(
     let mut cluster = put(&[0xe7], &[0]);
     for (i, data) in packets.iter().enumerate() {
         let timestamp = (i * step_ms) as i16;
-        let contents = [&[0x81][..], &timestamp.to_be_bytes(), &[0x80], data].concat();
+        let block_header: &[u8] = if layout.laced { &[0x84, 1] } else { &[0x80] };
+        let contents = [&[0x81][..], &timestamp.to_be_bytes(), block_header, data].concat();
         cluster.extend(put(&[0xa3], &contents));
     }
-    let data = [info, tracks, put(&[0x1f, 0x43, 0xb6, 0x75], &cluster)].concat();
-    [header, put(&[0x18, 0x53, 0x80, 0x67], &data)].concat()
+    let mut data = [info, tracks, put(&[0x1f, 0x43, 0xb6, 0x75], &cluster)].concat();
+    if layout.padding != 0 {
+        data.extend(put(&[0xec], &vec![0; layout.padding]));
+    }
+    let segment_id = [0x18, 0x53, 0x80, 0x67];
+    if layout.unknown_segment {
+        [header.as_slice(), &segment_id, &[0xff], &data].concat()
+    } else {
+        [header, put(&segment_id, &data)].concat()
+    }
 }
 
 fn open(bytes: Vec<u8>) -> io::Result<Box<dyn Decoder>> {
@@ -283,4 +312,77 @@ fn truncated_segment_cannot_publish_a_census_length() {
     if let Ok(decoder) = open(bytes) {
         assert_eq!(decoder.total_frames(), None);
     }
+}
+
+#[test]
+fn chapter_admission_requires_a_complete_continuous_untrimmed_pcm_timeline() {
+    let (expected, raw) = signed_raw(24, 1440);
+    let packets = raw.chunks(480 * 6).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let fixture =
+        |step, layout| mkv_with_layout(24, 48_000.0, b"A_PCM/INT/LIT", &packets, step, layout);
+    let chapter_open =
+        |bytes| PcmFactory.open_for_chapters(Box::new(Bytes(Cursor::new(bytes))), None);
+
+    let known = fixture(10, Layout::default());
+    let mut exact = chapter_open(known.clone()).unwrap();
+    assert_eq!(exact.total_frames(), Some(1440));
+    exact.seek(479).unwrap();
+    assert_eq!(read_frames(exact.as_mut(), 3), expected[958..964]);
+
+    for (name, bytes) in [
+        ("duplicate pts", fixture(0, Layout::default())),
+        ("sample clock gap", fixture(11, Layout::default())),
+        (
+            "fractional declared sample rate",
+            mkv_with_step(24, 48_000.25, b"A_PCM/INT/LIT", &packets, 10),
+        ),
+        (
+            "codec delay",
+            fixture(
+                10,
+                Layout {
+                    track_extra: put(&[0x56, 0xaa], &1_000_000u32.to_be_bytes()),
+                    ..Layout::default()
+                },
+            ),
+        ),
+        (
+            "fixed lacing",
+            fixture(
+                10,
+                Layout {
+                    laced: true,
+                    ..Layout::default()
+                },
+            ),
+        ),
+        (
+            "unknown Segment",
+            fixture(
+                10,
+                Layout {
+                    unknown_segment: true,
+                    ..Layout::default()
+                },
+            ),
+        ),
+        (
+            "complete over-budget Segment",
+            fixture(
+                10,
+                Layout {
+                    padding: 6 * 1024 * 1024,
+                    ..Layout::default()
+                },
+            ),
+        ),
+    ] {
+        let error = chapter_open(bytes.clone()).err().expect(name);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
+        let mut whole = open(bytes).unwrap();
+        assert_eq!(read_frames(whole.as_mut(), 8), expected[..16], "{name}");
+    }
+    let mut truncated = known;
+    truncated.truncate(truncated.len() - 1);
+    assert!(chapter_open(truncated).is_err());
 }

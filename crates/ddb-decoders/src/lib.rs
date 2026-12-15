@@ -156,9 +156,9 @@ impl PcmFactory {
         self.open_pcm(source, stream, false)
     }
 
-    /// Use the exact native Matroska FLAC route or a verified single-link
-    /// Ogg Vorbis or 16/24-bit FLAC timeline for chapters. Whole-file opening
-    /// does not require a bounded, complete Ogg link census.
+    /// Require an exact chapter-capable timeline for supported Matroska
+    /// and Ogg codecs. Matroska signed PCM needs verified physical layout,
+    /// length and sample clock. Whole-file opens keep their separate policy.
     pub fn open_for_chapters(
         &self,
         source: Box<dyn Media>,
@@ -228,6 +228,14 @@ impl PcmFactory {
                 && bytes <= matroska_pcm::MAX_CENSUS_FILE_BYTES
                 && matroska_chapters::complete_segment(source.as_mut(), bytes)
         });
+        let pcm_chapter_layout = if require_verified_chapter_seek {
+            complete_pcm_bytes
+                .map(|bytes| matroska_chapters::simple_pcm_layout(source.as_mut(), bytes))
+                .transpose()?
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let edits = if seekable {
             let edits = if matroska {
                 Vec::new()
@@ -256,13 +264,6 @@ impl PcmFactory {
                 .find(|t| t.codec_params.codec != CODEC_TYPE_NULL),
         }
         .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
-        if require_verified_chapter_seek && matroska && track.codec_params.codec != CODEC_TYPE_FLAC
-        {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "exact Matroska chapter seek requires native FLAC",
-            ));
-        }
         let params = track.codec_params.clone();
         let track_id = track.id;
         if ogg_link.is_some_and(|(kind, _)| kind == ogg_chapters::Codec::Flac)
@@ -275,15 +276,29 @@ impl PcmFactory {
         }
         if matroska {
             if let Some(format) = matroska_pcm::format(&params)? {
-                return Ok(OpenedPcm::unreported(Box::new(
-                    matroska_pcm::MatroskaPcm::open(
-                        reader,
-                        track_id,
-                        format,
-                        complete_pcm_bytes,
-                        seek_bytes.expect("Matroska input has a read budget"),
-                    )?,
-                )));
+                if require_verified_chapter_seek && !pcm_chapter_layout {
+                    return Err(err(
+                        ErrorKind::Unsupported,
+                        "Matroska PCM chapters need a bounded, simple single-track Segment",
+                    ));
+                }
+                let pcm = matroska_pcm::MatroskaPcm::open(
+                    reader,
+                    track_id,
+                    format,
+                    complete_pcm_bytes,
+                    seek_bytes.expect("Matroska input has a read budget"),
+                )?;
+                if require_verified_chapter_seek {
+                    pcm.verify_chapter_clock(params.time_base)?;
+                }
+                return Ok(OpenedPcm::unreported(Box::new(pcm)));
+            }
+            if require_verified_chapter_seek && params.codec != CODEC_TYPE_FLAC {
+                return Err(err(
+                    ErrorKind::Unsupported,
+                    "exact Matroska chapter seek requires FLAC or verified signed PCM",
+                ));
             }
         }
         let valid_bits = if params.codec == CODEC_TYPE_ALAC {
