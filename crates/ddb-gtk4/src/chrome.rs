@@ -217,6 +217,7 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
         &edit,
         &[
             ("Track Properties…", "win.track-properties"),
+            ("Track Spectrogram…", "win.track-spectrogram"),
             ("Preferences…", "win.preferences"),
         ],
     );

@@ -11,6 +11,7 @@ pub mod model;
 pub mod playlist;
 mod preferences;
 mod signal_path;
+mod spectrogram;
 mod track_properties;
 
 use ddb_core::{Command, Control, Event};

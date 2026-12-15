@@ -468,6 +468,64 @@ impl BoundRows {
     }
 }
 
+fn row_context(
+    cells: &gtk::Box,
+    item: &gtk::ListItem,
+    selection: glib::WeakRef<gtk::SingleSelection>,
+) {
+    let cells_ref = cells.downgrade();
+    let item = item.downgrade();
+    let right = gtk::GestureClick::builder().button(3).build();
+    right.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 1 {
+            return;
+        }
+        let (Some(cells), Some(item)) = (cells_ref.upgrade(), item.upgrade()) else {
+            return;
+        };
+        let supported = cells
+            .root()
+            .and_downcast::<gtk::ApplicationWindow>()
+            .and_then(|window| window.lookup_action("track-spectrogram-entry"))
+            .is_some();
+        if !supported
+            || cells
+                .last_child()
+                .is_some_and(|w| w.is::<gtk::PopoverMenu>())
+        {
+            return;
+        }
+        let target = item.item().and_downcast::<glib::BoxedAnyObject>();
+        let Some(entry) = target.as_ref().and_then(|target| {
+            let row = target.borrow::<CellRow>();
+            let Row::Track(index) = row.row else {
+                return None;
+            };
+            row.source.entries.get(index).map(|entry| entry.id)
+        }) else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        if let Some(selection) = selection.upgrade() {
+            selection.set_selected(item.position());
+        }
+        let menu = gio::Menu::new();
+        let item = gio::MenuItem::new(Some("Track Spectrogram…"), None);
+        item.set_action_and_target_value(
+            Some("win.track-spectrogram-entry"),
+            Some(&entry.0.to_variant()),
+        );
+        menu.append_item(&item);
+        let popup = gtk::PopoverMenu::from_model(Some(&menu));
+        popup.set_has_arrow(false);
+        popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popup.set_parent(&cells);
+        popup.connect_closed(|popup| popup.unparent());
+        popup.popup();
+    });
+    cells.add_controller(right);
+}
+
 fn make_columns(
     columns: &[Column],
     selection: &gtk::SingleSelection,
@@ -496,6 +554,7 @@ fn make_columns(
         .collect::<Result<_, _>>()?;
     let columns = columns.to_vec();
     let factory = gtk::SignalListItemFactory::new();
+    let select_for_context = selection.downgrade();
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -520,6 +579,7 @@ fn make_columns(
                 cells.append(&column_label(column, size));
             }
         }
+        row_context(&cells, item, select_for_context.clone());
         stack.add_named(&cells, Some("track"));
         item.set_child(Some(&stack));
     });
@@ -592,6 +652,9 @@ fn make_columns(
             bound.borrow_mut().0.remove(&(stack.as_ptr() as usize));
             if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
                 BoundRows::paint(&cells, None);
+                if let Some(popup) = cells.last_child().and_downcast::<gtk::PopoverMenu>() {
+                    popup.popdown();
+                }
             }
         }
     });

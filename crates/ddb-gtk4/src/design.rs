@@ -492,6 +492,14 @@ pub fn surface(
         crate::track_properties::install(window, service.clone(), notice, move || {
             weak.upgrade().and_then(|view| view.selected_track())
         });
+        let weak = Rc::downgrade(&view);
+        crate::spectrogram::install(
+            window,
+            service.clone(),
+            view.player.clone(),
+            notice,
+            move || weak.upgrade().and_then(|view| view.selected_track()),
+        );
     }
     view.rebuild();
     view.restore_layout();
