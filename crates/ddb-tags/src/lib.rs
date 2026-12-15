@@ -132,7 +132,23 @@ fn item_key(tag_type: TagType, key: &str) -> ItemKey {
     }
 }
 
-fn parse<R: Read + Seek>(source: R, options: &Options) -> io::Result<TaggedFile> {
+fn parse<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<TaggedFile> {
+    // The generic probe can mistake RF64's 32-bit size sentinel for MPEG
+    // sync and scan the entire audio payload. The decoder handles RF64 but
+    // that does not imply support for reading or writing its metadata.
+    let mut header = [0; 12];
+    match source.read_exact(&mut header) {
+        Ok(()) if &header[..4] == b"RF64" && &header[8..] == b"WAVE" => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RF64 metadata is not supported",
+            ));
+        }
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => (),
+        Err(error) => return Err(error),
+    }
+    source.rewind()?;
     let opts = ParseOptions::new().read_cover_art(options.include_artwork);
     Probe::new(source)
         .options(opts)
@@ -513,6 +529,63 @@ mod tests {
         wav.extend([0, 0, 1, 0]);
         wav
     }
+    #[test]
+    fn sparse_rf64_tag_probe_stops_at_the_container_header() -> io::Result<()> {
+        use std::io::SeekFrom;
+
+        struct Bounded<'a> {
+            file: fs::File,
+            bytes: &'a mut usize,
+        }
+        impl Read for Bounded<'_> {
+            fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+                let limit = data.len().min(64 - *self.bytes);
+                if limit == 0 {
+                    return Err(io::Error::other("RF64 header read budget exhausted"));
+                }
+                let n = self.file.read(&mut data[..limit])?;
+                *self.bytes += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Bounded<'_> {
+            fn seek(&mut self, offset: SeekFrom) -> io::Result<u64> {
+                self.file.seek(offset)
+            }
+        }
+
+        let frames = 600_000_000_u64;
+        let data_bytes = frames * 8;
+        let file_bytes = data_bytes + 80;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"RF64\xff\xff\xff\xffWAVEds64")?;
+        file.write_all(&28_u32.to_le_bytes())?;
+        for value in [file_bytes - 8, data_bytes, frames] {
+            file.write_all(&value.to_le_bytes())?;
+        }
+        file.write_all(&0_u32.to_le_bytes())?;
+        file.write_all(b"fmt \x10\0\0\0\x01\0\x02\0")?;
+        file.write_all(&192_000_u32.to_le_bytes())?;
+        file.write_all(&(192_000_u32 * 8).to_le_bytes())?;
+        file.write_all(b"\x08\0\x20\0data\xff\xff\xff\xff")?;
+        assert_eq!(file.stream_position()?, 80);
+        file.set_len(file_bytes)?;
+
+        let mut bytes = 0;
+        let error = read(
+            Bounded {
+                file,
+                bytes: &mut bytes,
+            },
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("RF64"));
+        assert!(bytes <= 20);
+        Ok(())
+    }
+
     #[test]
     fn riff_round_trip_and_unrelated_patch_survives() {
         let directory = tempfile::tempdir().unwrap();
