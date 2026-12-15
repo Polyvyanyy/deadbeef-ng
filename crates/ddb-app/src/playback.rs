@@ -347,13 +347,17 @@ fn drive(
 }
 
 fn resume_frame(position: u64, old_rate: u32, new_rate: u32, length: Option<u64>) -> u64 {
-    let mapped = if old_rate == 0 || new_rate == 0 || old_rate == new_rate {
+    let mapped = rescale_frames(position, old_rate, new_rate);
+    length.map_or(mapped, |len| mapped.min(len.saturating_sub(1)))
+}
+
+pub fn rescale_frames(position: u64, old_rate: u32, new_rate: u32) -> u64 {
+    if old_rate == 0 || new_rate == 0 || old_rate == new_rate {
         position
     } else {
         u64::try_from(u128::from(position) * u128::from(new_rate) / u128::from(old_rate))
             .unwrap_or(u64::MAX)
-    };
-    length.map_or(mapped, |len| mapped.min(len.saturating_sub(1)))
+    }
 }
 
 pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {

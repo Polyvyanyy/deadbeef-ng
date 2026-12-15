@@ -365,15 +365,27 @@ fn handle(
             Command::SetGain(gain.clamp(0.0, 1.0))
         }
         Request::NowPlaying(format) => {
-            if state.playing.is_none() {
+            let Some(track) = state.playing.as_deref() else {
                 return Ok(String::new());
-            }
+            };
+            let source_rate = head
+                .source_format
+                .map(|format| format.rate)
+                .or(track.sample_rate)
+                .unwrap_or(head.rate_hz);
             let context = Context {
-                track: state.playing.as_deref(),
+                track: Some(track),
                 playing: head.status == PlaybackStatus::Playing,
                 paused: head.status == PlaybackStatus::Paused,
-                position_frames: Some(head.position_frames),
-                rate: head.rate_hz,
+                // The track range is still in source units even when audio
+                // position is advancing on a converted PCM clock.
+                position_frames: Some(playback::rescale_frames(
+                    head.position_frames,
+                    head.rate_hz,
+                    source_rate,
+                )),
+                rate: source_rate,
+                channels: head.source_format.map(|format| format.channels),
                 ..Context::default()
             };
             return Ok(Program::compile(&format)?.render(&context)?.text);
