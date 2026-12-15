@@ -673,6 +673,61 @@ mod tests {
     }
 
     #[test]
+    fn relative_native_playlist_reopens_the_same_local_cue_for_checked_reload() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fixtures = dir.path().join("fixtures");
+        let exports = dir.path().join("exports");
+        fs::create_dir(&fixtures)?;
+        fs::create_dir(&exports)?;
+        let (cue, source, original_tab) = fixture(&fixtures)?;
+        let saved = exports.join("portable.json");
+        source.save_playlist(original_tab, Some(&saved), true, false)?;
+        let bytes = fs::read(&saved)?;
+        let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(raw["tracks"][0]["uri"], "../fixtures/album.flac");
+        assert_eq!(
+            raw["tracks"][0]["cue"]["sheet_uri"],
+            "../fixtures/album.cue"
+        );
+
+        let reopened = Player::new();
+        let tab = reopened.open_playlist(&saved)?;
+        let before = reopened.snapshot();
+        let original = before.tabs[0].entries.clone();
+        let exact = preview_cue_reload(&original, CueCharset::AUTO, &probe)?;
+        assert_eq!(exact.sheet_uri(), cue.to_str().unwrap());
+        assert_eq!(
+            exact.rows()[0].before().key.uri,
+            fixtures.join("album.flac").to_str().unwrap()
+        );
+        assert_eq!(reopened.apply_cue_reload(&exact)?, 0);
+
+        reopened.apply(Command::Select {
+            tab,
+            entries: vec![original[0].id],
+        })?;
+        fs::write(&cue, sheet(b"Title after reload"))?;
+        let edited = preview_cue_reload(&original[..1], CueCharset::AUTO, &probe)?;
+        assert_eq!(reopened.apply_cue_reload(&edited)?, 1);
+        let after = reopened.snapshot();
+        assert_eq!(after.tabs[0].entries[0].id, original[0].id);
+        assert_eq!(after.tabs[0].entries[0].track.key, original[0].track.key);
+        assert_eq!(
+            after.tabs[0].entries[0].track.tags["title"],
+            ["Title after reload"]
+        );
+        assert_eq!(after.tabs[0].entries[1], original[1]);
+        assert_eq!(after.tabs[0].selected.as_ref(), &[original[0].id]);
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(fs::read(&saved)?, bytes);
+        assert_eq!(
+            fs::read(fixtures.join("album.flac"))?,
+            b"synthetic media for the probe"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn decodes_selected_windows_1251_and_gbk_and_bom_without_losing_exact_gaps() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let (file, player, _) = fixture(dir.path())?;

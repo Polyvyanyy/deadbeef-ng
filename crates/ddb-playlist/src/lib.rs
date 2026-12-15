@@ -10,6 +10,8 @@ use std::{
 use url::Url;
 
 mod clipboard;
+#[cfg(unix)]
+mod local_cue;
 pub use clipboard::{import_native_clipboard, CLIPBOARD_MAX_BYTES, CLIPBOARD_MAX_TRACKS};
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -750,7 +752,16 @@ pub fn load(path: &Path) -> io::Result<Vec<Track>> {
     } else {
         filename.to_owned()
     };
-    format.import(&bytes, &origin)
+    let tracks = format.import(&bytes, &origin)?;
+    #[cfg(unix)]
+    let tracks = if format == Format::Json {
+        let mut tracks = tracks;
+        local_cue::resolve_existing_pairs(&mut tracks);
+        tracks
+    } else {
+        tracks
+    };
+    Ok(tracks)
 }
 
 pub fn save(path: &Path, tracks: &[Track], relative: bool, allow_lossy: bool) -> io::Result<()> {
