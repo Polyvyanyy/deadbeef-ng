@@ -44,6 +44,9 @@ version = "0.1.0"
 [[package]]
 name = "ddb-dsd"
 version = "0.1.0"
+dependencies = [
+ "ddb-plugin-api",
+]
 
 [[package]]
 name = "ddb-dsp"
