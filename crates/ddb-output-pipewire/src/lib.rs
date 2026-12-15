@@ -45,6 +45,7 @@ pub struct PipeWireOutput {
     render: Option<Producer<Box<dyn Render>>>,
     error: Option<Receiver<OutputError>>,
     delay: Arc<AtomicU64>,
+    graph_rate: Arc<AtomicU64>,
     format: Option<WireFormat>,
     /// DoP is raw PCM to the graph. Only enable it for a known DoP-capable
     /// physical endpoint; it is never inferred from an integer sample width.
@@ -67,8 +68,15 @@ fn open_core() -> Result<(pw::main_loop::MainLoopRc, pw::core::CoreRc), OutputEr
     Ok((loop_, core))
 }
 
-fn devices() -> Result<Vec<OutputDevice>, OutputError> {
-    let (loop_, core) = open_core()?;
+struct Sink {
+    device: OutputDevice,
+    serial: Option<String>,
+}
+
+fn sinks(
+    loop_: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+) -> Result<Vec<Sink>, OutputError> {
     let registry = core.get_registry().map_err(backend)?;
     let found = Rc::new(RefCell::new(Vec::new()));
     let collect = found.clone();
@@ -88,10 +96,13 @@ fn devices() -> Result<Vec<OutputDevice>, OutputError> {
                 .unwrap_or(id);
             let hardware =
                 props.get("device.api") == Some("alsa") || props.get("api.alsa.path").is_some();
-            collect.borrow_mut().push(OutputDevice {
-                id: id.into(),
-                name: name.into(),
-                hardware,
+            collect.borrow_mut().push(Sink {
+                device: OutputDevice {
+                    id: id.into(),
+                    name: name.into(),
+                    hardware,
+                },
+                serial: props.get("object.serial").map(str::to_owned),
             });
         })
         .register();
@@ -116,8 +127,18 @@ fn devices() -> Result<Vec<OutputDevice>, OutputError> {
         ));
     }
     let mut result = found.take();
+    result.sort_by(|a, b| a.device.id.cmp(&b.device.id));
+    result.dedup_by(|a, b| a.device.id == b.device.id);
+    Ok(result)
+}
+
+fn devices() -> Result<Vec<OutputDevice>, OutputError> {
+    let (loop_, core) = open_core()?;
+    let mut result: Vec<_> = sinks(&loop_, &core)?
+        .into_iter()
+        .map(|s| s.device)
+        .collect();
     result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    result.dedup_by(|a, b| a.id == b.id);
     Ok(result)
 }
 
@@ -389,6 +410,7 @@ struct Task {
     render: Consumer<Box<dyn Render>>,
     control: Receiver<Control>,
     delay: Arc<AtomicU64>,
+    graph_rate: Arc<AtomicU64>,
 }
 
 fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
@@ -399,6 +421,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         mut render,
         control,
         delay,
+        graph_rate,
     } = task;
     let pod = format_pod(format)?;
     let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
@@ -412,8 +435,22 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         "audio.rate" => format.rate.to_string(),
         "node.rate" => format!("1/{}", format.rate),
     };
+    let named_sink = device.is_some();
     if let Some(device) = device {
-        props.insert("target.object", device);
+        let selected = sinks(&loop_, &core)?
+            .into_iter()
+            .find(|sink| {
+                sink.device.id == device || sink.serial.as_deref() == Some(device.as_str())
+            })
+            .ok_or_else(|| {
+                OutputError::Unavailable(format!("PipeWire sink {device:?} is unavailable"))
+            })?;
+        props.insert(
+            "target.object",
+            selected.serial.unwrap_or(selected.device.id),
+        );
+        props.insert("node.dont-fallback", "true");
+        props.insert("node.dont-move", "true");
     }
     let exact_rate = strict_pcm
         || matches!(
@@ -482,7 +519,10 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
 
     let mut flags = StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS;
     if format.is_passthrough() || strict_pcm {
-        flags |= StreamFlags::NO_CONVERT | StreamFlags::EXCLUSIVE | StreamFlags::DONT_RECONNECT;
+        flags |= StreamFlags::NO_CONVERT | StreamFlags::EXCLUSIVE;
+    }
+    if named_sink {
+        flags |= StreamFlags::DONT_RECONNECT;
     }
     stream
         .connect(spa::utils::Direction::Output, None, flags, &mut [pod])
@@ -551,6 +591,13 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         loop_.loop_().iterate(ITERATION);
         if let Some(time) = stream_time(&stream) {
             delay.store(device_delay(&time, format.rate), Ordering::Relaxed);
+            let hz = time
+                .rate
+                .denom
+                .checked_div(time.rate.num)
+                .filter(|hz| exact_clock(&time, *hz))
+                .unwrap_or(0);
+            graph_rate.store(u64::from(hz), Ordering::Relaxed);
             if exact_rate && active_at.is_some() {
                 clock.store(exact_clock(&time, format.rate), Ordering::Release);
             }
@@ -568,6 +615,15 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
 }
 
 impl PipeWireOutput {
+    /// Last whole-Hz graph clock observed while processing. This can differ
+    /// from the client stream rate when the graph resamples.
+    pub fn graph_rate_hz(&self) -> Option<u32> {
+        match self.graph_rate.load(Ordering::Relaxed) as u32 {
+            0 => None,
+            rate => Some(rate),
+        }
+    }
+
     fn send(&self, command: impl FnOnce(Reply) -> Control) -> Result<(), OutputError> {
         let control = self
             .control
@@ -608,6 +664,7 @@ impl AudioOutput for PipeWireOutput {
             render,
             control,
             delay: self.delay.clone(),
+            graph_rate: self.graph_rate.clone(),
         };
         let worker = thread::Builder::new()
             .name("pipewire-output".into())
@@ -674,6 +731,8 @@ impl AudioOutput for PipeWireOutput {
                 .map_err(|_| backend("PipeWire output thread panicked"))?;
         }
         self.delay.store(0, Ordering::Relaxed);
+        self.graph_rate.store(0, Ordering::Relaxed);
+        self.error = None;
         self.render = None;
         self.format = None;
         Ok(())
@@ -750,6 +809,54 @@ mod tests {
             output.set_active(false).unwrap();
             output.stop().unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated PipeWire quad sink at the named graph rate"]
+    fn private_quad_hires_and_unavailable_target() {
+        let target = std::env::var("DDB_TEST_PIPEWIRE_SINK").expect("set the virtual sink name");
+        let rate = std::env::var("DDB_TEST_PIPEWIRE_RATE")
+            .expect("set the isolated graph rate")
+            .parse()
+            .expect("parse the isolated graph rate");
+        assert!(matches!(rate, 384_000 | 768_000));
+        let format = WireFormat {
+            rate,
+            channels: 4,
+            channel_mask: 0x33,
+            encoding: WireEncoding::S32Le,
+        };
+        let mut output = PipeWireOutput::default();
+        let devices = output.devices().unwrap();
+        assert!(devices.iter().any(|d| d.id == target && !d.hardware));
+        let missing = format!("{target}.unavailable");
+        assert!(!devices.iter().any(|d| d.id == missing));
+        assert!(matches!(
+            output.open(Some(&missing), format), Err(OutputError::Unavailable(reason)) if reason.contains(&missing)
+        ));
+        assert_eq!(output.graph_rate_hz(), None);
+        assert_eq!(output.poll_error(), None);
+
+        output.open(Some(&target), format).unwrap();
+        let submitted = Arc::new(AtomicU64::new(0));
+        let frames = usize::try_from(rate / 4).unwrap() + 13;
+        output
+            .start(Box::new(FiniteTone {
+                format,
+                remaining: frames,
+                submitted: submitted.clone(),
+            }))
+            .unwrap();
+        let until = Instant::now() + IO_TIMEOUT;
+        while submitted.load(Ordering::Acquire) < frames as u64 && Instant::now() < until {
+            assert_eq!(output.poll_error(), None);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(submitted.load(Ordering::Acquire), frames as u64);
+        assert_eq!(output.graph_rate_hz(), Some(rate));
+        output.drain().unwrap();
+        output.stop().unwrap();
+        assert_eq!(output.graph_rate_hz(), None);
     }
 
     #[test]

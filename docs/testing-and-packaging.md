@@ -39,9 +39,10 @@ To exercise native PipeWire with no physical hardware, install the PipeWire daem
 
 ```sh
 bash tests/live_pipewire.sh
+bash tests/live_pipewire.sh --hires
 ```
 
-The helper launches a private graph and software sink, disables hardware monitors, and stops both daemons when the test exits. This checks the native stream and reconfiguration, not physical bit-perfect delivery.
+The helper launches a private graph and software sink, disables hardware monitors, and stops both daemons when the test exits. The hi-res mode checks four-channel S32LE at graph rates of 384 and 768 kHz with a finite render and drain, and checks that an unavailable named sink does not redirect to the software sink. These tests verify native transport and graph clocks, not automatic rate changes on a physical DAC or bit-perfect hardware delivery.
 
 The media library retains a configured root's last index while the directory is unavailable or a previously mounted root exposes its underlying directory. An empty replacement directory does not erase known tracks. Deleting files from the same available root still updates the index. Legacy caches lack filesystem identity; they retain known tracks until a scan finds the volume's contents or the root is removed from the configuration. `cargo test --offline --locked -p ddb-medialib` verifies recovery with temporary directories and simulated mount identities; it does not mount a real volume.
 
