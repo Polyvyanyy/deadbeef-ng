@@ -234,5 +234,6 @@ pub use ingest::*;
 pub mod config;
 pub mod device_profiles;
 pub mod migration;
+pub mod playlist_export;
 pub mod search;
 pub mod smart_playlist;
