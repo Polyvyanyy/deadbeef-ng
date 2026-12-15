@@ -174,7 +174,11 @@ pub fn run_with_files(
             } else {
                 model.replace_named(Arc::from([]), "");
             }
-            status.set_label(chrome::status_name(state.playhead.status));
+            model.reflect_playhead(&state.playhead);
+            let text = chrome::playback_status(&state.playhead);
+            if status.label() != text {
+                status.set_label(&text);
+            }
             chrome::reflect_modes(&window, &state);
             transport.refresh(&state);
             glib::ControlFlow::Continue

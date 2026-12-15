@@ -1,14 +1,32 @@
-use ddb_plugin_api::Entry;
+use ddb_core::{PlaybackStatus, Playhead};
+use ddb_plugin_api::{Entry, EntryId};
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Default)]
 pub(crate) struct PlaylistSnapshot {
     pub entries: Arc<[Entry]>,
     pub name: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackMarker {
+    Buffering,
+    Playing,
+    Paused,
+}
+
+impl PlaybackMarker {
+    pub fn icon(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Buffering => ("content-loading-symbolic", "Buffering"),
+            Self::Playing => ("media-playback-start-symbolic", "Playing"),
+            Self::Paused => ("media-playback-pause-symbolic", "Paused"),
+        }
+    }
 }
 
 mod imp {
@@ -18,6 +36,7 @@ mod imp {
     pub struct PlaylistModel {
         pub(super) source: RefCell<PlaylistSnapshot>,
         pub materialized: Cell<u64>,
+        pub(super) playback: Cell<Option<(EntryId, PlaybackMarker)>>,
     }
 
     #[glib::object_subclass]
@@ -27,7 +46,13 @@ mod imp {
         type Interfaces = (gio::ListModel,);
     }
 
-    impl ObjectImpl for PlaylistModel {}
+    impl ObjectImpl for PlaylistModel {
+        fn signals() -> &'static [glib::subclass::Signal] {
+            static SIGNALS: OnceLock<Vec<glib::subclass::Signal>> = OnceLock::new();
+            SIGNALS
+                .get_or_init(|| vec![glib::subclass::Signal::builder("playback-changed").build()])
+        }
+    }
 
     impl gio::subclass::prelude::ListModelImpl for PlaylistModel {
         fn item_type(&self) -> glib::Type {
@@ -88,6 +113,36 @@ impl PlaylistModel {
 
     pub(crate) fn snapshot(&self) -> PlaylistSnapshot {
         self.imp().source.borrow().clone()
+    }
+
+    /// Update only the current row decorations, not the playlist projection.
+    pub fn reflect_playhead(&self, head: &Playhead) {
+        let marker = match head.status {
+            PlaybackStatus::Stopped => None,
+            PlaybackStatus::Buffering => Some(PlaybackMarker::Buffering),
+            PlaybackStatus::Playing => Some(PlaybackMarker::Playing),
+            PlaybackStatus::Paused => Some(PlaybackMarker::Paused),
+        };
+        let next = head.entry.zip(marker);
+        if self.imp().playback.replace(next) != next {
+            self.emit_by_name::<()>("playback-changed", &[]);
+        }
+    }
+
+    pub(crate) fn playback_marker(&self) -> Option<(EntryId, PlaybackMarker)> {
+        self.imp().playback.get()
+    }
+
+    pub(crate) fn connect_playback_changed(
+        &self,
+        changed: impl Fn(&Self) + 'static,
+    ) -> glib::SignalHandlerId {
+        self.connect_local("playback-changed", false, move |values| {
+            if let Some(model) = values.first().and_then(|value| value.get::<Self>().ok()) {
+                changed(&model);
+            }
+            None
+        })
     }
 
     pub fn materialized(&self) -> u64 {

@@ -1,3 +1,4 @@
+use ddb_core::{PlaybackStatus, Playhead};
 use ddb_gtk4::{
     model::PlaylistModel,
     playlist::{Column, Grouping, PlaylistPane, PlaylistSettings},
@@ -67,6 +68,25 @@ fn has_label(widget: &gtk::Widget, text: &str) -> bool {
     false
 }
 
+fn count_matching(widget: &gtk::Widget, matches: &impl Fn(&gtk::Widget) -> bool) -> usize {
+    let mut total = usize::from(widget.is_mapped() && matches(widget));
+    let mut child = widget.first_child();
+    while let Some(item) = child.take() {
+        total += count_matching(&item, matches);
+        child = item.next_sibling();
+    }
+    total
+}
+
+fn markers(widget: &gtk::Widget, name: &str) -> usize {
+    count_matching(widget, &|widget| {
+        widget.has_css_class("ddb-playback-marker")
+            && widget
+                .downcast_ref::<gtk::Image>()
+                .is_some_and(|image| image.icon_name().as_deref() == Some(name))
+    })
+}
+
 #[test]
 fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     if std::env::var_os("DDB_TEST_GTK").is_none() {
@@ -77,12 +97,16 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     let received = activations.clone();
     let source = PlaylistModel::default();
     let mut settings = PlaylistSettings::default();
-    settings.columns[0] = Column {
-        title: "Computed title".into(),
-        format: "$rgb(64,80,128)$if(%album%,%title%' by '%artist%,%filename%)".into(),
-        expand: true,
-        right_aligned: false,
-    };
+    settings.columns.insert(
+        1,
+        Column {
+            title: "Computed title".into(),
+            format: "$rgb(64,80,128)$if(%album%,%title%' by '%artist%,%filename%)".into(),
+            playback_marker: false,
+            expand: true,
+            right_aligned: false,
+        },
+    );
     settings.grouping = Some(Grouping {
         key: "%album%".into(),
         label: "%album%".into(),
@@ -100,17 +124,47 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     let view = pane.view.clone().upcast::<gtk::Widget>();
     window.present();
 
-    source.replace_named(
-        vec![
-            row(8, "A", "First", "Live"),
-            row(9, "B", "Second", "Live"),
-            row(10, "C", "Final", "Studio"),
-        ]
-        .into(),
-        "Small",
-    );
+    let first_tab: Arc<[Entry]> = vec![
+        row(8, "A", "First", "Live"),
+        row(9, "B", "Second", "Live"),
+        row(10, "C", "Final", "Studio"),
+    ]
+    .into();
+    source.replace_named(first_tab.clone(), "Small");
     await_gtk(|| model.n_items() == 5 && has_label(&view, "Second by B"));
     assert!(has_label(&view, "Live · 2 tracks"));
+    let marker_count =
+        || count_matching(&view, &|widget| widget.has_css_class("ddb-current-track"));
+    let expected_current = || {
+        count_matching(&view, &|widget| {
+            widget.has_css_class("ddb-current-track") && has_label(widget, "Second by B")
+        }) == 1
+    };
+    let before_play = pane.materialized_rows();
+    let mut head = Playhead {
+        entry: Some(EntryId(9)),
+        status: PlaybackStatus::Playing,
+        ..Default::default()
+    };
+    source.reflect_playhead(&head);
+    await_gtk(|| markers(&view, "media-playback-start-symbolic") == 1 && marker_count() == 1);
+    head.position_frames = 8_000;
+    head.status = PlaybackStatus::Paused;
+    source.reflect_playhead(&head);
+    await_gtk(|| markers(&view, "media-playback-pause-symbolic") == 1 && marker_count() == 1);
+    assert_eq!(
+        pane.materialized_rows(),
+        before_play,
+        "pause must not rebuild rows"
+    );
+    source.replace_named(vec![row(20, "A", "Elsewhere", "Elsewhere")].into(), "Other");
+    await_gtk(|| has_label(&view, "Elsewhere by A") && marker_count() == 0);
+    source.replace_named(first_tab, "Small");
+    await_gtk(|| expected_current() && markers(&view, "media-playback-pause-symbolic") == 1);
+    head.status = PlaybackStatus::Stopped;
+    source.reflect_playhead(&head);
+    await_gtk(|| markers(&view, "media-playback-pause-symbolic") == 0 && marker_count() == 0);
+
     pane.view.emit_by_name::<()>("activate", &[&0_u32]); // section is not playable
     assert!(activations.borrow().is_empty());
     pane.search_bar.set_search_mode(true);

@@ -1,10 +1,10 @@
 //! Lazy playlist columns and cancellable search projections.
-use crate::model::{PlaylistModel, PlaylistSnapshot};
+use crate::model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot};
 use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
 };
-use ddb_plugin_api::{Entry, Track};
+use ddb_plugin_api::{Entry, EntryId, Track};
 use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +30,9 @@ pub struct PlaylistSettings {
 pub struct Column {
     pub title: String,
     pub format: String,
+    /// This column displays a playback icon instead of evaluating a title format.
+    #[serde(default)]
+    pub playback_marker: bool,
     #[serde(default)]
     pub right_aligned: bool,
     #[serde(default)]
@@ -50,12 +53,16 @@ impl Default for PlaylistSettings {
         let column = |title: &str, format: &str, right_aligned, expand| Column {
             title: title.into(),
             format: format.into(),
+            playback_marker: false,
             right_aligned,
             expand,
         };
         Self {
             columns: vec![
-                column("♪", "%list_index%", true, false),
+                Column {
+                    playback_marker: true,
+                    ..column("♪", "", true, false)
+                },
                 column(
                     "Artist / Album",
                     "$if2(%artist%,'Unknown Artist')[ ' / '%album%]",
@@ -102,13 +109,22 @@ impl PlaylistSettings {
             {
                 return Err("invalid playlist column title");
             }
-            compile(&column.format)?;
+            if !column.is_playback_marker() {
+                compile(&column.format)?;
+            }
         }
         if let Some(grouping) = &self.grouping {
             compile(&grouping.key)?;
             compile(&grouping.label)?;
         }
         Ok(())
+    }
+}
+
+impl Column {
+    fn is_playback_marker(&self) -> bool {
+        // Existing Classic layouts may have the old built-in index placeholder.
+        self.playback_marker || (self.title == "♪" && self.format == "%list_index%")
     }
 }
 
@@ -415,9 +431,48 @@ fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
     label
 }
 
+#[derive(Default)]
+struct BoundRows(BTreeMap<usize, (EntryId, glib::WeakRef<gtk::Box>)>);
+
+impl BoundRows {
+    fn paint(cells: &gtk::Box, marker: Option<PlaybackMarker>) {
+        if marker.is_some() {
+            cells.add_css_class("ddb-current-track");
+        } else {
+            cells.remove_css_class("ddb-current-track");
+        }
+        let mut child = cells.first_child();
+        while let Some(widget) = child.take() {
+            child = widget.next_sibling();
+            if let Some(icon) = widget.downcast_ref::<gtk::Image>() {
+                let (name, label) = marker.map(PlaybackMarker::icon).unzip();
+                icon.set_icon_name(name);
+                icon.set_tooltip_text(label);
+            }
+        }
+    }
+
+    fn refresh(&mut self, playback: Option<(EntryId, PlaybackMarker)>) {
+        self.0.retain(|_, (id, cells)| {
+            let Some(cells) = cells.upgrade() else {
+                return false;
+            };
+            Self::paint(
+                &cells,
+                playback
+                    .filter(|(active, _)| *id == *active)
+                    .map(|(_, marker)| marker),
+            );
+            true
+        });
+    }
+}
+
 fn make_columns(
     columns: &[Column],
     selection: &gtk::SingleSelection,
+    source: &PlaylistModel,
+    bound: Rc<RefCell<BoundRows>>,
 ) -> Result<(gtk::Box, gtk::ListView), &'static str> {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("ddb-playlist-header");
@@ -433,7 +488,11 @@ fn make_columns(
     }
     let compiled: Vec<_> = columns
         .iter()
-        .map(|column| compile(&column.format))
+        .map(|column| {
+            (!column.is_playback_marker())
+                .then(|| compile(&column.format))
+                .transpose()
+        })
         .collect::<Result<_, _>>()?;
     let columns = columns.to_vec();
     let factory = gtk::SignalListItemFactory::new();
@@ -450,12 +509,22 @@ fn make_columns(
         group.add_css_class("ddb-playlist-group");
         stack.add_named(&group, Some("group"));
         let cells = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        cells.add_css_class("ddb-track-cells");
         for (column, size) in columns.iter().zip(&sizes) {
-            cells.append(&column_label(column, size));
+            if column.is_playback_marker() {
+                let icon = gtk::Image::builder().pixel_size(16).build();
+                icon.add_css_class("ddb-playback-marker");
+                size.add_widget(&icon);
+                cells.append(&icon);
+            } else {
+                cells.append(&column_label(column, size));
+            }
         }
         stack.add_named(&cells, Some("track"));
         item.set_child(Some(&stack));
     });
+    let visible = bound.clone();
+    let source = source.clone();
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -481,19 +550,48 @@ fn make_columns(
                 item.set_activatable(true);
                 item.set_selectable(true);
                 stack.set_visible_child_name("track");
+                let (Some(cells), Some(entry)) = (
+                    stack.child_by_name("track").and_downcast::<gtk::Box>(),
+                    row.source.entries.get(*index),
+                ) else {
+                    return;
+                };
+                visible
+                    .borrow_mut()
+                    .0
+                    .insert(stack.as_ptr() as usize, (entry.id, cells.downgrade()));
+                BoundRows::paint(
+                    &cells,
+                    source
+                        .playback_marker()
+                        .filter(|(id, _)| *id == entry.id)
+                        .map(|(_, marker)| marker),
+                );
                 let ctx = context(&row.source, *index);
-                let mut child = stack
-                    .child_by_name("track")
-                    .and_then(|cells| cells.first_child());
+                let mut child = cells.first_child();
                 for program in &compiled {
                     let Some(widget) = child.take() else {
                         break;
                     };
                     child = widget.next_sibling();
-                    if let Ok(label) = widget.downcast::<gtk::Label>() {
-                        render(&label, program.render(&ctx).unwrap_or_default());
+                    if let (Some(program), Some(label)) =
+                        (program, widget.downcast_ref::<gtk::Label>())
+                    {
+                        render(label, program.render(&ctx).unwrap_or_default());
                     }
                 }
+            }
+        }
+    });
+    factory.connect_unbind(move |_, item| {
+        if let Some(stack) = item
+            .downcast_ref::<gtk::ListItem>()
+            .and_then(|item| item.child())
+            .and_downcast::<gtk::Stack>()
+        {
+            bound.borrow_mut().0.remove(&(stack.as_ptr() as usize));
+            if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
+                BoundRows::paint(&cells, None);
             }
         }
     });
@@ -510,7 +608,7 @@ struct Live {
     generation: Arc<AtomicU64>,
     running: Cell<bool>,
     ready: Cell<Option<u64>>,
-    connected: RefCell<Option<glib::SignalHandlerId>>,
+    connected: RefCell<Vec<glib::SignalHandlerId>>,
     query: RefCell<String>,
     mode: Cell<Mode>,
     active: Cell<bool>,
@@ -522,7 +620,7 @@ struct Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
-        if let Some(id) = self.connected.get_mut().take() {
+        for id in self.connected.get_mut().drain(..) {
             self.source.disconnect(id);
         }
     }
@@ -634,7 +732,8 @@ impl PlaylistPane {
             .autoselect(false)
             .can_unselect(true)
             .build();
-        let (header, view) = make_columns(&settings.columns, &selection)?;
+        let bound = Rc::new(RefCell::new(BoundRows::default()));
+        let (header, view) = make_columns(&settings.columns, &selection, source, bound.clone())?;
         let status = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(pango::EllipsizeMode::End)
@@ -674,7 +773,7 @@ impl PlaylistPane {
             generation: Arc::new(AtomicU64::new(0)),
             running: Cell::new(false),
             ready: Cell::new(None),
-            connected: RefCell::new(None),
+            connected: RefCell::new(Vec::new()),
             query: RefCell::new(String::new()),
             mode: Cell::new(Mode::Text),
             active: Cell::new(false),
@@ -691,7 +790,10 @@ impl PlaylistPane {
                 live.refresh();
             }
         });
-        live.connected.replace(Some(subscription));
+        let playback = source.connect_playback_changed(move |source| {
+            bound.borrow_mut().refresh(source.playback_marker());
+        });
+        live.connected.replace(vec![subscription, playback]);
         let request = live.clone();
         search.connect_search_changed(move |search| {
             request.query.replace(search.text().to_string());
@@ -769,7 +871,7 @@ impl PlaylistPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ddb_plugin_api::{EntryId, Track, TrackKey};
+    use ddb_plugin_api::TrackKey;
 
     fn row(id: u64, album: &str, year: &str, duration: Option<u64>) -> Entry {
         let mut tags = BTreeMap::from([

@@ -1,6 +1,8 @@
 //! Menu, transport, tabs, and status around the configurable central layout.
 use crate::playlist::TrackLength;
-use ddb_core::{Command, Control, LoopMode, PlaybackStatus, SeekTarget, ShuffleMode, Snapshot};
+use ddb_core::{
+    Command, Control, LoopMode, PlaybackStatus, Playhead, SeekTarget, ShuffleMode, Snapshot,
+};
 use ddb_plugin_api::Entry;
 use gtk::{gio, glib, prelude::*};
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -16,8 +18,10 @@ const CSS: &str = "
 .ddb-tabs .ddb-tab.active { background: alpha(currentColor, 0.08); }
 .ddb-tabs > button { min-height: 22px; min-width: 22px; padding: 1px 4px; }
 .ddb-playlist-header { padding: 3px 7px; border-bottom: 1px solid alpha(currentColor, 0.20); }
-.ddb-playlist row { padding: 2px 7px; }
-.ddb-playlist-group { padding: 3px 0; }
+.ddb-playlist row { padding: 0; }
+.ddb-track-cells { padding: 2px 7px; min-height: 21px; }
+.ddb-track-cells.ddb-current-track { background: alpha(currentColor, 0.14); }
+.ddb-playlist-group { padding: 3px 7px; }
 .ddb-status { padding: 5px 9px; border-top: 1px solid alpha(currentColor, 0.15); }
 ";
 
@@ -422,6 +426,21 @@ pub fn status_name(status: PlaybackStatus) -> &'static str {
     }
 }
 
+pub fn playback_status(head: &Playhead) -> String {
+    let mut text = status_name(head.status).to_owned();
+    if head.entry.is_some() && head.status != PlaybackStatus::Stopped && head.rate_hz != 0 {
+        let rate = u64::from(head.rate_hz);
+        text.push_str(&format!(
+            " | {rate} Hz | {}",
+            clock_text(head.position_frames / rate)
+        ));
+        if let Some(length) = head.length_frames {
+            text.push_str(&format!(" / {}", clock_text(length / rate)));
+        }
+    }
+    text
+}
+
 pub fn clock_text(seconds: u64) -> String {
     if seconds >= 3600 {
         format!(
@@ -514,6 +533,23 @@ mod tests {
                 cue: None,
             }),
         }
+    }
+
+    #[test]
+    fn playback_status_only_reports_known_sample_rate_and_position() {
+        let mut head = Playhead {
+            entry: Some(EntryId(1)),
+            position_frames: 8_000,
+            status: PlaybackStatus::Paused,
+            ..Default::default()
+        };
+        assert_eq!(playback_status(&head), "Paused");
+        head.rate_hz = 8_000;
+        assert_eq!(playback_status(&head), "Paused | 8000 Hz | 0:01");
+        head.length_frames = Some(96_000);
+        assert_eq!(playback_status(&head), "Paused | 8000 Hz | 0:01 / 0:12");
+        head.status = PlaybackStatus::Stopped;
+        assert_eq!(playback_status(&head), "Stopped");
     }
 
     #[test]
