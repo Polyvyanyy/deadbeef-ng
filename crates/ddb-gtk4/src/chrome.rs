@@ -249,18 +249,8 @@ pub fn menu(
             ("Invert Selection", "win.playlist-invert-selection"),
         ],
     );
-    crate::playlist_edit::append_selection(&edit);
+    crate::playlist_edit::append_selection(&edit, playlist_clipboard);
     crate::playlist_edit::append_sort(&edit);
-    if playlist_clipboard {
-        section(
-            &edit,
-            &[
-                ("Copy Playlist Track", "win.playlist-copy"),
-                ("Paste Tracks Before Selected", "win.playlist-paste-before"),
-                ("Paste Tracks at End", "win.playlist-paste-end"),
-            ],
-        );
-    }
     let mut track_actions = vec![
         ("Track Properties…", "win.track-properties"),
         ("Track Spectrogram…", "win.track-spectrogram"),

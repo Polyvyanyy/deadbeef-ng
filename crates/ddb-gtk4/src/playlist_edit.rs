@@ -32,16 +32,28 @@ fn sort(value: &str) -> Option<PlaylistSort> {
     })
 }
 
-pub(crate) fn append_selection(parent: &gio::Menu) {
+pub(crate) fn append_selection(parent: &gio::Menu, playlist_clipboard: bool) {
     let options = gio::Menu::new();
-    options.append(
+    let edits = gio::Menu::new();
+    edits.append(
         Some("Remove Marked Tracks…"),
         Some("win.remove-marked-tracks"),
     );
-    options.append(
+    edits.append(
         Some("Crop to Marked Tracks…"),
         Some("win.crop-marked-tracks"),
     );
+    options.append_section(None, &edits);
+    if playlist_clipboard {
+        let clipboard = gio::Menu::new();
+        clipboard.append(Some("Copy Playlist Track"), Some("win.playlist-copy"));
+        clipboard.append(
+            Some("Paste Tracks Before Selected"),
+            Some("win.playlist-paste-before"),
+        );
+        clipboard.append(Some("Paste Tracks at End"), Some("win.playlist-paste-end"));
+        options.append_section(None, &clipboard);
+    }
     parent.append_submenu(Some("Selection"), &options);
 }
 
