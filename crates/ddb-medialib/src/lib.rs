@@ -156,10 +156,15 @@ pub enum Group {
 type Probe<'a> = dyn Fn(&Path) -> io::Result<Vec<Track>> + 'a;
 
 impl Library {
+    pub fn retain_roots(&mut self, roots: &[Root]) {
+        let configured = |path: &PathBuf| roots.iter().any(|root| path == &root.path);
+        self.files.retain(|path, _| configured(path));
+        self.offline.retain(configured);
+    }
+
     /// Each successful root scan publishes as a unit. An unavailable root retains its last index.
     pub fn refresh(&mut self, roots: &[Root], probe: &Probe<'_>) {
-        self.files
-            .retain(|path, _| roots.iter().any(|root| path == &root.path));
+        self.retain_roots(roots);
         self.offline.clear();
         for root in roots {
             let previous = self.files.get(&root.path);

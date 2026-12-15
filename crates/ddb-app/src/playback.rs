@@ -5,6 +5,7 @@ use ddb_cli::Output;
 use ddb_core::{Control, Event, PlaybackStatus, Player, Snapshot};
 use ddb_plugin_api::{AudioOutput, Decoder, DecoderFactory, EntryId, Track};
 use std::{
+    collections::HashSet,
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,6 +20,8 @@ pub fn start(
     stop: Arc<AtomicBool>,
     kind: Output,
     options: PlaybackOptions,
+    replaygain: crate::preferences::ReplayPreferences,
+    headless: bool,
 ) -> io::Result<JoinHandle<()>> {
     let output = output(kind)?;
     let pcm_dsd = matches!(options.dsd_mode, DsdMode::Auto);
@@ -32,6 +35,8 @@ pub fn start(
                 events,
                 Playback::new(output, options),
                 pcm_dsd,
+                replaygain,
+                headless,
             );
         })
 }
@@ -117,6 +122,8 @@ fn drive(
     events: mpsc::Receiver<Event>,
     mut audio: Playback,
     pcm_dsd: bool,
+    replaygain: crate::preferences::ReplayPreferences,
+    headless: bool,
 ) {
     let mut epoch = None;
     let mut paused = false;
@@ -186,13 +193,35 @@ fn drive(
                                 .total_frames()
                                 .and_then(|end| end.checked_sub(origin))
                         });
+                    // Configure the whole lookahead plan before it can decode a
+                    // frame. Waiting for a visible CUE transition is too late.
+                    audio.clear_replaygain();
+                    if let Some(settings) = replaygain.for_playback(snapshot.shuffle) {
+                        let mut pending: HashSet<_> = segments.iter().map(|s| s.entry).collect();
+                        for row in snapshot.tabs.iter().flat_map(|tab| tab.entries.iter()) {
+                            if pending.remove(&row.id) {
+                                audio.set_replaygain(row.id, settings, &row.track.tags);
+                            }
+                            if pending.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    let restored = if seekable {
+                        resume_frame(head.position_frames, head.rate_hz, rate, len)
+                    } else {
+                        0
+                    };
                     audio.play_segments(decoder, &segments)?;
-                    if seekable && head.position_frames != 0 {
-                        audio.seek(origin.saturating_add(head.position_frames))?;
+                    if restored != 0 {
+                        audio.seek(origin.saturating_add(restored))?;
                     }
                     if !player.report_ready(head.epoch, rate, len, seekable) {
                         audio.stop()?;
                         return Ok(());
+                    }
+                    if restored != head.position_frames {
+                        player.report_position(head.epoch, restored);
                     }
                 } else {
                     return Ok(());
@@ -298,11 +327,24 @@ fn drive(
         })();
         if let Err(error) = result {
             let _ = audio.stop();
-            player.report_error(head.epoch, error.to_string());
+            let reason = error.to_string();
+            if player.report_error(head.epoch, reason.clone()) && headless {
+                eprintln!("deadbeef-rs: playback failed: {reason}");
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }
     let _ = audio.stop();
+}
+
+fn resume_frame(position: u64, old_rate: u32, new_rate: u32, length: Option<u64>) -> u64 {
+    let mapped = if old_rate == 0 || new_rate == 0 || old_rate == new_rate {
+        position
+    } else {
+        u64::try_from(u128::from(position) * u128::from(new_rate) / u128::from(old_rate))
+            .unwrap_or(u64::MAX)
+    };
+    length.map_or(mapped, |len| mapped.min(len.saturating_sub(1)))
 }
 
 pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {
@@ -362,4 +404,17 @@ fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
         ddb_decoders::ffmpeg_extra::open_local(&path, track.key.stream)
     });
     decoded.map(|decoder| (decoder, seekable))
+}
+
+#[cfg(test)]
+mod playback_start_tests {
+    use super::resume_frame;
+
+    #[test]
+    fn resume_maps_saved_time_to_the_new_decoder_clock() {
+        assert_eq!(resume_frame(82_000, 48_000, 48_000, None), 82_000);
+        assert_eq!(resume_frame(5_644_800, 2_822_400, 176_400, None), 352_800);
+        assert_eq!(resume_frame(200, 100, 50, Some(90)), 89);
+        assert_eq!(resume_frame(450, 0, 1, Some(0)), 0);
+    }
 }

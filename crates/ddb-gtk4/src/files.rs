@@ -79,12 +79,34 @@ pub enum DsdSetting {
     Dop,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayGainSourceSetting {
+    PlaybackOrder,
+    Track,
+    Album,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayGainProcessingSetting {
+    None,
+    Gain,
+    PreventClipping,
+    GainAndPreventClipping,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesValues {
     pub backend: AudioBackend,
     pub device: Option<String>,
     pub dsd: DsdSetting,
+    pub resume_previous: bool,
     pub resume_paused: bool,
+    pub rg_source: ReplayGainSourceSetting,
+    pub rg_processing: ReplayGainProcessingSetting,
+    pub rg_preamp_db: f64,
+    pub rg_missing_preamp_db: f64,
+    pub library_enabled: bool,
+    pub library_roots: Vec<PathBuf>,
     pub scan_library_on_startup: bool,
     pub follow_library_links: bool,
     pub notifications: bool,

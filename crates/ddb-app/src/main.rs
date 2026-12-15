@@ -183,8 +183,8 @@ fn run(
     let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     if !inputs.is_empty() {
         open(&player, inputs, false)?;
-    } else if prefs.core.get("resume_paused").and_then(|v| v.as_bool()) == Some(true) {
-        player.resume_paused()?;
+    } else if let Some(force_paused) = preferences::resume_requested(&prefs) {
+        player.resume_saved(force_paused)?;
     }
 
     #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
@@ -199,7 +199,14 @@ fn run(
     if !headless {
         shortcuts::start(&prefs, player.clone(), stop.clone());
     }
-    let audio = playback::start(player.clone(), stop.clone(), selected, audio_options)?;
+    let audio = playback::start(
+        player.clone(),
+        stop.clone(),
+        selected,
+        audio_options,
+        preferences::ReplayPreferences::load(&prefs),
+        headless,
+    )?;
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
     let ipc_player = player.clone();
@@ -225,7 +232,8 @@ fn run(
                 front
             };
             #[cfg(feature = "medialib")]
-            let front = if let Some(paths) = paths {
+            let front = if let Some(paths) = paths.filter(|_| preferences::library_enabled(&prefs))
+            {
                 front.with_library(library::MediaLibrary::start(paths, &prefs, stop.clone()))
             } else {
                 front

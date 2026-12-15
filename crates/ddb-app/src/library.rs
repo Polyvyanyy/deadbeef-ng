@@ -41,7 +41,7 @@ impl MediaLibrary {
             .and_then(|cfg| cfg.get("follow_links"))
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        let roots = settings
+        let roots: Vec<_> = settings
             .and_then(|cfg| cfg.get("roots"))
             .and_then(|value| value.as_array())
             .into_iter()
@@ -59,8 +59,9 @@ impl MediaLibrary {
             .and_then(|cfg| cfg.get("scan_on_startup"))
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
-        let index =
+        let mut index =
             Library::load(&paths.session.with_file_name("library.json")).unwrap_or_default();
+        index.retain_roots(&roots);
         let library = Arc::new(Self {
             paths,
             roots: Mutex::new(roots),

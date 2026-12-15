@@ -2,7 +2,7 @@
 use crate::{error, output_kind};
 use ddb_audio::{DsdMode, PlaybackOptions};
 use ddb_cli::Output;
-use ddb_core::config::Preferences;
+use ddb_core::{config::Preferences, ShuffleMode};
 use std::io;
 
 fn parse_backend(name: &str) -> Option<Output> {
@@ -40,6 +40,99 @@ fn saved_options(prefs: &Preferences) -> PlaybackOptions {
     options
 }
 
+pub fn resume_requested(prefs: &Preferences) -> Option<bool> {
+    let force_paused = prefs
+        .core
+        .get("resume_paused")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let resume = prefs
+        .core
+        .get("resume_previous_session")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(force_paused);
+    resume.then_some(force_paused)
+}
+
+#[cfg(feature = "medialib")]
+pub fn library_enabled(prefs: &Preferences) -> bool {
+    prefs
+        .components
+        .get("medialib")
+        .and_then(|values| values.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayPreferences {
+    source: ReplaySource,
+    processing: Option<ddb_audio::ReplayGainProcessing>,
+    preamp_db: f64,
+    missing_preamp_db: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReplaySource {
+    PlaybackOrder,
+    Track,
+    Album,
+}
+
+impl ReplayPreferences {
+    pub fn load(prefs: &Preferences) -> Self {
+        let settings = prefs.components.get("replaygain");
+        let name = |key| {
+            settings
+                .and_then(|settings| settings.get(key))
+                .and_then(|v| v.as_str())
+        };
+        let db = |key| {
+            settings
+                .and_then(|settings| settings.get(key))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .clamp(-12.0, 12.0)
+        };
+        use ddb_audio::ReplayGainProcessing::*;
+        Self {
+            source: match name("source") {
+                Some("track") => ReplaySource::Track,
+                Some("album") => ReplaySource::Album,
+                _ => ReplaySource::PlaybackOrder,
+            },
+            processing: match name("processing") {
+                Some("gain") => Some(Gain),
+                Some("prevent_clipping") => Some(PreventClipping),
+                Some("gain_and_prevent_clipping") => Some(GainAndPreventClipping),
+                _ => None,
+            },
+            preamp_db: db("preamp_db"),
+            missing_preamp_db: db("missing_preamp_db"),
+        }
+    }
+
+    pub fn for_playback(self, shuffle: ShuffleMode) -> Option<ddb_audio::ReplayGain> {
+        use ddb_audio::ReplayGainMode as Mode;
+        Some(ddb_audio::ReplayGain {
+            mode: match self.source {
+                ReplaySource::Track => Mode::Track,
+                ReplaySource::Album => Mode::Album,
+                ReplaySource::PlaybackOrder
+                    if matches!(shuffle, ShuffleMode::None | ShuffleMode::Albums) =>
+                {
+                    Mode::Album
+                }
+                ReplaySource::PlaybackOrder => Mode::Track,
+            },
+            processing: self.processing?,
+            preamp_db: self.preamp_db,
+            missing_preamp_db: self.missing_preamp_db,
+        })
+    }
+}
+
 pub fn audio_setup(
     selection: Option<Output>,
     prefs: &Preferences,
@@ -70,6 +163,7 @@ mod gtk_settings {
     use super::*;
     use ddb_gtk4::files::{
         AudioBackend, DeviceChoice, DsdSetting, PreferencesSnapshot, PreferencesValues,
+        ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
     #[cfg(feature = "alsa")]
     use std::path::Path;
@@ -114,6 +208,7 @@ mod gtk_settings {
         pub fn load(&self) -> io::Result<PreferencesSnapshot> {
             let prefs = Preferences::load(&self.path)?;
             let audio = saved_options(&prefs);
+            let replay = ReplayPreferences::load(&prefs);
             let enabled = |component: &str, name: &str, default: bool| {
                 prefs
                     .components
@@ -138,11 +233,43 @@ mod gtk_settings {
                         DsdMode::Native => DsdSetting::Native,
                         DsdMode::Dop => DsdSetting::Dop,
                     },
+                    resume_previous: resume_requested(&prefs).is_some(),
                     resume_paused: prefs
                         .core
                         .get("resume_paused")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    rg_source: match replay.source {
+                        ReplaySource::PlaybackOrder => ReplayGainSourceSetting::PlaybackOrder,
+                        ReplaySource::Track => ReplayGainSourceSetting::Track,
+                        ReplaySource::Album => ReplayGainSourceSetting::Album,
+                    },
+                    rg_processing: match replay.processing {
+                        None => ReplayGainProcessingSetting::None,
+                        Some(ddb_audio::ReplayGainProcessing::Gain) => {
+                            ReplayGainProcessingSetting::Gain
+                        }
+                        Some(ddb_audio::ReplayGainProcessing::PreventClipping) => {
+                            ReplayGainProcessingSetting::PreventClipping
+                        }
+                        Some(ddb_audio::ReplayGainProcessing::GainAndPreventClipping) => {
+                            ReplayGainProcessingSetting::GainAndPreventClipping
+                        }
+                    },
+                    rg_preamp_db: replay.preamp_db,
+                    rg_missing_preamp_db: replay.missing_preamp_db,
+                    library_enabled: enabled("medialib", "enabled", true),
+                    library_roots: prefs
+                        .components
+                        .get("medialib")
+                        .and_then(|m| m.get("roots"))
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .collect(),
                     scan_library_on_startup: enabled("medialib", "scan_on_startup", true),
                     follow_library_links: enabled("medialib", "follow_links", false),
                     notifications: enabled("desktop", "notifications", false),
@@ -174,6 +301,12 @@ mod gtk_settings {
                     "Native DSD and DoP require an explicitly selected direct ALSA hw: device",
                 ));
             }
+            if [values.rg_preamp_db, values.rg_missing_preamp_db]
+                .iter()
+                .any(|db| !(-12.0..=12.0).contains(db))
+            {
+                return Err(error("ReplayGain preamp must be between -12 and +12 dB"));
+            }
             let mut prefs = Preferences::load(&self.path)?;
             let backend = requested(values.backend).map_or("auto", key);
             prefs.set(Some("output"), "backend", backend.into());
@@ -189,7 +322,46 @@ mod gtk_settings {
                 }
                 .into(),
             );
+            prefs.set(
+                None,
+                "resume_previous_session",
+                values.resume_previous.into(),
+            );
             prefs.set(None, "resume_paused", values.resume_paused.into());
+            let source = match values.rg_source {
+                ReplayGainSourceSetting::PlaybackOrder => "playback_order",
+                ReplayGainSourceSetting::Track => "track",
+                ReplayGainSourceSetting::Album => "album",
+            };
+            let processing = match values.rg_processing {
+                ReplayGainProcessingSetting::None => "none",
+                ReplayGainProcessingSetting::Gain => "gain",
+                ReplayGainProcessingSetting::PreventClipping => "prevent_clipping",
+                ReplayGainProcessingSetting::GainAndPreventClipping => "gain_and_prevent_clipping",
+            };
+            prefs.set(Some("replaygain"), "source", source.into());
+            prefs.set(Some("replaygain"), "processing", processing.into());
+            prefs.set(Some("replaygain"), "preamp_db", values.rg_preamp_db.into());
+            prefs.set(
+                Some("replaygain"),
+                "missing_preamp_db",
+                values.rg_missing_preamp_db.into(),
+            );
+            #[cfg(feature = "medialib")]
+            {
+                let mut seen = std::collections::HashSet::new();
+                let mut roots = Vec::new();
+                for root in values.library_roots {
+                    if !root.is_absolute() || root.to_str().is_none() {
+                        return Err(error("Music folders must have absolute UTF-8 paths"));
+                    }
+                    if seen.insert(root.clone()) {
+                        roots.push(root);
+                    }
+                }
+                prefs.set(Some("medialib"), "enabled", values.library_enabled.into());
+                prefs.set(Some("medialib"), "roots", serde_json::to_value(roots)?);
+            }
             if cfg!(feature = "medialib") {
                 prefs.set(
                     Some("medialib"),
@@ -322,16 +494,44 @@ mod gtk_settings {
             values.backend = AudioBackend::Alsa;
             values.device = Some("hw:CARD=Example,DEV=0".into());
             values.dsd = DsdSetting::Dop;
+            values.resume_previous = true;
             values.resume_paused = true;
             values.scan_library_on_startup = false;
             values.follow_library_links = true;
             values.notifications = true;
+            values.rg_source = ReplayGainSourceSetting::PlaybackOrder;
+            values.rg_processing = ReplayGainProcessingSetting::GainAndPreventClipping;
+            values.rg_preamp_db = -3.0;
+            values.rg_missing_preamp_db = -6.0;
+            if cfg!(feature = "medialib") {
+                values.library_enabled = false;
+                values.library_roots = vec![scratch.path().join("music")];
+            }
             before.save(values)?;
             let after = Settings::new(path.clone(), Output::Alsa);
             let prefs = Preferences::load(&path)?;
+            assert_eq!(resume_requested(&prefs), Some(true));
             assert!(after.load()?.values.resume_paused);
             assert_eq!(after.load()?.values.backend, AudioBackend::Alsa);
             assert_eq!(after.load()?.current_backend, AudioBackend::Alsa);
+            assert_eq!(after.load()?.values.rg_missing_preamp_db, -6.0);
+            let gain = ReplayPreferences::load(&prefs);
+            assert_eq!(
+                gain.for_playback(ShuffleMode::None).unwrap().mode,
+                ddb_audio::ReplayGainMode::Album
+            );
+            assert_eq!(
+                gain.for_playback(ShuffleMode::Tracks).unwrap().mode,
+                ddb_audio::ReplayGainMode::Track
+            );
+            #[cfg(feature = "medialib")]
+            {
+                assert!(!library_enabled(&prefs));
+                assert_eq!(
+                    after.load()?.values.library_roots,
+                    [scratch.path().join("music")]
+                );
+            }
             assert_eq!(
                 prefs.components["future"]["unrelated"].as_bool(),
                 Some(true)

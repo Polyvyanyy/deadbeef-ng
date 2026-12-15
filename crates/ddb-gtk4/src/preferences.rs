@@ -56,6 +56,7 @@ fn row(grid: &gtk::Grid, position: i32, title: &str, value: &impl IsA<gtk::Widge
 
 struct Form {
     service: Arc<dyn FileControl>,
+    original: PreferencesValues,
     options: Vec<AudioBackend>,
     available: Vec<AudioBackend>,
     backend: gtk::DropDown,
@@ -110,6 +111,7 @@ impl Form {
             scan_library_on_startup: self.scan.is_active(),
             follow_library_links: self.links.is_active(),
             notifications: self.notifications.is_active(),
+            ..self.original.clone()
         }
     }
 
@@ -295,6 +297,7 @@ fn build(
 
     let form = Rc::new(Form {
         service,
+        original: snapshot.values,
         options,
         available,
         backend: backend.clone(),

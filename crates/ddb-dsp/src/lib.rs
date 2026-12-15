@@ -31,20 +31,64 @@ pub enum ReplayGainMode {
     Album,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReplayGainProcessing {
+    #[default]
+    Gain,
+    PreventClipping,
+    GainAndPreventClipping,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ReplayGain {
     pub mode: ReplayGainMode,
+    pub processing: ReplayGainProcessing,
     pub preamp_db: f64,
     pub missing_preamp_db: f64,
-    pub prevent_clip: bool,
+}
+
+/// A resolved per-entry gain and sample peak guard. This stage precedes
+/// other DSP and software volume; it is not a true-peak limiter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplayGainAdjustment {
+    factor: f64,
+    prevent_clipping: bool,
+}
+
+impl Default for ReplayGainAdjustment {
+    fn default() -> Self {
+        Self {
+            factor: 1.0,
+            prevent_clipping: false,
+        }
+    }
+}
+
+impl ReplayGainAdjustment {
+    pub fn is_identity(self) -> bool {
+        self.factor == 1.0 && !self.prevent_clipping
+    }
+
+    pub fn apply(self, sample: f64) -> f64 {
+        let sample = sample * self.factor;
+        if self.prevent_clipping {
+            if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            sample
+        }
+    }
 }
 
 impl ReplayGain {
     /// Resolve gain and peak independently. If a preferred value is absent,
     /// use the other mode's valid value rather than the untagged preamp.
-    pub fn factor(self, tags: &TagMap) -> f64 {
+    pub fn resolve(self, tags: &TagMap) -> ReplayGainAdjustment {
         if self.mode == ReplayGainMode::Disabled {
-            return 1.0;
+            return ReplayGainAdjustment::default();
         }
         fn parse(tags: &TagMap, key: &str) -> Option<f64> {
             tags.iter()
@@ -64,24 +108,36 @@ impl ReplayGain {
         } else {
             (album, track)
         };
-        let gain = parse(tags, preferred.0).or_else(|| parse(tags, alternate.0));
-        let preamp = |db: f64| if db.is_finite() { db } else { 0.0 };
-        let factor = db_to_linear(
-            gain.map_or_else(
-                || preamp(self.missing_preamp_db),
-                |g| preamp(self.preamp_db) + g,
-            )
-            .clamp(-120.0, 48.0),
-        );
-        if self.prevent_clip {
+        let prevent_clipping = self.processing != ReplayGainProcessing::Gain;
+        let mut factor = 1.0;
+        if self.processing != ReplayGainProcessing::PreventClipping {
+            let gain = parse(tags, preferred.0).or_else(|| parse(tags, alternate.0));
+            let preamp = |db: f64| if db.is_finite() { db } else { 0.0 };
+            factor = db_to_linear(
+                gain.map_or_else(
+                    || preamp(self.missing_preamp_db),
+                    |g| preamp(self.preamp_db) + g,
+                )
+                .clamp(-120.0, 48.0),
+            );
+        }
+        if prevent_clipping {
             if let Some(peak) = parse(tags, preferred.1)
                 .filter(|p| *p > 0.0)
                 .or_else(|| parse(tags, alternate.1).filter(|p| *p > 0.0))
             {
-                return factor.min(peak.recip());
+                factor = factor.min(peak.recip());
             }
         }
-        factor
+        ReplayGainAdjustment {
+            factor,
+            prevent_clipping,
+        }
+    }
+
+    /// The gain multiplier alone, before the optional sample peak guard.
+    pub fn factor(self, tags: &TagMap) -> f64 {
+        self.resolve(tags).factor
     }
 }
 
@@ -211,12 +267,46 @@ mod tests {
         ]);
         let gain = ReplayGain {
             mode: ReplayGainMode::Album,
-            prevent_clip: true,
+            processing: ReplayGainProcessing::GainAndPreventClipping,
             missing_preamp_db: -80.0,
             ..ReplayGain::default()
         };
         assert_eq!(gain.factor(&tags), 0.8);
         assert!((gain.factor(&TagMap::new()) - 0.0001).abs() < 1e-10);
+    }
+
+    #[test]
+    fn clipping_only_ignores_gain_and_both_preamps() {
+        let tags = TagMap::from([
+            ("REPLAYGAIN_TRACK_GAIN".into(), vec!["-20 dB".into()]),
+            ("REPLAYGAIN_TRACK_PEAK".into(), vec!["2".into()]),
+            ("REPLAYGAIN_ALBUM_GAIN".into(), vec!["+2 dB".into()]),
+            ("REPLAYGAIN_ALBUM_PEAK".into(), vec!["4".into()]),
+        ]);
+        let options = ReplayGain {
+            mode: ReplayGainMode::Track,
+            processing: ReplayGainProcessing::PreventClipping,
+            preamp_db: -12.0,
+            missing_preamp_db: -12.0,
+        };
+        assert_eq!(options.factor(&tags), 0.5);
+        assert_eq!(
+            ReplayGain {
+                mode: ReplayGainMode::Album,
+                ..options
+            }
+            .factor(&tags),
+            0.25
+        );
+        assert_eq!(options.factor(&TagMap::new()), 1.0);
+        assert_eq!(options.resolve(&TagMap::new()).apply(2.0), 1.0);
+        assert_eq!(options.resolve(&TagMap::new()).apply(-2.0), -1.0);
+        assert!(ReplayGain {
+            mode: ReplayGainMode::Disabled,
+            ..options
+        }
+        .resolve(&tags)
+        .is_identity());
     }
 
     #[test]

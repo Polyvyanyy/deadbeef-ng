@@ -1,5 +1,5 @@
 use crate::{timeline, AudioProducer, AudioRender};
-use ddb_dsp::{EqPreset, PitchTempo, ReplayGain, SincResampler, SuperEq};
+use ddb_dsp::{EqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq};
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
     OutputDevice, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
@@ -462,61 +462,71 @@ impl Session {
             return Ok(());
         }
         let entry = self.segments[self.active_segment].0;
-        let replay_factor = effects.replaygain.get(&entry).copied().unwrap_or(1.0);
-        let requested_gain = requested_gain * replay_factor;
+        // A ReplayGain plan belongs to a decoded entry, not to the volume
+        // control. Applying it before the volume ramp prevents the outgoing
+        // track's gain from leaking across a buffered gapless boundary.
+        let replay = if effects.bit_perfect || self.wire.is_passthrough() {
+            ReplayGainAdjustment::default()
+        } else {
+            effects.replaygain.get(&entry).copied().unwrap_or_default()
+        };
         let ramp = 1.0 / (f64::from(self.source.rate) * 0.012).max(1.0);
-        let before = *gain;
-        let adjusted = !effects.bit_perfect && (before != 1.0 || requested_gain != 1.0);
+        let volume_adjusted = !effects.bit_perfect && (*gain != 1.0 || requested_gain != 1.0);
+        let modified = volume_adjusted || !replay.is_identity();
         let float_processing =
             self.eq.is_some() || self.resampler.is_some() || self.tempo.is_some();
+        let mut volume = || {
+            if volume_adjusted {
+                *gain += (requested_gain - *gain) * ramp;
+                if (*gain - requested_gain).abs() < 1e-9 {
+                    *gain = requested_gain;
+                }
+                *gain
+            } else {
+                1.0
+            }
+        };
         match self.source.encoding {
             Encoding::S32 { .. } => {
                 for frame in self.decoded_i32[..count * channels].chunks_exact(channels) {
-                    if adjusted {
-                        *gain += (requested_gain - *gain) * ramp;
-                        if (*gain - requested_gain).abs() < 1e-9 {
-                            *gain = requested_gain;
-                        }
-                    }
+                    let volume = volume();
                     for &value in frame {
-                        if float_processing {
-                            let f = f64::from(value) / 2_147_483_648.0 * *gain;
-                            self.pcm.push(f as f32);
-                            continue;
-                        }
-                        let value = if adjusted {
-                            (f64::from(value) * *gain).round() as i32
+                        if float_processing || modified {
+                            let scaled = replay.apply(f64::from(value) / 2_147_483_648.0) * volume;
+                            if float_processing {
+                                self.pcm.push(scaled as f32);
+                            } else {
+                                append_s32(
+                                    &mut self.output,
+                                    scaled_int(scaled),
+                                    self.wire.encoding,
+                                );
+                            }
                         } else {
-                            value
-                        };
-                        append_s32(&mut self.output, value, self.wire.encoding);
+                            append_s32(&mut self.output, value, self.wire.encoding);
+                        }
                     }
                 }
             }
             Encoding::F32 => {
                 for frame in self.decoded_f32[..count * channels].chunks_exact(channels) {
-                    if adjusted {
-                        *gain += (requested_gain - *gain) * ramp;
-                        if (*gain - requested_gain).abs() < 1e-9 {
-                            *gain = requested_gain;
-                        }
-                    }
+                    let volume = volume();
                     for &value in frame {
+                        if !modified
+                            && !float_processing
+                            && self.wire.encoding == WireEncoding::F32Le
+                        {
+                            self.output.extend_from_slice(&value.to_le_bytes());
+                            continue;
+                        }
+                        let scaled = replay.apply(f64::from(value)) * volume;
                         if float_processing {
-                            self.pcm.push((f64::from(value) * *gain) as f32);
+                            self.pcm.push(scaled as f32);
                         } else if self.wire.encoding == WireEncoding::F32Le {
-                            let scaled = if adjusted {
-                                (f64::from(value) * *gain) as f32
-                            } else {
-                                value
-                            };
-                            self.output.extend_from_slice(&scaled.to_le_bytes());
+                            self.output
+                                .extend_from_slice(&(scaled as f32).to_le_bytes());
                         } else {
-                            append_s32(
-                                &mut self.output,
-                                scaled_int(f64::from(value) * *gain),
-                                self.wire.encoding,
-                            );
+                            append_s32(&mut self.output, scaled_int(scaled), self.wire.encoding);
                         }
                     }
                 }
@@ -663,7 +673,7 @@ impl Session {
 struct Effects {
     eq_default: EqPreset,
     eq_per_track: BTreeMap<EntryId, EqPreset>,
-    replaygain: BTreeMap<EntryId, f64>,
+    replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
     bit_perfect: bool,
 }
@@ -1119,8 +1129,21 @@ impl Playback {
         Ok(())
     }
 
+    /// Register settings before the first poll for every entry in a play
+    /// plan. Changes do not rewrite PCM already queued to the sink.
     pub fn set_replaygain(&mut self, entry: EntryId, settings: ReplayGain, tags: &TagMap) {
-        self.effects.replaygain.insert(entry, settings.factor(tags));
+        let adjustment = settings.resolve(tags);
+        if adjustment.is_identity() {
+            self.effects.replaygain.remove(&entry);
+        } else {
+            self.effects.replaygain.insert(entry, adjustment);
+        }
+    }
+
+    /// Discard per-entry settings when replacing the play plan. Do not clear
+    /// at an audible boundary while the same gapless plan is still active.
+    pub fn clear_replaygain(&mut self) {
+        self.effects.replaygain.clear();
     }
 
     /// Pull interleaved data for visualization. Passthrough streams never
@@ -1149,6 +1172,7 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ReplayGainMode, ReplayGainProcessing};
     use ddb_plugin_api::Render;
     use std::sync::{Arc, Mutex};
 
@@ -1198,6 +1222,50 @@ mod tests {
         }
     }
 
+    struct FloatPcm {
+        samples: Vec<f32>,
+        at: usize,
+    }
+
+    impl Decoder for FloatPcm {
+        fn format(&self) -> Format {
+            Format {
+                rate: 48_000,
+                channels: 1,
+                channel_mask: 0,
+                encoding: Encoding::F32,
+            }
+        }
+
+        fn total_frames(&self) -> Option<u64> {
+            Some(self.samples.len() as u64)
+        }
+
+        fn position(&self) -> u64 {
+            self.at as u64
+        }
+
+        fn seek(&mut self, absolute: u64) -> io::Result<()> {
+            self.at = usize::try_from(absolute)
+                .ok()
+                .filter(|at| *at <= self.samples.len())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "test seek beyond EOF")
+                })?;
+            Ok(())
+        }
+
+        fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+            let AudioMut::F32(out) = dst else {
+                return Err(io::Error::other("unexpected sample type"));
+            };
+            let frames = out.len().min(self.samples.len() - self.at);
+            out[..frames].copy_from_slice(&self.samples[self.at..self.at + frames]);
+            self.at += frames;
+            Ok(frames)
+        }
+    }
+
     #[derive(Default)]
     struct Harness {
         trace: Arc<Mutex<Trace>>,
@@ -1210,7 +1278,10 @@ mod tests {
             Ok(Vec::new())
         }
         fn open(&mut self, _: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
-            assert_eq!(requested.encoding, WireEncoding::S32Le);
+            assert!(matches!(
+                requested.encoding,
+                WireEncoding::S32Le | WireEncoding::F32Le
+            ));
             let mut trace = self.trace.lock().unwrap();
             trace.opens += 1;
             trace.wire.clear();
@@ -1326,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn bitperfect_bypasses_rate_override_gain_and_eq() {
+    fn bitperfect_bypasses_rate_override_gain_eq_and_replaygain() {
         let sink = Harness::default();
         let trace = sink.trace.clone();
         let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
@@ -1341,6 +1412,16 @@ mod tests {
                 },
             )
             .unwrap();
+        playback.set_replaygain(
+            EntryId(8),
+            ReplayGain {
+                mode: ReplayGainMode::Track,
+                processing: ReplayGainProcessing::GainAndPreventClipping,
+                preamp_db: 12.0,
+                missing_preamp_db: 0.0,
+            },
+            &TagMap::from([("REPLAYGAIN_TRACK_PEAK".into(), vec!["10".into()])]),
+        );
         playback.set_bit_perfect(true).unwrap();
         playback
             .play(
@@ -1355,6 +1436,110 @@ mod tests {
         assert!(playback.set_gain(0.1).is_err());
         wait_eof(&mut playback);
         assert_eq!(trace.lock().unwrap().wire, expected(1, 41));
+    }
+
+    #[test]
+    fn replaygain_clips_or_amplifies_from_each_entry_first_pcm_frame() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let half_db = ddb_dsp::linear_to_db(0.5);
+        let tags = TagMap::from([
+            ("REPLAYGAIN_TRACK_GAIN".into(), vec!["+6 dB".into()]),
+            ("REPLAYGAIN_TRACK_PEAK".into(), vec!["2".into()]),
+            (
+                "REPLAYGAIN_ALBUM_GAIN".into(),
+                vec![format!("{half_db} dB")],
+            ),
+        ]);
+        playback.set_replaygain(
+            EntryId(1),
+            ReplayGain {
+                mode: ReplayGainMode::Track,
+                processing: ReplayGainProcessing::GainAndPreventClipping,
+                preamp_db: 6.0,
+                ..ReplayGain::default()
+            },
+            &tags,
+        );
+        playback.set_replaygain(
+            EntryId(2),
+            ReplayGain {
+                mode: ReplayGainMode::Track,
+                missing_preamp_db: half_db,
+                ..ReplayGain::default()
+            },
+            &TagMap::new(),
+        );
+        playback.set_replaygain(
+            EntryId(3),
+            ReplayGain {
+                mode: ReplayGainMode::Album,
+                preamp_db: -half_db,
+                ..ReplayGain::default()
+            },
+            &tags,
+        );
+        playback.set_replaygain(
+            EntryId(4),
+            ReplayGain {
+                mode: ReplayGainMode::Track,
+                processing: ReplayGainProcessing::PreventClipping,
+                preamp_db: -12.0,
+                missing_preamp_db: -12.0,
+            },
+            &TagMap::new(),
+        );
+
+        let levels = |amplitude: f32| [amplitude, -amplitude].repeat(5);
+        let input = [levels(2.0), levels(0.5), levels(1.25), levels(2.0)].concat();
+        let expected = [levels(1.0), levels(0.25), levels(1.25), levels(1.0)].concat();
+        let segments: Vec<_> = (0..4)
+            .map(|i| {
+                (
+                    EntryId(i + 1),
+                    TrackRange::new(i * 10, Some((i + 1) * 10)).unwrap(),
+                )
+            })
+            .collect();
+        playback
+            .play_sequence(
+                Box::new(FloatPcm {
+                    samples: input,
+                    at: 0,
+                }),
+                &segments,
+            )
+            .unwrap();
+        assert_eq!(
+            wait_eof(&mut playback),
+            [EntryId(1), EntryId(2), EntryId(3), EntryId(4)]
+        );
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(
+                trace.wire,
+                expected
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        playback.clear_replaygain();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    samples: vec![2.0],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().wire, 2.0_f32.to_le_bytes());
     }
 
     #[test]
