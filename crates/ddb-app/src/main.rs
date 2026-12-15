@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod audio_probe;
 mod files;
 #[cfg(feature = "medialib")]
 mod library;
@@ -56,6 +57,7 @@ fn entry() -> io::Result<()> {
     match ddb_cli::parse(argv).map_err(io::Error::other)? {
         Invocation::Help => print!("{}", ddb_cli::HELP),
         Invocation::Version => println!("deadbeef-rs {}", env!("CARGO_PKG_VERSION")),
+        Invocation::ProbeAudio => audio_probe::print_inventory(),
         Invocation::Client(mut request) => {
             if let Request::Open { items, .. } = &mut request {
                 qualify(items)?;

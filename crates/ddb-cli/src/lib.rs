@@ -1,6 +1,7 @@
 //! Command line and a versioned per-user control socket.
 #![forbid(unsafe_code)]
 
+pub mod audio_probe;
 pub mod ipc;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ pub const HELP: &str =
        deadbeef-rs --volume [PERCENT|+PERCENT|-PERCENT|DECIBELSdB]
        deadbeef-rs --seek [+|-]SECONDS
        deadbeef-rs --nowplaying-tf FORMAT
+       deadbeef-rs --probe-audio
        deadbeef-rs --help | --version
 ";
 
@@ -52,6 +54,7 @@ pub enum Output {
 pub enum Invocation {
     Help,
     Version,
+    ProbeAudio,
     Client(Request),
     Start {
         headless: bool,
@@ -117,6 +120,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
     let mut args = args.into_iter().peekable();
     let (mut headless, mut output, mut paths, mut positional) = (false, None, Vec::new(), false);
     let mut client = None;
+    let mut probe_audio = false;
     while let Some(arg) = args.next() {
         if positional || !arg.starts_with('-') {
             paths.push(arg);
@@ -129,6 +133,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
             }
             "-h" | "--help" => return Ok(Invocation::Help),
             "--version" => return Ok(Invocation::Version),
+            "--probe-audio" if !probe_audio => {
+                probe_audio = true;
+                continue;
+            }
+            "--probe-audio" => return Err(ParseError("specify --probe-audio once".into())),
             "--headless" => {
                 headless = true;
                 continue;
@@ -188,6 +197,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
             return Err(ParseError("specify only one control action".into()));
         }
     }
+    if probe_audio {
+        return if client.is_none() && !headless && output.is_none() && paths.is_empty() {
+            Ok(Invocation::ProbeAudio)
+        } else {
+            Err(ParseError("--probe-audio is a standalone command".into()))
+        };
+    }
     match client {
         None => Ok(Invocation::Start {
             headless,
@@ -222,6 +238,19 @@ mod tests {
         );
         assert!(p(&["--queue"]).is_err());
         assert!(p(&["--status", "--quit"]).is_err());
+    }
+
+    #[test]
+    fn audio_probe_is_a_standalone_non_ipc_action() {
+        assert_eq!(p(&["--probe-audio"]).unwrap(), Invocation::ProbeAudio);
+        for extra in ["--probe-audio", "--play", "--headless", "track.flac"] {
+            assert!(p(&["--probe-audio", extra]).is_err());
+        }
+        assert!(p(&["--output", "null", "--probe-audio"]).is_err());
+        assert!(matches!(
+            p(&["--", "--probe-audio"]),
+            Ok(Invocation::Start { .. })
+        ));
     }
 
     #[test]

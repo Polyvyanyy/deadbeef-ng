@@ -2,6 +2,8 @@
 //! only the mapped data buffer and owned pull source reach the RT listener.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod probe;
+
 use ddb_plugin_api::{
     AudioOutput, BitOrder, DsdWord, OutputDevice, OutputDiagnostics, OutputError, Render,
     WireEncoding, WireFormat,
