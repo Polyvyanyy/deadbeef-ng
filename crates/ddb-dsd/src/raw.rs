@@ -1,3 +1,4 @@
+use crate::dff_dst::DffDst;
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use std::io::{self, ErrorKind, Read, SeekFrom};
 
@@ -7,7 +8,7 @@ fn invalid(message: &str) -> io::Error {
 fn unsupported(message: &str) -> io::Error {
     io::Error::new(ErrorKind::Unsupported, message)
 }
-fn get<const N: usize>(r: &mut (impl Read + ?Sized)) -> io::Result<[u8; N]> {
+pub(super) fn get<const N: usize>(r: &mut (impl Read + ?Sized)) -> io::Result<[u8; N]> {
     let mut b = [0; N];
     r.read_exact(&mut b)?;
     Ok(b)
@@ -63,6 +64,7 @@ impl DecoderFactory for DsdFactory {
 enum Packing {
     Block { bytes: u64, lsb: bool },
     Interleaved,
+    Dst(DffDst),
 }
 struct Descriptor {
     format: Format,
@@ -150,7 +152,11 @@ fn dsf(r: &mut dyn Media) -> io::Result<Descriptor> {
     })
 }
 
-fn chunk(r: &mut dyn Media, pos: u64, limit: u64) -> io::Result<([u8; 4], u64, u64, u64)> {
+pub(super) fn chunk(
+    r: &mut dyn Media,
+    pos: u64,
+    limit: u64,
+) -> io::Result<([u8; 4], u64, u64, u64)> {
     let start = span(pos, 12, limit)?;
     r.seek(SeekFrom::Start(pos))?;
     let id = get(r)?;
@@ -166,7 +172,7 @@ fn dff(r: &mut dyn Media) -> io::Result<Descriptor> {
         return Err(invalid("not a DSDIFF form"));
     }
     let (mut rate, mut channels, mut channel_mask) = (0, 0, 0);
-    let mut raw = false;
+    let mut compression = None;
     let mut data = None;
     let mut pos = 16;
     while pos < limit {
@@ -178,7 +184,7 @@ fn dff(r: &mut dyn Media) -> io::Result<Descriptor> {
                     let (id, _, size, next) = chunk(r, prop, start + size)?;
                     match &id {
                         b"FS  " if size == 4 => rate = u32::from_be_bytes(get(r)?),
-                        b"CMPR" if size >= 4 => raw = get::<4>(r)? == *b"DSD ",
+                        b"CMPR" if size >= 4 => compression = Some(get::<4>(r)?),
                         b"CHNL" if size >= 2 => {
                             channels = u16::from_be_bytes(get(r)?);
                             if !(1..=6).contains(&channels) || size < 2 + 4 * u64::from(channels) {
@@ -210,12 +216,8 @@ fn dff(r: &mut dyn Media) -> io::Result<Descriptor> {
                     prop = next;
                 }
             }
-            b"DSD " => {
-                if data.replace((start, size)).is_some() {
-                    return Err(invalid("duplicate DSDIFF data"));
-                }
-            }
-            b"DST " => return Err(unsupported("DST-compressed DSDIFF")),
+            b"DSD " | b"DST " if data.is_none() => data = Some((id, start, size)),
+            b"DSD " | b"DST " => return Err(invalid("duplicate DSDIFF data")),
             _ => {}
         }
         pos = next;
@@ -227,10 +229,22 @@ fn dff(r: &mut dyn Media) -> io::Result<Descriptor> {
         encoding: Encoding::DsdMsb,
     };
     format.validate()?;
-    if !raw {
+    let Some(encoding @ (b"DSD " | b"DST ")) = compression.as_ref() else {
         return Err(unsupported("unsupported DSDIFF compression"));
+    };
+    let (id, start, len) = data.ok_or_else(|| invalid("missing DSDIFF audio"))?;
+    if &id != encoding {
+        return Err(invalid("DSDIFF audio does not match its compression type"));
     }
-    let (start, len) = data.ok_or_else(|| invalid("missing DSDIFF audio"))?;
+    if &id == b"DST " {
+        let dst = DffDst::open(r, format, start, len)?;
+        return Ok(Descriptor {
+            format,
+            start,
+            bits: dst.bits(),
+            packing: Packing::Dst(dst),
+        });
+    }
     let c = u64::from(channels);
     if len % c != 0 {
         return Err(invalid("partial DSDIFF channel group"));
@@ -258,13 +272,15 @@ impl Raw {
     fn fetch(&mut self, first: u64, groups: usize) -> io::Result<()> {
         let ch = usize::from(self.desc.format.channels);
         self.input.resize(groups * ch, 0);
-        match self.desc.packing {
+        match &mut self.desc.packing {
             Packing::Interleaved => {
                 self.source
                     .seek(SeekFrom::Start(self.desc.start + first * ch as u64))?;
                 self.source.read_exact(&mut self.input)?;
             }
+            Packing::Dst(track) => track.fetch(self.source.as_mut(), first, &mut self.input)?,
             Packing::Block { bytes, lsb } => {
+                let (bytes, lsb) = (*bytes, *lsb);
                 let mut done = 0;
                 while done < groups {
                     let offset = first + done as u64;

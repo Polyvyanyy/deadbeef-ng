@@ -1,5 +1,7 @@
 //! DSD input and bit-preserving transport.
 #![forbid(unsafe_code)]
+mod dff_dst;
+mod dst;
 mod raw;
 mod wire;
 pub use raw::DsdFactory;
