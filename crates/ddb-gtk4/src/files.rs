@@ -1,5 +1,5 @@
 use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
-use ddb_core::{Control, StopAfterPolicy, TabSnapshot};
+use ddb_core::{playlist_paste::PasteTarget, Control, StopAfterPolicy, TabSnapshot};
 use ddb_plugin_api::{EntryId, PlaylistId, TagMap, TrackKey, WireFormat};
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -27,6 +27,12 @@ pub enum FileRequest {
     PreferencesSave(PreferencesValues),
     /// Inspect compiled Rust modules and their project notices without opening services.
     PluginInventory,
+    /// Apply explicitly read native playlist data to the captured destination.
+    ClipboardPaste {
+        target: PasteTarget,
+        mime: String,
+        bytes: Arc<[u8]>,
+    },
     /// Inspect a local WAV impulse response without saving or activating it.
     DspInspectFir(PathBuf),
     DeviceProfileLoad {
@@ -122,6 +128,9 @@ pub enum FileReply {
     Loss(usize),
     Preferences(PreferencesSnapshot),
     PluginInventory(PluginInventory),
+    ClipboardPasted {
+        rows: usize,
+    },
     DspFir(DspFirInfo),
     PreferencesDevices(Vec<DeviceChoice>),
     DeviceProfile {

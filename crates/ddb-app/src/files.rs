@@ -250,6 +250,15 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         crate::plugin_inventory::inventory(self.startup_output, library_running),
                     ));
                 }
+                FileRequest::ClipboardPaste {
+                    target,
+                    mime,
+                    bytes,
+                } => {
+                    let preview = ddb_core::playlist_paste::PastePreview::parse(&mime, &bytes)?;
+                    let rows = p.paste_playlist(&target, &preview)?.len();
+                    return Ok(FileReply::ClipboardPasted { rows });
+                }
                 FileRequest::ConverterPreview(options) => {
                     use ddb_converter::{DitherMode, WavOutputPlan, WavPreset};
                     use ddb_gtk4::files::{ConversionOutput, DitherSetting, WavePreset};
@@ -572,6 +581,79 @@ mod tests {
     use super::*;
     use ddb_gtk4::files::{FileControl, FileReply, FileRequest, SaveRequest};
     use std::sync::Arc;
+
+    #[test]
+    fn clipboard_service_accepts_only_native_data_at_the_captured_position() -> io::Result<()> {
+        use ddb_core::{
+            playlist_export::{
+                ExportFormat, ExportScope, ExportTarget, OmissionPolicy, PlaylistExport,
+            },
+            playlist_paste::{PastePosition, PasteTarget, NATIVE_PLAYLIST_MIME},
+        };
+        use ddb_plugin_api::TrackRange;
+
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        let mut source = ddb_playlist::uri_track("../album/shared.flac");
+        source.key.range = TrackRange::new(88_200, Some(176_400))?;
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![source, ddb_playlist::uri_track("../anchor.flac")],
+        })?;
+
+        let state = player.snapshot();
+        let first = state.tabs[0].entries[0].clone();
+        let anchor = state.tabs[0].entries[1].id;
+        let target = PasteTarget::capture(&state.tabs[0], PastePosition::Before(anchor))?;
+        assert!(!format!("{target:?}").contains("shared.flac"));
+        player.apply(Command::Select {
+            tab,
+            entries: vec![first.id],
+        })?;
+        let bytes: Arc<[u8]> =
+            PlaylistExport::capture(&player.snapshot(), Some(tab), ExportScope::Selected)
+                .map_err(io::Error::other)?
+                .encode(
+                    ExportFormat::Json,
+                    ExportTarget::Clipboard,
+                    OmissionPolicy::Refuse,
+                )
+                .map_err(io::Error::other)?
+                .bytes
+                .into();
+
+        let service = GtkFiles::new(player.clone());
+        let request = |mime: &str, bytes: Arc<[u8]>| FileRequest::ClipboardPaste {
+            target: target.clone(),
+            mime: mime.into(),
+            bytes,
+        };
+        assert!(service
+            .execute(request("text/uri-list", bytes.clone()))
+            .is_err());
+        assert!(service
+            .execute(request(NATIVE_PLAYLIST_MIME, Arc::from(&b"{broken}"[..])))
+            .is_err());
+        assert_eq!(player.snapshot().tabs[0].entries.len(), 2);
+        assert!(matches!(
+            service.execute(request(NATIVE_PLAYLIST_MIME, bytes.clone())),
+            Ok(FileReply::ClipboardPasted { rows: 1 })
+        ));
+        let pasted = player.snapshot();
+        let entries = &pasted.tabs[0].entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!((entries[0].id, entries[2].id), (first.id, anchor));
+        assert_eq!(entries[1].track, first.track);
+        assert_ne!(entries[1].id, first.id);
+        assert!(pasted.playing.is_none());
+        assert!(service
+            .execute(request(NATIVE_PLAYLIST_MIME, bytes))
+            .is_err());
+        player.apply(Command::Undo)?;
+        assert_eq!(player.snapshot().tabs[0].entries.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn gtk_save_actions_preserve_sources_and_never_silently_discard_subtracks() {
