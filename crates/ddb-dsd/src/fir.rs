@@ -47,6 +47,7 @@ pub struct Fir {
     divisor: usize,
     phase: usize,
     gain: f64,
+    playback_soft_clip: bool,
 }
 
 impl Fir {
@@ -122,7 +123,12 @@ impl Fir {
             divisor: divisor as usize,
             phase: 0,
             gain: 10.0_f64.powf(gain_db / 20.0),
+            playback_soft_clip: false,
         })
+    }
+
+    pub(super) fn enable_playback_soft_clip(&mut self) {
+        self.playback_soft_clip = true;
     }
 
     pub fn rate(&self) -> u32 {
@@ -198,7 +204,12 @@ impl Fir {
             }
             if ready {
                 for v in &self.work {
-                    let value = (v * self.gain).clamp(-1.0, 1.0);
+                    let value = v * self.gain;
+                    let value = if self.playback_soft_clip {
+                        playback_soft_clip(value)
+                    } else {
+                        value.clamp(-1.0, 1.0)
+                    };
                     match &mut output {
                         AudioMut::F32(b) => b[written] = value as f32,
                         AudioMut::S32(b) => b[written] = (value * 2_147_483_648.0).round() as i32,
@@ -209,6 +220,19 @@ impl Fir {
             }
         }
         Ok(written / ch)
+    }
+}
+
+fn playback_soft_clip(sample: f64) -> f64 {
+    const KNEE: f64 = 0.875;
+    const HEADROOM: f64 = 1.0 - KNEE;
+    let over = sample.abs() - KNEE;
+    if over <= 0.0 {
+        sample
+    } else {
+        // Continuous value and slope at the knee. The remaining headroom
+        // is approached smoothly, rather than hitting a hard ceiling.
+        (KNEE + HEADROOM * (over / (HEADROOM + over))).copysign(sample)
     }
 }
 
@@ -244,6 +268,24 @@ mod tests {
         assert_eq!(expected, got);
         assert!(got[500..].iter().any(|n| n & 0xffff != 0));
     }
+    #[test]
+    fn explicit_playback_knee_is_symmetric_smooth_and_bounded() {
+        let shape = super::playback_soft_clip;
+        for x in [-0.875, -0.125, 0.0, 0.25, 0.875] {
+            assert_eq!(shape(x), x);
+        }
+        let h = 1.0e-7;
+        assert!(((shape(0.875 + h) - shape(0.875)) / h - 1.0).abs() < 1.0e-5);
+        let (mut prior, mut over) = (0.875, 0.9);
+        while over <= 16.0 {
+            let y = shape(over);
+            assert!(prior < y && y < 1.0);
+            assert_eq!(shape(-over), -y);
+            prior = y;
+            over += 0.1;
+        }
+    }
+
     #[test]
     fn idle_rejects_the_high_frequency_carrier() {
         let mut fir = Fir::new(source(), 32, 24_000.0, 0.0).unwrap();

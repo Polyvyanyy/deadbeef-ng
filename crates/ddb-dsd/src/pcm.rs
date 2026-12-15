@@ -7,6 +7,66 @@ fn error(kind: ErrorKind, msg: &str) -> io::Error {
     io::Error::new(kind, msg)
 }
 
+/// Explicit DSD-to-PCM playback settings. Automatic playback remains
+/// available through `PcmDecoder::for_playback`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PcmPlaybackOptions {
+    /// DSD bits per output frame, one of 8, 16, or 32.
+    pub divisor: u32,
+    /// FIR design cutoff, in hertz. This is not a flat passband limit.
+    pub cutoff_hz: u32,
+    /// Gain before the playback headroom guard, from 0 to +6 dB.
+    pub gain_db: f64,
+}
+
+impl PcmPlaybackOptions {
+    pub const CUTOFF_PRESETS_HZ: [u32; 4] = [24_000, 30_000, 40_000, 50_000];
+
+    /// Validate an explicit configuration against the source; return its
+    /// exact output clock. No cutoff, divisor, or rate is substituted.
+    pub fn validate(self, source: Format) -> io::Result<u32> {
+        source.validate()?;
+        if source.encoding != Encoding::DsdMsb || source.channels > 6 {
+            return Err(error(
+                ErrorKind::Unsupported,
+                "DSD FIR playback requires one to six native DSD channels",
+            ));
+        }
+        if !matches!(self.divisor, 8 | 16 | 32) || source.rate % self.divisor != 0 {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "DSD playback requires exact 8:1, 16:1 or 32:1 decimation",
+            ));
+        }
+        if !(0.0..=6.0).contains(&self.gain_db) {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "DSD playback gain must be finite and between 0 and +6 dB",
+            ));
+        }
+        let rate = source.rate / self.divisor;
+        if rate > 768_000 {
+            return Err(error(
+                ErrorKind::Unsupported,
+                "selected DSD divisor exceeds the 768 kHz playback limit",
+            ));
+        }
+        if !(24_000..=50_000).contains(&self.cutoff_hz) {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "DSD playback cutoff must be between 24 and 50 kHz",
+            ));
+        }
+        if u64::from(self.cutoff_hz) * 100 >= u64::from(rate) * 48 {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "selected DSD cutoff leaves too little transition band below PCM Nyquist",
+            ));
+        }
+        Ok(rate)
+    }
+}
+
 /// Provenance of the analysis PCM. The FIR cutoff is not the Nyquist
 /// frequency; readings near or above it include the filter's attenuation.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,6 +108,27 @@ impl PcmDecoder {
         }
         let cutoff = 30_000.0f64.min(f64::from(rate / divisor) * 0.4);
         Self::new(source, divisor, cutoff, 0.0, Encoding::F32)
+    }
+
+    /// Configure the playback FIR while preserving its source timing.
+    /// Processing remains f64 until the F32 presentation. After the
+    /// selected gain, amplitudes up to 0.875 full scale are unchanged;
+    /// a symmetric soft knee compresses only the remaining headroom and
+    /// smoothly approaches ±1. This guard is specific to explicit playback.
+    pub fn for_playback_with_options(
+        source: Box<dyn Decoder>,
+        options: PcmPlaybackOptions,
+    ) -> io::Result<Self> {
+        options.validate(source.format())?;
+        let mut decoder = Self::new(
+            source,
+            options.divisor,
+            f64::from(options.cutoff_hz),
+            options.gain_db,
+            Encoding::F32,
+        )?;
+        decoder.fir.enable_playback_soft_clip();
+        Ok(decoder)
     }
 
     /// Wideband 32-bit float presentation for offline analysis, not

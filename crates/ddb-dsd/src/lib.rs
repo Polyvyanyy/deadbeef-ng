@@ -16,4 +16,4 @@ mod wavpack_fast;
 mod wavpack_high;
 
 mod pcm;
-pub use pcm::{DsdAnalysis, PcmDecoder};
+pub use pcm::{DsdAnalysis, PcmDecoder, PcmPlaybackOptions};
