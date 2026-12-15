@@ -1,4 +1,4 @@
-use ddb_decoders::PcmFactory;
+use ddb_decoders::{PcmFactory, PcmSourceCodec};
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Media};
 use std::{
     fs,
@@ -42,16 +42,15 @@ impl Drop for Bytes {
     }
 }
 
+fn memory_media(b: Vec<u8>) -> Box<dyn Media> {
+    Box::new(Bytes {
+        data: Cursor::new(b),
+        dropped: None,
+    })
+}
+
 fn native(b: Vec<u8>) -> Box<dyn Decoder> {
-    PcmFactory
-        .open(
-            Box::new(Bytes {
-                data: Cursor::new(b),
-                dropped: None,
-            }),
-            None,
-        )
-        .unwrap()
+    PcmFactory.open(memory_media(b), None).unwrap()
 }
 
 struct Scratch(PathBuf);
@@ -217,15 +216,27 @@ fn vorbis_oga_or_extensionless_keeps_pcm_granule_length_and_seek() {
     let frames = 71_333;
     wav24(&source, &waveform(rate, frames, 1), rate, 1);
     ffi_oracle(&source, &["-c:a", "libvorbis", "-q:a", "5"], &encoded);
-    let bytes = fs::read(&encoded).unwrap();
+    let misnamed = dir.0.join("song.flac");
+    fs::rename(encoded, &misnamed).unwrap();
+    let bytes = fs::read(misnamed).unwrap();
     assert_eq!(PcmFactory.probe(&bytes[..32], Some("oga")), 100);
     assert_eq!(PcmFactory.probe(&bytes[..32], None), 100);
-    let mut d = native(bytes);
+    let identified = PcmFactory
+        .open_with_source_codec(memory_media(bytes.clone()), None)
+        .unwrap();
+    assert_eq!(identified.source_codec, Some(PcmSourceCodec::Vorbis));
+    assert_eq!(PcmSourceCodec::Vorbis.label(), "Vorbis");
+    let mut d = native(bytes.clone());
     assert_eq!(d.format().encoding, Encoding::F32);
     assert_eq!(d.format().rate, rate);
     let linear = read_f32(d.as_mut(), frames as usize);
     assert_eq!(linear.len(), frames as usize);
-    assert_float_seek(d.as_mut(), &linear, &[63_447, 4_088, 0, 70_943]);
+    let mut identified = identified.decoder;
+    assert_eq!(read_f32(identified.as_mut(), frames as usize), linear);
+    assert_float_seek(identified.as_mut(), &linear, &[63_447, 4_088, 0, 70_943]);
+    assert!(PcmFactory
+        .open_with_source_codec(memory_media(bytes[..58].to_vec()), None)
+        .is_err());
 }
 
 #[test]
@@ -1027,6 +1038,12 @@ fn xiph_ogg_flac_chapters_are_exact_at_cold_seek_and_eof() {
             }
         };
 
+        let identified = PcmFactory
+            .open_with_source_codec(source(bytes.clone()), serial)
+            .unwrap();
+        assert_eq!(identified.source_codec, Some(PcmSourceCodec::Flac));
+        let mut identified = identified.decoder;
+        check(identified.as_mut(), starts[2], u64::from(total));
         let mut linear = open();
         assert_eq!(linear.format().encoding, Encoding::S32 { valid_bits: bits });
         assert_eq!((linear.format().rate, linear.format().channels), (rate, 2));
@@ -1054,8 +1071,64 @@ fn xiph_ogg_flac_chapters_are_exact_at_cold_seek_and_eof() {
 }
 
 #[test]
+#[ignore = "independent FLAC and multitrack Matroska encoding require ffmpeg"]
+fn flac_source_codec_reports_selected_audio_not_a_filename_or_another_track() {
+    let dir = Scratch::new("flac-source-identity");
+    let input = dir.0.join("input.wav");
+    let misleading_wav = dir.0.join("actually-flac.wav");
+    let misleading_flac = dir.0.join("actually-pcm.flac");
+    let container = dir.0.join("two-audio.mka");
+    let frames = 96_317;
+    let samples = waveform(48_000, frames, 2);
+    wav24(&input, &samples, 48_000, 2);
+    ffi_oracle(&input, &["-c:a", "flac", "-f", "flac"], &misleading_wav);
+    fs::copy(&input, &misleading_flac).unwrap();
+    ffi_oracle(
+        &input,
+        &[
+            "-map",
+            "0:a:0",
+            "-map",
+            "0:a:0",
+            "-c:a:0",
+            "pcm_s24le",
+            "-c:a:1",
+            "flac",
+        ],
+        &container,
+    );
+
+    let open = |path: &Path, stream| {
+        PcmFactory
+            .open_with_source_codec(memory_media(fs::read(path).unwrap()), stream)
+            .unwrap()
+    };
+    assert_eq!(open(&misleading_flac, None).source_codec, None);
+    assert_eq!(open(&container, None).source_codec, None);
+    assert_eq!(open(&container, Some(1)).source_codec, None);
+    for (path, stream) in [(&misleading_wav, None), (&container, Some(2))] {
+        let identified = open(path, stream);
+        assert_eq!(identified.source_codec, Some(PcmSourceCodec::Flac));
+        let mut d = identified.decoder;
+        assert_eq!((d.format().rate, d.format().channels), (48_000, 2));
+        assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: 24 });
+        for at in [16_001, 79_317, 23, 96_201] {
+            d.seek(at).unwrap();
+            let mut buffer = [0; 2];
+            assert_eq!(d.read(AudioMut::S32(&mut buffer)).unwrap(), 1);
+            assert_eq!(
+                buffer,
+                [
+                    samples[at as usize * 2] << 8,
+                    samples[at as usize * 2 + 1] << 8
+                ]
+            );
+        }
+    }
+}
+
+#[test]
 fn tta_source_identity_uses_the_open_decoder_not_the_filename() {
-    use ddb_decoders::PcmSourceCodec;
     use std::fs::File;
 
     #[derive(Default)]

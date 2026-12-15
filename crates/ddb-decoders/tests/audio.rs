@@ -1,4 +1,4 @@
-use ddb_decoders::PcmFactory;
+use ddb_decoders::{PcmFactory, PcmSourceCodec};
 use ddb_plugin_api::{AudioMut, DecoderFactory, Encoding, Media};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 struct Bytes(Cursor<Vec<u8>>);
@@ -88,6 +88,57 @@ fn flac_32bit_33bit_side_and_exact_seek() {
     d.seek(7).unwrap();
     assert_eq!(d.read(AudioMut::S32(&mut pcm[..2])).unwrap(), 1);
     assert_eq!(&pcm[..2], &expected[14..16]);
+}
+
+#[test]
+fn native_flac_codec_requires_streaminfo_but_keeps_audio_integrity_separate() {
+    let (valid, expected) = wide_flac();
+    let source = |data| Box::new(Bytes(Cursor::new(data)));
+    let identified = PcmFactory
+        .open_with_source_codec(source(valid.clone()), Some(0))
+        .unwrap();
+    assert_eq!(identified.source_codec, Some(PcmSourceCodec::Flac));
+    assert_eq!(PcmSourceCodec::Flac.label(), "FLAC");
+    for mut decoder in [
+        identified.decoder,
+        PcmFactory.open(source(valid.clone()), None).unwrap(),
+        PcmFactory
+            .open_for_chapters(source(valid.clone()), None)
+            .unwrap(),
+    ] {
+        assert_eq!(decoder.position(), 0);
+        assert_eq!(decoder.total_frames(), Some(32));
+        for frame in [0, 17, 3, 31] {
+            let mut stereo = [0; 2];
+            decoder.seek(frame).unwrap();
+            assert_eq!(decoder.read(AudioMut::S32(&mut stereo)).unwrap(), 1);
+            assert_eq!(
+                &stereo,
+                &expected[2 * frame as usize..2 * frame as usize + 2]
+            );
+        }
+    }
+    assert!(PcmFactory
+        .open_with_source_codec(source(valid.clone()), Some(7))
+        .is_err());
+    let mut malformed = valid.clone();
+    malformed[8..10].fill(0); // STREAMINFO min_block_size is invalid.
+    for invalid in [valid[..26].to_vec(), malformed, b"unknown source".to_vec()] {
+        assert!(PcmFactory
+            .open_with_source_codec(source(invalid), None)
+            .is_err());
+    }
+
+    // Valid FLAC metadata identifies the selected codec, not valid audio.
+    // Changing the first frame's header CRC must not affect lazy opening.
+    let mut damaged_audio = valid;
+    damaged_audio[42 + 6] ^= 1;
+    let mut opened = PcmFactory
+        .open_with_source_codec(source(damaged_audio), None)
+        .unwrap();
+    assert_eq!(opened.source_codec, Some(PcmSourceCodec::Flac));
+    let mut out = [0; 2];
+    assert!(opened.decoder.read(AudioMut::S32(&mut out)).is_err());
 }
 
 #[test]

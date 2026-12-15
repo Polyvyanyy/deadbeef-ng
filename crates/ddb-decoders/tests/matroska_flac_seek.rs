@@ -1,4 +1,4 @@
-use ddb_decoders::PcmFactory;
+use ddb_decoders::{PcmFactory, PcmSourceCodec};
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Media};
 use std::{
     io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom},
@@ -252,6 +252,51 @@ fn matroska_flac_seeks_use_packet_sample_numbers_not_millisecond_rounding() {
         d.seek(9).unwrap();
         assert_eq!(read_frames(d.as_mut(), 2), linear[18..22]);
     }
+}
+
+#[test]
+fn matroska_flac_codec_identity_has_no_extra_io_or_seek_side_effects() {
+    let total = 48 * 960;
+    let input = fixture(960, 48, true, false, true);
+    let source = |read_bytes| {
+        Box::new(CountingMedia {
+            input: Cursor::new(Arc::clone(&input)),
+            read_bytes,
+        })
+    };
+    let counted = Arc::new(AtomicUsize::new(0));
+    let identified = PcmFactory
+        .open_with_source_codec(source(Arc::clone(&counted)), Some(1))
+        .unwrap();
+    let ordinary = Arc::new(AtomicUsize::new(0));
+    let mut regular = PcmFactory
+        .open(source(Arc::clone(&ordinary)), Some(1))
+        .unwrap();
+    assert_eq!(identified.source_codec, Some(PcmSourceCodec::Flac));
+    assert_eq!(
+        counted.load(Ordering::Relaxed),
+        ordinary.load(Ordering::Relaxed)
+    );
+    let mut chapters = PcmFactory
+        .open_for_chapters(source(Arc::new(AtomicUsize::new(0))), Some(1))
+        .unwrap();
+    let mut tagged = identified.decoder;
+    assert_eq!((tagged.position(), tagged.total_frames()), (0, Some(total)));
+    for at in [0, 16_001, 961, total - 127] {
+        for d in [&mut regular, &mut chapters, &mut tagged] {
+            d.seek(at).unwrap();
+            assert_eq!(d.position(), at);
+        }
+        let pcm = read_frames(regular.as_mut(), 127);
+        assert_eq!(pcm[0], i32::from(sample(at, 0)) << 16);
+        assert_eq!(read_frames(chapters.as_mut(), 127), pcm);
+        assert_eq!(read_frames(tagged.as_mut(), 127), pcm);
+    }
+    let mut out = [0; 2];
+    assert_eq!(tagged.read(AudioMut::S32(&mut out)).unwrap(), 0);
+    assert!(PcmFactory
+        .open_with_source_codec(source(Arc::new(AtomicUsize::new(0))), Some(99))
+        .is_err());
 }
 
 #[test]

@@ -89,12 +89,18 @@ fn probe(mss: MediaSourceStream) -> io::Result<Box<dyn FormatReader>> {
 pub enum PcmSourceCodec {
     /// True Audio, through the native TTA decoder.
     Tta,
+    /// FLAC audio, independent of its container.
+    Flac,
+    /// Vorbis audio, independent of its container.
+    Vorbis,
 }
 
 impl PcmSourceCodec {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Tta => "TTA",
+            Self::Flac => "FLAC",
+            Self::Vorbis => "Vorbis",
         }
     }
 }
@@ -145,9 +151,11 @@ impl DecoderFactory for PcmFactory {
 
 impl PcmFactory {
     /// Open the same native PCM decoder as `DecoderFactory::open` while
-    /// retaining any verified codec identity. Currently only TTA reports
-    /// an identity. This performs no extra reads or decoding, and does not
-    /// verify the integrity of the whole audio stream.
+    /// retaining the identity of a supported, successfully selected
+    /// codec. This does not perform additional reads, seeks or decoding.
+    /// Native FLAC opens after validating its metadata, without reading
+    /// an audio frame for this label. The label makes no audio integrity,
+    /// container or bitrate claim.
     pub fn open_with_source_codec(
         &self,
         source: Box<dyn Media>,
@@ -178,7 +186,10 @@ impl PcmFactory {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown FLAC stream"));
             }
-            return Ok(OpenedPcm::unreported(Box::new(flac::Flac::open(source)?)));
+            return Ok(OpenedPcm {
+                decoder: Box::new(flac::Flac::open(source)?),
+                source_codec: Some(PcmSourceCodec::Flac),
+            });
         }
         if let Some(kind) = lossless::open(&mut source)? {
             if stream.is_some_and(|id| id != 0) {
@@ -409,7 +420,17 @@ impl PcmFactory {
                 }
             }
         }
-        Ok(OpenedPcm::unreported(Box::new(result)))
+        // The selected track has already produced a valid decoded packet;
+        // another track or the container itself is not evidence of a codec.
+        let source_codec = match params.codec {
+            CODEC_TYPE_FLAC => Some(PcmSourceCodec::Flac),
+            CODEC_TYPE_VORBIS => Some(PcmSourceCodec::Vorbis),
+            _ => None,
+        };
+        Ok(OpenedPcm {
+            decoder: Box::new(result),
+            source_codec,
+        })
     }
 }
 
