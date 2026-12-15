@@ -3,6 +3,7 @@
 use crate::{err, ogg_chapters::Page};
 use std::{
     io::{self, ErrorKind, Read},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -31,6 +32,7 @@ pub(super) fn scan(
     reader: &mut impl Read,
     file_size: u64,
     expected_serial: Option<u32>,
+    cancel: &AtomicBool,
 ) -> io::Result<OpusLayout> {
     let scan_deadline = Instant::now() + Duration::from_secs(5);
     let mut left = usize::try_from(file_size)
@@ -38,6 +40,7 @@ pub(super) fn scan(
         .filter(|&n| n <= MAX_FILE_BYTES)
         .ok_or_else(|| unsupported("Ogg Opus exceeds the single-link validation budget"))?;
     let mut pages = MAX_PAGES;
+    crate::ffmpeg_opus::checkpoint(cancel)?;
     let first = Page::read(reader, &mut left, &mut pages)?;
     if first.flags != 2 || first.sequence != 0 || first.granule != 0 {
         return Err(bad("invalid Ogg Opus beginning-of-stream page"));
@@ -71,6 +74,7 @@ pub(super) fn scan(
     let mut duration = 0u64;
     let mut last_granule = 0;
     while left != 0 {
+        crate::ffmpeg_opus::checkpoint(cancel)?;
         if Instant::now() >= scan_deadline {
             return Err(err(ErrorKind::TimedOut, "Ogg Opus validation timed out"));
         }
@@ -258,7 +262,12 @@ mod tests {
     }
 
     fn check(bytes: &[u8], serial: Option<u32>) -> io::Result<OpusLayout> {
-        scan(&mut &bytes[..], bytes.len() as u64, serial)
+        scan(
+            &mut &bytes[..],
+            bytes.len() as u64,
+            serial,
+            &AtomicBool::new(false),
+        )
     }
 
     fn expect(bytes: &[u8], serial: Option<u32>, kind: ErrorKind) {
@@ -301,10 +310,15 @@ mod tests {
         expect(&bad, None, ErrorKind::InvalidData);
 
         assert_eq!(
-            scan(&mut io::empty(), MAX_FILE_BYTES as u64 + 1, None)
-                .err()
-                .unwrap()
-                .kind(),
+            scan(
+                &mut io::empty(),
+                MAX_FILE_BYTES as u64 + 1,
+                None,
+                &AtomicBool::new(false)
+            )
+            .err()
+            .unwrap()
+            .kind(),
             ErrorKind::Unsupported
         );
         for bad in [&[][..], &[0xfb], &[0xfb, 0], &[0xfb, 7]] {

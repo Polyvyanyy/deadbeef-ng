@@ -10,7 +10,10 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -35,7 +38,9 @@ pub const OPUS_SEEK_MAX_FRAMES: u64 = 30 * RATE as u64;
 /// from BOS, not an estimated pre-roll. Over-budget seeks leave the decoder
 /// unchanged.
 pub fn open_local_opus(path: &Path, serial: Option<u32>) -> io::Result<Box<dyn Decoder>> {
-    Ok(Box::new(CheckedOpus::read(path, serial)?.open()?))
+    Ok(Box::new(
+        CheckedOpus::read(path, serial, &AtomicBool::new(false))?.open()?,
+    ))
 }
 
 /// Return all embedded chapters, only after exact cold decoding of the
@@ -44,17 +49,28 @@ pub fn open_local_opus(path: &Path, serial: Option<u32>) -> io::Result<Box<dyn D
 /// 30-second BOS seek budget. No partial list is returned. A valid source
 /// without chapter tags returns `None`; refusal does not change whole-file
 /// playback. This is a snapshot, not a persistent proof for a changed file.
-/// Open the same source with the returned logical serial through
-/// [`open_local_opus`] for later playback.
+/// Use [`open_local_opus_chapter`] with the returned serial and range
+/// to revalidate a later open.
 pub fn local_opus_chapters(
     path: &Path,
     serial: Option<u32>,
 ) -> io::Result<Option<OpusChapterLayout>> {
-    let checked = CheckedOpus::read(path, serial)?;
+    local_opus_chapters_with_cancel(path, serial, &AtomicBool::new(false))
+}
+
+/// Verify automatic admission off the real-time thread, with cooperative
+/// cancellation between Ogg pages and while waiting for either subprocess.
+/// No partial result is returned.
+pub fn local_opus_chapters_with_cancel(
+    path: &Path,
+    serial: Option<u32>,
+    cancel: &AtomicBool,
+) -> io::Result<Option<OpusChapterLayout>> {
+    let checked = CheckedOpus::read(path, serial, cancel)?;
     let Some(layout) = checked.chapter_layout()? else {
         return Ok(None);
     };
-    checked.open_verified_chapters()?;
+    checked.snapshot(cancel)?;
     Ok(Some(layout))
 }
 
@@ -69,7 +85,19 @@ pub fn open_local_opus_chapter(
     serial: u32,
     expected: TrackRange,
 ) -> io::Result<Box<dyn Decoder>> {
-    let checked = CheckedOpus::read(path, Some(serial))?;
+    open_local_opus_chapter_with_cancel(path, serial, expected, &AtomicBool::new(false))
+}
+
+/// Revalidate and decode a saved Opus chapter on a single checked local
+/// descriptor. The resulting PCM snapshot seeks without spawning another
+/// process or reopening the path. The caller enforces the exclusive end.
+pub fn open_local_opus_chapter_with_cancel(
+    path: &Path,
+    serial: u32,
+    expected: TrackRange,
+    cancel: &AtomicBool,
+) -> io::Result<Box<dyn Decoder>> {
+    let checked = CheckedOpus::read(path, Some(serial), cancel)?;
     if !checked.chapter_layout()?.is_some_and(|layout| {
         layout
             .ranges
@@ -81,7 +109,7 @@ pub fn open_local_opus_chapter(
             "selected Opus chapter range is no longer present; refresh chapters",
         ));
     }
-    let mut decoder = checked.open_verified_chapters()?;
+    let mut decoder = checked.snapshot(cancel)?;
     decoder.seek(expected.start)?;
     Ok(Box::new(decoder))
 }
@@ -91,10 +119,12 @@ struct CheckedOpus {
     stamp: FileStamp,
     pinned: PathBuf,
     layout: opus_layout::OpusLayout,
+    original_change_time: (i64, i64),
 }
 
 impl CheckedOpus {
-    fn read(path: &Path, serial: Option<u32>) -> io::Result<Self> {
+    fn read(path: &Path, serial: Option<u32>, cancel: &AtomicBool) -> io::Result<Self> {
+        checkpoint(cancel)?;
         if !fs::metadata(path)?.is_file() {
             return Err(err(
                 ErrorKind::InvalidInput,
@@ -103,18 +133,21 @@ impl CheckedOpus {
         }
         let mut file = File::open(path)?;
         let stamp = FileStamp::read(&file)?;
-        let layout = opus_layout::scan(&mut file, stamp.length, serial)?;
+        let original_change_time = change_time(&file)?;
+        let layout = opus_layout::scan(&mut file, stamp.length, serial, cancel)?;
         let pinned = PathBuf::from(format!(
             "/proc/{}/fd/{}",
             std::process::id(),
             file.as_raw_fd()
         ));
         stamp.check(&file)?;
+        checkpoint(cancel)?;
         Ok(Self {
             file,
             stamp,
             pinned,
             layout,
+            original_change_time,
         })
     }
 
@@ -149,16 +182,66 @@ impl CheckedOpus {
         }))
     }
 
-    fn open_verified_chapters(self) -> io::Result<OpusLocal> {
-        let mut decoder = self.open()?;
-        // Validate the farthest cold boundary once. Earlier chapter
-        // boundaries are prefixes of the same continuous decoder output.
-        decoder.seek(decoder.total)?;
-        if decoder.read(AudioMut::F32(&mut [0.0; 2]))? != 0 {
-            return Err(err(ErrorKind::InvalidData, "missing verified Opus end"));
+    fn snapshot(self, cancel: &AtomicBool) -> io::Result<ChapterPcm> {
+        checkpoint(cancel)?;
+        if change_time(&self.file)? != self.original_change_time {
+            return Err(err(ErrorKind::InvalidData, "local Opus source changed"));
         }
-        decoder.stamp.check(&decoder.file)?;
-        Ok(decoder)
+        let opus_layout::OpusLayout {
+            channels,
+            frames: total,
+            ..
+        } = self.layout;
+        // No chapter cache may allocate beyond the verified whole-source
+        // budget, including when this helper gains another caller.
+        if total > OPUS_SEEK_MAX_FRAMES {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "Opus chapter cache exceeds 30 seconds",
+            ));
+        }
+        let format = pcm_format(channels);
+        let channels = usize::from(channels);
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(total as usize * channels)
+            .map_err(io::Error::other)?;
+        check_stream(&self.pinned, format.channels, Some(cancel))?;
+        self.stamp.check(&self.file)?;
+        let mut process = decode(&self.pinned)?;
+        let mut scratch = [0; FRAMES_PER_READ * 2 * 4];
+        let deadline = Instant::now() + SEEK_TIMEOUT;
+        let mut remaining = total;
+        while remaining > 0 {
+            let take = remaining.min(FRAMES_PER_READ as u64) as usize;
+            let bytes = &mut scratch[..take * channels * 4];
+            process.exact_with_cancel(bytes, deadline, Some(cancel))?;
+            for raw in bytes.chunks_exact(4) {
+                let sample = f32::from_le_bytes(raw.try_into().unwrap());
+                if !sample.is_finite() {
+                    return Err(err(ErrorKind::InvalidData, "invalid Opus PCM"));
+                }
+                samples.push(sample);
+            }
+            remaining -= take as u64;
+        }
+        if process.read_with_cancel(&mut [0; 1], deadline, Some(cancel))? != 0 {
+            return Err(err(
+                ErrorKind::InvalidData,
+                "Opus PCM exceeds its validated granule",
+            ));
+        }
+        self.stamp.check(&self.file)?;
+        if change_time(&self.file)? != self.original_change_time {
+            return Err(err(ErrorKind::InvalidData, "local Opus source changed"));
+        }
+        checkpoint(cancel)?;
+        Ok(ChapterPcm {
+            format,
+            samples,
+            total,
+            pos: 0,
+        })
     }
 
     fn open(self) -> io::Result<OpusLocal> {
@@ -167,20 +250,16 @@ impl CheckedOpus {
             stamp,
             pinned,
             layout,
+            ..
         } = self;
-        check_stream(&pinned, layout.channels)?;
+        check_stream(&pinned, layout.channels, None)?;
         stamp.check(&file)?;
         let decoder = OpusLocal {
             process: decode(&pinned)?,
             file,
             stamp,
             pinned,
-            format: Format {
-                rate: RATE,
-                channels: layout.channels,
-                channel_mask: if layout.channels == 1 { 4 } else { 3 },
-                encoding: Encoding::F32,
-            },
+            format: pcm_format(layout.channels),
             total: layout.frames,
             pos: 0,
             usable: true,
@@ -188,6 +267,73 @@ impl CheckedOpus {
         };
         decoder.stamp.check(&decoder.file)?;
         Ok(decoder)
+    }
+}
+
+pub(super) fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(err(
+            ErrorKind::Interrupted,
+            "Opus chapter preparation cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn change_time(file: &File) -> io::Result<(i64, i64)> {
+    let m = file.metadata()?;
+    Ok((m.ctime(), m.ctime_nsec()))
+}
+
+fn pcm_format(channels: u16) -> Format {
+    Format {
+        rate: RATE,
+        channels,
+        channel_mask: if channels == 1 { 4 } else { 3 },
+        encoding: Encoding::F32,
+    }
+}
+
+struct ChapterPcm {
+    format: Format,
+    samples: Vec<f32>,
+    total: u64,
+    pos: u64,
+}
+
+impl Decoder for ChapterPcm {
+    fn format(&self) -> Format {
+        self.format
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.total)
+    }
+    fn position(&self) -> u64 {
+        self.pos
+    }
+
+    fn seek(&mut self, absolute: u64) -> io::Result<()> {
+        if absolute > self.total {
+            return Err(err(ErrorKind::InvalidInput, "seek past verified Opus end"));
+        }
+        self.pos = absolute;
+        Ok(())
+    }
+
+    fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+        let AudioMut::F32(out) = dst else {
+            return Err(err(ErrorKind::InvalidInput, "expected F32 Opus buffer"));
+        };
+        let ch = usize::from(self.format.channels);
+        if out.len() < ch {
+            return Err(err(ErrorKind::InvalidInput, "no complete Opus frame fits"));
+        }
+        let start = self.pos as usize * ch;
+        let take = (self.total - self.pos).min((out.len() / ch) as u64) as usize;
+        out[..take * ch].copy_from_slice(&self.samples[start..start + take * ch]);
+        self.pos += take as u64;
+        Ok(take)
     }
 }
 
@@ -232,7 +378,7 @@ fn command(program: &str) -> Command {
     cmd
 }
 
-fn check_stream(path: &Path, channels: u16) -> io::Result<()> {
+fn check_stream(path: &Path, channels: u16, cancel: Option<&AtomicBool>) -> io::Result<()> {
     let mut cmd = command("ffprobe");
     cmd.args([
         "-v",
@@ -259,7 +405,7 @@ fn check_stream(path: &Path, channels: u16) -> io::Result<()> {
     let mut buf = [0; 256];
     let mut result = Vec::with_capacity(buf.len());
     loop {
-        let n = process.read(&mut buf, deadline)?;
+        let n = process.read_with_cancel(&mut buf, deadline, cancel)?;
         if n == 0 {
             break;
         }
@@ -381,32 +527,54 @@ impl TimedPipe {
     }
 
     fn read(&mut self, out: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        self.read_with_cancel(out, deadline, None)
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        out: &mut [u8],
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<usize> {
+        if let Some(cancel) = cancel {
+            checkpoint(cancel)?;
+        }
         if self.ended || out.is_empty() {
             return Ok(0);
         }
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            let _ = self.child.kill();
-            return Err(opus_timeout());
-        };
         if self.offset == self.chunk.len() {
-            self.chunk = match self
-                .rx
-                .as_ref()
-                .ok_or_else(|| io::Error::other("Opus subprocess stdout is closed"))?
-                .recv_timeout(left)
-            {
-                Ok(next) => next?,
-                Err(RecvTimeoutError::Timeout) => {
+            self.chunk = loop {
+                if let Some(cancel) = cancel {
+                    checkpoint(cancel)?;
+                }
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     let _ = self.child.kill();
                     return Err(opus_timeout());
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("Opus subprocess stdout stopped"));
+                };
+                let wait = if cancel.is_some() {
+                    left.min(Duration::from_millis(20))
+                } else {
+                    left
+                };
+                match self
+                    .rx
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Opus subprocess stdout is closed"))?
+                    .recv_timeout(wait)
+                {
+                    Ok(next) => break next?,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(io::Error::other("Opus subprocess stdout stopped"));
+                    }
                 }
             };
             self.offset = 0;
             if self.chunk.is_empty() {
                 while Instant::now() < deadline {
+                    if let Some(cancel) = cancel {
+                        checkpoint(cancel)?;
+                    }
                     if let Some(status) = self.child.try_wait()? {
                         if status.success() {
                             self.ended = true;
@@ -420,6 +588,10 @@ impl TimedPipe {
                 return Err(opus_timeout());
             }
         }
+        if Instant::now() >= deadline {
+            let _ = self.child.kill();
+            return Err(opus_timeout());
+        }
         let n = out.len().min(self.chunk.len() - self.offset);
         out[..n].copy_from_slice(&self.chunk[self.offset..self.offset + n]);
         self.offset += n;
@@ -427,9 +599,18 @@ impl TimedPipe {
     }
 
     fn exact(&mut self, out: &mut [u8], deadline: Instant) -> io::Result<()> {
+        self.exact_with_cancel(out, deadline, None)
+    }
+
+    fn exact_with_cancel(
+        &mut self,
+        out: &mut [u8],
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         let mut done = 0;
         while done < out.len() {
-            let n = self.read(&mut out[done..], deadline)?;
+            let n = self.read_with_cancel(&mut out[done..], deadline, cancel)?;
             if n == 0 {
                 return Err(err(
                     ErrorKind::UnexpectedEof,
@@ -602,5 +783,30 @@ mod tests {
             ErrorKind::TimedOut
         );
         assert!(!process.child.wait().unwrap().success());
+    }
+    #[test]
+    #[ignore = "requires the local sleep executable for a subprocess cancellation check"]
+    fn opus_subprocess_can_cancel_while_waiting_for_pcm() {
+        use std::sync::Arc;
+
+        let mut cmd = command("sleep");
+        cmd.arg("3");
+        let mut process = TimedPipe::spawn(cmd).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let update = cancel.clone();
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            update.store(true, Ordering::Release);
+        });
+        let begin = Instant::now();
+        let result = process.read_with_cancel(
+            &mut [0; 1],
+            begin + Duration::from_secs(5),
+            Some(cancel.as_ref()),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        drop(process);
+        setter.join().unwrap();
+        assert!(begin.elapsed() < Duration::from_secs(2));
     }
 }

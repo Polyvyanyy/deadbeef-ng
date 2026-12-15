@@ -11,7 +11,8 @@ use std::{
 
 #[cfg(target_os = "linux")]
 pub use crate::ffmpeg_opus::{
-    local_opus_chapters, open_local_opus, open_local_opus_chapter, OPUS_SEEK_MAX_FRAMES,
+    local_opus_chapters, local_opus_chapters_with_cancel, open_local_opus, open_local_opus_chapter,
+    open_local_opus_chapter_with_cancel, OPUS_SEEK_MAX_FRAMES,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -58,6 +59,27 @@ pub fn open_local_opus_chapter(
         ErrorKind::Unsupported,
         "verified local Opus requires Linux",
     ))
+}
+
+/// The verified descriptor-pinned helper is available only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn local_opus_chapters_with_cancel(
+    path: &Path,
+    serial: Option<u32>,
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<OpusChapterLayout>> {
+    local_opus_chapters(path, serial)
+}
+
+/// The verified descriptor-pinned helper is available only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn open_local_opus_chapter_with_cancel(
+    path: &Path,
+    serial: u32,
+    expected: ddb_plugin_api::TrackRange,
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Box<dyn Decoder>> {
+    open_local_opus_chapter(path, serial, expected)
 }
 
 fn local_demuxer(path: &Path) -> io::Result<&'static str> {

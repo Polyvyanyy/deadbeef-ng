@@ -329,7 +329,11 @@ fn encode_opus_chapters(input: &Path, out: &Path, fields: &[&str]) {
 #[test]
 #[ignore = "requires local ffmpeg and ffprobe with their Opus encoder/decoder"]
 fn ffmpeg_opus_chapter_proof_matches_all_cold_ranges_and_full_decoded_audio() {
-    use ddb_decoders::ffmpeg_extra::{local_opus_chapters, open_local_opus};
+    use ddb_decoders::ffmpeg_extra::{
+        local_opus_chapters, local_opus_chapters_with_cancel, open_local_opus,
+        open_local_opus_chapter_with_cancel,
+    };
+    use std::sync::atomic::AtomicBool;
 
     let dir = Scratch::new("opus-chapters");
     let source = dir.0.join("cold.wav");
@@ -372,7 +376,19 @@ fn ffmpeg_opus_chapter_proof_matches_all_cold_ranges_and_full_decoded_audio() {
         }
         at = next + size;
     }
-    assert_eq!(eos.unwrap(), total as u64 + u64::from(pre_skip));
+    let eos = eos.unwrap();
+    assert_eq!(eos, total as u64 + u64::from(pre_skip));
+    // The ordinary libopus encoder uses 960-sample packets here. EOS is
+    // intentionally not on that grid, so padding must not reach the cache.
+    assert_ne!(eos % 960, 0);
+    let run = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        local_opus_chapters_with_cancel(&encoded, None, &cancelled)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
 
     let found = local_opus_chapters(&encoded, Some(serial))
         .unwrap()
@@ -402,7 +418,24 @@ fn ffmpeg_opus_chapter_proof_matches_all_cold_ranges_and_full_decoded_audio() {
         assert_eq!(chapter.title, name);
         assert_eq!(chapter.range.start, start as u64);
         assert_eq!(chapter.range.end, Some(end as u64));
-        let mut reader = open_local_opus(&encoded, Some(found.serial)).unwrap();
+        let mut reader =
+            open_local_opus_chapter_with_cancel(&encoded, found.serial, chapter.range, &run)
+                .unwrap();
+        assert_eq!(reader.position(), start as u64);
+        for at in [start + 7, end - 173, start + 1] {
+            reader.seek(at as u64).unwrap();
+            assert_eq!(
+                read_opus_bits(reader.as_mut(), 129),
+                expected[2 * at..2 * (at + 129)]
+            );
+        }
+        assert_eq!(
+            open_local_opus_chapter_with_cancel(&encoded, found.serial, chapter.range, &cancelled)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
         reader.seek(start as u64).unwrap();
         let slice = read_opus_bits(reader.as_mut(), end - start);
         assert_eq!(slice, expected[start * 2..end * 2]);
@@ -424,6 +457,10 @@ fn ffmpeg_opus_chapter_proof_matches_all_cold_ranges_and_full_decoded_audio() {
             .kind(),
         io::ErrorKind::Unsupported
     );
+    // A non-verified chapter source can still open via the ordinary
+    // optional fallback; this is not a claim that all chain links play.
+    let mut whole = open_local(&chained, None).unwrap();
+    assert_eq!(read_opus_bits(whole.as_mut(), 256).len(), 512);
     assert_eq!(
         PcmFactory
             .open(Box::new(Local(File::open(&encoded).unwrap())), None)
@@ -605,8 +642,10 @@ fn ffmpeg_opus_selected_chapter_validates_current_range_and_keeps_the_checked_fd
         expected[36_000..36_019]
     );
 
-    // A rewind must not reopen the now-replaced pathname.
+    // The prepared stream can still seek after both the replacement and
+    // the original (now renamed) synthetic file cease to be playable.
     fs::write(&encoded, b"not Ogg audio").unwrap();
+    fs::write(dir.0.join("old-source.opus"), b"not Ogg audio").unwrap();
     pinned.seek(selected.start).unwrap();
     assert_eq!(
         read_opus_bits(pinned.as_mut(), 1751),
