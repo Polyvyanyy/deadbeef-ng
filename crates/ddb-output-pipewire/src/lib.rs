@@ -1,2 +1,691 @@
-//! ddb-output-pipewire module boundary.
-#![forbid(unsafe_code)]
+//! Native PipeWire output. Device management stays on the control loop;
+//! only the mapped data buffer and owned pull source reach the RT listener.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use ddb_plugin_api::{
+    AudioOutput, BitOrder, DsdWord, OutputDevice, OutputError, Render, WireEncoding, WireFormat,
+};
+use pipewire::{self as pw, properties::properties, spa};
+use pw::stream::{Stream, StreamFlags, StreamState};
+use rtrb::{Consumer, Producer, RingBuffer};
+use spa::{
+    param::audio::{AudioFormat, AudioInfoRaw},
+    pod::{serialize::PodSerializer, Object, Pod, Property, Value, ValueArray},
+    sys,
+    utils::Id,
+};
+use std::{
+    cell::{Cell, RefCell},
+    io::Cursor,
+    mem,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const ITERATION: Duration = Duration::from_millis(8);
+
+type Reply = Sender<Result<(), OutputError>>;
+enum Control {
+    Active(bool, Reply),
+    Drain(Reply),
+    Stop,
+}
+
+#[derive(Default)]
+pub struct PipeWireOutput {
+    worker: Option<JoinHandle<()>>,
+    control: Option<Sender<Control>>,
+    render: Option<Producer<Box<dyn Render>>>,
+    error: Option<Receiver<OutputError>>,
+    delay: Arc<AtomicU64>,
+    format: Option<WireFormat>,
+    /// DoP is raw PCM to the graph. Only enable it for a known DoP-capable
+    /// physical endpoint; it is never inferred from an integer sample width.
+    pub allow_dop: bool,
+}
+
+fn backend(e: impl std::fmt::Display) -> OutputError {
+    OutputError::Backend(e.to_string())
+}
+
+fn open_core() -> Result<(pw::main_loop::MainLoopRc, pw::core::CoreRc), OutputError> {
+    pw::init();
+    let loop_ = pw::main_loop::MainLoopRc::new(None).map_err(backend)?;
+    let context = pw::context::ContextRc::new(&loop_, None).map_err(backend)?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| OutputError::Unavailable(e.to_string()))?;
+    Ok((loop_, core))
+}
+
+fn devices() -> Result<Vec<OutputDevice>, OutputError> {
+    let (loop_, core) = open_core()?;
+    let registry = core.get_registry().map_err(backend)?;
+    let found = Rc::new(RefCell::new(Vec::new()));
+    let collect = found.clone();
+    let _globals = registry
+        .add_listener_local()
+        .global(move |global| {
+            let Some(props) = global.props else { return };
+            if props.get("media.class") != Some("Audio/Sink") {
+                return;
+            }
+            let Some(id) = props.get("node.name") else {
+                return;
+            };
+            let name = props
+                .get("node.description")
+                .or_else(|| props.get("node.nick"))
+                .unwrap_or(id);
+            let hardware =
+                props.get("device.api") == Some("alsa") || props.get("api.alsa.path").is_some();
+            collect.borrow_mut().push(OutputDevice {
+                id: id.into(),
+                name: name.into(),
+                hardware,
+            });
+        })
+        .register();
+    let seq = core.sync(0).map_err(backend)?;
+    let done = Rc::new(Cell::new(false));
+    let signal = done.clone();
+    let _receive = core
+        .add_listener_local()
+        .done(move |id, received| {
+            if id == pw::core::PW_ID_CORE && seq == received {
+                signal.set(true);
+            }
+        })
+        .register();
+    let at = Instant::now();
+    while !done.get() && at.elapsed() < IO_TIMEOUT {
+        loop_.loop_().iterate(ITERATION);
+    }
+    if !done.get() {
+        return Err(OutputError::Unavailable(
+            "PipeWire registry did not respond".into(),
+        ));
+    }
+    let mut result = found.take();
+    result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    result.dedup_by(|a, b| a.id == b.id);
+    Ok(result)
+}
+
+fn pcm_format(encoding: WireEncoding) -> Option<AudioFormat> {
+    use WireEncoding::*;
+    Some(match encoding {
+        S16Le => AudioFormat::S16LE,
+        S24PackedLe | Dop24PackedLe => AudioFormat::S24LE,
+        S24Le => AudioFormat::S24_32LE,
+        S32Le | DopS32Le => AudioFormat::S32LE,
+        F32Le => AudioFormat::F32LE,
+        NativeDsd { .. } => return None,
+    })
+}
+
+fn dsd_parameters(format: WireFormat) -> Option<(i32, i32, u32)> {
+    let WireEncoding::NativeDsd { word, order } = format.encoding else {
+        return None;
+    };
+    let interleave: i32 = match word {
+        DsdWord::U8 => 1,
+        DsdWord::U16Be => 2,
+        DsdWord::U16Le => -2,
+        DsdWord::U32Be => 4,
+        DsdWord::U32Le => -4,
+    };
+    let rate = i32::try_from(format.rate.checked_mul(interleave.unsigned_abs())?).ok()?;
+    let order = match order {
+        BitOrder::MsbFirst => sys::SPA_PARAM_BITORDER_msb,
+        BitOrder::LsbFirst => sys::SPA_PARAM_BITORDER_lsb,
+    };
+    Some((rate, interleave, order))
+}
+
+fn channel_positions(format: WireFormat) -> Option<[u32; spa::param::audio::MAX_CHANNELS]> {
+    let speaker_order = [
+        sys::SPA_AUDIO_CHANNEL_FL,
+        sys::SPA_AUDIO_CHANNEL_FR,
+        sys::SPA_AUDIO_CHANNEL_FC,
+        sys::SPA_AUDIO_CHANNEL_LFE,
+        sys::SPA_AUDIO_CHANNEL_RL,
+        sys::SPA_AUDIO_CHANNEL_RR,
+        sys::SPA_AUDIO_CHANNEL_FLC,
+        sys::SPA_AUDIO_CHANNEL_FRC,
+        sys::SPA_AUDIO_CHANNEL_RC,
+        sys::SPA_AUDIO_CHANNEL_SL,
+        sys::SPA_AUDIO_CHANNEL_SR,
+        sys::SPA_AUDIO_CHANNEL_TC,
+        sys::SPA_AUDIO_CHANNEL_TFL,
+        sys::SPA_AUDIO_CHANNEL_TFC,
+        sys::SPA_AUDIO_CHANNEL_TFR,
+        sys::SPA_AUDIO_CHANNEL_TRL,
+        sys::SPA_AUDIO_CHANNEL_TRC,
+        sys::SPA_AUDIO_CHANNEL_TRR,
+    ];
+    let mut positions = [0; spa::param::audio::MAX_CHANNELS];
+    if format.channels == 0 || format.channels as usize > positions.len() {
+        return None;
+    }
+    if format.channel_mask == 0 {
+        return Some(positions);
+    }
+    if format.channel_mask.count_ones() != format.channels as u32
+        || format.channel_mask >> speaker_order.len() != 0
+    {
+        return None;
+    }
+    let mut speakers = speaker_order
+        .into_iter()
+        .enumerate()
+        .filter(|(bit, _)| format.channel_mask & (1 << bit) != 0)
+        .map(|(_, position)| position);
+    for (slot, speaker) in positions.iter_mut().zip(&mut speakers) {
+        *slot = speaker;
+    }
+    Some(positions)
+}
+
+fn format_pod(format: WireFormat) -> Result<Vec<u8>, OutputError> {
+    let positions = channel_positions(format).ok_or(OutputError::Unsupported(format))?;
+    let properties = if let Some(pcm) = pcm_format(format.encoding) {
+        if !(8_000..=768_000).contains(&format.rate) {
+            return Err(OutputError::Unsupported(format));
+        }
+        let mut info = AudioInfoRaw::new();
+        info.set_rate(format.rate);
+        info.set_format(pcm);
+        info.set_channels(format.channels.into());
+        info.set_position(positions);
+        info.into()
+    } else {
+        let (rate, interleave, order) =
+            dsd_parameters(format).ok_or(OutputError::Unsupported(format))?;
+        if rate == 0 {
+            return Err(OutputError::Unsupported(format));
+        }
+        let mut props = vec![
+            Property::new(
+                sys::SPA_FORMAT_mediaType,
+                Value::Id(Id(sys::SPA_MEDIA_TYPE_audio)),
+            ),
+            Property::new(
+                sys::SPA_FORMAT_mediaSubtype,
+                Value::Id(Id(sys::SPA_MEDIA_SUBTYPE_dsd)),
+            ),
+            Property::new(sys::SPA_FORMAT_AUDIO_rate, Value::Int(rate)),
+            Property::new(
+                sys::SPA_FORMAT_AUDIO_channels,
+                Value::Int(format.channels.into()),
+            ),
+            Property::new(sys::SPA_FORMAT_AUDIO_interleave, Value::Int(interleave)),
+            Property::new(sys::SPA_FORMAT_AUDIO_bitorder, Value::Id(Id(order))),
+        ];
+        if format.channel_mask != 0 {
+            props.push(Property::new(
+                sys::SPA_FORMAT_AUDIO_position,
+                Value::ValueArray(ValueArray::Id(
+                    positions
+                        .iter()
+                        .take(format.channels.into())
+                        .copied()
+                        .map(Id)
+                        .collect(),
+                )),
+            ));
+        }
+        props
+    };
+    let object = Value::Object(Object {
+        type_: sys::SPA_TYPE_OBJECT_Format,
+        id: sys::SPA_PARAM_EnumFormat,
+        properties,
+    });
+    PodSerializer::serialize(Cursor::new(Vec::new()), &object)
+        .map(|(bytes, _)| bytes.into_inner())
+        .map_err(backend)
+}
+
+fn matches_format(format: WireFormat, pod: &Pod) -> bool {
+    let Ok(object) = pod.as_object() else {
+        return false;
+    };
+    let id = |key| {
+        object
+            .find_prop(Id(key))
+            .and_then(|p| p.value().get_id().ok())
+            .map(|id| id.0)
+    };
+    let int = |key| {
+        object
+            .find_prop(Id(key))
+            .and_then(|p| p.value().get_int().ok())
+    };
+    if id(sys::SPA_FORMAT_mediaType) != Some(sys::SPA_MEDIA_TYPE_audio) {
+        return false;
+    }
+    if let Some(raw) = pcm_format(format.encoding) {
+        if id(sys::SPA_FORMAT_mediaSubtype) != Some(sys::SPA_MEDIA_SUBTYPE_raw) {
+            return false;
+        }
+        let mut info = AudioInfoRaw::new();
+        if info.parse(pod).is_err() {
+            return false;
+        }
+        info.rate() == format.rate
+            && info.channels() == u32::from(format.channels)
+            && info.format() == raw
+            && (format.channel_mask == 0 || channel_positions(format) == Some(info.position()))
+    } else if let Some((rate, interleave, order)) = dsd_parameters(format) {
+        id(sys::SPA_FORMAT_mediaSubtype) == Some(sys::SPA_MEDIA_SUBTYPE_dsd)
+            && id(sys::SPA_FORMAT_AUDIO_bitorder) == Some(order)
+            && int(sys::SPA_FORMAT_AUDIO_rate) == Some(rate)
+            && int(sys::SPA_FORMAT_AUDIO_channels) == Some(format.channels.into())
+            && int(sys::SPA_FORMAT_AUDIO_interleave) == Some(interleave)
+    } else {
+        false
+    }
+}
+
+/// The wrapper's safe Buffer doesn't let output set pw_buffer.size (frames).
+/// Use a short-lived borrowed mapping so the graph can account for short EOF.
+fn process(
+    stream: &Stream,
+    render: Option<&mut dyn Render>,
+    format: WireFormat,
+    error: &AtomicBool,
+) {
+    // SAFETY: dequeue on the stream's process callback, queue exactly once in
+    // the same callback, and use the mapping only between these two operations.
+    unsafe {
+        let Some(mut pw_buffer) = std::ptr::NonNull::new(stream.dequeue_raw_buffer()) else {
+            return;
+        };
+        let b = pw_buffer.as_mut();
+        b.size = 0;
+        let frame_bytes = format.frame_bytes();
+        if let Some(buffer) = b.buffer.as_mut() {
+            if buffer.n_datas == 1 {
+                if let Some(d) = buffer.datas.as_mut() {
+                    if let Some(chunk) = d.chunk.as_mut() {
+                        chunk.offset = 0;
+                        chunk.size = 0;
+                        chunk.stride = frame_bytes as i32;
+                        if let Some(render) = render {
+                            let capacity = d.maxsize as usize / frame_bytes;
+                            let requested = usize::try_from(b.requested).unwrap_or(usize::MAX);
+                            let frames = if requested > 0 {
+                                capacity.min(requested)
+                            } else {
+                                capacity
+                            };
+                            let bytes = frames * frame_bytes;
+                            if !d.data.is_null() && bytes <= isize::MAX as usize {
+                                let dst =
+                                    std::slice::from_raw_parts_mut(d.data.cast::<u8>(), bytes);
+                                let report = render.render(dst);
+                                if report.output_frames <= frames
+                                    && report.media_frames <= report.output_frames
+                                {
+                                    chunk.size = (report.output_frames * frame_bytes) as u32;
+                                    b.size = report.output_frames as u64;
+                                } else {
+                                    error.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                error.store(true, Ordering::Release);
+            }
+        }
+        stream.queue_raw_buffer(pw_buffer.as_ptr());
+    }
+}
+
+fn device_delay(stream: &Stream, rate: u32) -> u64 {
+    // SAFETY: pw_stream_get_time_n writes a bounded ABI-versioned structure;
+    // the stream belongs to this control loop and remains alive.
+    let mut time: pw::sys::pw_time = unsafe { mem::zeroed() };
+    let result = unsafe {
+        pw::sys::pw_stream_get_time_n(stream.as_raw_ptr(), &mut time, mem::size_of_val(&time))
+    };
+    if result < 0 {
+        return 0;
+    }
+    let duration = (time.delay.max(0) as u128 * time.rate.num as u128 * rate as u128)
+        .checked_div(time.rate.denom as u128)
+        .unwrap_or(0);
+    u64::try_from(duration)
+        .unwrap_or(u64::MAX)
+        .saturating_add(time.queued)
+        .saturating_add(time.buffered)
+}
+
+struct Task {
+    device: Option<String>,
+    format: WireFormat,
+    render: Consumer<Box<dyn Render>>,
+    control: Receiver<Control>,
+    delay: Arc<AtomicU64>,
+}
+
+fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
+    let Task {
+        device,
+        format,
+        mut render,
+        control,
+        delay,
+    } = task;
+    let pod = format_pod(format)?;
+    let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
+    let (loop_, core) = open_core()?;
+    let mut props = properties! {
+        "media.type" => "Audio",
+        "media.category" => "Playback",
+        "media.role" => "Music",
+        "application.name" => "DeaDBeeF",
+        "node.name" => "deadbeef-rs",
+        "audio.rate" => format.rate.to_string(),
+        "node.rate" => format!("1/{}", format.rate),
+    };
+    if let Some(device) = device {
+        props.insert("target.object", device);
+    }
+    if format.is_passthrough() {
+        props.insert("node.exclusive", "true");
+        props.insert("node.dont-fallback", "true");
+        props.insert("stream.dont-remix", "true");
+        props.insert("resample.disable", "true");
+        props.insert("channelmix.disable", "true");
+    }
+    let stream = pw::stream::StreamBox::new(&core, "deadbeef-rs", props).map_err(backend)?;
+
+    // Separate registrations prevent RT and control callbacks from sharing
+    // a mutable listener record, including the binding's closure storage.
+    let negotiated = Arc::new(AtomicBool::new(false));
+    let verified = negotiated.clone();
+    let changed = Rc::new(Cell::new(false));
+    let has_param = changed.clone();
+    let fault = Rc::new(RefCell::new(None));
+    let state_fault = fault.clone();
+    let drained = Rc::new(Cell::new(false));
+    let drain_done = drained.clone();
+    let _events = stream
+        .add_local_listener::<()>()
+        .param_changed(move |_, _, id, pod| {
+            if id == sys::SPA_PARAM_Format {
+                has_param.set(pod.is_some());
+                verified.store(
+                    pod.is_some_and(|p| matches_format(format, p)),
+                    Ordering::Release,
+                );
+            }
+        })
+        .state_changed(move |_, _, _, state| {
+            if let StreamState::Error(error) = state {
+                *state_fault.borrow_mut() = Some(error);
+            }
+        })
+        .drained(move |_, _| drain_done.set(true))
+        .register()
+        .map_err(backend)?;
+    let rt_error = Arc::new(AtomicBool::new(false));
+    let failed = rt_error.clone();
+    let check = negotiated.clone();
+    let _process = stream
+        .add_local_listener_with_user_data(None::<Box<dyn Render>>)
+        .process(move |stream, source| {
+            if source.is_none() {
+                *source = render.pop().ok();
+            }
+            let src = if check.load(Ordering::Acquire) {
+                source.as_deref_mut()
+            } else {
+                None
+            };
+            process(stream, src, format, &failed);
+        })
+        .register()
+        .map_err(backend)?;
+
+    let mut flags = StreamFlags::AUTOCONNECT
+        | StreamFlags::INACTIVE
+        | StreamFlags::MAP_BUFFERS
+        | StreamFlags::RT_PROCESS;
+    if format.is_passthrough() {
+        flags |= StreamFlags::NO_CONVERT | StreamFlags::EXCLUSIVE | StreamFlags::DONT_RECONNECT;
+    }
+    stream
+        .connect(spa::utils::Direction::Output, None, flags, &mut [pod])
+        .map_err(backend)?;
+    let opened = Instant::now();
+    while !negotiated.load(Ordering::Acquire) {
+        if changed.get() {
+            return Err(OutputError::Unsupported(format));
+        }
+        if let Some(error) = fault.take() {
+            return Err(OutputError::Unavailable(error));
+        }
+        if opened.elapsed() >= IO_TIMEOUT {
+            return Err(OutputError::Unavailable(
+                "no PipeWire sink agreed to the format".into(),
+            ));
+        }
+        loop_.loop_().iterate(ITERATION);
+    }
+    let _ = ready.send(Ok(()));
+    let mut drain = None::<(Instant, Reply)>;
+    loop {
+        match control.try_recv() {
+            Ok(Control::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok(Control::Active(active, reply)) => {
+                let _ = reply.send(stream.set_active(active).map_err(backend));
+            }
+            Ok(Control::Drain(reply)) => {
+                drained.set(false);
+                match stream.flush(true) {
+                    Ok(()) => drain = Some((Instant::now(), reply)),
+                    Err(e) => {
+                        let _ = reply.send(Err(backend(e)));
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let Some((start, reply)) = drain.take() {
+            if drained.get() {
+                let _ = reply.send(Ok(()));
+            } else if start.elapsed() >= IO_TIMEOUT {
+                let _ = reply.send(Err(backend("PipeWire drain timed out")));
+            } else {
+                drain = Some((start, reply));
+            }
+        }
+        if let Some(error) = fault.take() {
+            return Err(backend(error));
+        }
+        if changed.get() && !negotiated.load(Ordering::Acquire) {
+            return Err(OutputError::Unsupported(format));
+        }
+        if rt_error.load(Ordering::Acquire) {
+            return Err(backend("invalid mapped PipeWire buffer or render report"));
+        }
+        loop_.loop_().iterate(ITERATION);
+        delay.store(device_delay(&stream, format.rate), Ordering::Relaxed);
+    }
+    let _ = stream.set_active(false);
+    let _ = stream.disconnect();
+    Ok(())
+}
+
+impl PipeWireOutput {
+    fn send(&self, command: impl FnOnce(Reply) -> Control) -> Result<(), OutputError> {
+        let control = self
+            .control
+            .as_ref()
+            .ok_or_else(|| OutputError::Unavailable("PipeWire stream is closed".into()))?;
+        let (tx, rx) = mpsc::channel();
+        control
+            .send(command(tx))
+            .map_err(|_| OutputError::Unavailable("PipeWire stream stopped".into()))?;
+        rx.recv_timeout(IO_TIMEOUT + ITERATION)
+            .map_err(|_| backend("PipeWire control timed out"))?
+    }
+}
+
+impl AudioOutput for PipeWireOutput {
+    fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+        devices()
+    }
+
+    fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
+        self.stop()?;
+        if requested.is_passthrough() && device.is_none()
+            || matches!(
+                requested.encoding,
+                WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le
+            ) && !self.allow_dop
+        {
+            return Err(OutputError::Unsupported(requested));
+        }
+        let (sender, control) = mpsc::channel();
+        let (res, rx) = mpsc::channel();
+        let (fault, error) = mpsc::channel();
+        let (render_tx, render) = RingBuffer::new(1);
+        let task = Task {
+            device: device.map(str::to_owned),
+            format: requested,
+            render,
+            control,
+            delay: self.delay.clone(),
+        };
+        let worker = thread::Builder::new()
+            .name("pipewire-output".into())
+            .spawn(move || {
+                if let Err(e) = run(task, &res) {
+                    let _ = res.send(Err(e.clone()));
+                    let _ = fault.send(e);
+                }
+            })
+            .map_err(backend)?;
+        self.worker = Some(worker);
+        self.control = Some(sender);
+        self.error = Some(error);
+        match rx
+            .recv_timeout(IO_TIMEOUT + Duration::from_millis(250))
+            .unwrap_or_else(|_| {
+                Err(OutputError::Unavailable(
+                    "PipeWire negotiation timed out".into(),
+                ))
+            }) {
+            Ok(()) => {
+                self.render = Some(render_tx);
+                self.format = Some(requested);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.stop();
+                Err(error)
+            }
+        }
+    }
+
+    fn start(&mut self, source: Box<dyn Render>) -> Result<(), OutputError> {
+        if self.format != Some(source.format()) {
+            return Err(OutputError::Unsupported(source.format()));
+        }
+        self.render
+            .take()
+            .ok_or_else(|| backend("PipeWire stream already started"))?
+            .push(source)
+            .map_err(|_| backend("PipeWire render slot occupied"))?;
+        self.set_active(true)
+    }
+
+    fn set_active(&mut self, active: bool) -> Result<(), OutputError> {
+        self.send(|reply| Control::Active(active, reply))
+    }
+
+    fn delay_frames(&self) -> u64 {
+        self.delay.load(Ordering::Relaxed)
+    }
+
+    fn drain(&mut self) -> Result<(), OutputError> {
+        self.send(Control::Drain)
+    }
+
+    fn stop(&mut self) -> Result<(), OutputError> {
+        if let Some(control) = self.control.take() {
+            let _ = control.send(Control::Stop);
+        }
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| backend("PipeWire output thread panicked"))?;
+        }
+        self.delay.store(0, Ordering::Relaxed);
+        self.render = None;
+        self.format = None;
+        Ok(())
+    }
+
+    fn poll_error(&mut self) -> Option<OutputError> {
+        self.error.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+}
+
+impl Drop for PipeWireOutput {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_format_pods_distinguish_packed_pcm_and_dsd() {
+        let wire = WireFormat {
+            rate: 352_800,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::S24PackedLe,
+        };
+        let bytes = format_pod(wire).unwrap();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        assert!(matches_format(wire, pod));
+        assert!(!matches_format(
+            WireFormat {
+                encoding: WireEncoding::S24Le,
+                ..wire
+            },
+            pod
+        ));
+        let dsd = WireFormat {
+            rate: 88_200,
+            encoding: WireEncoding::NativeDsd {
+                word: DsdWord::U32Le,
+                order: BitOrder::MsbFirst,
+            },
+            ..wire
+        };
+        let bytes = format_pod(dsd).unwrap();
+        assert!(matches_format(dsd, Pod::from_bytes(&bytes).unwrap()));
+        assert_eq!(
+            dsd_parameters(dsd).map(|(rate, interleave, _)| (rate, interleave)),
+            Some((352_800, -4))
+        );
+    }
+}

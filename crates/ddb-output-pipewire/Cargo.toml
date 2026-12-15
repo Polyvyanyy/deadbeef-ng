@@ -4,3 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[dependencies]
+ddb-plugin-api.workspace = true
+pipewire = "=0.9.2"
+rtrb = "=0.3.2"

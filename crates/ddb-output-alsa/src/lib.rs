@@ -1,2 +1,413 @@
-//! ddb-output-alsa module boundary.
+//! Direct ALSA output. All device calls, including recovery, live outside
+//! the pull source; frame conversion and resampling are never implicit.
 #![forbid(unsafe_code)]
+
+use alsa::{
+    device_name::HintIter,
+    pcm::{Access, Format, HwParams, State, PCM},
+    Direction, ValueOr,
+};
+use ddb_plugin_api::{
+    AudioOutput, BitOrder, DsdWord, OutputDevice, OutputError, Render, WireEncoding, WireFormat,
+};
+use std::{
+    ffi::CString,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const DEVICE_WAIT_MS: u32 = 12;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+type Reply = Sender<Result<(), OutputError>>;
+
+enum Control {
+    Active(bool, Reply),
+    Drain(Reply),
+    Stop,
+}
+
+#[derive(Default)]
+pub struct AlsaOutput {
+    opened: Option<Opened>,
+    worker: Option<JoinHandle<()>>,
+    control: Option<Sender<Control>>,
+    faults: Option<Receiver<OutputError>>,
+    delay: Arc<AtomicU64>,
+    pub hardware_only: bool,
+}
+
+struct Opened {
+    pcm: PCM,
+    format: WireFormat,
+    period_frames: usize,
+}
+
+fn format_alsa(encoding: WireEncoding) -> Option<Format> {
+    use WireEncoding::*;
+    Some(match encoding {
+        S16Le => Format::S16LE,
+        S24PackedLe | Dop24PackedLe => Format::S243LE,
+        S24Le => Format::S24LE,
+        S32Le | DopS32Le => Format::S32LE,
+        F32Le => Format::FloatLE,
+        NativeDsd {
+            word,
+            order: BitOrder::MsbFirst,
+        } => match word {
+            DsdWord::U8 => Format::DSDU8,
+            DsdWord::U16Be => Format::DSDU16BE,
+            DsdWord::U16Le => Format::DSDU16LE,
+            DsdWord::U32Be => Format::DSDU32BE,
+            DsdWord::U32Le => Format::DSDU32LE,
+        },
+        NativeDsd { .. } => return None,
+    })
+}
+
+fn device_error(err: alsa::Error) -> OutputError {
+    match err.errno() {
+        libc::EBUSY => OutputError::Busy(err.to_string()),
+        libc::ENOENT | libc::ENODEV | libc::ENXIO => OutputError::Unavailable(err.to_string()),
+        _ => OutputError::Backend(err.to_string()),
+    }
+}
+
+fn open_pcm(name: &str, format: WireFormat) -> Result<Opened, OutputError> {
+    let unsupported = || OutputError::Unsupported(format);
+    let raw = format_alsa(format.encoding).ok_or_else(unsupported)?;
+    if format.rate == 0
+        || format.channels == 0
+        || (format.is_passthrough() && !name.starts_with("hw:"))
+    {
+        return Err(unsupported());
+    }
+    let name = CString::new(name)
+        .map_err(|_| OutputError::Unavailable("invalid ALSA device name".into()))?;
+    let pcm = PCM::open(&name, Direction::Playback, true).map_err(device_error)?;
+    {
+        let hw = HwParams::any(&pcm).map_err(device_error)?;
+        hw.set_access(Access::RWInterleaved)
+            .map_err(|_| unsupported())?;
+        hw.set_rate_resample(false).map_err(|_| unsupported())?;
+        hw.set_format(raw).map_err(|_| unsupported())?;
+        hw.set_channels(format.channels as u32)
+            .map_err(|_| unsupported())?;
+        hw.set_rate(format.rate, ValueOr::Nearest)
+            .map_err(|_| unsupported())?;
+        // Request a time-based period instead of sleeping a fixed interval at
+        // every sample rate. The actual period is read back after applying it.
+        hw.set_period_size_near((format.rate / 200).max(32).into(), ValueOr::Nearest)
+            .map_err(device_error)?;
+        hw.set_buffer_size_near((format.rate / 25).max(128).into())
+            .map_err(device_error)?;
+        pcm.hw_params(&hw).map_err(|e| {
+            if e.errno() == libc::EINVAL {
+                unsupported()
+            } else {
+                device_error(e)
+            }
+        })?;
+    }
+    let period_frames = {
+        let current = pcm.hw_params_current().map_err(device_error)?;
+        if current.get_rate().map_err(device_error)? != format.rate
+            || current.get_format().map_err(device_error)? != raw
+            || current.get_channels().map_err(device_error)? != format.channels as u32
+            || pcm.frames_to_bytes(1) != format.frame_bytes() as isize
+        {
+            return Err(unsupported());
+        }
+        usize::try_from(current.get_period_size().map_err(device_error)?)
+            .ok()
+            .filter(|n| *n > 0 && n.saturating_mul(format.frame_bytes()) <= 4 * 1024 * 1024)
+            .ok_or_else(unsupported)?
+    };
+    {
+        let sw = pcm.sw_params_current().map_err(device_error)?;
+        sw.set_avail_min(period_frames as _).map_err(device_error)?;
+        sw.set_start_threshold(period_frames as _)
+            .map_err(device_error)?;
+        pcm.sw_params(&sw).map_err(device_error)?;
+    }
+    Ok(Opened {
+        pcm,
+        format,
+        period_frames,
+    })
+}
+
+fn recover(pcm: &PCM, e: alsa::Error) -> Result<(), OutputError> {
+    match e.errno() {
+        libc::EAGAIN | libc::EINTR => Ok(()),
+        libc::EPIPE => pcm.prepare().map_err(device_error),
+        libc::ESTRPIPE => match pcm.resume() {
+            Ok(()) => Ok(()),
+            // Suspend recovery must remain interruptible by stop.
+            Err(e) if e.errno() == libc::EAGAIN => {
+                thread::sleep(Duration::from_millis(DEVICE_WAIT_MS.into()));
+                Ok(())
+            }
+            Err(_) => pcm.prepare().map_err(device_error),
+        },
+        _ => Err(device_error(e)),
+    }
+}
+
+impl AlsaOutput {
+    fn control(&self, signal: impl FnOnce(Reply) -> Control) -> Result<(), OutputError> {
+        let Some(channel) = &self.control else {
+            return Ok(());
+        };
+        let (send, recv) = mpsc::channel();
+        channel
+            .send(signal(send))
+            .map_err(|_| OutputError::Unavailable("ALSA stream exited".into()))?;
+        recv.recv_timeout(CONTROL_TIMEOUT)
+            .map_err(|_| OutputError::Backend("ALSA control timed out".into()))?
+    }
+}
+
+fn run(
+    opened: Opened,
+    mut source: Box<dyn Render>,
+    control: Receiver<Control>,
+    delay: Arc<AtomicU64>,
+) -> Result<(), OutputError> {
+    let Opened {
+        pcm,
+        format,
+        period_frames,
+    } = opened;
+    let frame_bytes = format.frame_bytes();
+    let mut data = vec![0; period_frames * frame_bytes];
+    let mut cursor = 0;
+    let mut valid = 0;
+    let mut eof = false;
+    let mut active = true;
+    let mut draining: Option<(Instant, Reply)> = None;
+    loop {
+        let message = if !active || (eof && cursor == valid) {
+            control
+                .recv_timeout(Duration::from_millis(DEVICE_WAIT_MS.into()))
+                .ok()
+        } else {
+            control.try_recv().ok()
+        };
+        match message {
+            Some(Control::Stop) => {
+                let _ = pcm.drop();
+                return Ok(());
+            }
+            Some(Control::Active(next, reply)) => {
+                let res = if active == next {
+                    Ok(())
+                } else if pcm.state() == State::Running || pcm.state() == State::Paused {
+                    pcm.pause(!next).map_err(device_error)
+                } else {
+                    Ok(())
+                };
+                if res.is_ok() {
+                    active = next;
+                }
+                let _ = reply.send(res);
+            }
+            Some(Control::Drain(reply)) => {
+                draining = Some((Instant::now(), reply));
+            }
+            None => {}
+        }
+        if let Ok(frames) = pcm.delay() {
+            delay.store(frames.max(0) as u64, Ordering::Relaxed);
+        }
+        if let Some((started, reply)) = draining.take() {
+            // Only drain data that this output already owns.
+            if cursor == valid || started.elapsed() >= CONTROL_TIMEOUT {
+                match pcm.drain() {
+                    Err(e) if e.errno() == libc::EAGAIN && started.elapsed() < CONTROL_TIMEOUT => {
+                        draining = Some((started, reply));
+                        thread::sleep(Duration::from_millis(DEVICE_WAIT_MS.into()));
+                    }
+                    result => {
+                        if result.is_ok() {
+                            delay.store(0, Ordering::Relaxed);
+                            active = false;
+                        }
+                        let _ = reply.send(result.map_err(device_error));
+                    }
+                }
+            } else {
+                draining = Some((started, reply));
+            }
+        }
+        if !active || (eof && cursor == valid) {
+            continue;
+        }
+        match pcm.wait(Some(DEVICE_WAIT_MS)) {
+            Ok(false) => continue,
+            Err(e) => {
+                recover(&pcm, e)?;
+                continue;
+            }
+            Ok(true) => {}
+        }
+        if cursor == valid {
+            let report = source.render(&mut data);
+            if report.output_frames > period_frames || report.media_frames > report.output_frames {
+                return Err(OutputError::Backend("invalid render report".into()));
+            }
+            cursor = 0;
+            valid = report.output_frames * frame_bytes;
+            eof = report.eof;
+            if valid == 0 {
+                continue;
+            }
+        }
+        match pcm.io_bytes().writei(&data[cursor..valid]) {
+            Ok(n) if n <= (valid - cursor) / frame_bytes => cursor += n * frame_bytes,
+            Ok(_) => return Err(OutputError::Backend("invalid ALSA write size".into())),
+            Err(e) => recover(&pcm, e)?,
+        }
+    }
+}
+
+impl AudioOutput for AlsaOutput {
+    fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+        let devices = HintIter::new_str(None, "pcm").map_err(device_error)?;
+        let mut result = Vec::new();
+        for hint in devices {
+            if hint.direction == Some(Direction::Capture) {
+                continue;
+            }
+            let Some(id) = hint.name else { continue };
+            let hardware = id.starts_with("hw:");
+            if self.hardware_only && !hardware {
+                continue;
+            }
+            if result.iter().any(|device: &OutputDevice| device.id == id) {
+                continue;
+            }
+            result.push(OutputDevice {
+                name: hint
+                    .desc
+                    .map(|s| s.replace('\n', " "))
+                    .unwrap_or_else(|| id.clone()),
+                id,
+                hardware,
+            });
+        }
+        Ok(result)
+    }
+
+    fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
+        self.stop()?;
+        let name = device.unwrap_or("default");
+        if self.hardware_only && !name.starts_with("hw:") {
+            return Err(OutputError::Unavailable(
+                "select a direct hw: device".into(),
+            ));
+        }
+        self.opened = Some(open_pcm(name, requested)?);
+        Ok(())
+    }
+
+    fn start(&mut self, source: Box<dyn Render>) -> Result<(), OutputError> {
+        let Some(opened) = self.opened.take() else {
+            return Err(OutputError::Unavailable("ALSA stream is not open".into()));
+        };
+        if opened.format != source.format() {
+            return Err(OutputError::Unsupported(source.format()));
+        }
+        let (control, recv) = mpsc::channel();
+        let (faults, fault_rx) = mpsc::channel();
+        let delay = self.delay.clone();
+        let worker = thread::Builder::new()
+            .name("alsa-output".into())
+            .spawn(move || {
+                if let Err(e) = run(opened, source, recv, delay) {
+                    let _ = faults.send(e);
+                }
+            })
+            .map_err(|e| OutputError::Backend(e.to_string()))?;
+        self.worker = Some(worker);
+        self.control = Some(control);
+        self.faults = Some(fault_rx);
+        Ok(())
+    }
+
+    fn set_active(&mut self, active: bool) -> Result<(), OutputError> {
+        self.control(|reply| Control::Active(active, reply))
+    }
+
+    fn delay_frames(&self) -> u64 {
+        self.delay.load(Ordering::Relaxed)
+    }
+
+    fn drain(&mut self) -> Result<(), OutputError> {
+        self.control(Control::Drain)
+    }
+
+    fn stop(&mut self) -> Result<(), OutputError> {
+        if let Some(channel) = self.control.take() {
+            let _ = channel.send(Control::Stop);
+        }
+        self.opened = None;
+        self.delay.store(0, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| OutputError::Backend("ALSA output thread panicked".into()))?;
+        }
+        Ok(())
+    }
+
+    fn poll_error(&mut self) -> Option<OutputError> {
+        self.faults.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+}
+
+impl Drop for AlsaOutput {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiated_alsa_null_accepts_high_rate_packed_samples() {
+        let wire = WireFormat {
+            rate: 384_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::S24PackedLe,
+        };
+        let opened = open_pcm("null", wire).unwrap();
+        assert_eq!(opened.pcm.frames_to_bytes(1), 6);
+        assert!(opened.period_frames > 0);
+    }
+
+    #[test]
+    fn passthrough_refuses_converting_device() {
+        let wire = WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        };
+        assert!(matches!(
+            open_pcm("null", wire),
+            Err(OutputError::Unsupported(_))
+        ));
+        assert!(matches!(
+            open_pcm("plughw:0,0", wire),
+            Err(OutputError::Unsupported(_))
+        ));
+    }
+}

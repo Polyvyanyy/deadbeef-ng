@@ -1,6 +1,8 @@
 //! Device-free output with a deterministic manual clock and bounded capture.
 #![forbid(unsafe_code)]
 
+use std::time::Instant;
+
 use ddb_plugin_api::{AudioOutput, OutputDevice, OutputError, Render, RenderReport, WireFormat};
 
 #[derive(Default)]
@@ -12,9 +14,20 @@ pub struct NullOutput {
     capture_limit: usize,
     frames: u64,
     buffer: Vec<u8>,
+    clocked: bool,
+    anchor: Option<(Instant, u64)>,
 }
 
 impl NullOutput {
+    /// A paced device-free output. Calling poll_error drives its clock on the
+    /// control side, while a manually constructed output needs pump().
+    pub fn clocked() -> Self {
+        Self {
+            clocked: true,
+            ..Self::default()
+        }
+    }
+
     pub fn with_capture(capacity_bytes: usize) -> Self {
         let capacity_bytes = capacity_bytes.min(64 * 1024 * 1024);
         Self {
@@ -91,11 +104,16 @@ impl AudioOutput for NullOutput {
         }
         self.source = Some(source);
         self.active = true;
+        self.anchor = Some((Instant::now(), self.frames));
         Ok(())
     }
 
     fn set_active(&mut self, active: bool) -> Result<(), OutputError> {
-        self.active = active && self.source.is_some();
+        let next = active && self.source.is_some();
+        if next != self.active {
+            self.anchor = next.then(|| (Instant::now(), self.frames));
+        }
+        self.active = next;
         Ok(())
     }
 
@@ -112,11 +130,31 @@ impl AudioOutput for NullOutput {
         self.active = false;
         self.source = None;
         self.format = None;
+        self.anchor = None;
         Ok(())
     }
 
     fn poll_error(&mut self) -> Option<OutputError> {
-        None
+        if !self.clocked || !self.active {
+            return None;
+        }
+        let (started, origin) = self.anchor?;
+        let rate = u128::from(self.format?.rate);
+        let since_start = started.elapsed().as_nanos().saturating_mul(rate) / 1_000_000_000;
+        let due = origin.saturating_add(u64::try_from(since_start).unwrap_or(u64::MAX));
+        let frames = due.saturating_sub(self.frames).min(16_384) as usize;
+        if frames == 0 {
+            return None;
+        }
+        match self.pump(frames) {
+            Ok(report) => {
+                if report.eof {
+                    self.active = false;
+                }
+                None
+            }
+            Err(error) => Some(error),
+        }
     }
 }
 
