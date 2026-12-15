@@ -23,6 +23,20 @@ pub struct PlaylistSettings {
     pub columns: Vec<Column>,
     #[serde(default)]
     pub grouping: Option<Grouping>,
+    /// A defined grouping can be temporarily hidden without losing its expressions.
+    #[serde(
+        default = "default_grouped",
+        skip_serializing_if = "is_default_grouped"
+    )]
+    pub grouped: bool,
+}
+
+fn default_grouped() -> bool {
+    true
+}
+
+fn is_default_grouped(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -37,6 +51,9 @@ pub struct Column {
     pub right_aligned: bool,
     #[serde(default)]
     pub expand: bool,
+    /// Optional font-relative width; absent fields retain the legacy layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_chars: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -56,6 +73,7 @@ impl Default for PlaylistSettings {
             playback_marker: false,
             right_aligned,
             expand,
+            width_chars: None,
         };
         Self {
             columns: vec![
@@ -73,6 +91,7 @@ impl Default for PlaylistSettings {
                 column("Title", "%title%", false, true),
                 column("Duration", "%length%", true, false),
             ],
+            grouped: default_grouped(),
             grouping: Some(Grouping {
                 key: "$if(%album%,%album artist%' | '%album%,)".into(),
                 label: "$if(%album artist%,%album artist%' · ',)%album%[ '('%date%')']".into(),
@@ -89,6 +108,24 @@ fn compile(source: &str) -> Result<Program, &'static str> {
 }
 
 impl PlaylistSettings {
+    pub(crate) fn classic() -> Self {
+        let mut settings = Self {
+            grouped: false,
+            ..Self::default()
+        };
+        // Keep the classic five columns together instead of expanding Title
+        // across the window. Leave enough width for the full Duration header.
+        for (column, width) in settings.columns.iter_mut().zip([5, 17, 6, 17, 10]) {
+            column.width_chars = Some(width);
+            column.expand = false;
+        }
+        settings
+    }
+
+    fn initially_grouped(&self) -> bool {
+        self.grouping.is_some() && self.grouped
+    }
+
     pub(crate) fn compact() -> Self {
         let mut options = Self::default();
         options
@@ -103,6 +140,12 @@ impl PlaylistSettings {
             return Err("expected one to sixteen playlist columns");
         }
         for column in &self.columns {
+            if column
+                .width_chars
+                .is_some_and(|width| !(1..=64).contains(&width))
+            {
+                return Err("playlist column width must be between 1 and 64 characters");
+            }
             if column.title.trim().is_empty()
                 || column.title.len() > 160
                 || column.title.chars().any(char::is_control)
@@ -598,13 +641,17 @@ fn render(label: &gtk::Label, formatted: Rendered) {
 }
 
 fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
-    let chars = match column.title.as_str() {
-        "♪" => 3,
-        "Track" => 6,
-        "Artist / Album" => 23,
-        _ if column.right_aligned => 9,
-        _ if column.expand => 22,
-        _ => 14,
+    let chars = if let Some(width) = column.width_chars {
+        i32::from(width)
+    } else {
+        match column.title.as_str() {
+            "♪" => 3,
+            "Track" => 6,
+            "Artist / Album" => 23,
+            _ if column.right_aligned => 9,
+            _ if column.expand => 22,
+            _ => 14,
+        }
     };
     let label = gtk::Label::builder()
         .xalign(if column.right_aligned { 1.0 } else { 0.0 })
@@ -1205,7 +1252,7 @@ impl PlaylistPane {
         search_bar.connect_entry(&search);
         let group = gtk::CheckButton::with_label("Group tracks");
         group.set_sensitive(settings.grouping.is_some());
-        group.set_active(settings.grouping.is_some());
+        group.set_active(settings.initially_grouped());
         let scroll = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
@@ -1228,7 +1275,7 @@ impl PlaylistPane {
             query: RefCell::new(String::new()),
             mode: Cell::new(Mode::Text),
             active: Cell::new(false),
-            grouped: Cell::new(settings.grouping.is_some()),
+            grouped: Cell::new(settings.initially_grouped()),
             grouping: settings
                 .grouping
                 .as_ref()

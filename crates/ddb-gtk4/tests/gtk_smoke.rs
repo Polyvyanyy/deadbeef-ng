@@ -105,6 +105,7 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
             playback_marker: false,
             expand: true,
             right_aligned: false,
+            width_chars: None,
         },
     );
     settings.grouping = Some(Grouping {

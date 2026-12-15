@@ -42,6 +42,7 @@ struct View {
     notice: glib::WeakRef<gtk::Label>,
     search_targets: RefCell<Vec<SearchTarget>>,
     last_playlist_focus: glib::WeakRef<gtk::ListView>,
+    group_sync_pending: Cell<bool>,
     layout_revision: Cell<u64>,
     pending_layout: RefCell<Option<String>>,
     saving_layout: Cell<bool>,
@@ -106,6 +107,54 @@ impl View {
         PlaylistPane::property_selection(&list, &tab.entries)
     }
 
+    fn group_button(&self) -> Option<gtk::CheckButton> {
+        let list = self.playlist_with_focus()?;
+        self.search_targets.borrow().iter().find_map(|target| {
+            (target.list.upgrade().as_ref() == Some(&list)).then(|| target.group.clone())
+        })
+    }
+
+    fn reflect_group_action(&self) {
+        let Some(action) = self
+            .window
+            .upgrade()
+            .and_then(|window| window.lookup_action("group-playlist"))
+            .and_downcast::<gio::SimpleAction>()
+        else {
+            return;
+        };
+        let group = self.group_button();
+        action.set_enabled(
+            group
+                .as_ref()
+                .is_some_and(gtk::prelude::WidgetExt::is_sensitive),
+        );
+        action.set_state(&group.is_some_and(|group| group.is_active()).to_variant());
+    }
+
+    fn reflect_group_after_map(self: &Rc<Self>) {
+        if self.group_sync_pending.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(view) = weak.upgrade() {
+                view.group_sync_pending.set(false);
+                view.reflect_group_action();
+            }
+        });
+    }
+
+    fn group_toggled(self: &Rc<Self>, id: u32, active: bool) {
+        let result = self.editor.borrow_mut().set_grouped(id, active);
+        match result {
+            Ok(true) => self.persist_layout(),
+            Ok(false) => {}
+            Err(message) => self.notice(message),
+        }
+        self.reflect_group_action();
+    }
+
     fn comparison_targets(&self) -> Result<Vec<crate::files::TrackActionTarget>, String> {
         let state = self.player.snapshot();
         let tab = state
@@ -159,6 +208,7 @@ impl View {
         self.search_targets.borrow_mut().clear();
         self.last_playlist_focus.set(None::<&gtk::ListView>);
         content.append(&render(&layout.root, self));
+        self.reflect_group_after_map();
     }
 
     fn edit(self: &Rc<Self>, action: impl FnOnce(&mut Editor, u32) -> Result<(), &'static str>) {
@@ -367,9 +417,29 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     focus.connect_enter(move |_| {
                         if let (Some(owner), Some(list)) = (owner.upgrade(), list.upgrade()) {
                             owner.last_playlist_focus.set(Some(&list));
+                            owner.reflect_group_after_map();
                         }
                     });
                     pane.view.add_controller(focus);
+                    let owner = Rc::downgrade(view);
+                    pane.view.connect_map(move |_| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.reflect_group_after_map();
+                        }
+                    });
+                    let owner = Rc::downgrade(view);
+                    pane.view.connect_unmap(move |_| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.reflect_group_after_map();
+                        }
+                    });
+                    let panel = node.id;
+                    let owner = Rc::downgrade(view);
+                    pane.grouping.connect_toggled(move |group| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.group_toggled(panel, group.is_active());
+                        }
+                    });
                     if let Some(clipboard) = &view.clipboard {
                         let weak = Rc::downgrade(view);
                         let list = pane.view.downgrade();
@@ -585,6 +655,7 @@ pub fn surface(
         notice: notice.downgrade(),
         search_targets: RefCell::new(Vec::new()),
         last_playlist_focus: glib::WeakRef::new(),
+        group_sync_pending: Cell::new(false),
         layout_revision: Cell::new(0),
         pending_layout: RefCell::new(None),
         saving_layout: Cell::new(false),
@@ -692,23 +763,21 @@ pub fn surface(
     });
     window.add_action(&preset);
     let group_view = Rc::downgrade(&view);
-    let group = gio::SimpleAction::new_stateful("group-playlist", None, &true.to_variant());
-    group.connect_activate(move |action, _| {
+    let group = gio::SimpleAction::new_stateful("group-playlist", None, &false.to_variant());
+    group.connect_activate(move |_, _| {
         let Some(view) = group_view.upgrade() else {
             return;
         };
-        for target in view.search_targets.borrow().iter() {
-            if target.bar.upgrade().is_some_and(|bar| bar.is_mapped())
-                && target.group.is_sensitive()
-            {
-                let active = !target.group.is_active();
-                target.group.set_active(active);
-                action.set_state(&active.to_variant());
-                break;
-            }
+        if let Some(group) = view
+            .group_button()
+            .filter(gtk::prelude::WidgetExt::is_sensitive)
+        {
+            group.set_active(!group.is_active());
         }
+        view.reflect_group_action();
     });
     window.add_action(&group);
+    view.reflect_group_action();
 
     for (title, operation) in [
         ("Replace", 0),

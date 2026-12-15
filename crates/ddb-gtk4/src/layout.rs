@@ -76,7 +76,12 @@ impl Layout {
             settings: Default::default(),
         };
         let root = match preset {
-            Preset::Classic => node(1, playlist()),
+            Preset::Classic => node(
+                1,
+                PlaylistColumns {
+                    settings: crate::playlist::PlaylistSettings::classic(),
+                },
+            ),
             Preset::Compact => node(
                 1,
                 PlaylistColumns {
@@ -225,6 +230,26 @@ impl Editor {
         let node = next.root.find_mut(id).ok_or("unknown panel")?;
         node.kind = kind;
         self.apply(next)
+    }
+
+    pub(crate) fn set_grouped(&mut self, id: u32, grouped: bool) -> Result<bool, &'static str> {
+        let mut next = self.layout.clone();
+        let node = next.root.find_mut(id).ok_or("unknown playlist panel")?;
+        let mut settings = match &node.kind {
+            Kind::Playlist => crate::playlist::PlaylistSettings::default(),
+            Kind::PlaylistColumns { settings } => settings.clone(),
+            _ => return Err("not a playlist panel"),
+        };
+        if settings.grouping.is_none() {
+            return Err("this playlist has no grouping expression");
+        }
+        if settings.grouped == grouped {
+            return Ok(false);
+        }
+        settings.grouped = grouped;
+        node.kind = Kind::PlaylistColumns { settings };
+        self.apply(next)?;
+        Ok(true)
     }
 
     pub fn split(&mut self, id: u32, vertical: bool, panel: Kind) -> Result<(), &'static str> {
@@ -441,6 +466,91 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn classic_uses_a_flat_compact_band_without_reinterpreting_existing_layouts() {
+        let classic = Layout::preset(Preset::Classic);
+        let Kind::PlaylistColumns { settings } = &classic.root.kind else {
+            panic!("Classic must specify its own playlist settings");
+        };
+        assert!(!settings.grouped && settings.grouping.is_some());
+        assert_eq!(
+            settings
+                .columns
+                .iter()
+                .map(|column| column.width_chars)
+                .collect::<Vec<_>>(),
+            [Some(5), Some(17), Some(6), Some(17), Some(10)]
+        );
+        assert!(settings.columns.iter().all(|column| !column.expand));
+        let normal = crate::playlist::PlaylistSettings::default();
+        assert!(normal.grouped && normal.columns[3].expand);
+        assert!(normal
+            .columns
+            .iter()
+            .all(|column| column.width_chars.is_none()));
+        for preset in [Preset::Library, Preset::Audiophile] {
+            let json = String::from_utf8(Layout::preset(preset).to_json().unwrap()).unwrap();
+            assert!(!json.contains("width_chars") && !json.contains("grouped"));
+        }
+        let legacy = Layout::from_json(
+            br#"{
+            "version":1,"root":{"id":1,"kind":{"type":"playlist_columns","settings":{
+              "columns":[{"title":"My title","format":"%title%","expand":true}],
+              "grouping":{"key":"%genre%","label":"%genre%"}
+            }}}
+        }"#,
+        )
+        .unwrap();
+        let Kind::PlaylistColumns { settings } = &legacy.root.kind else {
+            panic!()
+        };
+        assert!(settings.grouped);
+        assert_eq!(settings.columns[0].width_chars, None);
+        assert!(settings.columns[0].expand);
+        assert_eq!(settings.grouping.as_ref().unwrap().key, "%genre%");
+        let json = String::from_utf8(legacy.to_json().unwrap()).unwrap();
+        assert!(!json.contains("width_chars") && !json.contains("grouped"));
+    }
+
+    #[test]
+    fn an_explicit_group_toggle_keeps_columns_and_survives_roundtrip_and_undo() {
+        let flat = Layout::preset(Preset::Classic);
+        let mut editor = Editor::new(flat.clone()).unwrap();
+        assert!(!editor.set_grouped(1, false).unwrap());
+        assert!(!editor.undo());
+        assert!(editor.set_grouped(1, true).unwrap());
+        let grouped = editor.layout().clone();
+        let (Kind::PlaylistColumns { settings: before }, Kind::PlaylistColumns { settings: after }) =
+            (&flat.root.kind, &grouped.root.kind)
+        else {
+            panic!()
+        };
+        assert_eq!(before.grouping, after.grouping);
+        assert_eq!(before.columns, after.columns);
+        assert!(after.grouped);
+        assert_eq!(
+            Layout::from_json(&grouped.to_json().unwrap()).unwrap(),
+            grouped
+        );
+        assert!(editor.undo());
+        assert_eq!(editor.layout(), &flat);
+        assert!(editor.redo());
+        assert_eq!(editor.layout(), &grouped);
+
+        let mut compact = Editor::new(Layout::preset(Preset::Compact)).unwrap();
+        assert!(compact.set_grouped(1, true).is_err());
+        let mut library = Editor::new(Layout::preset(Preset::Library)).unwrap();
+        let old = library.layout().clone();
+        assert!(library.set_grouped(4, false).unwrap());
+        assert_eq!(library.layout().root.children()[0], old.root.children()[0]);
+        let Kind::PlaylistColumns { settings } =
+            &library.layout().root.children()[1].children()[0].kind
+        else {
+            panic!()
+        };
+        assert!(!settings.grouped);
+    }
+
     #[test]
     fn repeated_nodes_do_not_replace_current_layout() {
         let mut layout = Layout::preset(Preset::Library);
