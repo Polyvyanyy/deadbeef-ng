@@ -1,2 +1,398 @@
-//! ddb-converter module boundary.
+//! Bounded conversion batches and lossless WAVE export.
 #![forbid(unsafe_code)]
+use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, TrackKey};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, ErrorKind, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread,
+};
+
+fn bad(message: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message)
+}
+fn cancelled() -> io::Error {
+    io::Error::new(ErrorKind::Interrupted, "conversion cancelled")
+}
+
+/// Sanitize a filename component without interpreting metadata as a path.
+pub fn portable_component(s: &str) -> String {
+    let mut b: String = s
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    b.truncate(
+        b.char_indices()
+            .find(|(i, _)| *i >= 180)
+            .map_or(b.len(), |(i, _)| i),
+    );
+    b = b.trim_matches(|c: char| c == ' ' || c == '.').to_owned();
+    if b.is_empty() {
+        return "_".to_owned();
+    }
+    let stem = b
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(
+                stem.get(3..),
+                Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            );
+    if device {
+        b.insert(0, '_');
+    }
+    b
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Existing {
+    Replace,
+    Skip,
+    Error,
+}
+
+pub struct WavJob {
+    pub sources: Vec<TrackKey>,
+    /// Resolved local source paths for rejecting input/output aliases.
+    pub source_paths: Vec<PathBuf>,
+    pub destination: PathBuf,
+    pub existing: Existing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Written { frames: u64 },
+    Skipped,
+}
+
+struct Temp {
+    path: PathBuf,
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+static NONCE: AtomicUsize = AtomicUsize::new(0);
+
+fn temporary(parent: &Path) -> io::Result<(Temp, File)> {
+    for _ in 0..128 {
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".deadbeef-{}-{n}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((Temp { path }, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "no unused staging name",
+    ))
+}
+
+fn reject_alias(job: &WavJob) -> io::Result<()> {
+    let target = match fs::metadata(&job.destination) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for src in &job.source_paths {
+        let m = fs::metadata(src)?;
+        if m.dev() == target.dev() && m.ino() == target.ino() {
+            return Err(bad("destination aliases a source"));
+        }
+    }
+    Ok(())
+}
+
+fn wave_header(format: Format) -> io::Result<(Vec<u8>, u16)> {
+    format.validate()?;
+    let (bits, valid, code) = match format.encoding {
+        Encoding::F32 => (32, 32, 3),
+        Encoding::S32 { valid_bits } => (
+            u16::from(valid_bits).div_ceil(8) * 8,
+            u16::from(valid_bits),
+            1,
+        ),
+        Encoding::DsdMsb => return Err(bad("convert DSD to PCM before WAVE export")),
+    };
+    let ext = bits > 16 || format.channels > 2 || valid != bits;
+    let align = format
+        .channels
+        .checked_mul(bits / 8)
+        .ok_or_else(|| bad("WAVE block alignment overflow"))?;
+    let rate = format
+        .rate
+        .checked_mul(u32::from(align))
+        .ok_or_else(|| bad("WAVE byte rate overflow"))?;
+    let mut h = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    h.extend((if ext { 40u32 } else { 16u32 }).to_le_bytes());
+    h.extend((if ext { 0xfffeu16 } else { code }).to_le_bytes());
+    h.extend(format.channels.to_le_bytes());
+    h.extend(format.rate.to_le_bytes());
+    h.extend(rate.to_le_bytes());
+    h.extend(align.to_le_bytes());
+    h.extend(bits.to_le_bytes());
+    if ext {
+        h.extend(22u16.to_le_bytes());
+        h.extend(valid.to_le_bytes());
+        let mask = if format.channel_mask.count_ones() == u32::from(format.channels) {
+            format.channel_mask
+        } else {
+            0
+        };
+        h.extend(mask.to_le_bytes());
+        h.extend(u32::from(code).to_le_bytes());
+        h.extend([0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+    }
+    if code == 3 {
+        h.extend(b"fact\x04\0\0\0\0\0\0\0");
+    }
+    h.extend(b"data\0\0\0\0");
+    Ok((h, bits))
+}
+
+/// Convert or concatenate ranges without rounding sample boundaries. When
+/// concatenating, all sources must have exactly the same PCM format.
+pub fn wav(
+    job: &WavJob,
+    open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
+    cancel: &AtomicBool,
+    progress: &(impl Fn(u64) + Sync),
+) -> io::Result<Outcome> {
+    wav_with_metadata(job, open, cancel, progress, &|_| Ok(()))
+}
+
+/// Apply tags and artwork to the closed, unpublished WAVE file. A metadata
+/// failure aborts the output and removes staging just like an encode failure.
+pub fn wav_with_metadata(
+    job: &WavJob,
+    open: &(impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync),
+    cancel: &AtomicBool,
+    progress: &(impl Fn(u64) + Sync),
+    metadata: &(impl Fn(&Path) -> io::Result<()> + Sync),
+) -> io::Result<Outcome> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
+    reject_alias(job)?;
+    if job.existing == Existing::Skip && job.destination.exists() {
+        return Ok(Outcome::Skipped);
+    }
+    let mut keys = job.sources.iter();
+    let key = keys.next().ok_or_else(|| bad("no source to convert"))?;
+    let mut decoder = open(key)?;
+    let format = decoder.format();
+    let (h, bits) = wave_header(format)?;
+    let parent = job
+        .destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (temp, mut file) = temporary(parent)?;
+    file.write_all(&h)?;
+    let ch = usize::from(format.channels);
+    let width = usize::from(bits) / 8;
+    let cap = 4096.min(65_536 / ch).max(1);
+    let mut buffer = Vec::with_capacity(cap * ch * width);
+    let mut int = vec![0; cap * ch];
+    let mut float = vec![0.0; cap * ch];
+    let mut total = 0u64;
+    let mut bytes = 0u32;
+    for (i, key) in job.sources.iter().enumerate() {
+        if i != 0 {
+            decoder = open(key)?;
+        }
+        if decoder.format() != format {
+            return Err(bad("input audio formats differ"));
+        }
+        let mut pos = key.range.start;
+        if key.range.end.is_some_and(|end| end < pos) {
+            return Err(bad("reversed source range"));
+        }
+        if pos != 0 {
+            decoder.seek(pos)?;
+        }
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let limit = key
+                .range
+                .end
+                .map_or(cap, |n| (n - pos).min(cap as u64) as usize);
+            if limit == 0 {
+                break;
+            }
+            let frames = match format.encoding {
+                Encoding::F32 => decoder.read(AudioMut::F32(&mut float[..limit * ch]))?,
+                _ => decoder.read(AudioMut::S32(&mut int[..limit * ch]))?,
+            };
+            if frames > limit {
+                return Err(bad("decoder returned more frames than requested"));
+            }
+            if frames == 0 {
+                if key.range.end.is_some_and(|n| n > pos) {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "source ended before range boundary",
+                    ));
+                }
+                break;
+            }
+            buffer.clear();
+            for i in 0..frames * ch {
+                if format.encoding == Encoding::F32 {
+                    buffer.extend(float[i].to_le_bytes());
+                } else if width == 1 {
+                    buffer.push(((int[i] >> 24) + 128) as u8);
+                } else {
+                    buffer.extend_from_slice(&int[i].to_le_bytes()[4 - width..]);
+                }
+            }
+            bytes = bytes
+                .checked_add(buffer.len() as u32)
+                .filter(|&n| n <= u32::MAX - h.len() as u32)
+                .ok_or_else(|| bad("output does not fit RIFF/WAVE"))?;
+            file.write_all(&buffer)?;
+            pos = pos
+                .checked_add(frames as u64)
+                .ok_or_else(|| bad("source length overflow"))?;
+            total += frames as u64;
+            progress(total);
+        }
+    }
+    if bytes % 2 != 0 {
+        file.write_all(&[0])?;
+    }
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&(bytes + bytes % 2 + h.len() as u32 - 8).to_le_bytes())?;
+    file.seek(SeekFrom::Start(h.len() as u64 - 4))?;
+    file.write_all(&bytes.to_le_bytes())?;
+    if format.encoding == Encoding::F32 {
+        file.seek(SeekFrom::Start(h.len() as u64 - 12))?;
+        file.write_all(&(total as u32).to_le_bytes())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
+    metadata(&temp.path)?;
+    File::open(&temp.path)?.sync_all()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
+    reject_alias(job)?;
+    if job.existing == Existing::Replace {
+        fs::rename(&temp.path, &job.destination)?;
+    } else {
+        match fs::hard_link(&temp.path, &job.destination) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && job.existing == Existing::Skip => {
+                return Ok(Outcome::Skipped)
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Outcome::Written { frames: total })
+}
+
+/// Convert independent outputs in parallel. Progress contains a job index
+/// and its successfully written frame count; results retain input order.
+pub fn batch_wav(
+    jobs: &[WavJob],
+    workers: Option<usize>,
+    open: impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize, u64) + Sync,
+) -> io::Result<Vec<io::Result<Outcome>>> {
+    batch_wav_with_metadata(jobs, workers, open, cancel, progress, |_, _| Ok(()))
+}
+
+/// Export independently staged files and attach their tags and artwork before
+/// publication. The metadata callback runs in the owning conversion worker.
+pub fn batch_wav_with_metadata(
+    jobs: &[WavJob],
+    workers: Option<usize>,
+    open: impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>> + Sync,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize, u64) + Sync,
+    metadata: impl Fn(usize, &Path) -> io::Result<()> + Sync,
+) -> io::Result<Vec<io::Result<Outcome>>> {
+    // Equivalent destinations are not independent. Reject duplicates before
+    // spawning workers, including roots joined through existing symlinks.
+    let mut destinations = std::collections::HashSet::new();
+    for job in jobs {
+        let path = job.destination.canonicalize().unwrap_or_else(|_| {
+            job.destination
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| job.destination.file_name().map(|n| p.join(n)))
+                .unwrap_or_else(|| job.destination.clone())
+        });
+        if !destinations.insert(path) {
+            return Err(bad("duplicate conversion destination"));
+        }
+    }
+    let workers = workers
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from))
+        .clamp(1, 64)
+        .min(jobs.len());
+    let next = AtomicUsize::new(0);
+    let mut result = thread::scope(|scope| {
+        let mut active = Vec::new();
+        for _ in 0..workers {
+            active.push(thread::Builder::new().spawn_scoped(scope, || {
+                let mut done = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(i) else {
+                        break;
+                    };
+                    done.push((
+                        i,
+                        wav_with_metadata(
+                            job,
+                            &open,
+                            cancel,
+                            &|frames| progress(i, frames),
+                            &|path| metadata(i, path),
+                        ),
+                    ));
+                }
+                done
+            })?);
+        }
+        let mut all = Vec::with_capacity(jobs.len());
+        for thread in active {
+            all.extend(
+                thread
+                    .join()
+                    .map_err(|_| io::Error::other("conversion worker panicked"))?,
+            );
+        }
+        Ok::<_, io::Error>(all)
+    })?;
+    result.sort_unstable_by_key(|(i, _)| *i);
+    Ok(result.into_iter().map(|(_, r)| r).collect())
+}
