@@ -13,8 +13,8 @@ use std::{
 #[path = "cue_reload.rs"]
 mod cue_reload;
 pub use cue_reload::{
-    plan_cue_replaygain, preview_cue_reload, CueCharset, CueReloadPreview, CueReloadRow,
-    CueReplayGainPlan,
+    plan_cue_replaygain, prepare_cue_replaygain, preview_cue_reload, CueCharset, CueReloadPreview,
+    CueReloadRow, CueReplayGainCommit, CueReplayGainPlan,
 };
 
 const CUE_LIMIT: u64 = 8 * 1024 * 1024;

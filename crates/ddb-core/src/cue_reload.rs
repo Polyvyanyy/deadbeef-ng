@@ -214,6 +214,14 @@ pub struct CueReplayGainPlan {
     sheet_uri: String,
     original: Vec<u8>,
     proposed: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    checked_file: Option<Arc<ddb_vfs::GuardedLocalFile>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CueReplayGainCommit {
+    Unchanged,
+    Written,
 }
 
 impl CueReplayGainPlan {
@@ -228,6 +236,58 @@ impl CueReplayGainPlan {
     pub fn proposed_bytes(&self) -> &[u8] {
         &self.proposed
     }
+
+    /// Commit only a plan read by `prepare_cue_replaygain`, and only after
+    /// explicit approval of these proposed bytes. Call off the UI/audio threads.
+    ///
+    /// Reject stale bytes and inode/path changes detected at verification.
+    /// Replacement is an atomic rename, not an atomic compare-and-swap.
+    pub fn commit(&self) -> io::Result<CueReplayGainCommit> {
+        #[cfg(target_os = "linux")]
+        {
+            let file = self.checked_file.as_ref().ok_or_else(|| {
+                invalid("prepare the ReplayGain plan from the actual CUE file first")
+            })?;
+            if file.replace_if_unchanged(&self.proposed)? {
+                Ok(CueReplayGainCommit::Written)
+            } else {
+                Ok(CueReplayGainCommit::Unchanged)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "guarded CUE writes require Linux",
+            ))
+        }
+    }
+}
+
+/// Read the exact selected local CUE sidecar and build a guarded proposal.
+/// This opens no audio sources and does not modify the sidecar.
+pub fn prepare_cue_replaygain(
+    selected: &[CueRef],
+    charset: CueCharset,
+    album: Option<Gain>,
+    gains: &BTreeMap<u32, Gain>,
+) -> io::Result<CueReplayGainPlan> {
+    #[cfg(target_os = "linux")]
+    {
+        let (_, path, _) = replaygain_target(selected)?;
+        let checked = Arc::new(ddb_vfs::GuardedLocalFile::read(&path, CUE_LIMIT)?);
+        let mut plan = plan_cue_replaygain(selected, checked.bytes(), charset, album, gains)?;
+        plan.checked_file = Some(checked);
+        Ok(plan)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (selected, charset, album, gains);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "guarded CUE writes require Linux",
+        ))
+    }
 }
 
 /// Propose only the explicitly named gains for rows from one exact local
@@ -239,25 +299,7 @@ pub fn plan_cue_replaygain(
     album: Option<Gain>,
     gains: &BTreeMap<u32, Gain>,
 ) -> io::Result<CueReplayGainPlan> {
-    let origin = selected
-        .first()
-        .filter(|origin| !origin.embedded)
-        .ok_or_else(|| invalid("select one external local CUE sheet"))?;
-    let path = local_path(&origin.sheet_uri)?;
-    if !path.is_absolute() || !cue_file(&path) || selected.len() > MAX_RELOAD_ROWS {
-        return Err(invalid(
-            "ReplayGain plan requires a bounded local .cue selection",
-        ));
-    }
-    let mut numbers = BTreeSet::new();
-    for reference in selected {
-        if reference.embedded || reference.sheet_uri != origin.sheet_uri {
-            return Err(invalid(
-                "ReplayGain targets must come from the same CUE sheet",
-            ));
-        }
-        numbers.insert(reference.number);
-    }
+    let (origin, _, numbers) = replaygain_target(selected)?;
     let sheet = ddb_cue::parse(original, charset.label())?;
     let audio: BTreeSet<_> = sheet
         .entries
@@ -275,7 +317,40 @@ pub fn plan_cue_replaygain(
         sheet_uri: origin.sheet_uri.clone(),
         original: original.to_vec(),
         proposed,
+        #[cfg(target_os = "linux")]
+        checked_file: None,
     })
+}
+
+fn replaygain_target(selected: &[CueRef]) -> io::Result<(&CueRef, PathBuf, BTreeSet<u32>)> {
+    let origin = selected
+        .first()
+        .filter(|origin| !origin.embedded)
+        .ok_or_else(|| invalid("select one external local CUE sheet"))?;
+    let file_url_has_suffix = origin
+        .sheet_uri
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        && origin.sheet_uri.contains(['?', '#']);
+    if file_url_has_suffix {
+        return Err(invalid("CUE origin must not have a URL query or fragment"));
+    }
+    let path = local_path(&origin.sheet_uri)?;
+    if !path.is_absolute() || !cue_file(&path) || selected.len() > MAX_RELOAD_ROWS {
+        return Err(invalid(
+            "ReplayGain plan requires a bounded local .cue selection",
+        ));
+    }
+    let mut numbers = BTreeSet::new();
+    for reference in selected {
+        if reference.embedded || reference.sheet_uri != origin.sheet_uri {
+            return Err(invalid(
+                "ReplayGain targets must come from the same CUE sheet",
+            ));
+        }
+        numbers.insert(reference.number);
+    }
+    Ok((origin, path, numbers))
 }
 
 #[cfg(test)]
@@ -494,6 +569,159 @@ mod tests {
             plan_cue_replaygain(&[second, different], &data, CueCharset::AUTO, None, &edits)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cue_gain() -> BTreeMap<u32, Gain> {
+        BTreeMap::from([(
+            2,
+            Gain {
+                db: -2.5,
+                peak: 0.75,
+            },
+        )])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confirmed_replaygain_commit_writes_exact_proposal_and_noop_keeps_inode() -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("album.cue");
+        let media = dir.path().join("album.flac");
+        fs::write(&media, b"audio must remain unchanged")?;
+        let text = String::from_utf8(sheet("Ночь".as_bytes()))
+            .unwrap()
+            .replace(
+                "TRACK 02 AUDIO",
+                "TRACK 02 AUDIO\r\n  REM UNKNOWN_MARKER intact",
+            );
+        let mut original = vec![0xff, 0xfe];
+        original.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&path, &original)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        let mut old_descriptor = fs::File::open(&path)?;
+        let old_meta = old_descriptor.metadata()?;
+        let selected = [CueRef {
+            sheet_uri: path.to_str().unwrap().to_owned(),
+            number: 2,
+            embedded: false,
+        }];
+        let plan = prepare_cue_replaygain(&selected, CueCharset::AUTO, None, &cue_gain())?;
+        assert_eq!(plan.original_bytes(), original);
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(plan.commit()?, CueReplayGainCommit::Written);
+        let encoded = fs::read(&path)?;
+        assert_eq!(encoded, plan.proposed_bytes());
+        assert!(encoded.starts_with(&[0xff, 0xfe]));
+        let decoded = String::from_utf16(
+            &encoded[2..]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(decoded.contains("REM UNKNOWN_MARKER intact\r\n"));
+        assert!(decoded.contains("REM REPLAYGAIN_TRACK_GAIN -2.50 dB\r\n"));
+        assert!(decoded.contains("Ночь"));
+        assert_eq!(fs::read(&media)?, b"audio must remain unchanged");
+
+        let new_meta = fs::metadata(&path)?;
+        assert_eq!(new_meta.mode() & 0o7777, 0o640);
+        assert_eq!(
+            (new_meta.uid(), new_meta.gid()),
+            (old_meta.uid(), old_meta.gid())
+        );
+        assert_ne!(new_meta.ino(), old_meta.ino());
+        let mut previous = Vec::new();
+        old_descriptor.read_to_end(&mut previous)?;
+        assert_eq!(previous, original);
+
+        let unchanged = prepare_cue_replaygain(&selected, CueCharset::AUTO, None, &cue_gain())?;
+        assert_eq!(unchanged.original_bytes(), unchanged.proposed_bytes());
+        assert_eq!(unchanged.commit()?, CueReplayGainCommit::Unchanged);
+        assert_eq!(fs::metadata(&path)?.ino(), new_meta.ino());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaygain_commit_refuses_detached_stale_and_same_bytes_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("album.cue");
+        let data = sheet(b"Original fixture");
+        fs::write(&path, &data)?;
+        let selected = [CueRef {
+            sheet_uri: path.to_str().unwrap().to_owned(),
+            number: 2,
+            embedded: false,
+        }];
+        let detached = plan_cue_replaygain(&selected, &data, CueCharset::AUTO, None, &cue_gain())?;
+        assert!(detached.commit().is_err());
+        assert_eq!(fs::read(&path)?, data);
+
+        let plan = prepare_cue_replaygain(&selected, CueCharset::AUTO, None, &cue_gain())?;
+        let changed = sheet(b"Updated elsewhere");
+        fs::write(&path, &changed)?;
+        assert!(plan.commit().is_err());
+        assert_eq!(fs::read(&path)?, changed);
+
+        let plan = prepare_cue_replaygain(&selected, CueCharset::AUTO, None, &cue_gain())?;
+        let replacement = dir.path().join("replacement.cue");
+        fs::write(&replacement, &changed)?;
+        fs::rename(&replacement, &path)?;
+        assert!(plan.commit().is_err());
+        assert_eq!(fs::read(&path)?, changed);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaygain_commit_refuses_symlink_redirection_and_non_sidecar_references() -> io::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("album.cue");
+        let media = dir.path().join("other.flac");
+        let data = sheet(b"Fixture");
+        fs::write(&path, &data)?;
+        fs::write(&media, &data)?;
+        let selected = [CueRef {
+            sheet_uri: path.to_str().unwrap().to_owned(),
+            number: 2,
+            embedded: false,
+        }];
+        let plan = prepare_cue_replaygain(&selected, CueCharset::AUTO, None, &cue_gain())?;
+        fs::rename(&path, dir.path().join("held.cue"))?;
+        symlink(&media, &path)?;
+        assert!(plan.commit().is_err());
+        assert!(prepare_cue_replaygain(&selected, CueCharset::AUTO, None, &cue_gain()).is_err());
+        assert!(fs::symlink_metadata(&path)?.is_symlink());
+        assert_eq!(fs::read(&media)?, data);
+
+        for invalid in [
+            CueRef {
+                embedded: true,
+                ..selected[0].clone()
+            },
+            CueRef {
+                sheet_uri: "zip:///synthetic/archive.zip#album.cue".into(),
+                ..selected[0].clone()
+            },
+            CueRef {
+                sheet_uri: media.to_str().unwrap().to_owned(),
+                ..selected[0].clone()
+            },
+        ] {
+            assert!(
+                prepare_cue_replaygain(&[invalid], CueCharset::AUTO, None, &cue_gain()).is_err()
+            );
+        }
         Ok(())
     }
 
