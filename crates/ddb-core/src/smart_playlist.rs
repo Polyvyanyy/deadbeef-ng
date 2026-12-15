@@ -1,5 +1,5 @@
 //! Bounded, metadata-only predicates for smart playlists.
-use ddb_plugin_api::{Encoding, Format, Track};
+use ddb_plugin_api::{Encoding, Format, TagMap, Track};
 use std::io;
 
 const MAX_QUERY_BYTES: usize = 4096;
@@ -79,10 +79,20 @@ impl Query {
     /// when known; it takes precedence for rate. For native DSD, the rate is
     /// source bits per second per channel. Unknown values do not match.
     pub fn matches(&self, track: &Track, source_format: Option<Format>) -> bool {
+        self.matches_metadata(&track.tags, track.sample_rate, source_format)
+    }
+
+    /// Evaluate borrowed index metadata without constructing or cloning a track.
+    pub fn matches_metadata(
+        &self,
+        tags: &TagMap,
+        sample_rate: Option<u32>,
+        source_format: Option<Format>,
+    ) -> bool {
         let format = source_format.filter(|format| format.validate().is_ok());
         let rate = format
             .map(|format| format.rate)
-            .or(track.sample_rate)
+            .or(sample_rate)
             .filter(|rate| *rate != 0);
 
         self.0.iter().all(|predicate| match predicate {
@@ -92,18 +102,16 @@ impl Query {
             Predicate::SampleRate(compare, threshold) => {
                 rate.is_some_and(|rate| compare.matches(rate, *threshold))
             }
-            Predicate::Genre(wanted) => values(track, "genre").any(|genre| fold(genre) == *wanted),
-            Predicate::Rating(compare, threshold) => values(track, "rating")
+            Predicate::Genre(wanted) => values(tags, "genre").any(|genre| fold(genre) == *wanted),
+            Predicate::Rating(compare, threshold) => values(tags, "rating")
                 .filter_map(|value| value.trim().parse::<u32>().ok())
                 .any(|stars| stars <= 5 && compare.matches(stars, *threshold)),
         })
     }
 }
 
-fn values<'a>(track: &'a Track, field: &'static str) -> impl Iterator<Item = &'a str> {
-    track
-        .tags
-        .iter()
+fn values<'a>(tags: &'a TagMap, field: &'static str) -> impl Iterator<Item = &'a str> {
+    tags.iter()
         .filter(move |(name, _)| name.eq_ignore_ascii_case(field))
         .flat_map(|(_, values)| values.iter().map(String::as_str))
 }

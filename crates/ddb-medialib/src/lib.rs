@@ -1,7 +1,7 @@
 //! Scanning and querying a local media index independent of GTK.
 #![forbid(unsafe_code)]
 
-use ddb_plugin_api::{CueRef, TagMap, Track, TrackKey, TrackRange};
+use ddb_plugin_api::{CueRef, Encoding, Format, TagMap, Track, TrackKey, TrackRange};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -13,6 +13,7 @@ use std::{
 };
 
 const MAX_INDEX_BYTES: u64 = 512 * 1024 * 1024;
+const SMART_RESULT_LIMIT: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct Root {
@@ -20,11 +21,20 @@ pub struct Root {
     pub follow_links: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Library {
     files: BTreeMap<PathBuf, RootIndex>,
     pub offline: BTreeSet<PathBuf>,
+    revision: u64,
 }
+
+impl PartialEq for Library {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files && self.offline == other.offline
+    }
+}
+
+impl Eq for Library {}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct RootIdentity {
@@ -89,6 +99,76 @@ impl RootIndex {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum IndexedEncoding {
+    Signed { valid_bits: u8 },
+    Float,
+    Dsd,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct IndexedFormat {
+    rate: u32,
+    channels: u16,
+    channel_mask: u32,
+    encoding: IndexedEncoding,
+}
+
+impl From<Format> for IndexedFormat {
+    fn from(format: Format) -> Self {
+        let encoding = match format.encoding {
+            Encoding::S32 { valid_bits } => IndexedEncoding::Signed { valid_bits },
+            Encoding::F32 => IndexedEncoding::Float,
+            Encoding::DsdMsb => IndexedEncoding::Dsd,
+        };
+        Self {
+            rate: format.rate,
+            channels: format.channels,
+            channel_mask: format.channel_mask,
+            encoding,
+        }
+    }
+}
+
+impl From<IndexedFormat> for Format {
+    fn from(format: IndexedFormat) -> Self {
+        let encoding = match format.encoding {
+            IndexedEncoding::Signed { valid_bits } => Encoding::S32 { valid_bits },
+            IndexedEncoding::Float => Encoding::F32,
+            IndexedEncoding::Dsd => Encoding::DsdMsb,
+        };
+        Self {
+            rate: format.rate,
+            channels: format.channels,
+            channel_mask: format.channel_mask,
+            encoding,
+        }
+    }
+}
+
+/// Facts supplied by the scanner after inspecting this exact track or CUE source.
+#[derive(Clone, Debug)]
+pub struct ProbedTrack {
+    pub track: Track,
+    pub source_format: Option<Format>,
+}
+
+/// Borrowed metadata for smart predicates. Absent evidence stays unknown.
+#[derive(Clone, Copy, Debug)]
+pub struct SmartFacts<'a> {
+    pub tags: &'a TagMap,
+    pub sample_rate: Option<u32>,
+    pub source_format: Option<Format>,
+}
+
+/// Independent, bounded rows drawn from a single revision of the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartEntries {
+    pub revision: u64,
+    pub tracks: Vec<Arc<Track>>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct File {
     path: PathBuf,
@@ -99,6 +179,8 @@ struct File {
     end: Option<u64>,
     tags: TagMap,
     cue: Option<(String, u32, bool)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_format: Option<IndexedFormat>,
 }
 
 impl File {
@@ -118,6 +200,27 @@ impl File {
             end: key.range.end,
             tags,
             cue: cue.map(|cue| (cue.sheet_uri, cue.number, cue.embedded)),
+            source_format: None,
+        }
+    }
+
+    fn with_format(path: PathBuf, probed: ProbedTrack) -> Self {
+        let mut file = Self::new(path, probed.track);
+        file.source_format = probed
+            .source_format
+            .filter(|format| format.validate().is_ok())
+            .map(IndexedFormat::from);
+        file
+    }
+
+    fn smart_facts(&self) -> SmartFacts<'_> {
+        SmartFacts {
+            tags: &self.tags,
+            sample_rate: self.rate.filter(|rate| *rate != 0),
+            source_format: self
+                .source_format
+                .map(Format::from)
+                .filter(|format| format.validate().is_ok()),
         }
     }
 
@@ -154,29 +257,99 @@ pub enum Group {
 }
 
 type Probe<'a> = dyn Fn(&Path) -> io::Result<Vec<Track>> + 'a;
+type FormatProbe<'a> = dyn Fn(&Path) -> io::Result<Vec<ProbedTrack>> + 'a;
 
 impl Library {
-    pub fn retain_roots(&mut self, roots: &[Root]) {
+    /// Runtime revision of this library instance and its snapshots, not a persisted counter.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn retain_configured_roots(&mut self, roots: &[Root]) -> bool {
+        let old = (self.files.len(), self.offline.len());
         let configured = |path: &PathBuf| roots.iter().any(|root| path == &root.path);
         self.files.retain(|path, _| configured(path));
         self.offline.retain(configured);
+        old != (self.files.len(), self.offline.len())
     }
 
-    /// Each successful root scan publishes as a unit. An unavailable root retains its last index.
+    pub fn retain_roots(&mut self, roots: &[Root]) {
+        if self.retain_configured_roots(roots) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Scan with the existing probe API. A track's signal family remains unknown.
     pub fn refresh(&mut self, roots: &[Root], probe: &Probe<'_>) {
-        self.retain_roots(roots);
-        self.offline.clear();
+        self.refresh_with_formats(roots, &|path| {
+            probe(path).map(|tracks| {
+                tracks
+                    .into_iter()
+                    .map(|track| ProbedTrack {
+                        track,
+                        source_format: None,
+                    })
+                    .collect()
+            })
+        });
+    }
+
+    /// Scan with optional decoder-confirmed formats. Each successful root scan
+    /// publishes as a unit. An unavailable root retains its last index.
+    pub fn refresh_with_formats(&mut self, roots: &[Root], probe: &FormatProbe<'_>) {
+        let mut changed = self.retain_configured_roots(roots);
+        let mut offline = BTreeSet::new();
         for root in roots {
             let previous = self.files.get(&root.path);
             match scan(root, previous, probe) {
                 Ok(records) if previous.is_none_or(|previous| previous.can_publish(&records)) => {
-                    self.files.insert(root.path.clone(), records);
+                    if previous != Some(&records) {
+                        self.files.insert(root.path.clone(), records);
+                        changed = true;
+                    }
                 }
                 _ => {
-                    self.offline.insert(root.path.clone());
+                    offline.insert(root.path.clone());
                 }
             }
         }
+        if self.offline != offline {
+            self.offline = offline;
+            changed = true;
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Filter one immutable index snapshot, with no source I/O or decoder probes.
+    /// The limit is capped at 10,000. Deduplicated matches follow indexed root,
+    /// file path and segment order, and use only metadata provided by the scan.
+    pub fn smart_entries(
+        &self,
+        limit: usize,
+        mut matches: impl FnMut(SmartFacts<'_>) -> bool,
+    ) -> SmartEntries {
+        let mut entries = SmartEntries {
+            revision: self.revision,
+            tracks: Vec::new(),
+            truncated: false,
+        };
+        let limit = limit.min(SMART_RESULT_LIMIT);
+        let mut seen = HashSet::new();
+        for file in self.files.values().flat_map(RootIndex::files) {
+            if !matches(file.smart_facts())
+                || !seen.insert((&file.uri, file.stream, file.start, file.end))
+            {
+                continue;
+            }
+            if entries.tracks.len() == limit {
+                entries.truncated = true;
+                break;
+            }
+            entries.tracks.push(Arc::new(file.track()));
+        }
+        entries
     }
 
     pub fn query(&self, group: Group, words: &str) -> Query {
@@ -306,7 +479,11 @@ impl Query {
     }
 }
 
-fn scan(root: &Root, previous: Option<&RootIndex>, probe: &Probe<'_>) -> io::Result<RootIndex> {
+fn scan(
+    root: &Root,
+    previous: Option<&RootIndex>,
+    probe: &FormatProbe<'_>,
+) -> io::Result<RootIndex> {
     let canonical_root = root.path.canonicalize()?;
     let identity = RootIdentity::read(&canonical_root)?;
     if previous.is_some_and(|previous| previous.exposes_underlying_dir(identity)) {
@@ -336,21 +513,27 @@ fn scan(root: &Root, previous: Option<&RootIndex>, probe: &Probe<'_>) -> io::Res
             continue;
         }
         if meta.is_dir() {
-            for entry in fs::read_dir(&resolved)? {
-                pending.push(entry?.path());
-            }
+            let mut children = fs::read_dir(&resolved)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()?;
+            children.sort_unstable();
+            // Traverse aliases in a stable order before deduplicating by inode.
+            pending.extend(children.into_iter().rev());
         } else if meta.is_file() {
             // Unsupported files are not fatal to an index. Root and traversal I/O errors are.
             if let Ok(tracks) = probe(&resolved) {
                 records.extend(
                     tracks
                         .into_iter()
-                        .map(|track| File::new(resolved.clone(), track)),
+                        .map(|track| File::with_format(resolved.clone(), track)),
                 );
             }
         }
     }
-    records.sort_by(|a, b| (&a.path, a.start, a.stream).cmp(&(&b.path, b.start, b.stream)));
+    records.sort_by(|a, b| {
+        (&a.path, a.start, a.stream, a.end, &a.uri)
+            .cmp(&(&b.path, b.start, b.stream, b.end, &b.uri))
+    });
     let after = root.path.canonicalize()?;
     if canonical_root != after || identity != RootIdentity::read(&after)? {
         return Err(io::Error::other("library root changed during the scan"));
@@ -412,6 +595,98 @@ mod tests {
             tags: BTreeMap::from([("artist".into(), vec!["A".into(), "B".into(), "A".into()])]),
             cue: None,
         }])
+    }
+
+    #[test]
+    fn smart_rows_track_index_revisions_and_do_not_infer_format_from_names() -> io::Result<()> {
+        let scratch = Scratch::new("smart")?;
+        let media = scratch.0.join("media");
+        fs::create_dir(&media)?;
+        let first = media.join("a.flac");
+        let second = media.join("z.flac");
+        let unconfirmed = media.join("unconfirmed.dsf");
+        fs::write(&second, "Jazz")?;
+        fs::write(&first, "JAZZ")?;
+        fs::write(&unconfirmed, "unconfirmed")?;
+        let roots = [Root {
+            path: media,
+            follow_links: false,
+        }];
+        let scan_with_facts = |path: &Path| -> io::Result<Vec<ProbedTrack>> {
+            let metadata = fs::read_to_string(path)?;
+            let mut track = probe(path)?.remove(0);
+            let source_format = if metadata == "unconfirmed" {
+                track.sample_rate = None;
+                None
+            } else {
+                Some(Format {
+                    rate: 2_822_400,
+                    channels: 2,
+                    channel_mask: 0,
+                    encoding: Encoding::DsdMsb,
+                })
+            };
+            track
+                .tags
+                .insert("genre".into(), vec!["Blues".into(), metadata]);
+            Ok(vec![ProbedTrack {
+                track,
+                source_format,
+            }])
+        };
+        let matches = |facts: SmartFacts<'_>| {
+            facts
+                .source_format
+                .is_some_and(|format| format.encoding == Encoding::DsdMsb)
+                && facts.tags["genre"]
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case("Jazz"))
+        };
+        let mut lib = Library::default();
+        assert_eq!(lib.revision(), 0);
+        lib.refresh_with_formats(&roots, &scan_with_facts);
+        let initial = lib.smart_entries(1, matches);
+        assert_eq!(initial.revision, 1);
+        assert!(initial.truncated);
+        assert_eq!(initial.tracks[0].key.uri, first.to_str().unwrap());
+        let unknown = lib.smart_entries(10, |facts| {
+            facts.source_format.is_none()
+                && facts.sample_rate.is_none()
+                && !facts.tags.contains_key("rating")
+        });
+        assert_eq!(unknown.tracks.len(), 1);
+        assert_eq!(unknown.tracks[0].key.uri, unconfirmed.to_str().unwrap());
+        assert!(lib.smart_entries(0, matches).truncated);
+        lib.refresh_with_formats(&roots, &scan_with_facts);
+        assert_eq!(lib.smart_entries(1, matches), initial);
+
+        let cache = scratch.0.join("index.json");
+        lib.save(&cache)?;
+        let reloaded = Library::load(&cache)?;
+        let cached = reloaded.smart_entries(10, matches);
+        assert_eq!(cached.tracks.len(), 2);
+        assert_eq!(cached.revision, 0);
+        assert_eq!(lib, reloaded);
+
+        fs::write(&first, "Rock")?;
+        lib.refresh_with_formats(&roots, &scan_with_facts);
+        let edited = lib.smart_entries(10, matches);
+        assert_eq!(edited.revision, 2);
+        assert_eq!(edited.tracks.len(), 1);
+        assert_eq!(edited.tracks[0].key.uri, second.to_str().unwrap());
+        assert!(!edited.truncated);
+        assert_eq!(initial.tracks[0].tags["genre"], ["Blues", "JAZZ"]);
+
+        fs::remove_file(&second)?;
+        lib.refresh_with_formats(&roots, &scan_with_facts);
+        let removed = lib.smart_entries(10, matches);
+        assert_eq!(removed.revision, 3);
+        assert!(removed.tracks.is_empty());
+        assert_eq!(edited.tracks.len(), 1);
+        lib.retain_roots(&[]);
+        assert_eq!(lib.revision(), 4);
+        assert!(lib.smart_entries(10, |_| true).tracks.is_empty());
+        Ok(())
     }
 
     #[test]
