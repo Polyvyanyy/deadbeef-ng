@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 ddb-plugin-api.workspace = true
+ddb-dsp = { path = "../ddb-dsp" }
 rtrb = "=0.3.2"

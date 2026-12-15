@@ -1,0 +1,1151 @@
+use crate::{timeline, AudioProducer, AudioRender};
+use ddb_dsp::{EqPreset, ReplayGain, SincResampler, SuperEq};
+use ddb_plugin_api::{
+    AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
+    OutputDevice, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
+};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt, io,
+    time::{Duration, Instant},
+};
+
+const BLOCK: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DsdMode {
+    #[default]
+    Auto,
+    Native,
+    Dop,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaybackOptions {
+    pub device: Option<String>,
+    pub buffer_ms: u32,
+    pub pause_release: Duration,
+    pub dsd_mode: DsdMode,
+}
+
+impl Default for PlaybackOptions {
+    fn default() -> Self {
+        Self {
+            device: None,
+            buffer_ms: 100,
+            pause_release: Duration::from_secs(1),
+            dsd_mode: DsdMode::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaybackStatus {
+    #[default]
+    Stopped,
+    Buffering,
+    Playing,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlaybackPosition {
+    pub epoch: u64,
+    pub entry: Option<EntryId>,
+    pub absolute_frames: u64,
+    pub position_frames: u64,
+    pub length_frames: Option<u64>,
+    pub rate_hz: u32,
+    pub status: PlaybackStatus,
+    pub ended: bool,
+    pub volume_writable: bool,
+    pub underrun_frames: u64,
+}
+
+#[derive(Debug)]
+pub enum PlaybackError {
+    Decode(io::Error),
+    Output(OutputError),
+}
+
+impl From<io::Error> for PlaybackError {
+    fn from(e: io::Error) -> Self {
+        Self::Decode(e)
+    }
+}
+
+impl From<OutputError> for PlaybackError {
+    fn from(e: OutputError) -> Self {
+        Self::Output(e)
+    }
+}
+
+impl fmt::Display for PlaybackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(e) => e.fmt(f),
+            Self::Output(e) => e.fmt(f),
+        }
+    }
+}
+
+impl Error for PlaybackError {}
+
+fn invalid(message: &str) -> PlaybackError {
+    io::Error::new(io::ErrorKind::InvalidInput, message).into()
+}
+
+fn candidates(input: Format, mode: DsdMode) -> Vec<WireFormat> {
+    let wire = |encoding, units| {
+        (input.rate % units == 0).then_some(WireFormat {
+            rate: input.rate / units,
+            channels: input.channels,
+            channel_mask: input.channel_mask,
+            encoding,
+        })
+    };
+    use WireEncoding::*;
+    let mut result = Vec::new();
+    if input.encoding == Encoding::DsdMsb {
+        if mode != DsdMode::Dop {
+            for (word, units) in [
+                (DsdWord::U32Le, 32),
+                (DsdWord::U32Be, 32),
+                (DsdWord::U16Be, 16),
+                (DsdWord::U16Le, 16),
+                (DsdWord::U8, 8),
+            ] {
+                for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+                    result.extend(wire(NativeDsd { word, order }, units));
+                }
+            }
+        }
+        if mode != DsdMode::Native {
+            result.extend(wire(DopS32Le, 16).filter(|f| f.rate <= 768_000));
+            result.extend(wire(Dop24PackedLe, 16).filter(|f| f.rate <= 768_000));
+        }
+    } else {
+        let encodings: &[WireEncoding] = match input.encoding {
+            Encoding::S32 { valid_bits: 1..=16 } => &[S16Le, S24PackedLe, S24Le, S32Le, F32Le],
+            Encoding::S32 {
+                valid_bits: 17..=24,
+            } => &[S24PackedLe, S24Le, S32Le, F32Le],
+            Encoding::S32 { .. } => &[S32Le],
+            Encoding::F32 => &[F32Le, S32Le],
+            Encoding::DsdMsb => &[],
+        };
+        result.extend(encodings.iter().filter_map(|e| wire(*e, 1)));
+    }
+    result
+}
+
+fn source_per_output(format: WireFormat) -> u32 {
+    match format.encoding {
+        WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le => 16,
+        WireEncoding::NativeDsd { word, .. } => match word {
+            DsdWord::U8 => 8,
+            DsdWord::U16Be | DsdWord::U16Le => 16,
+            DsdWord::U32Be | DsdWord::U32Le => 32,
+        },
+        _ => 1,
+    }
+}
+
+struct DsdPacking {
+    // Each channel keeps an identical count of pending source bits. The sample
+    // order differs from the wire word order, so never reinterpret u32 memory.
+    words: Vec<u32>,
+    bits: u32,
+}
+
+impl DsdPacking {
+    fn new(channels: u16) -> Self {
+        Self {
+            words: vec![0; channels.into()],
+            bits: 0,
+        }
+    }
+
+    fn emit(&self, format: WireFormat, out: &mut Vec<u8>) {
+        for word in &self.words {
+            match format.encoding {
+                WireEncoding::Dop24PackedLe => {
+                    out.extend_from_slice(&[*word as u8, (*word >> 8) as u8, 0])
+                }
+                WireEncoding::DopS32Le => {
+                    out.extend_from_slice(&[0, *word as u8, (*word >> 8) as u8, 0])
+                }
+                WireEncoding::NativeDsd {
+                    word: encoding,
+                    order,
+                } => {
+                    let mut word = word.to_be_bytes();
+                    if order == BitOrder::LsbFirst {
+                        word.iter_mut().for_each(|b| *b = b.reverse_bits());
+                    }
+                    match encoding {
+                        DsdWord::U8 => out.push(word[3]),
+                        DsdWord::U16Be => out.extend_from_slice(&word[2..]),
+                        DsdWord::U16Le => out.extend_from_slice(&[word[3], word[2]]),
+                        DsdWord::U32Be => out.extend_from_slice(&word),
+                        DsdWord::U32Le => {
+                            word.reverse();
+                            out.extend_from_slice(&word);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn push(&mut self, wire: WireFormat, input: &[u8], mut bits: usize, out: &mut Vec<u8>) {
+        let frame = source_per_output(wire);
+        for group in input.chunks_exact(self.words.len()) {
+            let n = bits.min(8);
+            if n == 0 {
+                break;
+            }
+            bits -= n;
+            if n == 8 && self.bits % 8 == 0 {
+                for (word, byte) in self.words.iter_mut().zip(group) {
+                    *word = (*word << 8) | u32::from(*byte);
+                }
+                self.bits += 8;
+                if self.bits == frame {
+                    self.emit(wire, out);
+                    self.bits = 0;
+                }
+            } else {
+                for shift in (8 - n..8).rev() {
+                    for (word, byte) in self.words.iter_mut().zip(group) {
+                        *word = (*word << 1) | u32::from((byte >> shift) & 1);
+                    }
+                    self.bits += 1;
+                    if self.bits == frame {
+                        self.emit(wire, out);
+                        self.bits = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, wire: WireFormat, out: &mut Vec<u8>) {
+        if self.bits == 0 {
+            return;
+        }
+        while self.bits < source_per_output(wire) {
+            let bit = (0x69 >> (7 - self.bits % 8)) & 1;
+            for word in &mut self.words {
+                *word = (*word << 1) | bit;
+            }
+            self.bits += 1;
+        }
+        self.emit(wire, out);
+        self.bits = 0;
+    }
+}
+
+fn sample_f32(value: i32) -> f32 {
+    (f64::from(value) / 2_147_483_648.0) as f32
+}
+fn scaled_int(value: f64) -> i32 {
+    (value * 2_147_483_648.0).round() as i32
+}
+
+fn append_s32(dst: &mut Vec<u8>, value: i32, wire: WireEncoding) {
+    let bytes = value.to_le_bytes();
+    match wire {
+        WireEncoding::S16Le => dst.extend_from_slice(&bytes[2..]),
+        WireEncoding::S24PackedLe => dst.extend_from_slice(&bytes[1..]),
+        WireEncoding::S24Le => dst.extend_from_slice(&(value >> 8).to_le_bytes()),
+        WireEncoding::S32Le => dst.extend_from_slice(&bytes),
+        WireEncoding::F32Le => dst.extend_from_slice(&sample_f32(value).to_le_bytes()),
+        _ => {}
+    }
+}
+
+struct Session {
+    decoder: Box<dyn Decoder>,
+    source: Format,
+    segments: Vec<(EntryId, TrackRange)>,
+    active_segment: usize,
+    wire: WireFormat,
+    producer: AudioProducer,
+    render: Option<AudioRender>,
+    baseline: u64,
+    next: u64,
+    output: Vec<u8>,
+    output_sent: usize,
+    decoded_i32: Vec<i32>,
+    decoded_f32: Vec<f32>,
+    decoded_dsd: Vec<u8>,
+    dsd: DsdPacking,
+    eq: Option<SuperEq>,
+    eq_preset: EqPreset,
+    eq_delay: usize,
+    resampler: Option<SincResampler>,
+    pcm: Vec<f32>,
+    converted: Vec<f32>,
+    finalized: bool,
+    buffering_frames: usize,
+}
+
+impl Session {
+    fn start(
+        decoder: Box<dyn Decoder>,
+        segments: Vec<(EntryId, TrackRange)>,
+        wire: WireFormat,
+        epoch: u64,
+        buffer_ms: u32,
+        eq_enabled: bool,
+    ) -> Result<Self, PlaybackError> {
+        let source = decoder.format();
+        let initial = segments
+            .first()
+            .ok_or_else(|| invalid("empty playback plan"))?
+            .1
+            .start;
+        let frames = ((wire.rate as u64 * u64::from(buffer_ms.clamp(10, 30_000))) / 1000)
+            .clamp(256, (64 * 1024 * 1024 / wire.frame_bytes()) as u64)
+            as usize;
+        let (producer, render) = timeline(wire, frames, epoch)?;
+        let samples = BLOCK * usize::from(source.channels);
+        let buffering_frames = frames / 2;
+        let mut eq = None;
+        let mut eq_delay = 0;
+        if eq_enabled && !wire.is_passthrough() {
+            let mut filter = SuperEq::new(EqPreset::default());
+            filter.keep_latency(true);
+            filter.prepare(source)?;
+            eq_delay = filter.latency_frames();
+            eq = Some(filter);
+        }
+        let resampler = if !wire.is_passthrough() && wire.rate != source.rate {
+            Some(SincResampler::new(
+                source.rate,
+                wire.rate,
+                source.channels.into(),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            decoder,
+            source,
+            segments,
+            active_segment: 0,
+            wire,
+            producer,
+            render: Some(render),
+            baseline: initial,
+            next: initial,
+            output: Vec::with_capacity(BLOCK * wire.frame_bytes()),
+            output_sent: 0,
+            decoded_i32: vec![0; samples],
+            decoded_f32: vec![0.0; samples],
+            decoded_dsd: vec![0; samples / 8],
+            dsd: DsdPacking::new(source.channels),
+            eq,
+            eq_preset: EqPreset::default(),
+            eq_delay,
+            resampler,
+            pcm: Vec::with_capacity(samples),
+            converted: Vec::new(),
+            finalized: false,
+            buffering_frames,
+        })
+    }
+
+    fn range(&self) -> TrackRange {
+        self.segments[self.active_segment].1
+    }
+
+    fn decode(
+        &mut self,
+        gain: &mut f64,
+        requested_gain: f64,
+        effects: &Effects,
+    ) -> Result<(), PlaybackError> {
+        // Never seek or restart at an adjacent segment in the same image.
+        while self.range().end == Some(self.next) {
+            if self.active_segment + 1 == self.segments.len() {
+                self.finish()?;
+                return Ok(());
+            }
+            self.active_segment += 1;
+        }
+        let units = self
+            .range()
+            .end
+            .map_or(BLOCK, |end| (end - self.next).min(BLOCK as u64) as usize);
+        let channels = usize::from(self.source.channels);
+        let samples = units * channels;
+        let count = match self.source.encoding {
+            Encoding::S32 { .. } => self
+                .decoder
+                .read(AudioMut::S32(&mut self.decoded_i32[..samples]))?,
+            Encoding::F32 => self
+                .decoder
+                .read(AudioMut::F32(&mut self.decoded_f32[..samples]))?,
+            Encoding::DsdMsb => {
+                let want = units.div_ceil(8) * channels;
+                self.decoder
+                    .read(AudioMut::Dsd(&mut self.decoded_dsd[..want]))?
+                    .min(units)
+            }
+        };
+        if count > units {
+            return Err(invalid("decoder returned more frames than requested"));
+        }
+        if count == 0 {
+            self.finish()?;
+            return Ok(());
+        }
+        let entry = self.segments[self.active_segment].0;
+        let replay_factor = effects.replaygain.get(&entry).copied().unwrap_or(1.0);
+        let requested_gain = requested_gain * replay_factor;
+        let ramp = 1.0 / (f64::from(self.source.rate) * 0.012).max(1.0);
+        let before = *gain;
+        let adjusted = before != 1.0 || requested_gain != 1.0;
+        let float_processing = self.eq.is_some() || self.resampler.is_some();
+        match self.source.encoding {
+            Encoding::S32 { .. } => {
+                for frame in self.decoded_i32[..count * channels].chunks_exact(channels) {
+                    if adjusted {
+                        *gain += (requested_gain - *gain) * ramp;
+                        if (*gain - requested_gain).abs() < 1e-9 {
+                            *gain = requested_gain;
+                        }
+                    }
+                    for &value in frame {
+                        if float_processing {
+                            let f = f64::from(value) / 2_147_483_648.0 * *gain;
+                            self.pcm.push(f as f32);
+                            continue;
+                        }
+                        let value = if adjusted {
+                            (f64::from(value) * *gain).round() as i32
+                        } else {
+                            value
+                        };
+                        append_s32(&mut self.output, value, self.wire.encoding);
+                    }
+                }
+            }
+            Encoding::F32 => {
+                for frame in self.decoded_f32[..count * channels].chunks_exact(channels) {
+                    if adjusted {
+                        *gain += (requested_gain - *gain) * ramp;
+                        if (*gain - requested_gain).abs() < 1e-9 {
+                            *gain = requested_gain;
+                        }
+                    }
+                    for &value in frame {
+                        if float_processing {
+                            self.pcm.push((f64::from(value) * *gain) as f32);
+                        } else if self.wire.encoding == WireEncoding::F32Le {
+                            let scaled = if adjusted {
+                                (f64::from(value) * *gain) as f32
+                            } else {
+                                value
+                            };
+                            self.output.extend_from_slice(&scaled.to_le_bytes());
+                        } else {
+                            append_s32(
+                                &mut self.output,
+                                scaled_int(f64::from(value) * *gain),
+                                self.wire.encoding,
+                            );
+                        }
+                    }
+                }
+            }
+            Encoding::DsdMsb => {
+                self.dsd
+                    .push(self.wire, &self.decoded_dsd, count, &mut self.output)
+            }
+        }
+        if float_processing {
+            if let Some(eq) = &mut self.eq {
+                let preset = effects
+                    .eq_per_track
+                    .get(&entry)
+                    .copied()
+                    .unwrap_or(effects.eq_default);
+                if preset != self.eq_preset {
+                    eq.set_preset(preset)?;
+                    self.eq_preset = preset;
+                }
+            }
+            self.process_float()?;
+        }
+        self.next = self.next.saturating_add(count as u64);
+        // The decoder contract returns source bits; if an unaligned request
+        // at a track boundary read ahead, restore the exact starting bit.
+        if self.decoder.position() != self.next {
+            self.decoder.seek(self.next)?;
+        }
+        Ok(())
+    }
+
+    fn format_samples(out: &mut Vec<u8>, samples: &[f32], encoding: WireEncoding) {
+        for sample in samples {
+            if encoding == WireEncoding::F32Le {
+                out.extend_from_slice(&sample.to_le_bytes());
+            } else {
+                append_s32(out, scaled_int(f64::from(*sample)), encoding);
+            }
+        }
+    }
+
+    fn process_float(&mut self) -> io::Result<()> {
+        let channels = self.source.channels as usize;
+        if let Some(eq) = &mut self.eq {
+            eq.process(&mut self.pcm);
+        }
+        let skip = self.eq_delay.min(self.pcm.len() / channels);
+        self.eq_delay -= skip;
+        let valid = &self.pcm[skip * channels..];
+        if let Some(resampler) = &mut self.resampler {
+            resampler.push(valid, &mut self.converted)?;
+            Self::format_samples(&mut self.output, &self.converted, self.wire.encoding);
+            self.converted.clear();
+        } else {
+            Self::format_samples(&mut self.output, valid, self.wire.encoding);
+        }
+        self.pcm.clear();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.dsd.finish(self.wire, &mut self.output);
+        if let Some(eq) = &self.eq {
+            self.pcm
+                .resize(eq.latency_frames() * self.source.channels as usize, 0.0);
+            self.process_float()?;
+        }
+        if let Some(resampler) = &mut self.resampler {
+            resampler.finish(&mut self.converted)?;
+            Self::format_samples(&mut self.output, &self.converted, self.wire.encoding);
+            self.converted.clear();
+        }
+        self.finalized = true;
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        gain: &mut f64,
+        requested: f64,
+        effects: &Effects,
+    ) -> Result<(), PlaybackError> {
+        for _ in 0..16 {
+            if self.output_sent < self.output.len() {
+                let written =
+                    self.producer.write(&self.output[self.output_sent..]) * self.wire.frame_bytes();
+                self.output_sent += written;
+                if self.output_sent < self.output.len() {
+                    break;
+                }
+            }
+            self.output.clear();
+            self.output_sent = 0;
+            if self.finalized {
+                self.producer.finish();
+                break;
+            }
+            if self.producer.free_frames() == 0 {
+                break;
+            }
+            self.decode(gain, requested, effects)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Effects {
+    eq_default: EqPreset,
+    eq_per_track: BTreeMap<EntryId, EqPreset>,
+    replaygain: BTreeMap<EntryId, f64>,
+}
+
+impl Effects {
+    fn needs_eq(&self) -> bool {
+        self.eq_default != EqPreset::default()
+            || self
+                .eq_per_track
+                .values()
+                .any(|p| *p != EqPreset::default())
+    }
+}
+
+/// Control-side playback session. Drive it regularly from a player service
+/// thread; decoding and format negotiation may perform blocking I/O.
+pub struct Playback {
+    output: Box<dyn AudioOutput>,
+    options: PlaybackOptions,
+    session: Option<Session>,
+    current: PlaybackPosition,
+    paused_at: Option<Instant>,
+    released: bool,
+    gain: f64,
+    requested_gain: f64,
+    rate_override: Option<u32>,
+    effects: Effects,
+}
+
+impl Playback {
+    pub fn new(output: Box<dyn AudioOutput>, options: PlaybackOptions) -> Self {
+        Self {
+            output,
+            options,
+            session: None,
+            current: PlaybackPosition::default(),
+            paused_at: None,
+            released: false,
+            gain: 1.0,
+            requested_gain: 1.0,
+            rate_override: None,
+            effects: Effects::default(),
+        }
+    }
+
+    pub fn devices(&mut self) -> Result<Vec<OutputDevice>, PlaybackError> {
+        Ok(self.output.devices()?)
+    }
+
+    fn negotiate(&mut self, input: Format) -> Result<WireFormat, PlaybackError> {
+        let mut unsupported = None;
+        let input = if input.encoding != Encoding::DsdMsb {
+            Format {
+                rate: self.rate_override.unwrap_or(input.rate),
+                ..input
+            }
+        } else {
+            input
+        };
+        for candidate in candidates(input, self.options.dsd_mode) {
+            match self.output.open(self.options.device.as_deref(), candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e @ OutputError::Unsupported(_)) => unsupported = Some(e),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(unsupported
+            .unwrap_or_else(|| {
+                OutputError::Unavailable("no compatible transport for source".into())
+            })
+            .into())
+    }
+
+    pub fn play(
+        &mut self,
+        id: EntryId,
+        decoder: Box<dyn Decoder>,
+        range: TrackRange,
+    ) -> Result<(), PlaybackError> {
+        self.play_sequence(decoder, &[(id, range)])
+    }
+
+    /// Each consecutive pair must share one already-open decoder, have finite
+    /// intermediate bounds and be exactly adjacent in source units.
+    pub fn play_sequence(
+        &mut self,
+        mut decoder: Box<dyn Decoder>,
+        segments: &[(EntryId, TrackRange)],
+    ) -> Result<(), PlaybackError> {
+        let &(first_id, first) = segments
+            .first()
+            .ok_or_else(|| invalid("empty playback plan"))?;
+        for &(_, range) in segments {
+            TrackRange::new(range.start, range.end)?;
+        }
+        for pair in segments.windows(2) {
+            if pair[0].1.end != Some(pair[1].1.start) {
+                return Err(invalid("playback ranges are not adjacent"));
+            }
+        }
+        decoder.format().validate()?;
+        if decoder.format().channels > 32 {
+            return Err(invalid("too many playback channels"));
+        }
+        if decoder.position() != first.start {
+            decoder.seek(first.start)?;
+        }
+        self.stop()?;
+        let source = decoder.format();
+        let wire = self.negotiate(source)?;
+        let epoch = self.current.epoch;
+        self.current.entry = Some(first_id);
+        self.current.absolute_frames = first.start;
+        self.current.length_frames = first.len();
+        self.current.rate_hz = source.rate;
+        self.current.volume_writable = !wire.is_passthrough();
+        self.current.status = PlaybackStatus::Buffering;
+        self.session = Some(Session::start(
+            decoder,
+            segments.to_vec(),
+            wire,
+            epoch,
+            self.options.buffer_ms,
+            self.effects.needs_eq(),
+        )?);
+        Ok(())
+    }
+
+    pub fn queue_adjacent(
+        &mut self,
+        entry: EntryId,
+        range: TrackRange,
+    ) -> Result<(), PlaybackError> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| invalid("no track loaded"))?;
+        TrackRange::new(range.start, range.end)?;
+        if session.finalized
+            || session.segments.last().and_then(|(_, r)| r.end) != Some(range.start)
+        {
+            return Err(invalid(
+                "cannot append nonadjacent or finalized playback range",
+            ));
+        }
+        session.segments.push((entry, range));
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> Result<PlaybackPosition, PlaybackError> {
+        let result = self.poll_inner();
+        if result.is_err() {
+            let _ = self.stop();
+        }
+        result
+    }
+
+    fn poll_inner(&mut self) -> Result<PlaybackPosition, PlaybackError> {
+        if let Some(error) = self.output.poll_error() {
+            return Err(error.into());
+        }
+        let Some(session) = &mut self.session else {
+            return Ok(self.current);
+        };
+        if let Some(at) = self.paused_at {
+            if !self.released && at.elapsed() >= self.options.pause_release {
+                self.output.stop()?;
+                self.released = true;
+            }
+            return Ok(self.current);
+        }
+        session.push(&mut self.gain, self.requested_gain, &self.effects)?;
+        if session.render.is_some()
+            && (session.finalized
+                || session.producer.written_frames() >= session.buffering_frames as u64)
+        {
+            if let Some(source) = session.render.take() {
+                self.output.start(Box::new(source))?;
+            }
+            self.current.status = PlaybackStatus::Playing;
+        }
+        let (stats, heard) = session.producer.position(self.output.delay_frames())?;
+        let offset =
+            u128::from(heard) * u128::from(session.source.rate) / u128::from(session.wire.rate);
+        let offset = u64::try_from(offset).unwrap_or(u64::MAX);
+        let absolute = if stats.complete && heard >= stats.media_frames {
+            session.next
+        } else {
+            session.baseline.saturating_add(offset).min(session.next)
+        };
+        let &(_, last) = session
+            .segments
+            .last()
+            .ok_or_else(|| invalid("empty playback plan"))?;
+        let absolute = last
+            .end
+            .map_or(absolute, |end| end.min(absolute))
+            .max(self.current.absolute_frames);
+        let &(entry, range) = session
+            .segments
+            .iter()
+            .rev()
+            .find(|(_, range)| range.start <= absolute)
+            .ok_or_else(|| invalid("invalid playback coordinate"))?;
+        self.current.entry = Some(entry);
+        self.current.absolute_frames = absolute;
+        self.current.position_frames = absolute.saturating_sub(range.start);
+        self.current.length_frames = range.len();
+        self.current.underrun_frames = stats.underrun_frames;
+        if stats.complete && heard >= stats.media_frames {
+            self.output.drain()?;
+            self.output.stop()?;
+            self.session = None;
+            self.current.status = PlaybackStatus::Stopped;
+            self.current.ended = true;
+        }
+        Ok(self.current)
+    }
+
+    pub fn pause(&mut self) -> Result<(), PlaybackError> {
+        if self.paused_at.is_some() || self.session.is_none() {
+            return Ok(());
+        }
+        if self.current.status == PlaybackStatus::Playing {
+            if self.output.set_active(false).is_err() {
+                self.output.stop()?;
+                self.released = true;
+            }
+        } else {
+            self.released = true;
+            self.output.stop()?;
+        }
+        self.current.status = PlaybackStatus::Paused;
+        self.paused_at = Some(Instant::now());
+        Ok(())
+    }
+
+    pub fn resume(&mut self) -> Result<(), PlaybackError> {
+        if self.paused_at.take().is_none() {
+            return Ok(());
+        }
+        if self.released {
+            self.released = false;
+            self.seek(self.current.absolute_frames)?;
+        } else {
+            self.output.set_active(true)?;
+            self.current.status = PlaybackStatus::Playing;
+        }
+        Ok(())
+    }
+
+    pub fn seek(&mut self, absolute: u64) -> Result<(), PlaybackError> {
+        let Some(old) = self.session.take() else {
+            return Err(invalid("no track loaded"));
+        };
+        let at = old
+            .segments
+            .iter()
+            .rposition(|(_, r)| r.start <= absolute && r.end.is_none_or(|end| absolute <= end));
+        let Some(at) = at else {
+            self.session = Some(old);
+            return Err(invalid("seek outside playback plan"));
+        };
+        let mut decoder = old.decoder;
+        let was_paused = self.paused_at.take();
+        self.output.stop()?;
+        self.current.epoch = self.current.epoch.wrapping_add(1);
+        self.current.status = PlaybackStatus::Stopped;
+        decoder.seek(absolute)?;
+        let wire = self.negotiate(decoder.format())?;
+        let mut next = Session::start(
+            decoder,
+            old.segments,
+            wire,
+            self.current.epoch,
+            self.options.buffer_ms,
+            self.effects.needs_eq(),
+        )?;
+        next.active_segment = at;
+        next.baseline = absolute;
+        next.next = absolute;
+        let range = next.range();
+        self.current.entry = Some(next.segments[at].0);
+        self.current.absolute_frames = absolute;
+        self.current.position_frames = absolute - range.start;
+        self.current.length_frames = range.len();
+        self.current.status = PlaybackStatus::Buffering;
+        self.current.underrun_frames = 0;
+        self.current.volume_writable = !wire.is_passthrough();
+        self.session = Some(next);
+        self.released = false;
+        if was_paused.is_some() {
+            self.pause()?;
+        }
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), PlaybackError> {
+        let epoch = self.current.epoch.wrapping_add(1);
+        self.session = None;
+        self.paused_at = None;
+        self.released = false;
+        self.current = PlaybackPosition {
+            epoch,
+            ..PlaybackPosition::default()
+        };
+        self.output.stop()?;
+        Ok(())
+    }
+
+    pub fn set_gain(&mut self, linear: f64) -> Result<(), PlaybackError> {
+        if self.session.is_some() && !self.current.volume_writable {
+            return Err(invalid("volume is disabled for DSD passthrough"));
+        }
+        if !linear.is_finite() || !(0.0..=4.0).contains(&linear) {
+            return Err(invalid("invalid volume"));
+        }
+        self.requested_gain = linear;
+        if self.session.is_none() {
+            self.gain = linear;
+        }
+        Ok(())
+    }
+
+    pub fn set_rate_override(&mut self, rate: Option<u32>) -> Result<(), PlaybackError> {
+        if rate.is_some_and(|r| !(8_000..=768_000).contains(&r)) {
+            return Err(invalid("invalid sample rate override"));
+        }
+        if self.rate_override == rate {
+            return Ok(());
+        }
+        self.rate_override = rate;
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.wire.is_passthrough())
+        {
+            self.seek(self.current.absolute_frames)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_equalizer(
+        &mut self,
+        entry: Option<EntryId>,
+        preset: EqPreset,
+    ) -> Result<(), PlaybackError> {
+        let mut verify = SuperEq::new(EqPreset::default());
+        verify.set_preset(preset)?;
+        if let Some(entry) = entry {
+            self.effects.eq_per_track.insert(entry, preset);
+        } else {
+            self.effects.eq_default = preset;
+        }
+        if self.effects.needs_eq()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.eq.is_none() && !s.wire.is_passthrough())
+        {
+            self.seek(self.current.absolute_frames)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_replaygain(&mut self, entry: EntryId, settings: ReplayGain, tags: &TagMap) {
+        self.effects.replaygain.insert(entry, settings.factor(tags));
+    }
+
+    /// Pull interleaved data for visualization. Passthrough streams never
+    /// expose DSD payload as waveform data. Length is reported in frames.
+    pub fn read_visual(&mut self, dst: &mut [u8]) -> Option<(WireFormat, usize)> {
+        let session = self.session.as_mut()?;
+        if session.wire.is_passthrough() {
+            return None;
+        }
+        let frames = session.producer.read_visual(dst);
+        Some((session.wire, frames))
+    }
+
+    pub fn change_device(&mut self, device: Option<String>) -> Result<(), PlaybackError> {
+        if device == self.options.device {
+            return Ok(());
+        }
+        self.options.device = device;
+        if self.session.is_some() {
+            self.seek(self.current.absolute_frames)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ddb_plugin_api::Render;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Trace {
+        opens: usize,
+        seeks: Vec<u64>,
+        wire: Vec<u8>,
+    }
+
+    struct Synthetic {
+        pos: u64,
+        trace: Arc<Mutex<Trace>>,
+    }
+
+    impl Decoder for Synthetic {
+        fn format(&self) -> Format {
+            Format {
+                rate: 192_000,
+                channels: 1,
+                channel_mask: 0,
+                encoding: Encoding::S32 { valid_bits: 32 },
+            }
+        }
+        fn total_frames(&self) -> Option<u64> {
+            Some(1000)
+        }
+        fn position(&self) -> u64 {
+            self.pos
+        }
+        fn seek(&mut self, absolute: u64) -> io::Result<()> {
+            self.trace.lock().unwrap().seeks.push(absolute);
+            self.pos = absolute;
+            Ok(())
+        }
+        fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+            let AudioMut::S32(samples) = dst else {
+                return Err(io::Error::other("unexpected type"));
+            };
+            let mut n = 0;
+            for sample in samples.iter_mut().take(17) {
+                *sample = (self.pos as i32).wrapping_mul(31_744_017) | 1;
+                self.pos += 1;
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    #[derive(Default)]
+    struct Harness {
+        trace: Arc<Mutex<Trace>>,
+        source: Option<Box<dyn Render>>,
+        active: bool,
+    }
+
+    impl AudioOutput for Harness {
+        fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+            Ok(Vec::new())
+        }
+        fn open(&mut self, _: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
+            assert_eq!(requested.encoding, WireEncoding::S32Le);
+            let mut trace = self.trace.lock().unwrap();
+            trace.opens += 1;
+            trace.wire.clear();
+            Ok(())
+        }
+        fn start(&mut self, source: Box<dyn Render>) -> Result<(), OutputError> {
+            self.source = Some(source);
+            self.active = true;
+            Ok(())
+        }
+        fn set_active(&mut self, active: bool) -> Result<(), OutputError> {
+            self.active = active;
+            Ok(())
+        }
+        fn delay_frames(&self) -> u64 {
+            0
+        }
+        fn drain(&mut self) -> Result<(), OutputError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), OutputError> {
+            self.source = None;
+            self.active = false;
+            Ok(())
+        }
+        fn poll_error(&mut self) -> Option<OutputError> {
+            if self.active {
+                if let Some(source) = &mut self.source {
+                    let mut out = [0_u8; 28];
+                    let report = source.render(&mut out);
+                    let mut trace = self.trace.lock().unwrap();
+                    trace
+                        .wire
+                        .extend_from_slice(&out[..report.output_frames * 4]);
+                    if report.eof {
+                        self.active = false;
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    fn wait_eof(playback: &mut Playback) -> Vec<EntryId> {
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            let position = playback.poll().unwrap();
+            if let Some(entry) = position.entry {
+                if seen.last() != Some(&entry) {
+                    seen.push(entry);
+                }
+            }
+            if position.ended {
+                assert_eq!(position.underrun_frames, 0);
+                return seen;
+            }
+        }
+        panic!("test playhead did not reach eof");
+    }
+
+    fn expected(start: i32, end: i32) -> Vec<u8> {
+        (start..end)
+            .flat_map(|i| (i.wrapping_mul(31_744_017) | 1).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn adjacent_image_ranges_are_bit_exact_and_share_one_decoder() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let decoder = Synthetic {
+            pos: 0,
+            trace: trace.clone(),
+        };
+        playback
+            .play_sequence(
+                Box::new(decoder),
+                &[
+                    (EntryId(1), TrackRange::new(3, Some(83)).unwrap()),
+                    (EntryId(2), TrackRange::new(83, Some(199)).unwrap()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(wait_eof(&mut playback), [EntryId(1), EntryId(2)]);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 1);
+        assert_eq!(trace.seeks, [3]);
+        assert_eq!(trace.wire, expected(3, 199));
+    }
+
+    #[test]
+    fn release_pause_and_seek_discard_old_epoch_samples() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                pause_release: Duration::ZERO,
+                ..PlaybackOptions::default()
+            },
+        );
+        playback
+            .play(
+                EntryId(9),
+                Box::new(Synthetic {
+                    pos: 0,
+                    trace: trace.clone(),
+                }),
+                TrackRange::new(0, Some(41)).unwrap(),
+            )
+            .unwrap();
+        let epoch = playback.poll().unwrap().epoch;
+        assert_eq!(playback.poll().unwrap().absolute_frames, 7);
+        playback.pause().unwrap();
+        assert_eq!(playback.poll().unwrap().status, PlaybackStatus::Paused);
+        playback.seek(13).unwrap();
+        playback.resume().unwrap();
+        wait_eof(&mut playback);
+        assert_ne!(epoch, playback.poll().unwrap().epoch);
+        assert_eq!(trace.lock().unwrap().wire, expected(13, 41));
+    }
+}

@@ -31,6 +31,7 @@ struct RenderSpan {
 struct Shared {
     finished: AtomicBool,
     lost_history: AtomicBool,
+    visualize: AtomicBool,
 }
 
 /// Producer and control-side playhead. A seek replaces the entire pair after
@@ -40,6 +41,7 @@ pub struct AudioProducer {
     frame_bytes: usize,
     shared: Arc<Shared>,
     history: Consumer<RenderSpan>,
+    visual: Consumer<u8>,
     spans: VecDeque<RenderSpan>,
     stats: RenderStats,
     written: u64,
@@ -50,6 +52,7 @@ pub struct AudioRender {
     audio: Consumer<u8>,
     shared: Arc<Shared>,
     history: Producer<RenderSpan>,
+    visual: Producer<u8>,
     format: WireFormat,
     stats: RenderStats,
     next_marker: u8,
@@ -70,6 +73,12 @@ pub fn timeline(
     }
     let (audio_tx, audio_rx) = RingBuffer::new(capacity.unwrap_or_default());
     let (history_tx, history_rx) = RingBuffer::new(HISTORY_CAPACITY);
+    let visual_capacity = if format.is_passthrough() {
+        0
+    } else {
+        (format.rate as usize / 8).min(2 * 1024 * 1024 / frame_bytes) * frame_bytes
+    };
+    let (visual_tx, visual_rx) = RingBuffer::new(visual_capacity);
     let shared = Arc::new(Shared::default());
     let stats = RenderStats {
         epoch,
@@ -81,6 +90,7 @@ pub fn timeline(
             frame_bytes,
             shared: shared.clone(),
             history: history_rx,
+            visual: visual_rx,
             spans: VecDeque::new(),
             stats,
             written: 0,
@@ -89,6 +99,7 @@ pub fn timeline(
             audio: audio_rx,
             shared,
             history: history_tx,
+            visual: visual_tx,
             format,
             stats,
             next_marker: 0x05,
@@ -122,6 +133,24 @@ impl AudioProducer {
         } else {
             0
         }
+    }
+
+    /// Visualization can lag or be disabled without delaying audio. Calling
+    /// this method opts into the bounded RT tee for subsequent callbacks.
+    pub fn read_visual(&mut self, bytes: &mut [u8]) -> usize {
+        self.shared.visualize.store(true, Ordering::Relaxed);
+        let frames = (self.visual.slots() / self.frame_bytes).min(bytes.len() / self.frame_bytes);
+        if frames == 0 {
+            return 0;
+        }
+        if let Ok(chunk) = self.visual.read_chunk(frames * self.frame_bytes) {
+            let (a, b) = chunk.as_slices();
+            bytes[..a.len()].copy_from_slice(a);
+            bytes[a.len()..a.len() + b.len()].copy_from_slice(b);
+            chunk.commit_all();
+            return frames;
+        }
+        0
     }
 
     pub fn finish(&self) {
@@ -246,6 +275,16 @@ impl Render for AudioRender {
         let output = if eof { media } else { room };
         if let Some(out) = dst.get_mut(..output * frame_bytes) {
             self.fill_transport(out, count);
+            if self.shared.visualize.load(Ordering::Relaxed) && !self.format.is_passthrough() {
+                let size = out
+                    .len()
+                    .min(self.visual.slots() / frame_bytes * frame_bytes);
+                if size != 0 {
+                    if let Ok(chunk) = self.visual.write_chunk_uninit(size) {
+                        chunk.fill_from_iter(out.iter().take(size).copied());
+                    }
+                }
+            }
         }
         let before = self.stats;
         self.stats.media_frames = before.media_frames.saturating_add(media as u64);
