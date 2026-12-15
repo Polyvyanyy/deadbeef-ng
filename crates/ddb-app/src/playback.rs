@@ -553,7 +553,7 @@ pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {
     probe_track(&ddb_playlist::uri_track(uri))
 }
 
-pub(crate) fn probe_track(track: &Track) -> io::Result<ddb_core::ProbedSource> {
+fn probe_track(track: &Track) -> io::Result<ddb_core::ProbedSource> {
     let (decoder, _) = open(track)?;
     Ok(ddb_core::ProbedSource {
         sample_rate: decoder.format().rate,
