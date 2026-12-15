@@ -1,7 +1,7 @@
 //! Playback commands and immutable snapshots shared by player front ends.
 #![forbid(unsafe_code)]
 
-use ddb_plugin_api::{Entry, EntryId, Format, PlaylistId, Track, WireFormat};
+use ddb_plugin_api::{Entry, EntryId, Format, OutputDiagnostics, PlaylistId, Track, WireFormat};
 use std::sync::{mpsc::Receiver, Arc};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -104,6 +104,35 @@ pub struct TabSnapshot {
     pub selected: Arc<[EntryId]>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SignalProcessing {
+    #[default]
+    Unknown,
+    Bypassed,
+    Pcm,
+    DsdToPcm,
+}
+
+/// Observations for one active playback epoch; an absent value is unknown.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SignalPath {
+    pub epoch: u64,
+    pub source: Option<Format>,
+    pub wire: Option<WireFormat>,
+    pub output: OutputDiagnostics,
+    pub requested_sink: Option<String>,
+    pub actual_sink: Option<String>,
+    pub processing: SignalProcessing,
+    pub expected_dop_rate_hz: Option<u32>,
+}
+
+/// The last terminal attempt, separate from the active signal path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignalPathFailure {
+    pub attempted: SignalPath,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub version: u64,
@@ -116,6 +145,8 @@ pub struct Snapshot {
     pub shuffle: ShuffleMode,
     pub stop_after: StopAfter,
     pub stop_after_policy: StopAfterPolicy,
+    pub signal_path: Option<Arc<SignalPath>>,
+    pub signal_path_failure: Option<Arc<SignalPathFailure>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

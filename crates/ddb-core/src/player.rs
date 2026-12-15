@@ -272,6 +272,8 @@ struct State {
     request_id: u64,
     version: u64,
     playhead: Playhead,
+    signal_path: Option<Arc<SignalPath>>,
+    signal_path_failure: Option<Arc<SignalPathFailure>>,
     playing: Option<Entry>,
     paused_pending: bool,
     shuffle: ShuffleMode,
@@ -312,6 +314,8 @@ impl State {
                 volume_writable: true,
                 ..Default::default()
             },
+            signal_path: None,
+            signal_path_failure: None,
             playing: None,
             paused_pending: false,
             shuffle: ShuffleMode::None,
@@ -405,6 +409,8 @@ impl State {
             shuffle: self.shuffle,
             stop_after: self.stop_after,
             stop_after_policy: self.stop_after_policy,
+            signal_path: self.signal_path.clone(),
+            signal_path_failure: self.signal_path_failure.clone(),
         }
     }
 
@@ -573,6 +579,8 @@ impl State {
         self.playhead.entry = Some(entry.id);
         self.playhead.source_format = None;
         self.playhead.wire_format = None;
+        self.signal_path = None;
+        self.signal_path_failure = None;
         let saved = self.resume.take().filter(|saved| saved.entry == entry.id);
         let source_rate = entry.track.sample_rate.unwrap_or(0);
         let rate = saved
@@ -627,6 +635,8 @@ impl State {
         self.playhead.entry = None;
         self.playhead.source_format = None;
         self.playhead.wire_format = None;
+        self.signal_path = None;
+        self.signal_path_failure = None;
         self.playing = None;
         self.paused_pending = false;
     }
@@ -1536,11 +1546,23 @@ impl Player {
         let Some(current) = state.playhead.entry else {
             return false;
         };
+        let reason = reason.into();
+        let attempted = state
+            .signal_path
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| SignalPath {
+                epoch,
+                source: state.playhead.source_format,
+                wire: state.playhead.wire_format,
+                ..Default::default()
+            });
         state.notify(Event::Failure {
             request_id: RequestId(0),
-            reason: reason.into(),
+            reason: reason.clone(),
         });
         state.stop();
+        state.signal_path_failure = Some(Arc::new(SignalPathFailure { attempted, reason }));
         state.terminal_retry = Some(current);
         state.changed();
         true
@@ -1605,6 +1627,28 @@ impl Player {
         Ok(true)
     }
 
+    /// Publish the currently observed signal path for its active playback epoch.
+    /// Unchanged observations are accepted without notifying subscribers.
+    pub fn report_signal_path(&self, path: SignalPath) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != path.epoch
+            || state.playhead.entry.is_none()
+            || path.source.is_some_and(|format| format.validate().is_err())
+            || path
+                .wire
+                .is_some_and(|wire| wire.rate == 0 || wire.channels == 0)
+            || path.output.graph_rate_hz == Some(0)
+            || path.expected_dop_rate_hz == Some(0)
+        {
+            return false;
+        }
+        if state.signal_path.as_deref() != Some(&path) {
+            state.signal_path = Some(Arc::new(path));
+            state.changed();
+        }
+        true
+    }
+
     /// Report the original decoder format, not the negotiated output format.
     pub fn report_source_format(&self, epoch: u64, format: Format) -> bool {
         let mut state = self.lock();
@@ -1614,8 +1658,15 @@ impl Player {
         {
             return false;
         }
-        if state.playhead.source_format != Some(format) {
-            state.playhead.source_format = Some(format);
+        let mut changed = state.playhead.source_format != Some(format);
+        state.playhead.source_format = Some(format);
+        if let Some(path) = &mut state.signal_path {
+            if path.source != Some(format) {
+                Arc::make_mut(path).source = Some(format);
+                changed = true;
+            }
+        }
+        if changed {
             state.changed();
         }
         true
@@ -1632,8 +1683,20 @@ impl Player {
         {
             return false;
         }
-        if state.playhead.wire_format != format {
-            state.playhead.wire_format = format;
+        let mut changed = state.playhead.wire_format != format;
+        state.playhead.wire_format = format;
+        if let Some(path) = &mut state.signal_path {
+            let released = format.is_none()
+                && (path.output != OutputDiagnostics::default() || path.actual_sink.is_some());
+            if path.wire != format || released {
+                let path = Arc::make_mut(path);
+                path.wire = format;
+                path.output = OutputDiagnostics::default();
+                path.actual_sink = None;
+                changed = true;
+            }
+        }
+        if changed {
             state.changed();
         }
         true
@@ -2308,6 +2371,89 @@ mod tests {
         assert_eq!(stopped.source_format, None);
         assert!(!player.report_source_format(recovery.epoch, pcm));
         assert!(!player.report_source_format(stopped.epoch, pcm));
+    }
+
+    #[test]
+    fn signal_path_is_epoch_scoped_and_terminal_attempts_are_not_active() -> io::Result<()> {
+        let (player, _, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        let wire = WireFormat {
+            rate: 176_400,
+            channels: 2,
+            channel_mask: 0,
+            encoding: ddb_plugin_api::WireEncoding::DopS32Le,
+        };
+        let mut path = SignalPath {
+            epoch,
+            source: Some(Format {
+                rate: 2_822_400,
+                channels: 2,
+                channel_mask: 0,
+                encoding: ddb_plugin_api::Encoding::DsdMsb,
+            }),
+            wire: Some(wire),
+            output: OutputDiagnostics {
+                graph_rate_hz: Some(48_000),
+                sink_volume_unity: None,
+                raw_link_verified: Some(false),
+            },
+            requested_sink: Some("configured-output".into()),
+            actual_sink: Some("observed-output".into()),
+            processing: SignalProcessing::Bypassed,
+            expected_dop_rate_hz: Some(176_400),
+        };
+        assert!(player.report_wire_format(epoch, Some(wire)));
+        assert!(player.report_signal_path(path.clone()));
+        let first = player.snapshot();
+        let events = player.subscribe(8);
+        assert!(player.report_signal_path(path.clone()));
+        assert_eq!(player.snapshot().version, first.version);
+        assert!(!player.report_signal_path(SignalPath {
+            epoch: epoch.wrapping_sub(1),
+            ..path.clone()
+        }));
+        assert_eq!(events.try_iter().count(), 0);
+        assert_eq!(first.signal_path.as_deref(), Some(&path));
+
+        assert!(player.report_wire_format(epoch, None));
+        let released = player.snapshot();
+        let observed = released.signal_path.as_ref().unwrap();
+        assert_eq!(observed.source, path.source);
+        assert_eq!(observed.wire, None);
+        assert_eq!(observed.actual_sink, None);
+        assert_eq!(observed.output, OutputDiagnostics::default());
+        assert_eq!(observed.requested_sink, path.requested_sink);
+        assert_eq!(first.signal_path.as_deref(), Some(&path));
+
+        assert!(player.report_wire_format(epoch, Some(wire)));
+        path.output.graph_rate_hz = Some(176_400);
+        assert!(player.report_signal_path(path.clone()));
+        assert!(player.report_terminal_error(epoch, "output refused raw transport"));
+        let stopped = player.snapshot();
+        assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(stopped.signal_path, None);
+        let failure = stopped.signal_path_failure.as_ref().unwrap();
+        assert_eq!(failure.attempted, path);
+        assert_eq!(failure.reason, "output refused raw transport");
+        assert!(!player.report_signal_path(path.clone()));
+        assert!(!player.report_terminal_error(epoch, "stale failure"));
+        assert_eq!(player.snapshot(), stopped);
+
+        player.apply(Command::Play)?;
+        let retry = player.snapshot();
+        assert_eq!(retry.playhead.entry, Some(ids[0]));
+        assert_ne!(retry.playhead.epoch, epoch);
+        assert_eq!(retry.signal_path, None);
+        assert_eq!(retry.signal_path_failure, None);
+        assert!(player.report_signal_path(SignalPath {
+            epoch: retry.playhead.epoch,
+            ..path
+        }));
+        player.apply(Command::Next)?;
+        assert_eq!(player.snapshot().signal_path, None);
+        assert_eq!(player.snapshot().signal_path_failure, None);
+        Ok(())
     }
 
     #[test]
