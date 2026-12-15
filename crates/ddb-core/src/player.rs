@@ -1,0 +1,1291 @@
+use crate::*;
+use ddb_plugin_api::TrackKey;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        mpsc::{self, SyncSender, TrySendError},
+        Mutex, MutexGuard, TryLockError,
+    },
+};
+
+const UNDO_LIMIT: usize = 32;
+const LOG_LIMIT: usize = 1000;
+
+fn bad(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[derive(Clone)]
+struct Origin {
+    path: PathBuf,
+    signature: Vec<TrackKey>,
+}
+
+#[derive(Clone)]
+struct Tab {
+    data: TabSnapshot,
+    origin: Option<Origin>,
+    manual: Vec<EntryId>,
+    sort: Option<Sort>,
+    locked: bool,
+    duplicate_filter: bool,
+}
+
+#[derive(Clone)]
+struct Sort {
+    expression: crate::tf::Program,
+    ascending: bool,
+}
+
+impl Tab {
+    fn new(id: PlaylistId, title: String) -> Self {
+        Self {
+            data: TabSnapshot {
+                id,
+                revision: 0,
+                title,
+                entries: Arc::from([]),
+                selected: Arc::from([]),
+            },
+            origin: None,
+            manual: Vec::new(),
+            sort: None,
+            locked: false,
+            duplicate_filter: false,
+        }
+    }
+
+    fn replace(&mut self, entries: Vec<Entry>) {
+        self.data.entries = entries.into();
+        self.data.revision = self.data.revision.wrapping_add(1);
+        let ids: BTreeSet<_> = self.data.entries.iter().map(|e| e.id).collect();
+        self.data.selected = self
+            .data
+            .selected
+            .iter()
+            .copied()
+            .filter(|id| ids.contains(id))
+            .collect();
+    }
+
+    fn signature(&self) -> Vec<TrackKey> {
+        self.data
+            .entries
+            .iter()
+            .map(|e| e.track.key.clone())
+            .collect()
+    }
+
+    fn sort(&mut self, entries: &mut [Entry]) {
+        let Some(sort) = &self.sort else { return };
+        entries.sort_by_cached_key(|e| {
+            let text = sort
+                .expression
+                .render(&crate::tf::Context {
+                    track: Some(&e.track),
+                    ..Default::default()
+                })
+                .unwrap_or_default()
+                .text;
+            SortKey {
+                parts: sort_parts(&text),
+                ascending: sort.ascending,
+            }
+        });
+    }
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Part {
+    Number(u128),
+    Text(String),
+}
+#[derive(Eq, PartialEq)]
+struct SortKey {
+    parts: Vec<Part>,
+    ascending: bool,
+}
+impl Ord for SortKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ascending.cmp(&other.ascending).then_with(|| {
+            let order = self.parts.cmp(&other.parts);
+            if self.ascending {
+                order
+            } else {
+                order.reverse()
+            }
+        })
+    }
+}
+impl PartialOrd for SortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn sort_parts(s: &str) -> Vec<Part> {
+    let mut result = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let numeric = rest.as_bytes()[0].is_ascii_digit();
+        let end = rest
+            .bytes()
+            .position(|b| b.is_ascii_digit() != numeric)
+            .unwrap_or(rest.len());
+        let (part, tail) = rest.split_at(end);
+        result.push(
+            part.parse()
+                .map(Part::Number)
+                .unwrap_or_else(|_| Part::Text(part.to_lowercase())),
+        );
+        rest = tail;
+    }
+    result
+}
+
+#[derive(Clone)]
+struct Edit {
+    before: BTreeMap<PlaylistId, Tab>,
+    after: BTreeMap<PlaylistId, Tab>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub entry: Entry,
+    pub timestamp: std::time::SystemTime,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopAfter {
+    #[default]
+    Off,
+    Track,
+    Album,
+    Queue,
+    Entry(EntryId),
+}
+
+struct State {
+    tabs: BTreeMap<PlaylistId, Tab>,
+    active: PlaylistId,
+    next_id: u64,
+    request_id: u64,
+    version: u64,
+    playhead: Playhead,
+    playing: Option<Entry>,
+    paused_pending: bool,
+    shuffle: ShuffleMode,
+    loop_mode: LoopMode,
+    order: Vec<EntryId>,
+    random: u64,
+    all_tabs: bool,
+    stop_after: StopAfter,
+    queue: VecDeque<EntryId>,
+    queue_return: Option<EntryId>,
+    from_queue: bool,
+    next_after_stop: Option<EntryId>,
+    recent: VecDeque<HistoryEntry>,
+    history_cursor: Option<usize>,
+    undo: VecDeque<Edit>,
+    redo: VecDeque<Edit>,
+    closed: bool,
+    subscribers: Vec<SyncSender<Event>>,
+}
+
+impl State {
+    fn new() -> Self {
+        let tab = Tab::new(PlaylistId(1), "Default".into());
+        Self {
+            tabs: BTreeMap::from([(tab.data.id, tab)]),
+            active: PlaylistId(1),
+            next_id: 2,
+            request_id: 0,
+            version: 0,
+            playhead: Playhead {
+                linear_gain: 1.0,
+                volume_writable: true,
+                ..Default::default()
+            },
+            playing: None,
+            paused_pending: false,
+            shuffle: ShuffleMode::None,
+            loop_mode: LoopMode::None,
+            order: Vec::new(),
+            random: 0x7129_67ba_f04e_7ab1,
+            all_tabs: false,
+            stop_after: StopAfter::Off,
+            queue: VecDeque::new(),
+            queue_return: None,
+            from_queue: false,
+            next_after_stop: None,
+            recent: VecDeque::new(),
+            history_cursor: None,
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            closed: false,
+            subscribers: Vec::new(),
+        }
+    }
+
+    fn id(&mut self) -> io::Result<u64> {
+        let result = self.next_id;
+        self.next_id = result
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("identifier space exhausted"))?;
+        Ok(result)
+    }
+
+    fn notify(&mut self, event: Event) {
+        self.subscribers.retain(|tx| {
+            !matches!(
+                tx.try_send(event.clone()),
+                Err(TrySendError::Disconnected(_))
+            )
+        });
+    }
+
+    fn changed(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.notify(Event::Changed {
+            version: self.version,
+        });
+    }
+
+    fn entry(&self, id: EntryId) -> Option<(PlaylistId, Entry)> {
+        self.tabs.iter().find_map(|(tab, value)| {
+            value
+                .data
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| (*tab, entry.clone()))
+        })
+    }
+
+    fn editable(&self, id: PlaylistId) -> io::Result<&Tab> {
+        self.tabs
+            .get(&id)
+            .filter(|tab| !tab.locked)
+            .ok_or_else(|| bad("playlist missing or locked"))
+    }
+
+    fn new_entries(&mut self, tracks: Vec<Track>) -> io::Result<Vec<Entry>> {
+        tracks
+            .into_iter()
+            .map(|track| {
+                Ok(Entry {
+                    id: EntryId(self.id()?),
+                    track: Arc::new(track),
+                })
+            })
+            .collect()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            version: self.version,
+            playhead: self.playhead,
+            tabs: self.tabs.values().map(|tab| tab.data.clone()).collect(),
+            active: Some(self.active),
+            queue: self.queue.iter().copied().collect(),
+            playing: self.playing.as_ref().map(|entry| entry.track.clone()),
+            loop_mode: self.loop_mode,
+            shuffle: self.shuffle,
+        }
+    }
+
+    fn remember(&mut self, before: impl IntoIterator<Item = (PlaylistId, Tab)>) {
+        let before: BTreeMap<_, _> = before.into_iter().collect();
+        let after = before
+            .keys()
+            .filter_map(|id| self.tabs.get(id).map(|tab| (*id, tab.clone())))
+            .collect();
+        self.undo.push_back(Edit { before, after });
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.redo.clear();
+        self.order.clear();
+    }
+
+    fn restore_edit(&mut self, redo: bool) {
+        let transaction = if redo {
+            self.redo.pop_back()
+        } else {
+            self.undo.pop_back()
+        };
+        let Some(transaction) = transaction else {
+            return;
+        };
+        let changes = if redo {
+            &transaction.after
+        } else {
+            &transaction.before
+        };
+        for (id, saved) in changes {
+            if let Some(current) = self.tabs.get_mut(id) {
+                let origin = current.origin.take();
+                let revision = current.data.revision;
+                *current = saved.clone();
+                current.origin = origin;
+                current.data.revision = revision.wrapping_add(1);
+            }
+        }
+        if redo {
+            self.undo.push_back(transaction);
+        } else {
+            self.redo.push_back(transaction);
+        }
+        self.order.clear();
+    }
+
+    fn insert(
+        &mut self,
+        tab: PlaylistId,
+        at: Option<EntryId>,
+        tracks: Vec<Track>,
+        replace: bool,
+    ) -> io::Result<()> {
+        let saved = self.editable(tab)?.clone();
+        let mut inserted = self.new_entries(tracks)?;
+        let value = self
+            .tabs
+            .get_mut(&tab)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        let mut entries = if replace {
+            Vec::new()
+        } else {
+            value.data.entries.to_vec()
+        };
+        if value.duplicate_filter {
+            let mut known: std::collections::HashSet<_> =
+                entries.iter().map(|e| e.track.key.clone()).collect();
+            inserted.retain(|entry| known.insert(entry.track.key.clone()));
+        }
+        let at = at
+            .and_then(|id| entries.iter().position(|e| e.id == id))
+            .unwrap_or(entries.len());
+        let manual_at = entries
+            .get(at)
+            .and_then(|anchor| value.manual.iter().position(|id| *id == anchor.id))
+            .unwrap_or(value.manual.len());
+        if replace {
+            value.manual.clear();
+        }
+        value.manual.splice(
+            manual_at.min(value.manual.len())..manual_at.min(value.manual.len()),
+            inserted.iter().map(|e| e.id),
+        );
+        value.sort(&mut inserted);
+        if value.sort.is_some() && !replace {
+            value.sort(&mut entries);
+            entries.extend(inserted);
+            value.sort(&mut entries);
+        } else {
+            entries.splice(at..at, inserted);
+        }
+        value.replace(entries);
+        self.remember([(tab, saved)]);
+        Ok(())
+    }
+
+    fn move_entries(
+        &mut self,
+        src: PlaylistId,
+        dst: PlaylistId,
+        ids: Vec<EntryId>,
+        before: Option<EntryId>,
+    ) -> io::Result<()> {
+        let old_src = self.editable(src)?.clone();
+        let old_dst = self.editable(dst)?.clone();
+        let requested: BTreeSet<_> = ids.into_iter().collect();
+        if requested
+            .iter()
+            .any(|id| !old_src.data.entries.iter().any(|e| e.id == *id))
+        {
+            return Err(bad("unknown source entry"));
+        }
+        if src == dst && before.is_some_and(|id| requested.contains(&id)) {
+            return Ok(());
+        }
+        let (moved, mut retained): (Vec<_>, Vec<_>) = old_src
+            .data
+            .entries
+            .iter()
+            .cloned()
+            .partition(|e| requested.contains(&e.id));
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let mut dest = if src == dst {
+            std::mem::take(&mut retained)
+        } else {
+            old_dst.data.entries.to_vec()
+        };
+        let at = before
+            .and_then(|id| dest.iter().position(|e| e.id == id))
+            .unwrap_or(dest.len());
+        dest.splice(at..at, moved);
+        if src != dst {
+            let from = self
+                .tabs
+                .get_mut(&src)
+                .ok_or_else(|| bad("unknown source playlist"))?;
+            from.manual.retain(|id| !requested.contains(id));
+            from.replace(retained);
+        }
+        let to = self
+            .tabs
+            .get_mut(&dst)
+            .ok_or_else(|| bad("unknown destination playlist"))?;
+        to.manual = dest.iter().map(|e| e.id).collect();
+        if src != dst {
+            to.sort(&mut dest);
+        }
+        to.replace(dest);
+        if src == dst {
+            self.remember([(src, old_src)]);
+        } else {
+            self.remember([(src, old_src), (dst, old_dst)]);
+        }
+        Ok(())
+    }
+
+    fn play(&mut self, entry: Entry, note: bool) {
+        self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
+        self.playhead.entry = Some(entry.id);
+        self.playhead.position_frames = 0;
+        self.playhead.length_frames = entry.track.key.range.len();
+        self.playhead.rate_hz = entry.track.sample_rate.unwrap_or(0);
+        self.playhead.seekable = false;
+        self.playhead.status = PlaybackStatus::Buffering;
+        self.paused_pending = false;
+        self.playing = Some(entry.clone());
+        if note {
+            self.history_cursor = None;
+            self.recent.push_back(HistoryEntry {
+                entry,
+                timestamp: std::time::SystemTime::now(),
+            });
+            if self.recent.len() > LOG_LIMIT {
+                self.recent.pop_front();
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
+        self.playhead.status = PlaybackStatus::Stopped;
+        self.playhead.position_frames = 0;
+        self.playhead.seekable = false;
+        self.playhead.entry = None;
+        self.playing = None;
+        self.paused_pending = false;
+    }
+
+    fn group(&self, track: &Track, mode: ShuffleMode) -> String {
+        let path = Path::new(&track.key.uri);
+        let dir = path.parent().and_then(Path::to_str).unwrap_or("");
+        if mode == ShuffleMode::Folders {
+            return dir.to_owned();
+        }
+        let tag = |name: &str| {
+            track
+                .tags
+                .get(name)
+                .and_then(|v| v.first())
+                .map_or("", String::as_str)
+        };
+        let album = tag("album");
+        let artist = tag("album artist");
+        if album.is_empty() {
+            format!("{dir}\0{}", track.key.uri)
+        } else {
+            format!("{dir}\0{artist}\0{album}")
+        }
+    }
+
+    fn shuffle_indices(&mut self, count: usize) -> Vec<usize> {
+        let mut order: Vec<_> = (0..count).collect();
+        for idx in (1..count).rev() {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            order.swap(idx, (self.random % (idx as u64 + 1)) as usize);
+        }
+        order
+    }
+
+    fn refresh_order(&mut self) {
+        if !self.order.is_empty() {
+            return;
+        }
+        let playing_tab = self
+            .playhead
+            .entry
+            .and_then(|id| self.entry(id))
+            .map_or(self.active, |(tab, _)| tab);
+        let entries: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|(id, _)| self.all_tabs || **id == playing_tab)
+            .flat_map(|(_, tab)| tab.data.entries.iter().cloned())
+            .collect();
+        self.order = match self.shuffle {
+            ShuffleMode::None => entries.iter().map(|e| e.id).collect(),
+            ShuffleMode::Tracks => self
+                .shuffle_indices(entries.len())
+                .into_iter()
+                .map(|i| entries[i].id)
+                .collect(),
+            other => {
+                let mut groups = Vec::<Vec<EntryId>>::new();
+                let mut indices = BTreeMap::new();
+                for entry in &entries {
+                    let group = self.group(&entry.track, other);
+                    let index = *indices.entry(group).or_insert_with(|| {
+                        groups.push(Vec::new());
+                        groups.len() - 1
+                    });
+                    groups[index].push(entry.id);
+                }
+                self.shuffle_indices(groups.len())
+                    .into_iter()
+                    .flat_map(|i| groups[i].iter().copied())
+                    .collect()
+            }
+        };
+    }
+
+    fn successor(&mut self, current: Option<EntryId>, natural_end: bool) -> Option<EntryId> {
+        self.refresh_order();
+        let pos = current.and_then(|id| self.order.iter().position(|x| *x == id));
+        if natural_end && self.loop_mode == LoopMode::Track {
+            return current;
+        }
+        let next = match pos {
+            Some(i) => self.order.get(i + 1).copied(),
+            None => self.order.first().copied(),
+        };
+        if natural_end && self.loop_mode == LoopMode::Album {
+            if let Some((_, track)) = current.and_then(|id| self.entry(id)) {
+                let group = self.group(&track.track, ShuffleMode::Albums);
+                if next
+                    .and_then(|id| self.entry(id))
+                    .is_none_or(|(_, next)| group != self.group(&next.track, ShuffleMode::Albums))
+                {
+                    return self.order.iter().copied().find(|id| {
+                        self.entry(*id).is_some_and(|(_, e)| {
+                            group == self.group(&e.track, ShuffleMode::Albums)
+                        })
+                    });
+                }
+            }
+        }
+        next.or_else(|| {
+            (self.loop_mode == LoopMode::Playlist)
+                .then(|| self.order.first().copied())
+                .flatten()
+        })
+    }
+
+    fn advance(&mut self, natural_end: bool) {
+        let current = self.playhead.entry;
+        let successor = self.successor(current, natural_end);
+        let stop = natural_end
+            && match self.stop_after {
+                StopAfter::Off => false,
+                StopAfter::Track => true,
+                StopAfter::Entry(id) => current == Some(id),
+                StopAfter::Queue => self.from_queue && self.queue.is_empty(),
+                StopAfter::Album => self
+                    .playing
+                    .as_ref()
+                    .zip(successor.and_then(|id| self.entry(id)))
+                    .is_none_or(|(old, (_, new))| {
+                        self.group(&old.track, ShuffleMode::Albums)
+                            != self.group(&new.track, ShuffleMode::Albums)
+                    }),
+            };
+        if stop {
+            self.next_after_stop = self
+                .queue
+                .front()
+                .copied()
+                .or(self.queue_return)
+                .or_else(|| self.successor(current, false));
+            self.queue_return = None;
+            self.from_queue = false;
+            self.stop_after = StopAfter::Off;
+            self.stop();
+            return;
+        }
+        while let Some(id) = self.queue.pop_front() {
+            if let Some((_, entry)) = self.entry(id) {
+                if !self.from_queue {
+                    self.queue_return = self.successor(current, false);
+                }
+                self.from_queue = true;
+                self.play(entry, true);
+                return;
+            }
+        }
+        let next = if self.from_queue {
+            self.queue_return.take()
+        } else {
+            successor
+        };
+        self.from_queue = false;
+        if let Some((_, entry)) = next.and_then(|id| self.entry(id)) {
+            self.play(entry, true);
+        } else {
+            self.stop();
+        }
+    }
+
+    fn apply(&mut self, command: Command) -> io::Result<()> {
+        match command {
+            Command::Play | Command::Toggle => match self.playhead.status {
+                PlaybackStatus::Playing | PlaybackStatus::Buffering
+                    if command == Command::Toggle =>
+                {
+                    self.paused_pending = self.playhead.status == PlaybackStatus::Buffering;
+                    self.playhead.status = PlaybackStatus::Paused;
+                }
+                PlaybackStatus::Paused => {
+                    self.playhead.status = if self.paused_pending {
+                        PlaybackStatus::Buffering
+                    } else {
+                        PlaybackStatus::Playing
+                    }
+                }
+                PlaybackStatus::Stopped => {
+                    if let Some((_, entry)) =
+                        self.next_after_stop.take().and_then(|id| self.entry(id))
+                    {
+                        if self.queue.front().copied() == Some(entry.id) {
+                            self.queue.pop_front();
+                        }
+                        self.play(entry, true);
+                    } else {
+                        self.advance(false);
+                    }
+                }
+                _ => {}
+            },
+            Command::PlayEntry(id) => {
+                let (tab, entry) = self.entry(id).ok_or_else(|| bad("unknown entry"))?;
+                self.next_after_stop = None;
+                self.queue_return = None;
+                self.from_queue = false;
+                if self.active != tab {
+                    self.order.clear();
+                }
+                self.active = tab;
+                self.play(entry, true);
+            }
+            Command::Pause => {
+                if matches!(
+                    self.playhead.status,
+                    PlaybackStatus::Playing | PlaybackStatus::Buffering
+                ) {
+                    self.paused_pending = self.playhead.status == PlaybackStatus::Buffering;
+                    self.playhead.status = PlaybackStatus::Paused;
+                }
+            }
+            Command::Stop => {
+                self.from_queue = false;
+                self.queue_return = None;
+                self.next_after_stop = None;
+                self.stop();
+            }
+            Command::Next => self.advance(false),
+            Command::Prev => {
+                let position = self
+                    .history_cursor
+                    .unwrap_or_else(|| self.recent.len().saturating_sub(1));
+                if let Some(index) = position.checked_sub(1) {
+                    if let Some(history) = self.recent.get(index) {
+                        let entry = history.entry.clone();
+                        self.history_cursor = Some(index);
+                        self.play(entry, false);
+                    }
+                }
+            }
+            Command::Seek { epoch, target } => {
+                if self.playhead.epoch != epoch || !self.playhead.seekable {
+                    return Err(bad("playhead is stale or unseekable"));
+                }
+                let target = match target {
+                    SeekTarget::AbsoluteFrames(frames) => frames,
+                    SeekTarget::RelativeFrames(frames) => {
+                        self.playhead.position_frames.saturating_add_signed(frames)
+                    }
+                };
+                let target = self
+                    .playhead
+                    .length_frames
+                    .map_or(target, |limit| target.min(limit));
+                self.playhead.position_frames = target;
+                self.notify(Event::Seeked {
+                    epoch,
+                    position_frames: target,
+                });
+            }
+            Command::SetGain(gain) => {
+                if !self.playhead.volume_writable
+                    || !gain.is_finite()
+                    || !(0.0..=4.0).contains(&gain)
+                {
+                    return Err(bad("gain unavailable or out of range"));
+                }
+                self.playhead.linear_gain = gain;
+            }
+            Command::SetLoop(mode) => self.loop_mode = mode,
+            Command::SetShuffle(mode) => {
+                self.shuffle = mode;
+                self.order.clear();
+            }
+            Command::Insert { tab, at, tracks } => self.insert(tab, at, tracks, false)?,
+            Command::Replace { tab, tracks } => self.insert(tab, None, tracks, true)?,
+            Command::Move {
+                src,
+                dst,
+                entries,
+                before,
+            } => self.move_entries(src, dst, entries, before)?,
+            Command::Select { tab, entries } => {
+                let value = self
+                    .tabs
+                    .get_mut(&tab)
+                    .ok_or_else(|| bad("unknown playlist"))?;
+                let selected: BTreeSet<_> = entries.into_iter().collect();
+                value.data.selected = value
+                    .data
+                    .entries
+                    .iter()
+                    .filter(|e| selected.contains(&e.id))
+                    .map(|e| e.id)
+                    .collect();
+                if self.active != tab && self.playing.is_none() {
+                    self.order.clear();
+                }
+                self.active = tab;
+            }
+            Command::Undo => self.restore_edit(false),
+            Command::Redo => self.restore_edit(true),
+            Command::Shutdown => {
+                self.closed = true;
+                self.stop();
+                self.notify(Event::Shutdown);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Player {
+    state: Mutex<State>,
+}
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Player {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub fn apply(&self, command: Command) -> io::Result<()> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "player has shut down",
+            ));
+        }
+        state.apply(command)?;
+        state.changed();
+        Ok(())
+    }
+
+    pub fn create_tab(&self, title: impl Into<String>) -> io::Result<PlaylistId> {
+        let mut state = self.lock();
+        let id = PlaylistId(state.id()?);
+        state.tabs.insert(id, Tab::new(id, title.into()));
+        state.active = id;
+        if state.playing.is_none() {
+            state.order.clear();
+        }
+        state.changed();
+        Ok(id)
+    }
+
+    pub fn rename_tab(&self, id: PlaylistId, name: String) -> io::Result<()> {
+        let mut state = self.lock();
+        let before = state.editable(id)?.clone();
+        let tab = state
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        tab.data.title = name;
+        tab.data.revision = tab.data.revision.wrapping_add(1);
+        state.remember([(id, before)]);
+        state.changed();
+        Ok(())
+    }
+
+    pub fn close_tab(&self, id: PlaylistId, discard_unsaved: bool) -> io::Result<()> {
+        let mut state = self.lock();
+        let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
+        if !discard_unsaved
+            && tab
+                .origin
+                .as_ref()
+                .map_or(!tab.data.entries.is_empty(), |origin| {
+                    origin.signature != tab.signature()
+                })
+        {
+            return Err(io::Error::other("playlist has unsaved changes"));
+        }
+        state.tabs.remove(&id);
+        if state.tabs.is_empty() {
+            let new_id = PlaylistId(state.id()?);
+            state
+                .tabs
+                .insert(new_id, Tab::new(new_id, "Default".into()));
+        }
+        if state.active == id {
+            state.active = *state
+                .tabs
+                .keys()
+                .next()
+                .ok_or_else(|| bad("no remaining playlist"))?;
+        }
+        state.undo.retain(|edit| !edit.before.contains_key(&id));
+        state.redo.retain(|edit| !edit.before.contains_key(&id));
+        state.order.clear();
+        state.changed();
+        Ok(())
+    }
+
+    pub fn open_playlist(&self, path: &Path) -> io::Result<PlaylistId> {
+        let path = std::fs::canonicalize(path)?;
+        let reuse = |state: &State| {
+            state.tabs.iter().find_map(|(id, tab)| {
+                tab.origin
+                    .as_ref()
+                    .filter(|origin| origin.path == path)
+                    .map(|_| *id)
+            })
+        };
+        {
+            let mut state = self.lock();
+            if let Some(id) = reuse(&state) {
+                state.active = id;
+                state.changed();
+                return Ok(id);
+            }
+        }
+        let tracks = ddb_playlist::load(&path)?;
+        let mut state = self.lock();
+        if let Some(id) = reuse(&state) {
+            state.active = id;
+            state.changed();
+            return Ok(id);
+        }
+        let id = match state.tabs.get(&state.active) {
+            Some(tab) if tab.data.entries.is_empty() && tab.origin.is_none() && !tab.locked => {
+                state.active
+            }
+            _ => PlaylistId(state.id()?),
+        };
+        let mut tab = Tab::new(
+            id,
+            path.file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or("Playlist")
+                .into(),
+        );
+        let entries = state.new_entries(tracks)?;
+        tab.manual = entries.iter().map(|row| row.id).collect();
+        tab.replace(entries);
+        tab.origin = Some(Origin {
+            signature: tab.signature(),
+            path,
+        });
+        state.tabs.insert(id, tab);
+        state.active = id;
+        if state.playing.is_none() {
+            state.order.clear();
+        }
+        state.changed();
+        Ok(id)
+    }
+
+    pub fn playlist_path(&self, id: PlaylistId) -> Option<PathBuf> {
+        self.lock()
+            .tabs
+            .get(&id)
+            .and_then(|tab| tab.origin.as_ref().map(|origin| origin.path.clone()))
+    }
+
+    pub fn playlist_dirty(&self, id: PlaylistId) -> io::Result<bool> {
+        let state = self.lock();
+        let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
+        Ok(tab
+            .origin
+            .as_ref()
+            .map_or(!tab.data.entries.is_empty(), |origin| {
+                origin.signature != tab.signature()
+            }))
+    }
+
+    pub fn save_playlist(
+        &self,
+        id: PlaylistId,
+        path: Option<&Path>,
+        relative: bool,
+        allow_lossy: bool,
+    ) -> io::Result<()> {
+        let (path, snapshot) = {
+            let state = self.lock();
+            let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
+            let path = path
+                .map(Path::to_path_buf)
+                .or_else(|| tab.origin.as_ref().map(|origin| origin.path.clone()))
+                .ok_or_else(|| bad("save as is required"))?;
+            (path, tab.data.entries.clone())
+        };
+        let candidate = if path.exists() {
+            std::fs::canonicalize(&path)?
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::canonicalize(parent)?.join(
+                path.file_name()
+                    .ok_or_else(|| bad("missing output file name"))?,
+            )
+        };
+        {
+            let state = self.lock();
+            if state.tabs.iter().any(|(other, tab)| {
+                *other != id
+                    && tab
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| origin.path == candidate)
+            }) {
+                return Err(bad("file is already bound to another playlist"));
+            }
+        }
+        let tracks: Vec<_> = snapshot
+            .iter()
+            .map(|entry| (*entry.track).clone())
+            .collect();
+        let fmt = ddb_playlist::Format::from_name(
+            candidate
+                .to_str()
+                .ok_or_else(|| bad("playlist filename is not UTF-8"))?,
+        )?;
+        ddb_playlist::save(&candidate, &tracks, relative, allow_lossy)?;
+        let signature = if ddb_playlist::losses(fmt, &tracks) == 0 {
+            snapshot.iter().map(|e| e.track.key.clone()).collect()
+        } else {
+            // A lossy export is not a faithful save of the editable tab.
+            return Ok(());
+        };
+        let mut state = self.lock();
+        if let Some(tab) = state.tabs.get_mut(&id) {
+            tab.origin = Some(Origin {
+                path: candidate,
+                signature,
+            });
+        }
+        state.changed();
+        Ok(())
+    }
+
+    pub fn enqueue(&self, entries: &[EntryId]) -> io::Result<()> {
+        let mut state = self.lock();
+        if entries.iter().any(|id| state.entry(*id).is_none()) {
+            return Err(bad("unknown queue entry"));
+        }
+        state.queue.extend(entries.iter().copied());
+        state.changed();
+        Ok(())
+    }
+
+    pub fn remove_queue_position(&self, position: usize) -> bool {
+        let mut state = self.lock();
+        let changed = state.queue.remove(position).is_some();
+        if changed {
+            state.changed();
+        }
+        changed
+    }
+
+    pub fn set_stop_after(&self, mode: StopAfter) {
+        self.lock().stop_after = mode;
+    }
+
+    pub fn set_all_tabs(&self, enabled: bool) {
+        let mut state = self.lock();
+        state.all_tabs = enabled;
+        state.order.clear();
+        state.changed();
+    }
+
+    pub fn set_playlist_rules(
+        &self,
+        id: PlaylistId,
+        locked: bool,
+        skip_duplicates: bool,
+    ) -> io::Result<()> {
+        let mut state = self.lock();
+        let tab = state
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        tab.locked = locked;
+        tab.duplicate_filter = skip_duplicates;
+        state.changed();
+        Ok(())
+    }
+
+    pub fn set_autosort(
+        &self,
+        id: PlaylistId,
+        pattern: Option<&str>,
+        ascending: bool,
+    ) -> io::Result<()> {
+        let expression = pattern.map(crate::tf::Program::compile).transpose()?;
+        let mut state = self.lock();
+        let old = state.editable(id)?.clone();
+        let tab = state
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        tab.sort = expression.map(|expression| Sort {
+            expression,
+            ascending,
+        });
+        let mut rows = tab.data.entries.to_vec();
+        tab.sort(&mut rows);
+        tab.replace(rows);
+        state.remember([(id, old)]);
+        state.changed();
+        Ok(())
+    }
+
+    pub fn restore_manual_order(&self, id: PlaylistId) -> io::Result<()> {
+        let mut state = self.lock();
+        let old = state.editable(id)?.clone();
+        let tab = state
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        let order: BTreeMap<_, _> = tab
+            .manual
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let mut rows = tab.data.entries.to_vec();
+        rows.sort_by_cached_key(|e| order.get(&e.id).copied().unwrap_or(usize::MAX));
+        tab.sort = None;
+        tab.replace(rows);
+        state.remember([(id, old)]);
+        state.changed();
+        Ok(())
+    }
+
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        self.lock().recent.iter().cloned().collect()
+    }
+
+    pub fn update_playhead(&self, epoch: u64, update: impl FnOnce(&mut Playhead)) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch {
+            return false;
+        }
+        let entry = state.playhead.entry;
+        update(&mut state.playhead);
+        state.playhead.epoch = epoch;
+        state.playhead.entry = entry;
+        state.changed();
+        true
+    }
+
+    pub fn report_error(&self, epoch: u64, reason: impl Into<String>) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
+            return false;
+        }
+        state.notify(Event::Failure {
+            request_id: RequestId(0),
+            reason: reason.into(),
+        });
+        state.advance(false);
+        state.changed();
+        true
+    }
+
+    pub fn report_ready(
+        &self,
+        epoch: u64,
+        rate_hz: u32,
+        length_frames: Option<u64>,
+        seekable: bool,
+    ) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch || state.playhead.entry.is_none() || rate_hz == 0 {
+            return false;
+        }
+        state.playhead.rate_hz = rate_hz;
+        state.playhead.length_frames = length_frames;
+        state.playhead.seekable = seekable;
+        state.paused_pending = false;
+        if state.playhead.status == PlaybackStatus::Buffering {
+            state.playhead.status = PlaybackStatus::Playing;
+        }
+        state.changed();
+        true
+    }
+
+    pub fn report_position(&self, epoch: u64, frames: u64) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
+            return false;
+        }
+        state.playhead.position_frames = state
+            .playhead
+            .length_frames
+            .map_or(frames, |total| frames.min(total));
+        state.changed();
+        true
+    }
+
+    pub fn report_ended(&self, epoch: u64) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
+            return false;
+        }
+        state.notify(Event::Ended { epoch });
+        state.advance(true);
+        state.changed();
+        true
+    }
+}
+
+impl Control for Player {
+    fn try_command(&self, cmd: Command) -> Result<RequestId, BusyOrClosed> {
+        let mut state = match self.state.try_lock() {
+            Ok(lock) => lock,
+            Err(TryLockError::WouldBlock) => return Err(BusyOrClosed::Busy),
+            Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+        };
+        if state.closed {
+            return Err(BusyOrClosed::Closed);
+        }
+        state.request_id = state.request_id.wrapping_add(1);
+        let request_id = RequestId(state.request_id);
+        match state.apply(cmd) {
+            Ok(()) => state.changed(),
+            Err(error) => state.notify(Event::Failure {
+                request_id,
+                reason: error.to_string(),
+            }),
+        }
+        Ok(request_id)
+    }
+
+    fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::new(self.lock().snapshot())
+    }
+
+    fn subscribe(&self, capacity: usize) -> Receiver<Event> {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        self.lock().subscribers.push(tx);
+        rx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loaded() -> (Player, PlaylistId, Vec<EntryId>) {
+        let player = Player::new();
+        let tab = PlaylistId(1);
+        let tracks = ["a.flac", "b.flac", "a.flac"]
+            .into_iter()
+            .map(ddb_playlist::uri_track)
+            .collect();
+        player
+            .apply(Command::Insert {
+                tab,
+                at: None,
+                tracks,
+            })
+            .unwrap();
+        let ids = player.snapshot().tabs[0]
+            .entries
+            .iter()
+            .map(|x| x.id)
+            .collect();
+        (player, tab, ids)
+    }
+
+    #[test]
+    fn queue_resumes_original_track_and_stale_seek_does_not_apply() {
+        let (player, _, ids) = loaded();
+        assert_ne!(ids[0], ids[2]);
+        player.apply(Command::PlayEntry(ids[0])).unwrap();
+        let old = player.snapshot().playhead.epoch;
+        player.enqueue(&[ids[2]]).unwrap();
+        assert!(player.report_ended(old));
+        assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
+        assert!(!player.report_position(old, 2));
+        let queued = player.snapshot().playhead.epoch;
+        assert!(player.report_ended(queued));
+        assert_eq!(player.snapshot().playhead.entry, Some(ids[1]));
+    }
+
+    #[test]
+    fn save_as_origins_and_undo_clean_state() {
+        let (player, tab, ids) = loaded();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("songs.json");
+        player
+            .save_playlist(tab, Some(&path), false, false)
+            .unwrap();
+        player
+            .apply(Command::Move {
+                src: tab,
+                dst: tab,
+                entries: vec![ids[0]],
+                before: None,
+            })
+            .unwrap();
+        assert!(player.playlist_dirty(tab).unwrap());
+        player.apply(Command::Undo).unwrap();
+        assert!(!player.playlist_dirty(tab).unwrap());
+        assert_eq!(player.open_playlist(&path).unwrap(), tab);
+        assert_eq!(player.snapshot().tabs.len(), 1);
+    }
+}

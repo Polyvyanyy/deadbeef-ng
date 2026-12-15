@@ -4,3 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[dependencies]
+ddb-plugin-api.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "=0.8.35"
+quick-xml = "0.37"
+url = "=2.5.9"
+pathdiff = "0.2"
+tempfile = "=3.14.0"
