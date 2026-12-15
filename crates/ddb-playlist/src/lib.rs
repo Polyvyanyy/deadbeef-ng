@@ -9,6 +9,9 @@ use std::{
 };
 use url::Url;
 
+mod clipboard;
+pub use clipboard::{import_native_clipboard, CLIPBOARD_MAX_BYTES, CLIPBOARD_MAX_TRACKS};
+
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TRACKS: usize = 1_000_000;
 fn invalid(reason: impl Into<String>) -> io::Error {
@@ -73,10 +76,29 @@ struct TrackRecord {
     cue: Option<CueRecord>,
 }
 
+impl TrackRecord {
+    fn into_track(self, mut location: impl FnMut(String) -> String) -> io::Result<Track> {
+        Ok(Track {
+            key: TrackKey {
+                uri: location(self.uri),
+                stream: self.stream,
+                range: TrackRange::new(self.start, self.end)?,
+            },
+            sample_rate: self.sample_rate,
+            tags: self.tags,
+            cue: self.cue.map(|cue| CueRef {
+                sheet_uri: location(cue.sheet_uri),
+                number: cue.number,
+                embedded: cue.embedded,
+            }),
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-struct Document {
+struct Document<T = Vec<TrackRecord>> {
     version: u32,
-    tracks: Vec<TrackRecord>,
+    tracks: T,
 }
 
 fn file_path(uri: &str) -> Option<std::path::PathBuf> {
@@ -510,30 +532,9 @@ impl PlaylistFormat for Format {
                 }
                 doc.tracks
                     .into_iter()
-                    .map(|record| {
-                        let TrackRecord {
-                            uri,
-                            stream,
-                            start,
-                            end,
-                            sample_rate,
-                            tags,
-                            cue,
-                        } = record;
-                        Ok(Track {
-                            key: TrackKey {
-                                uri: resolve_uri(origin, &uri),
-                                stream,
-                                range: TrackRange::new(start, end)?,
-                            },
-                            sample_rate: sample_rate.filter(|x| *x > 0),
-                            tags,
-                            cue: cue.map(|c| CueRef {
-                                sheet_uri: resolve_uri(origin, &c.sheet_uri),
-                                number: c.number,
-                                embedded: c.embedded,
-                            }),
-                        })
+                    .map(|mut record| {
+                        record.sample_rate = record.sample_rate.filter(|rate| *rate > 0);
+                        record.into_track(|uri| resolve_uri(origin, &uri))
                     })
                     .collect::<io::Result<_>>()?
             }
@@ -578,7 +579,7 @@ impl PlaylistFormat for Format {
                             embedded: cue.embedded,
                         }),
                     })
-                    .collect(),
+                    .collect::<Vec<_>>(),
             })
             .map_err(invalid_json);
         }

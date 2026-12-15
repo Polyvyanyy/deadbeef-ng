@@ -280,5 +280,6 @@ pub mod cue_preferences;
 pub mod device_profiles;
 pub mod migration;
 pub mod playlist_export;
+pub mod playlist_paste;
 pub mod search;
 pub mod smart_playlist;

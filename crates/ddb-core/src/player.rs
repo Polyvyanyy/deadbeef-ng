@@ -1582,6 +1582,57 @@ impl Player {
         Ok(())
     }
 
+    /// Paste validated native rows at the approved location in one Undo edit.
+    /// Stale snapshots, read-only tabs, or rules that would change the exact
+    /// positioning or drop copied occurrences are refused without mutation.
+    pub fn paste_playlist(
+        &self,
+        target: &crate::playlist_paste::PasteTarget,
+        preview: &crate::playlist_paste::PastePreview,
+    ) -> io::Result<Vec<EntryId>> {
+        use crate::playlist_paste::PastePosition;
+
+        let tracks = preview.tracks().to_vec();
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        let tab = state.editable(target.tab)?;
+        if tab.data.revision != target.revision || !Arc::ptr_eq(&target.rows, &tab.data.entries) {
+            return Err(bad(
+                "paste destination changed; capture its current position again",
+            ));
+        }
+        let anchor = match target.position {
+            PastePosition::End => None,
+            PastePosition::Before(entry) if tab.data.entries.iter().any(|row| row.id == entry) => {
+                Some(entry)
+            }
+            PastePosition::Before(_) => return Err(bad("paste anchor no longer exists")),
+        };
+        if tab.sort.is_some() {
+            return Err(bad(
+                "disable automatic sorting before pasting at an exact position",
+            ));
+        }
+        if tab.duplicate_filter {
+            let mut keys: std::collections::HashSet<_> = tab
+                .data
+                .entries
+                .iter()
+                .map(|entry| &entry.track.key)
+                .collect();
+            if tracks.iter().any(|track| !keys.insert(&track.key)) {
+                return Err(bad("duplicate filtering would drop pasted rows"));
+            }
+        }
+        let begin = state.next_id;
+        let end = begin
+            .checked_add(tracks.len() as u64)
+            .ok_or_else(|| io::Error::other("identifier space exhausted"))?;
+        state.insert(target.tab, anchor, tracks, false)?;
+        state.changed();
+        Ok((begin..end).map(EntryId).collect())
+    }
+
     pub fn set_playlist_rules(
         &self,
         id: PlaylistId,
