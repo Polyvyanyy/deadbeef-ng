@@ -220,7 +220,7 @@ fn rate_specs(value: &Value) -> Vec<Rate> {
         Some(Rate::Discrete(rate))
     }
     fn range(min: i32, max: i32, step: Option<i32>) -> Option<Rate> {
-        if !(min > 0 && max >= min && step.map_or(true, |step| step > 0)) {
+        if !(min > 0 && max >= min && step.is_none_or(|step| step > 0)) {
             return None;
         }
         Some(Rate::Range {

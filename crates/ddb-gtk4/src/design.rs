@@ -388,20 +388,6 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::split_limit;
-
-    #[test]
-    fn divider_waits_for_allocation_before_using_gtk_position_limit() {
-        assert_eq!(split_limit(0, i32::MAX), None);
-        assert_eq!(split_limit(1, i32::MAX), None);
-        assert_eq!(split_limit(1_142, i32::MAX), Some(1_142));
-        assert_eq!(split_limit(1_142, 1_138), Some(1_138));
-        assert_eq!(split_limit(560, 555), Some(555));
-    }
-}
-
 fn button(row: &gtk::Box, title: &str, f: impl Fn() + 'static) {
     let button = gtk::Button::with_label(title);
     button.connect_clicked(move |_| f());
@@ -662,4 +648,18 @@ pub fn surface(
         });
     });
     surface
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_limit;
+
+    #[test]
+    fn divider_waits_for_allocation_before_using_gtk_position_limit() {
+        assert_eq!(split_limit(0, i32::MAX), None);
+        assert_eq!(split_limit(1, i32::MAX), None);
+        assert_eq!(split_limit(1_142, i32::MAX), Some(1_142));
+        assert_eq!(split_limit(1_142, 1_138), Some(1_138));
+        assert_eq!(split_limit(560, 555), Some(555));
+    }
 }
