@@ -137,7 +137,6 @@ pub struct Flac {
     total: Option<u64>,
     stream_md5: [u8; 16],
     fixed_block: usize,
-    max_block: usize,
     index: Vec<(u64, u64)>,
     block: Vec<i32>,
     block_start: u64,
@@ -163,7 +162,7 @@ impl Flac {
         }
         let mut pos = 4u64;
         let mut format = None;
-        let (mut fixed_block, mut max_block, mut total) = (0, 0, None);
+        let (mut fixed_block, mut total) = (0, None);
         let mut index = Vec::new();
         let mut stream_md5 = [0; 16];
         loop {
@@ -179,7 +178,7 @@ impl Flac {
                     let b = get::<34>(&mut r)?;
                     stream_md5.copy_from_slice(&b[18..]);
                     let min_block = usize::from(u16::from_be_bytes([b[0], b[1]]));
-                    max_block = usize::from(u16::from_be_bytes([b[2], b[3]]));
+                    let max_block = usize::from(u16::from_be_bytes([b[2], b[3]]));
                     if min_block < 16 || max_block < min_block {
                         return Err(bad());
                     }
@@ -241,7 +240,6 @@ impl Flac {
             total,
             stream_md5,
             fixed_block,
-            max_block,
             index,
             block: Vec::new(),
             block_start: 0,
@@ -317,112 +315,17 @@ impl Flac {
         if self.r.read(&mut start)? == 0 {
             return Ok(false);
         }
-        let mut crc8 = Crc8(0);
         let mut br = Bits::new(&mut self.r, cancelled);
         br.crc(start[0]);
-        let mut h = |byte: u8| {
-            crc8.add(byte);
-            byte
-        };
-        let a = h(start[0]);
-        let flags = h(br.byte()?);
-        if a != 0xff || !matches!(flags, 0xf8 | 0xf9) {
-            return Err(bad());
-        }
-        let bs_rate = h(br.byte()?);
-        let channels = h(br.byte()?);
+        let FrameHeader {
+            start: frame_start,
+            count,
+            assign,
+        } = read_frame_header(&mut br, start[0], self.format, self.fixed_block)?;
         let Encoding::S32 { valid_bits } = self.format.encoding else {
             return Err(bad());
         };
-        let frame_width = match (channels >> 1) & 7 {
-            0 => valid_bits,
-            1 => 8,
-            2 => 12,
-            4 => 16,
-            5 => 20,
-            6 => 24,
-            7 => 32,
-            _ => return Err(bad()),
-        };
-        if channels & 1 != 0 || frame_width != valid_bits {
-            return Err(bad());
-        }
-        let assign = channels >> 4;
         let ch = usize::from(self.format.channels);
-        if !(assign <= 7 && assign as usize + 1 == ch || (8..=10).contains(&assign) && ch == 2) {
-            return Err(bad());
-        }
-        let head = h(br.byte()?);
-        let len = if head < 128 {
-            1
-        } else {
-            head.leading_ones() as usize
-        };
-        if len == 8 || len == 0 || len == 1 && head >= 128 {
-            return Err(bad());
-        }
-        let mut number = if len == 1 {
-            u64::from(head)
-        } else {
-            u64::from(head & (0x7f >> len))
-        };
-        for _ in 1..len {
-            let b = h(br.byte()?);
-            if b & 0xc0 != 0x80 {
-                return Err(bad());
-            }
-            number = (number << 6) | u64::from(b & 0x3f);
-        }
-        let minimum = [0, 0, 1 << 7, 1 << 11, 1 << 16, 1 << 21, 1 << 26, 1 << 31];
-        if number < minimum[len] || (flags == 0xf8 && number >= 1 << 31) {
-            return Err(bad());
-        }
-        let count = match bs_rate >> 4 {
-            0 => return Err(bad()),
-            1 => 192,
-            2..=5 => 576usize << ((bs_rate >> 4) - 2),
-            6 => usize::from(h(br.byte()?)) + 1,
-            7 => {
-                let hi = h(br.byte()?);
-                let lo = h(br.byte()?);
-                usize::from(u16::from_be_bytes([hi, lo])) + 1
-            }
-            code => 256usize << (code - 8),
-        };
-        if count > self.max_block {
-            return Err(bad());
-        }
-        let rate = match bs_rate & 15 {
-            0 => self.format.rate,
-            1 => 88_200,
-            2 => 176_400,
-            3 => 192_000,
-            4 => 8_000,
-            5 => 16_000,
-            6 => 22_050,
-            7 => 24_000,
-            8 => 32_000,
-            9 => 44_100,
-            10 => 48_000,
-            11 => 96_000,
-            12 => u32::from(h(br.byte()?)) * 1000,
-            13 | 14 => {
-                let hi = h(br.byte()?);
-                let lo = h(br.byte()?);
-                u32::from(u16::from_be_bytes([hi, lo])) * if bs_rate & 15 == 14 { 10 } else { 1 }
-            }
-            _ => return Err(bad()),
-        };
-        if rate != self.format.rate || br.byte()? != crc8.0 {
-            return Err(bad());
-        }
-        let frame_start = if flags == 0xf9 {
-            number
-        } else {
-            number
-                .checked_mul(self.fixed_block as u64)
-                .ok_or_else(bad)?
-        };
         let frame_end = frame_start
             .checked_add(count as u64)
             .filter(|&end| self.total.is_none_or(|n| end <= n))
@@ -586,6 +489,169 @@ impl Decoder for Flac {
         dst[..n * ch].copy_from_slice(&self.block[first..first + n * ch]);
         self.pos += n as u64;
         Ok(n)
+    }
+}
+
+struct FrameHeader {
+    start: u64,
+    count: usize,
+    assign: u8,
+}
+
+fn read_frame_header<R: Read>(
+    br: &mut Bits<'_, R>,
+    first_byte: u8,
+    format: Format,
+    block: usize,
+) -> io::Result<FrameHeader> {
+    let mut crc8 = Crc8(0);
+    let mut h = |byte: u8| {
+        crc8.add(byte);
+        byte
+    };
+    let a = h(first_byte);
+    let flags = h(br.byte()?);
+    if a != 0xff || !matches!(flags, 0xf8 | 0xf9) {
+        return Err(bad());
+    }
+    let bs_rate = h(br.byte()?);
+    let channels = h(br.byte()?);
+    let Encoding::S32 { valid_bits } = format.encoding else {
+        return Err(bad());
+    };
+    let frame_width = match (channels >> 1) & 7 {
+        0 => valid_bits,
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        7 => 32,
+        _ => return Err(bad()),
+    };
+    if channels & 1 != 0 || frame_width != valid_bits {
+        return Err(bad());
+    }
+    let assign = channels >> 4;
+    let ch = usize::from(format.channels);
+    if !(assign <= 7 && assign as usize + 1 == ch || (8..=10).contains(&assign) && ch == 2) {
+        return Err(bad());
+    }
+    let head = h(br.byte()?);
+    let len = if head < 128 {
+        1
+    } else {
+        head.leading_ones() as usize
+    };
+    if len == 8 || len == 0 || len == 1 && head >= 128 {
+        return Err(bad());
+    }
+    let mut number = if len == 1 {
+        u64::from(head)
+    } else {
+        u64::from(head & (0x7f >> len))
+    };
+    for _ in 1..len {
+        let b = h(br.byte()?);
+        if b & 0xc0 != 0x80 {
+            return Err(bad());
+        }
+        number = (number << 6) | u64::from(b & 0x3f);
+    }
+    let minimum = [0, 0, 1 << 7, 1 << 11, 1 << 16, 1 << 21, 1 << 26, 1 << 31];
+    if number < minimum[len] || (flags == 0xf8 && number >= 1 << 31) {
+        return Err(bad());
+    }
+    let count = match bs_rate >> 4 {
+        0 => return Err(bad()),
+        1 => 192,
+        2..=5 => 576usize << ((bs_rate >> 4) - 2),
+        6 => usize::from(h(br.byte()?)) + 1,
+        7 => {
+            let hi = h(br.byte()?);
+            let lo = h(br.byte()?);
+            usize::from(u16::from_be_bytes([hi, lo])) + 1
+        }
+        code => 256usize << (code - 8),
+    };
+    if count > block {
+        return Err(bad());
+    }
+    let rate = match bs_rate & 15 {
+        0 => format.rate,
+        1 => 88_200,
+        2 => 176_400,
+        3 => 192_000,
+        4 => 8_000,
+        5 => 16_000,
+        6 => 22_050,
+        7 => 24_000,
+        8 => 32_000,
+        9 => 44_100,
+        10 => 48_000,
+        11 => 96_000,
+        12 => u32::from(h(br.byte()?)) * 1000,
+        13 | 14 => {
+            let hi = h(br.byte()?);
+            let lo = h(br.byte()?);
+            u32::from(u16::from_be_bytes([hi, lo])) * if bs_rate & 15 == 14 { 10 } else { 1 }
+        }
+        _ => return Err(bad()),
+    };
+    if rate != format.rate || br.byte()? != crc8.0 {
+        return Err(bad());
+    }
+    let frame_start = if flags == 0xf9 {
+        number
+    } else {
+        number.checked_mul(block as u64).ok_or_else(bad)?
+    };
+    Ok(FrameHeader {
+        start: frame_start,
+        count,
+        assign,
+    })
+}
+
+/// Geometry from a bare STREAMINFO block carried in Matroska CodecPrivate.
+/// Packet timestamps are only hints; the checked frame header carries the
+/// exact sample number or fixed-block index.
+pub(super) struct PacketGeometry {
+    format: Format,
+    block: usize,
+}
+
+impl PacketGeometry {
+    pub(super) fn from_streaminfo(data: &[u8]) -> io::Result<Self> {
+        let b: &[u8; 34] = data.try_into().map_err(|_| bad())?;
+        let min = usize::from(u16::from_be_bytes([b[0], b[1]]));
+        let block = usize::from(u16::from_be_bytes([b[2], b[3]]));
+        let coded = u64::from_be_bytes(b[10..18].try_into().unwrap());
+        let bits = ((coded >> 36) & 31) as u8 + 1;
+        if min < 16 || block < min || bits < 4 {
+            return Err(bad());
+        }
+        let format = Format {
+            rate: (coded >> 44) as u32,
+            channels: ((coded >> 41) & 7) as u16 + 1,
+            channel_mask: 0,
+            encoding: Encoding::S32 { valid_bits: bits },
+        };
+        format.validate()?;
+        Ok(Self { format, block })
+    }
+
+    pub(super) fn largest_block(&self) -> u64 {
+        self.block as u64
+    }
+
+    pub(super) fn frame(&self, packet: &[u8]) -> io::Result<(u64, usize)> {
+        let (&first, mut tail) = packet.split_first().ok_or_else(bad)?;
+        let mut not_cancelled = || false;
+        let header = read_frame_header(
+            &mut Bits::new(&mut tail, &mut not_cancelled), first, self.format, self.block,
+        )?;
+        Ok((header.start, header.count))
     }
 }
 

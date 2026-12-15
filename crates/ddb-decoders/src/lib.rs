@@ -8,18 +8,20 @@ mod flac;
 pub use flac::{native_flac as is_native_flac, verify_flac_md5, FlacMd5};
 mod lossless;
 mod matroska_chapters;
+mod matroska_flac;
 mod mp4_trim;
 mod musepack;
 mod musepack_sv7;
 mod ogg_chapters;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
+use matroska_flac::MatroskaFlac;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use symphonia::core::{
     audio::{AudioBufferRef, SampleBuffer},
     codecs::{
-        Decoder as Codec, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_MP3,
-        CODEC_TYPE_NULL, CODEC_TYPE_VORBIS,
+        Decoder as Codec, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC,
+        CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_VORBIS,
     },
     errors::Error,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
@@ -59,6 +61,21 @@ impl MediaSource for Source {
     fn byte_len(&self) -> Option<u64> {
         self.0.byte_len()
     }
+}
+
+fn probe(mss: MediaSourceStream) -> io::Result<Box<dyn FormatReader>> {
+    symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            mss,
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
+            &MetadataOptions::default(),
+        )
+        .map(|probed| probed.format)
+        .map_err(audio_error)
 }
 
 /// Built-in decoder factory for supported PCM formats.
@@ -108,26 +125,32 @@ impl DecoderFactory for PcmFactory {
             return Ok(aiff::decoder(source, parts));
         }
         let seekable = source.is_seekable();
+        let matroska = seekable
+            && match mp4_trim::get::<4>(source.as_mut(), 0) {
+                Ok(magic) => magic == [0x1a, 0x45, 0xdf, 0xa3],
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+                Err(e) => return Err(e),
+            };
         let edits = if seekable {
-            let edits = mp4_trim::inspect(source.as_mut()).unwrap_or_default();
+            let edits = if matroska {
+                Vec::new()
+            } else {
+                mp4_trim::inspect(source.as_mut()).unwrap_or_default()
+            };
             source.seek(SeekFrom::Start(0))?;
             edits
         } else {
             Vec::new()
         };
-        let mss = MediaSourceStream::new(Box::new(Source(source)), Default::default());
-        let probed = symphonia::default::get_probe()
-            .format(
-                &Hint::new(),
-                mss,
-                &FormatOptions {
-                    enable_gapless: true,
-                    ..Default::default()
-                },
-                &MetadataOptions::default(),
-            )
-            .map_err(audio_error)?;
-        let reader = probed.format;
+        let source = Source(source);
+        let (media, seek_bytes): (Box<dyn MediaSource>, _) = if matroska {
+            let (source, budget) = matroska_flac::capped_source(source);
+            (source, Some(budget))
+        } else {
+            (Box::new(source), None)
+        };
+        let mss = MediaSourceStream::new(media, Default::default());
+        let reader = probe(mss)?;
         let track = match stream {
             Some(id) => reader.tracks().iter().find(|t| t.id == id),
             None => reader
@@ -146,8 +169,15 @@ impl DecoderFactory for PcmFactory {
         let codec = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(audio_error)?;
+        let mkv_flac = seek_bytes
+            .filter(|_| params.codec == CODEC_TYPE_FLAC)
+            .map(|budget| {
+                MatroskaFlac::new(params.extra_data.as_deref().unwrap_or_default(), budget)
+            })
+            .transpose()?;
         let mut result = Pcm {
-            reader,
+            reader: Some(reader),
+            mkv_flac,
             codec,
             track_id,
             seekable,
@@ -247,7 +277,8 @@ impl PcmBlock {
 }
 
 struct Pcm {
-    reader: Box<dyn FormatReader>,
+    reader: Option<Box<dyn FormatReader>>,
+    mkv_flac: Option<MatroskaFlac>,
     codec: Box<dyn Codec>,
     track_id: u32,
     seekable: bool,
@@ -289,9 +320,15 @@ fn timestamp_to_frame(tb: Option<TimeBase>, ts: u64, rate: u32) -> io::Result<u6
 }
 
 impl Pcm {
+    fn reader(&mut self) -> io::Result<&mut Box<dyn FormatReader>> {
+        self.reader
+            .as_mut()
+            .ok_or_else(|| err(ErrorKind::InvalidData, "audio reader could not be reopened"))
+    }
+
     fn decode_packet(&mut self) -> io::Result<bool> {
         loop {
-            let packet = match self.reader.next_packet() {
+            let packet = match self.reader()?.next_packet() {
                 Ok(packet) => packet,
                 Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
                 Err(e) => return Err(audio_error(e)),
@@ -300,6 +337,9 @@ impl Pcm {
                 continue;
             }
             let decoded = self.codec.decode(&packet).map_err(audio_error)?;
+            if let Some(timeline) = &mut self.mkv_flac {
+                timeline.packet(packet.buf(), packet.ts(), decoded.frames())?;
+            }
             let spec = *decoded.spec();
             let channels = u16::try_from(spec.channels.count())
                 .map_err(|_| err(ErrorKind::InvalidData, "invalid channel count"))?;
@@ -393,7 +433,7 @@ impl Decoder for Pcm {
     }
 
     fn seek(&mut self, absolute: u64) -> io::Result<()> {
-        if absolute == self.pos {
+        if absolute == self.pos && self.mkv_flac.is_none() {
             return Ok(());
         }
         if self.total.is_some_and(|n| absolute > n) {
@@ -401,6 +441,9 @@ impl Decoder for Pcm {
         }
         if !self.seekable {
             return Err(err(ErrorKind::Unsupported, "source is not seekable"));
+        }
+        if self.mkv_flac.is_some() {
+            return self.seek_matroska_flac(absolute);
         }
         if self.total == Some(absolute) {
             self.pos = absolute;
@@ -431,15 +474,10 @@ impl Decoder for Pcm {
         let ts = ts
             .checked_add(self.start_ts)
             .ok_or_else(|| err(ErrorKind::InvalidInput, "timestamp overflow"))?;
+        let track_id = self.track_id;
         let mut seek = self
-            .reader
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::TimeStamp {
-                    ts,
-                    track_id: self.track_id,
-                },
-            )
+            .reader()?
+            .seek(SeekMode::Accurate, SeekTo::TimeStamp { ts, track_id })
             .map_err(audio_error)?;
         let mut found = timestamp_to_frame(
             self.time_base,
@@ -447,13 +485,14 @@ impl Decoder for Pcm {
             self.format.rate,
         )?;
         if found > absolute {
+            let start_ts = self.start_ts;
             seek = self
-                .reader
+                .reader()?
                 .seek(
                     SeekMode::Accurate,
                     SeekTo::TimeStamp {
-                        ts: self.start_ts,
-                        track_id: self.track_id,
+                        ts: start_ts,
+                        track_id,
                     },
                 )
                 .map_err(audio_error)?;
@@ -493,6 +532,16 @@ impl Decoder for Pcm {
     }
 
     fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+        if self
+            .mkv_flac
+            .as_ref()
+            .is_some_and(|track| !track.positioned())
+        {
+            return Err(err(
+                ErrorKind::InvalidInput,
+                "Matroska FLAC must be repositioned before reading",
+            ));
+        }
         if self.total == Some(self.pos) {
             return Ok(0);
         }
