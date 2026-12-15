@@ -78,10 +78,29 @@ impl AppearancePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        model::PlaylistModel,
+        playlist::{PlaylistPane, PlaylistSettings},
+    };
+    use ddb_plugin_api::{Entry, EntryId, Track, TrackKey, TrackRange};
     use gtk::{gio, glib};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    fn collect_positions(root: &gtk::Widget, relative_to: &gtk::Widget, y: &mut Vec<f32>) {
+        if root.has_css_class("ddb-track-cells") && root.is_mapped() && root.height() > 0 {
+            if let Some(rect) = root.compute_bounds(relative_to) {
+                y.push(rect.y());
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child.take() {
+            child = widget.next_sibling();
+            collect_positions(&widget, relative_to, y);
+        }
+    }
 
     #[test]
-    fn gtk_playlist_spacing_changes_row_measurement_without_changing_text() {
+    fn gtk_playlist_spacing_changes_actual_virtualized_row_pitch() {
         if std::env::var("DDB_TEST_APPEARANCE_GTK").as_deref() != Ok("1") {
             return;
         }
@@ -91,13 +110,27 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
+        let rows: Arc<[Entry]> = (1..=6)
+            .map(|i| Entry {
+                id: EntryId(i),
+                track: Arc::new(Track {
+                    key: TrackKey {
+                        uri: format!("/synthetic/track-{i}.wav"),
+                        stream: None,
+                        range: TrackRange::default(),
+                    },
+                    sample_rate: Some(48_000),
+                    tags: BTreeMap::from([("title".into(), vec![format!("Track {i}")])]),
+                    cue: None,
+                }),
+            })
+            .collect();
         let measure = |playlist_density, alternating_rows| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            row.add_css_class("ddb-track-cells");
-            let title = gtk::Label::new(Some("Known playlist title"));
-            row.append(&title);
-            root.append(&row);
+            let source = PlaylistModel::default();
+            source.replace(rows.clone());
+            let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {}).unwrap();
+            root.append(&pane.widget);
             decorate(
                 &root,
                 AppearanceSettings {
@@ -107,27 +140,33 @@ mod tests {
             );
             let window = gtk::ApplicationWindow::builder()
                 .application(&app)
-                .default_width(400)
-                .default_height(140)
+                .default_width(800)
+                .default_height(380)
                 .child(&root)
                 .build();
             crate::chrome::style(&window);
             window.present();
+            let view: &gtk::Widget = pane.view.upcast_ref();
             let context = glib::MainContext::default();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while row.height() == 0 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let starts = loop {
+                let mut starts = Vec::new();
+                collect_positions(view, view, &mut starts);
+                if starts.len() == rows.len() {
+                    starts.sort_by(f32::total_cmp);
+                    break starts;
+                }
                 context.iteration(false);
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "row was not allocated"
+                    "playlist rows were not allocated"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            };
             assert_eq!(root.has_css_class("ddb-alternating"), alternating_rows);
-            assert_eq!(title.text(), "Known playlist title");
-            let height = row.height();
+            let pitch = (starts[5] - starts[0]) / 5.0;
             window.close();
-            height
+            pitch
         };
         let compact = measure(PlaylistDensity::Compact, true);
         let normal = measure(PlaylistDensity::Normal, false);

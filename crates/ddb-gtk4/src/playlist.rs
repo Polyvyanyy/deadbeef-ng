@@ -606,7 +606,9 @@ fn make_columns(
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let stack = gtk::Stack::new();
+        // Recycled rows can display either a track or a group header.
+        // A hidden header must not set the minimum height of compact tracks.
+        let stack = gtk::Stack::builder().vhomogeneous(false).build();
         let group = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(pango::EllipsizeMode::End)
