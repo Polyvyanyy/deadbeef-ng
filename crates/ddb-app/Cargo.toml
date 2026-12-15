@@ -24,8 +24,15 @@ medialib = ["gtk4", "dep:ddb-medialib", "dep:ddb-desktop", "dep:serde_json"]
 pipewire = ["dep:ddb-output-pipewire"]
 alsa = ["dep:ddb-output-alsa"]
 null-output = ["dep:ddb-output-null"]
+remote-api = ["dep:base64", "dep:hex", "dep:httparse", "dep:ring", "dep:serde_json", "dep:subtle", "dep:tungstenite"]
 
 [dependencies]
+base64 = { version = "=0.22.1", optional = true }
+hex = { version = "=0.4.3", optional = true }
+httparse = { version = "=1.10.1", optional = true }
+ring = { version = "=0.17.14", optional = true }
+subtle = { version = "=2.6.1", optional = true }
+tungstenite = { version = "=0.24.0", default-features = false, optional = true }
 ddb-medialib = { path = "../ddb-medialib", optional = true }
 serde_json = { version = "1", optional = true }
 ddb-core = { path = "../ddb-core" }

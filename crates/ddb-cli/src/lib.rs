@@ -15,6 +15,7 @@ pub const HELP: &str =
        deadbeef-rs --seek [+|-]SECONDS
        deadbeef-rs --nowplaying-tf FORMAT
        deadbeef-rs --probe-audio
+       deadbeef-rs --remote-api --remote-token-file FILE [--remote-bind IP:PORT] (optional build)
        deadbeef-rs --help | --version
 ";
 
@@ -51,6 +52,12 @@ pub enum Output {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct RemoteOptions {
+    pub bind: std::net::SocketAddr,
+    pub token_file: PathBuf,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Invocation {
     Help,
     Version,
@@ -60,6 +67,7 @@ pub enum Invocation {
         headless: bool,
         output: Option<Output>,
         paths: Vec<String>,
+        remote: Option<RemoteOptions>,
     },
 }
 
@@ -121,6 +129,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
     let (mut headless, mut output, mut paths, mut positional) = (false, None, Vec::new(), false);
     let mut client = None;
     let mut probe_audio = false;
+    let mut remote_enabled = false;
+    let mut remote_bind = None;
+    let mut remote_token_file = None;
     while let Some(arg) = args.next() {
         if positional || !arg.starts_with('-') {
             paths.push(arg);
@@ -138,6 +149,28 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
                 continue;
             }
             "--probe-audio" => return Err(ParseError("specify --probe-audio once".into())),
+            "--remote-api" if !remote_enabled => {
+                remote_enabled = true;
+                continue;
+            }
+            "--remote-bind" if remote_bind.is_none() => {
+                let address = args
+                    .next()
+                    .ok_or_else(|| ParseError("--remote-bind expects IP:PORT".into()))?;
+                remote_bind =
+                    Some(address.parse().map_err(|_| {
+                        ParseError("--remote-bind expects a numeric IP:PORT".into())
+                    })?);
+                continue;
+            }
+            "--remote-token-file" if remote_token_file.is_none() => {
+                let file = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| ParseError("--remote-token-file expects a path".into()))?;
+                remote_token_file = Some(PathBuf::from(file));
+                continue;
+            }
             "--headless" => {
                 headless = true;
                 continue;
@@ -197,8 +230,28 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
             return Err(ParseError("specify only one control action".into()));
         }
     }
+    let has_remote_options = remote_bind.is_some() || remote_token_file.is_some();
+    let remote = if remote_enabled {
+        let token_file = remote_token_file
+            .ok_or_else(|| ParseError("--remote-api requires --remote-token-file".into()))?;
+        Some(RemoteOptions {
+            bind: remote_bind.unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 8787))),
+            token_file,
+        })
+    } else if has_remote_options {
+        return Err(ParseError(
+            "remote options require explicit --remote-api".into(),
+        ));
+    } else {
+        None
+    };
     if probe_audio {
-        return if client.is_none() && !headless && output.is_none() && paths.is_empty() {
+        return if client.is_none()
+            && !headless
+            && output.is_none()
+            && paths.is_empty()
+            && remote.is_none()
+        {
             Ok(Invocation::ProbeAudio)
         } else {
             Err(ParseError("--probe-audio is a standalone command".into()))
@@ -209,8 +262,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
             headless,
             output,
             paths,
+            remote,
         }),
-        Some(request) if !headless && output.is_none() && paths.is_empty() => {
+        Some(request) if !headless && output.is_none() && paths.is_empty() && remote.is_none() => {
             Ok(Invocation::Client(request))
         }
         Some(_) => Err(ParseError(
@@ -251,6 +305,29 @@ mod tests {
             p(&["--", "--probe-audio"]),
             Ok(Invocation::Start { .. })
         ));
+    }
+
+    #[test]
+    fn remote_requires_explicit_opt_in_and_token_file() {
+        assert!(p(&["--remote-api"]).is_err());
+        assert!(p(&["--remote-token-file", "private"]).is_err());
+        assert!(p(&[
+            "--remote-bind",
+            "localhost:8900",
+            "--remote-api",
+            "--remote-token-file",
+            "private"
+        ])
+        .is_err());
+        assert!(p(&["--status", "--remote-api", "--remote-token-file", "private"]).is_err());
+        let Invocation::Start {
+            remote: Some(remote),
+            ..
+        } = p(&["--remote-api", "--remote-token-file", "private"]).unwrap()
+        else {
+            panic!("explicit remote startup expected")
+        };
+        assert_eq!(remote.bind.to_string(), "127.0.0.1:8787");
     }
 
     #[test]

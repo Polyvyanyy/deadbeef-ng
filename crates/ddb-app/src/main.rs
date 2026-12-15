@@ -7,6 +7,8 @@ mod library;
 mod network;
 mod playback;
 mod preferences;
+#[cfg(feature = "remote-api")]
+mod remote;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
 #[cfg(feature = "gtk4")]
@@ -68,12 +70,14 @@ fn entry() -> io::Result<()> {
             headless,
             output,
             mut paths,
+            remote,
         } => {
+            let remote = prepare_remote(remote)?;
             qualify(&mut paths)?;
             let addr = Address::current()?;
             let server = match addr.listen() {
                 Ok(server) => server,
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse && !headless => {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && !headless && remote.is_none() => {
                     let request = if paths.is_empty() {
                         Request::Raise
                     } else {
@@ -101,7 +105,13 @@ fn entry() -> io::Result<()> {
                 }
                 Err(e) => return Err(e),
             };
-            run(server, headless || !cfg!(feature = "gtk4"), output, paths)?;
+            run(
+                server,
+                headless || !cfg!(feature = "gtk4"),
+                output,
+                paths,
+                remote,
+            )?;
         }
     }
     Ok(())
@@ -152,11 +162,33 @@ fn output_kind(selection: Option<Output>) -> io::Result<Output> {
     }
 }
 
+#[cfg(feature = "remote-api")]
+type PreparedRemote = remote::Prepared;
+#[cfg(not(feature = "remote-api"))]
+type PreparedRemote = ();
+
+fn prepare_remote(options: Option<ddb_cli::RemoteOptions>) -> io::Result<Option<PreparedRemote>> {
+    #[cfg(feature = "remote-api")]
+    {
+        options.map(remote::Prepared::new).transpose()
+    }
+    #[cfg(not(feature = "remote-api"))]
+    {
+        if options.is_some() {
+            return Err(error(
+                "remote-api was not built; no network listener started",
+            ));
+        }
+        Ok(None)
+    }
+}
+
 fn run(
     server: Server,
     headless: bool,
     selection: Option<Output>,
     inputs: Vec<String>,
+    _remote: Option<PreparedRemote>,
 ) -> io::Result<()> {
     #[cfg(feature = "gtk4")]
     if !headless {
@@ -221,6 +253,16 @@ fn run(
         .name("local-control".into())
         .spawn(move || serve(server, &ipc_player, &stop_ipc, &raise_ipc))?;
 
+    #[cfg(feature = "remote-api")]
+    let remote_worker =
+        _remote.and_then(|remote| match remote.start(player.clone(), stop.clone()) {
+            Ok(worker) => Some(worker),
+            Err(err) => {
+                eprintln!("deadbeef-rs: could not start remote control: {err}");
+                None
+            }
+        });
+
     let result = if headless {
         while !stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(15));
@@ -264,6 +306,10 @@ fn run(
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
     let _ = audio.join();
+    #[cfg(feature = "remote-api")]
+    if let Some(remote) = remote_worker {
+        let _ = remote.join();
+    }
     #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
     if let Ok(desktop) = desktop {
         let until = std::time::Instant::now() + Duration::from_millis(250);
