@@ -139,3 +139,128 @@ fn unknown_length_odd_tail_is_bounded_and_dsd512_uses_f32() {
     assert_eq!(count, bits.div_ceil(256));
     assert_eq!(d.total_frames(), Some(count));
 }
+
+#[test]
+fn dsd_analysis_reports_its_own_clock_and_shared_range_boundary() {
+    for base in [2_822_400, 3_072_000] {
+        for multiple in [1, 2, 4, 8] {
+            let rate = base * multiple;
+            let bits = 8193;
+            let (d, meta) = PcmDecoder::for_analysis(Box::new(Dsd {
+                rate,
+                pos: 0,
+                bits,
+                known: true,
+                group: 17,
+            }))
+            .unwrap();
+            assert_eq!(d.format().rate, base / 8);
+            assert_eq!(d.format().encoding, Encoding::F32);
+            assert_eq!(meta.source_bit_rate, rate);
+            assert_eq!(meta.pcm_rate, base / 8);
+            assert_eq!(meta.fir_cutoff_hz, 120_000.0);
+            assert_eq!(
+                d.total_frames(),
+                Some(bits.div_ceil(u64::from(8 * multiple)))
+            );
+            let left = d.map_range(TrackRange::new(0, Some(123)).unwrap()).unwrap();
+            let right = d
+                .map_range(TrackRange::new(123, Some(bits)).unwrap())
+                .unwrap();
+            assert_eq!(left.end, Some(right.start));
+            assert_eq!(right.end, d.total_frames());
+        }
+    }
+    let rejected = PcmDecoder::for_analysis(Box::new(Dsd {
+        rate: 2_800_000,
+        pos: 0,
+        bits: 100,
+        known: true,
+        group: 1,
+    }));
+    assert_eq!(rejected.err().unwrap().kind(), io::ErrorKind::Unsupported);
+}
+
+struct DsdTone {
+    pos: u64,
+    groups: Vec<u8>,
+}
+
+impl Decoder for DsdTone {
+    fn format(&self) -> Format {
+        Format {
+            rate: 2_822_400,
+            encoding: Encoding::DsdMsb,
+            channels: 1,
+            channel_mask: 4,
+        }
+    }
+    fn position(&self) -> u64 {
+        self.pos
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.groups.len() as u64 * 8)
+    }
+    fn seek(&mut self, to: u64) -> io::Result<()> {
+        assert_eq!(to % 8, 0);
+        self.pos = to;
+        Ok(())
+    }
+    fn read(&mut self, out: AudioMut<'_>) -> io::Result<usize> {
+        let AudioMut::Dsd(out) = out else {
+            panic!("native bits expected")
+        };
+        let start = (self.pos / 8) as usize;
+        let n = out.len().min(self.groups.len() - start);
+        out[..n].copy_from_slice(&self.groups[start..start + n]);
+        self.pos += n as u64 * 8;
+        Ok(n * 8)
+    }
+}
+
+#[test]
+fn dsd_analysis_preserves_80khz_but_discloses_its_filtering() {
+    // Generate a synthetic first-order sigma-delta stream with a known
+    // amplitude at 5 kHz, at 80 kHz, and above the analysis FIR cutoff.
+    let freqs = [5_000.0, 80_000.0, 150_000.0];
+    let mut error = 0.0;
+    let mut groups = vec![0; 35_280];
+    for i in 0..groups.len() * 8 {
+        let signal = freqs
+            .iter()
+            .map(|&f| 0.15 * (i as f64 * std::f64::consts::TAU * f / 2_822_400.0).sin())
+            .sum::<f64>();
+        error += signal;
+        if error >= 0.0 {
+            groups[i / 8] |= 0x80 >> (i % 8);
+            error -= 1.0;
+        } else {
+            error += 1.0;
+        }
+    }
+    let (mut d, meta) = PcmDecoder::for_analysis(Box::new(DsdTone { pos: 0, groups })).unwrap();
+    let mut out = vec![0.0; d.total_frames().unwrap() as usize];
+    let mut n = 0;
+    while n < out.len() {
+        let count = d.read(AudioMut::F32(&mut out[n..])).unwrap();
+        assert_ne!(count, 0);
+        n += count;
+    }
+    let stable = &out[3_528..31_752];
+    let levels = freqs.map(|f| {
+        let (cos, sin) = stable
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(c, s), (i, &v)| {
+                let angle = i as f64 * std::f64::consts::TAU * f / f64::from(meta.pcm_rate);
+                (
+                    c + f64::from(v) * angle.cos(),
+                    s + f64::from(v) * angle.sin(),
+                )
+            });
+        2.0 * cos.hypot(sin) / stable.len() as f64
+    });
+    assert!((0.135..0.165).contains(&levels[0]), "{levels:?}");
+    assert!((0.135..0.165).contains(&levels[1]), "{levels:?}");
+    assert!(levels[2] < 0.005, "{levels:?}");
+}

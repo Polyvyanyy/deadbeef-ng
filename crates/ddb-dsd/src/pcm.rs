@@ -7,6 +7,15 @@ fn error(kind: ErrorKind, msg: &str) -> io::Error {
     io::Error::new(kind, msg)
 }
 
+/// Provenance of the analysis PCM. The FIR cutoff is not the Nyquist
+/// frequency; readings near or above it include the filter's attenuation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DsdAnalysis {
+    pub source_bit_rate: u32,
+    pub pcm_rate: u32,
+    pub fir_cutoff_hz: f64,
+}
+
 /// PCM frame zero is the compensated input origin. The integer presentation
 /// delay is rounded to the nearest output frame; the residual phase error is
 /// at most half one PCM frame. Seeks reproduce sequential output samples,
@@ -39,6 +48,38 @@ impl PcmDecoder {
         }
         let cutoff = 30_000.0f64.min(f64::from(rate / divisor) * 0.4);
         Self::new(source, divisor, cutoff, 0.0, Encoding::F32)
+    }
+
+    /// Wideband 32-bit float presentation for offline analysis, not
+    /// playback. Preserves ultrasonic components in the FIR passband and
+    /// publishes the actual rate and cutoff. Map native bit ranges using
+    /// `map_range` before passing the PCM to an analyzer.
+    pub fn for_analysis(source: Box<dyn Decoder>) -> io::Result<(Self, DsdAnalysis)> {
+        let format = source.format();
+        if format.encoding != Encoding::DsdMsb {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "DSD analysis requires native DSD",
+            ));
+        }
+        let (pcm_rate, divisor) = [352_800, 384_000]
+            .into_iter()
+            .find_map(|rate| {
+                let ratio = format.rate / rate;
+                (format.rate % rate == 0 && matches!(ratio, 8 | 16 | 32 | 64))
+                    .then_some((rate, ratio))
+            })
+            .ok_or_else(|| error(ErrorKind::Unsupported, "unsupported DSD analysis bit rate"))?;
+        let fir_cutoff_hz = 120_000.0;
+        let pcm = Self::new(source, divisor, fir_cutoff_hz, 0.0, Encoding::F32)?;
+        Ok((
+            pcm,
+            DsdAnalysis {
+                source_bit_rate: format.rate,
+                pcm_rate,
+                fir_cutoff_hz,
+            },
+        ))
     }
 
     pub fn new(
