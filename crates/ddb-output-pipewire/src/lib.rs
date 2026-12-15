@@ -3,7 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use ddb_plugin_api::{
-    AudioOutput, BitOrder, DsdWord, OutputDevice, OutputError, Render, WireEncoding, WireFormat,
+    AudioOutput, BitOrder, DsdWord, OutputDevice, OutputDiagnostics, OutputError, Render,
+    WireEncoding, WireFormat,
 };
 use pipewire::{self as pw, properties::properties, spa};
 use pw::stream::{Stream, StreamFlags, StreamState};
@@ -28,6 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod diagnostics;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const ITERATION: Duration = Duration::from_millis(8);
 
@@ -46,6 +49,7 @@ pub struct PipeWireOutput {
     error: Option<Receiver<OutputError>>,
     delay: Arc<AtomicU64>,
     graph_rate: Arc<AtomicU64>,
+    evidence: Arc<diagnostics::Evidence>,
     format: Option<WireFormat>,
     /// DoP is raw PCM to the graph. Only enable it for a known DoP-capable
     /// physical endpoint; it is never inferred from an integer sample width.
@@ -69,6 +73,7 @@ fn open_core() -> Result<(pw::main_loop::MainLoopRc, pw::core::CoreRc), OutputEr
 }
 
 struct Sink {
+    global_id: u32,
     device: OutputDevice,
     serial: Option<String>,
 }
@@ -97,6 +102,7 @@ fn sinks(
             let hardware =
                 props.get("device.api") == Some("alsa") || props.get("api.alsa.path").is_some();
             collect.borrow_mut().push(Sink {
+                global_id: global.id,
                 device: OutputDevice {
                     id: id.into(),
                     name: name.into(),
@@ -411,6 +417,7 @@ struct Task {
     control: Receiver<Control>,
     delay: Arc<AtomicU64>,
     graph_rate: Arc<AtomicU64>,
+    evidence: Arc<diagnostics::Evidence>,
 }
 
 fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
@@ -422,6 +429,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         control,
         delay,
         graph_rate,
+        evidence,
     } = task;
     let pod = format_pod(format)?;
     let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
@@ -436,7 +444,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         "node.rate" => format!("1/{}", format.rate),
     };
     let named_sink = device.is_some();
-    if let Some(device) = device {
+    let sink_id = if let Some(device) = device {
         let selected = sinks(&loop_, &core)?
             .into_iter()
             .find(|sink| {
@@ -451,12 +459,15 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         );
         props.insert("node.dont-fallback", "true");
         props.insert("node.dont-move", "true");
-    }
-    let exact_rate = strict_pcm
-        || matches!(
-            format.encoding,
-            WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le
-        );
+        Some(selected.global_id)
+    } else {
+        None
+    };
+    let dop = matches!(
+        format.encoding,
+        WireEncoding::Dop24PackedLe | WireEncoding::DopS32Le
+    );
+    let exact_rate = strict_pcm || dop;
     if format.is_passthrough() || strict_pcm {
         props.insert("node.exclusive", "true");
         props.insert("node.dont-fallback", "true");
@@ -501,13 +512,17 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     let check = negotiated.clone();
     let clock = Arc::new(AtomicBool::new(!exact_rate));
     let check_clock = clock.clone();
+    let check_path = evidence.clone();
     let _process = stream
         .add_local_listener_with_user_data(None::<Box<dyn Render>>)
         .process(move |stream, source| {
             if source.is_none() {
                 *source = render.pop().ok();
             }
-            let src = if check.load(Ordering::Acquire) && check_clock.load(Ordering::Acquire) {
+            let src = if check.load(Ordering::Acquire)
+                && check_clock.load(Ordering::Acquire)
+                && (!dop || check_path.permits_dop())
+            {
                 source.as_deref_mut()
             } else {
                 None
@@ -543,6 +558,9 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         loop_.loop_().iterate(ITERATION);
     }
     stream.set_active(false).map_err(backend)?;
+    let monitor = sink_id.and_then(|id| {
+        diagnostics::Monitor::new(&core, stream.node_id(), id, format, evidence.clone()).ok()
+    });
     let _ = ready.send(Ok(()));
     let mut drain = None::<(Instant, Reply)>;
     let mut active_at = None;
@@ -589,6 +607,9 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
             return Err(backend("invalid mapped PipeWire buffer or render report"));
         }
         loop_.loop_().iterate(ITERATION);
+        if let Some(monitor) = &monitor {
+            monitor.publish();
+        }
         if let Some(time) = stream_time(&stream) {
             delay.store(device_delay(&time, format.rate), Ordering::Relaxed);
             let hz = time
@@ -602,11 +623,36 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
                 clock.store(exact_clock(&time, format.rate), Ordering::Release);
             }
         }
-        if exact_rate
-            && active_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(800))
-            && !clock.load(Ordering::Acquire)
-        {
-            return Err(OutputError::Unsupported(format));
+        if let Some(active_at) = active_at {
+            let waited = active_at.elapsed() >= Duration::from_millis(800);
+            if dop {
+                if evidence.sink_volume_unity() == Some(false) {
+                    return Err(backend("PipeWire DoP blocked: the selected sink is muted or its volume is not 100%. Set its volume to 100% and unmute it before retrying."));
+                }
+                if evidence.raw_link_verified() == Some(false) {
+                    return Err(backend("PipeWire DoP blocked: the selected sink did not negotiate a direct, exact raw link. Use a PipeWire path without DSP conversion."));
+                }
+                if waited && !clock.load(Ordering::Acquire) {
+                    let actual = graph_rate.load(Ordering::Relaxed);
+                    let observed = if actual == 0 {
+                        "unknown".to_owned()
+                    } else {
+                        format!("{actual} Hz")
+                    };
+                    return Err(backend(format!(
+                        "PipeWire DoP blocked: graph clock is {observed}, expected {} Hz. A drop-in example for ~/.config/pipewire/pipewire.conf.d/99-ddb-dop.conf: context.properties = {{ default.clock.allowed-rates = [ 44100 48000 {} ] }}",
+                        format.rate, format.rate
+                    )));
+                }
+                if waited && evidence.raw_link_verified() != Some(true) {
+                    return Err(backend("PipeWire DoP blocked: the direct raw link to the selected sink could not be verified."));
+                }
+                if waited && !evidence.volume_checked() {
+                    return Err(backend("PipeWire DoP blocked: the selected sink could not be inspected for software volume."));
+                }
+            } else if exact_rate && waited && !clock.load(Ordering::Acquire) {
+                return Err(OutputError::Unsupported(format));
+            }
         }
     }
     let _ = stream.set_active(false);
@@ -665,6 +711,7 @@ impl AudioOutput for PipeWireOutput {
             control,
             delay: self.delay.clone(),
             graph_rate: self.graph_rate.clone(),
+            evidence: self.evidence.clone(),
         };
         let worker = thread::Builder::new()
             .name("pipewire-output".into())
@@ -732,6 +779,7 @@ impl AudioOutput for PipeWireOutput {
         }
         self.delay.store(0, Ordering::Relaxed);
         self.graph_rate.store(0, Ordering::Relaxed);
+        self.evidence.reset();
         self.error = None;
         self.render = None;
         self.format = None;
@@ -740,6 +788,14 @@ impl AudioOutput for PipeWireOutput {
 
     fn poll_error(&mut self) -> Option<OutputError> {
         self.error.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+
+    fn diagnostics(&self) -> OutputDiagnostics {
+        OutputDiagnostics {
+            graph_rate_hz: self.graph_rate_hz(),
+            sink_volume_unity: self.evidence.sink_volume_unity(),
+            raw_link_verified: self.evidence.raw_link_verified(),
+        }
     }
 }
 
