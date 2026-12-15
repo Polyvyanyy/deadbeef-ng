@@ -31,8 +31,8 @@ pub use visual::{VisualRead, VisualWindow};
 mod playback;
 pub use playback::EqOverrideRemoval;
 pub use playback::{
-    DsdMode, PcmProcessingSnapshot, PcmStages, Playback, PlaybackError, PlaybackOptions,
-    PlaybackPosition, PlaybackSegment, PlaybackStatus, ReplayGainEvidence,
+    DsdMode, OutgoingPcmTail, PcmProcessingSnapshot, PcmStages, Playback, PlaybackError,
+    PlaybackOptions, PlaybackPosition, PlaybackSegment, PlaybackStatus, ReplayGainEvidence,
 };
 
 mod fallback;

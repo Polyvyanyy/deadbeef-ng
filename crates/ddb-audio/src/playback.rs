@@ -128,6 +128,15 @@ pub struct PlaybackSegment {
     pub pregap_frames: u64,
 }
 
+/// Optional physical continuation of the outgoing decoder after its visible
+/// program. Units are per-channel frames on that decoder's unchanged PCM
+/// clock. The authored silence is separate from both source and format pre-roll.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutgoingPcmTail {
+    pub range: TrackRange,
+    pub authored_silence_frames: u64,
+}
+
 /// Result of removing one playlist entry's graphic EQ override.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EqOverrideRemoval {
@@ -379,6 +388,19 @@ struct AuthoredPregap {
     frames: u64,
 }
 
+#[derive(Clone, Copy)]
+struct OutgoingTail {
+    plan: OutgoingPcmTail,
+    silence_at_entry: u64,
+    committed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TailCheckpoint {
+    position: u64,
+    remaining: OutgoingTail,
+}
+
 struct Session {
     decoder: Box<dyn Decoder>,
     source: Format,
@@ -386,6 +408,8 @@ struct Session {
     pregaps: Vec<u64>,
     written_gaps: Vec<AuthoredPregap>,
     paused_pregap: Option<AuthoredPregap>,
+    outgoing_tail: Option<OutgoingTail>,
+    paused_tail: Option<TailCheckpoint>,
     gap_seen: Option<usize>,
     gap_pending: u64,
     active_segment: usize,
@@ -529,6 +553,8 @@ impl Session {
             pregaps,
             written_gaps: Vec::new(),
             paused_pregap: None,
+            outgoing_tail: None,
+            paused_tail: None,
             gap_seen: None,
             gap_pending: 0,
             active_segment: 0,
@@ -690,14 +716,52 @@ impl Session {
         });
     }
 
+    fn can_hold_outgoing_tail(&self) -> bool {
+        let exact_precision = match self.source.encoding {
+            Encoding::S32 { valid_bits } => {
+                integer_wire_bits(self.wire.encoding).is_some_and(|bits| bits >= valid_bits)
+            }
+            Encoding::F32 => self.wire.encoding == WireEncoding::F32Le,
+            Encoding::DsdMsb => false,
+        };
+        exact_precision
+            && self.source.rate == self.wire.rate
+            && self.source.channels == self.wire.channels
+            && self.source.channel_mask == self.wire.channel_mask
+            && !self.float_processing()
+    }
+
+    fn remember_paused_tail(&mut self, output_delay: u64) -> Result<(), PlaybackError> {
+        let Some(tail) = self.outgoing_tail else {
+            return Ok(());
+        };
+        let (_, heard) = self.producer.position(output_delay)?;
+        let (position, gap) = self.source_position(heard);
+        let silence_at_entry = if !tail.committed || position < tail.plan.range.start {
+            tail.silence_at_entry
+        } else {
+            gap.map_or(0, |gap| gap.frames)
+        };
+        self.paused_tail = Some(TailCheckpoint {
+            position,
+            remaining: OutgoingTail {
+                silence_at_entry,
+                committed: false,
+                ..tail
+            },
+        });
+        Ok(())
+    }
+
     fn decode(
         &mut self,
         gain: &mut f64,
         requested_gain: f64,
         effects: &Effects,
+        allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
     ) -> Result<(), PlaybackError> {
         // Never seek or restart at an adjacent segment in the same image.
-        loop {
+        let end = loop {
             if self.gap_seen != Some(self.active_segment) {
                 self.gap_seen = Some(self.active_segment);
                 self.stage_pregap(self.pregaps[self.active_segment]);
@@ -713,21 +777,41 @@ impl Session {
                 }
                 return Ok(());
             }
-            if self.range().end != Some(self.next) {
-                break;
-            }
+            let program_end = self.range().end;
             if self.active_segment + 1 == self.segments.len() {
+                if program_end.is_none_or(|end| self.next < end) {
+                    break program_end;
+                }
+                if let Some(tail) = self.outgoing_tail.as_mut() {
+                    if !tail.committed {
+                        if !allow_tail(tail.plan) {
+                            self.outgoing_tail = None;
+                            self.finish()?;
+                            return Ok(());
+                        }
+                        tail.committed = true;
+                        let silence = tail.silence_at_entry;
+                        self.stage_pregap(silence);
+                        continue;
+                    }
+                    if tail.plan.range.end.is_some_and(|end| self.next < end) {
+                        break tail.plan.range.end;
+                    }
+                }
                 self.finish()?;
                 return Ok(());
             }
+            if program_end != Some(self.next) {
+                break program_end;
+            }
             self.active_segment += 1;
-        }
+        };
         let block_units = if self.source.encoding == Encoding::DsdMsb {
             DSD_BLOCK_BYTES * 8
         } else {
             BLOCK
         };
-        let units = self.range().end.map_or(block_units, |end| {
+        let units = end.map_or(block_units, |end| {
             (end - self.next).min(block_units as u64) as usize
         });
         let channels = usize::from(self.source.channels);
@@ -750,6 +834,13 @@ impl Session {
             return Err(invalid("decoder returned more frames than requested"));
         }
         if count == 0 {
+            if self.outgoing_tail.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "outgoing PCM source ended before its verified extent",
+                )
+                .into());
+            }
             self.finish()?;
             return Ok(());
         }
@@ -879,6 +970,11 @@ impl Session {
         // The decoder contract returns source bits; if an unaligned request
         // at a track boundary read ahead, restore the exact starting bit.
         if self.decoder.position() != self.next {
+            if self.outgoing_tail.is_some() {
+                return Err(invalid(
+                    "outgoing PCM decoder did not keep its exact cursor",
+                ));
+            }
             self.decoder.seek(self.next)?;
         }
         Ok(())
@@ -996,6 +1092,7 @@ impl Session {
         gain: &mut f64,
         requested: f64,
         effects: &Effects,
+        allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
     ) -> Result<(), PlaybackError> {
         for _ in 0..16 {
             if self.output_sent < self.output.len() {
@@ -1036,7 +1133,7 @@ impl Session {
             if self.producer.free_frames() == 0 {
                 break;
             }
-            self.decode(gain, requested, effects)?;
+            self.decode(gain, requested, effects, allow_tail)?;
         }
         Ok(())
     }
@@ -1080,6 +1177,7 @@ pub struct Playback {
     rate_override: Option<u32>,
     format_preroll_ms: u32,
     last_started_wire: Option<WireFormat>,
+    drained_outgoing_tail_epoch: Option<u64>,
     effects: Effects,
     visualization_enabled: bool,
 }
@@ -1099,6 +1197,7 @@ impl Playback {
             rate_override: None,
             format_preroll_ms: 0,
             last_started_wire: None,
+            drained_outgoing_tail_epoch: None,
             effects: Effects::default(),
             visualization_enabled: false,
         }
@@ -1327,6 +1426,7 @@ impl Playback {
             .ok_or_else(|| invalid("no track loaded"))?;
         TrackRange::new(range.start, range.end)?;
         if session.finalized
+            || session.outgoing_tail.is_some()
             || session.segments.last().and_then(|(_, r)| r.end) != Some(range.start)
         {
             return Err(invalid(
@@ -1338,8 +1438,74 @@ impl Playback {
         Ok(())
     }
 
+    /// Arm one terminal tail against the currently open transport epoch.
+    ///
+    /// The caller must verify the exact outgoing source and its seekability.
+    /// This first path supports a single finite PCM program without an
+    /// existing authored gap, at unchanged rate, layout and precision, and
+    /// without a float DSP stage. The tail must continue exactly to the
+    /// opened decoder's known EOF. A finalized or released session cannot
+    /// accept a late tail. Explicit seek or stop discards it.
+    pub fn arm_outgoing_pcm_tail(
+        &mut self,
+        expected_epoch: u64,
+        plan: OutgoingPcmTail,
+    ) -> Result<(), PlaybackError> {
+        if self.current.epoch != expected_epoch || self.released {
+            return Err(invalid("outgoing PCM tail transport is no longer current"));
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| invalid("no outgoing PCM program is open"))?;
+        if session.finalized
+            || session.outgoing_tail.is_some()
+            || session.segments.len() != 1
+            || session.pregaps[0] != 0
+            || !session.can_hold_outgoing_tail()
+            || !session.range().len().is_some_and(|len| len > 0)
+            || session.range().end != Some(plan.range.start)
+            || !plan.range.end.is_some_and(|end| {
+                end > plan.range.start
+                    && Some(end) == session.decoder.total_frames()
+                    && end.checked_add(plan.authored_silence_frames).is_some()
+            })
+        {
+            return Err(invalid("unsupported or nonadjacent outgoing PCM tail"));
+        }
+        session.outgoing_tail = Some(OutgoingTail {
+            plan,
+            silence_at_entry: plan.authored_silence_frames,
+            committed: false,
+        });
+        Ok(())
+    }
+
+    /// True only after the authorized tail in this epoch reached its full
+    /// extent, the output acknowledged drain, and stop succeeded.
+    pub fn outgoing_pcm_tail_drained(&self, epoch: u64) -> bool {
+        self.drained_outgoing_tail_epoch == Some(epoch)
+    }
+
     pub fn poll(&mut self) -> Result<PlaybackPosition, PlaybackError> {
-        let result = self.poll_inner();
+        self.poll_with_outgoing_pcm_tail(|_, _| false)
+    }
+
+    /// Ask the control owner for one admission decision at the program
+    /// boundary, before writing any part of the tail. An ordinary poll omits
+    /// an unapproved tail. The gate does not run in the render callback;
+    /// it must not block on media or device I/O.
+    ///
+    /// After admission, no queued frames can be revoked by changing the
+    /// predicate. Explicit seek or stop discards the stream as usual.
+    /// Released pause may recreate the transport and ask again in a new
+    /// epoch for only the not-yet-played part; ordinary cork/resume does not.
+    pub fn poll_with_outgoing_pcm_tail(
+        &mut self,
+        mut allow: impl FnMut(u64, OutgoingPcmTail) -> bool,
+    ) -> Result<PlaybackPosition, PlaybackError> {
+        let epoch = self.current.epoch;
+        let result = self.poll_inner(&mut |tail| allow(epoch, tail));
         if result.is_err() {
             let diagnostics = self.output.diagnostics();
             let _ = self.stop();
@@ -1348,7 +1514,10 @@ impl Playback {
         result
     }
 
-    fn poll_inner(&mut self) -> Result<PlaybackPosition, PlaybackError> {
+    fn poll_inner(
+        &mut self,
+        allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
+    ) -> Result<PlaybackPosition, PlaybackError> {
         if let Some(error) = self.output.poll_error() {
             return Err(error.into());
         }
@@ -1362,7 +1531,12 @@ impl Playback {
             }
             return Ok(self.current);
         }
-        session.push(&mut self.gain, self.requested_gain, &self.effects)?;
+        session.push(
+            &mut self.gain,
+            self.requested_gain,
+            &self.effects,
+            allow_tail,
+        )?;
         if session.render.is_some()
             && (session.finalized
                 || session.producer.written_frames() >= session.buffering_frames as u64)
@@ -1407,6 +1581,12 @@ impl Playback {
         self.current.underrun_frames = stats.underrun_frames;
         if stats.complete {
             self.output.stop()?;
+            if session
+                .outgoing_tail
+                .is_some_and(|tail| tail.committed && tail.plan.range.end == Some(session.next))
+            {
+                self.drained_outgoing_tail_epoch = Some(self.current.epoch);
+            }
             self.session = None;
             self.current.status = PlaybackStatus::Stopped;
             self.current.ended = true;
@@ -1425,7 +1605,12 @@ impl Playback {
             || self.output.set_active(false).is_err();
         // Take the checkpoint while corking, before a later release discards
         // the backend's delay. An unreleased resume keeps the same queue.
-        if session.can_checkpoint_pregap() {
+        if session.outgoing_tail.is_some() {
+            if let Err(error) = session.remember_paused_tail(self.output.delay_frames()) {
+                self.stop()?;
+                return Err(error);
+            }
+        } else if session.can_checkpoint_pregap() {
             session.remember_paused_pregap(self.output.delay_frames());
         }
         if release {
@@ -1443,9 +1628,13 @@ impl Playback {
         }
         if self.released {
             self.released = false;
+            let tail = self.session.as_ref().and_then(|s| s.paused_tail);
             let pregap = self.session.as_ref().and_then(|s| s.paused_pregap);
-            let absolute = pregap.map_or(self.current.absolute_frames, |gap| gap.start);
-            self.seek_inner(absolute, pregap)?;
+            let absolute = tail.map_or_else(
+                || pregap.map_or(self.current.absolute_frames, |gap| gap.start),
+                |tail| tail.position,
+            );
+            self.seek_inner(absolute, pregap, tail)?;
         } else {
             self.output.set_active(true)?;
             self.current.status = PlaybackStatus::Playing;
@@ -1454,23 +1643,26 @@ impl Playback {
     }
 
     pub fn seek(&mut self, absolute: u64) -> Result<(), PlaybackError> {
-        self.seek_inner(absolute, None)
+        self.seek_inner(absolute, None, None)
     }
 
     fn seek_inner(
         &mut self,
         absolute: u64,
         resume_pregap: Option<AuthoredPregap>,
+        resume_tail: Option<TailCheckpoint>,
     ) -> Result<(), PlaybackError> {
         let Some(old) = self.session.take() else {
             return Err(invalid("no track loaded"));
         };
-        let at = match resume_pregap {
-            Some(gap) => Some(gap.segment),
-            None => old
-                .segments
+        let at = if resume_tail.is_some() {
+            Some(0)
+        } else if let Some(gap) = resume_pregap {
+            Some(gap.segment)
+        } else {
+            old.segments
                 .iter()
-                .rposition(|(_, r)| r.start <= absolute && r.end.is_none_or(|end| absolute <= end)),
+                .rposition(|(_, r)| r.start <= absolute && r.end.is_none_or(|end| absolute <= end))
         };
         let Some(at) = at else {
             self.session = Some(old);
@@ -1481,8 +1673,17 @@ impl Playback {
         self.output.stop()?;
         self.current.epoch = self.current.epoch.wrapping_add(1);
         self.current.status = PlaybackStatus::Stopped;
-        decoder.seek(absolute)?;
+        self.drained_outgoing_tail_epoch = None;
+        if resume_tail.is_none() || decoder.position() != absolute {
+            decoder.seek(absolute)?;
+        }
         let wire = self.negotiate(decoder.format())?;
+        if resume_tail.is_some() && wire != old.wire {
+            self.stop()?;
+            return Err(invalid(
+                "outgoing PCM tail cannot resume on a different wire format",
+            ));
+        }
         let mut next = match Session::start(
             decoder,
             old.segments,
@@ -1505,10 +1706,18 @@ impl Playback {
         if let Some(gap) = resume_pregap {
             next.stage_pregap(gap.frames);
         }
+        if let Some(tail) = resume_tail {
+            if !next.can_hold_outgoing_tail() {
+                self.stop()?;
+                return Err(invalid("outgoing PCM tail can no longer resume exactly"));
+            }
+            next.outgoing_tail = Some(tail.remaining);
+        }
         let range = next.range();
+        let visible = range.end.map_or(absolute, |end| absolute.min(end));
         self.current.entry = Some(next.segments[at].0);
-        self.current.absolute_frames = absolute;
-        self.current.position_frames = absolute - range.start;
+        self.current.absolute_frames = visible;
+        self.current.position_frames = visible - range.start;
         self.current.length_frames = range.len();
         self.current.status = PlaybackStatus::Buffering;
         self.current.underrun_frames = 0;
@@ -1527,6 +1736,7 @@ impl Playback {
     pub fn stop(&mut self) -> Result<(), PlaybackError> {
         let epoch = self.current.epoch.wrapping_add(1);
         self.session = None;
+        self.drained_outgoing_tail_epoch = None;
         self.last_output_failure = OutputDiagnostics::default();
         self.paused_at = None;
         self.released = false;
