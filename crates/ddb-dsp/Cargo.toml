@@ -8,5 +8,6 @@ license.workspace = true
 
 [dependencies]
 ddb-plugin-api.workspace = true
+ebur128 = "=0.1.11"
 rubato = "=0.16.2"
 rustfft = "=6.4.1"

@@ -618,6 +618,7 @@ name = "ddb-dsp"
 version = "0.1.0"
 dependencies = [
  "ddb-plugin-api",
+ "ebur128",
  "rubato",
  "rustfft",
 ]

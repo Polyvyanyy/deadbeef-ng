@@ -340,3 +340,6 @@ pub use tempo::PitchTempo;
 
 mod spectrogram;
 pub use spectrogram::{analyze_spectrogram, Spectrogram, SpectrogramOptions};
+
+mod live_meter;
+pub use live_meter::{LiveChannelLevel, LiveLevels, LiveMeter};
