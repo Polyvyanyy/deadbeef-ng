@@ -723,6 +723,19 @@ impl Playback {
         Ok(self.output.devices()?)
     }
 
+    /// Format accepted by the currently open output. This can be available
+    /// before rendering starts or while the open output is paused. A released,
+    /// stopped, or failed output has no negotiated format.
+    ///
+    /// The rate is in transport frames per second, not the position clock,
+    /// a sound server's graph clock, or the DAC's hardware rate.
+    pub fn negotiated_format(&self) -> Option<WireFormat> {
+        if self.released {
+            return None;
+        }
+        self.session.as_ref().map(|session| session.wire)
+    }
+
     fn negotiate(&mut self, input: Format) -> Result<WireFormat, PlaybackError> {
         let mut unsupported = None;
         let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
@@ -1276,6 +1289,7 @@ mod tests {
     struct Harness {
         trace: Arc<Mutex<Trace>>,
         reject_rate: Option<u32>,
+        reject_encoding: Option<WireEncoding>,
         source: Option<Box<dyn Render>>,
         active: bool,
     }
@@ -1297,7 +1311,9 @@ mod tests {
             ));
             let mut trace = self.trace.lock().unwrap();
             trace.requests.push(requested);
-            if self.reject_rate == Some(requested.rate) {
+            if self.reject_rate == Some(requested.rate)
+                || self.reject_encoding == Some(requested.encoding)
+            {
                 return Err(OutputError::Unsupported(requested));
             }
             trace.opens += 1;
@@ -1461,6 +1477,66 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_format_reports_the_candidate_accepted_by_the_fallback_output() {
+        let primary = Harness {
+            reject_rate: Some(96_000),
+            ..Default::default()
+        };
+        let primary_trace = primary.trace.clone();
+        let alternate = Harness {
+            reject_encoding: Some(WireEncoding::F32Le),
+            ..Default::default()
+        };
+        let alternate_trace = alternate.trace.clone();
+        let mut output = crate::FallbackOutput::default();
+        output.register("primary", Box::new(primary)).unwrap();
+        output.register("alternate", Box::new(alternate)).unwrap();
+        let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+
+        playback.set_rate_override(Some(96_000)).unwrap();
+        assert_eq!(playback.negotiated_format(), None);
+        playback
+            .play_segments(
+                Box::new(FloatPcm {
+                    rate: 44_100,
+                    samples: vec![0.5; 200],
+                    at: 0,
+                }),
+                &[PlaybackSegment {
+                    entry: EntryId(1),
+                    range: TrackRange::new(0, Some(200)).unwrap(),
+                    pregap_frames: 0,
+                }],
+            )
+            .unwrap();
+        let expected = WireFormat {
+            rate: 96_000,
+            channels: 1,
+            channel_mask: 0,
+            encoding: WireEncoding::S32Le,
+        };
+        assert_eq!(playback.negotiated_format(), Some(expected));
+        assert_eq!(playback.poll().unwrap().rate_hz, 44_100);
+        assert_eq!(playback.negotiated_format(), Some(expected));
+        for (trace, opens) in [(primary_trace, 0), (alternate_trace, 1)] {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, opens);
+            assert_eq!(
+                trace.requests,
+                [
+                    WireFormat {
+                        encoding: WireEncoding::F32Le,
+                        ..expected
+                    },
+                    expected,
+                ]
+            );
+        }
+        playback.stop().unwrap();
+        assert_eq!(playback.negotiated_format(), None);
+    }
+
+    #[test]
     fn incompatible_rate_override_does_not_open_at_the_source_rate() {
         let sink = Harness {
             reject_rate: Some(96_000),
@@ -1484,6 +1560,7 @@ mod tests {
             error,
             Err(PlaybackError::Output(OutputError::Unsupported(format))) if format.rate == 96_000
         ));
+        assert_eq!(playback.negotiated_format(), None);
         let trace = trace.lock().unwrap();
         assert_eq!(trace.opens, 0);
         assert_eq!(trace.requests.len(), 2);
@@ -1535,15 +1612,20 @@ mod tests {
 
     #[test]
     fn native_dsd_and_dop_ignore_pcm_rate_override_without_reopening() {
-        for (mode, wire_rate, expected) in [
+        for (mode, wire_rate, encoding, expected) in [
             (
                 DsdMode::Native,
                 88_200,
+                WireEncoding::NativeDsd {
+                    word: DsdWord::U32Le,
+                    order: BitOrder::MsbFirst,
+                },
                 &[0x78, 0x56, 0x34, 0x12, 0x98, 0xba, 0xdc, 0xfe][..],
             ),
             (
                 DsdMode::Dop,
                 176_400,
+                WireEncoding::DopS32Le,
                 &[
                     0, 0x34, 0x12, 0x05, 0, 0x78, 0x56, 0xfa, 0, 0xdc, 0xfe, 0x05, 0, 0x98, 0xba,
                     0xfa,
@@ -1567,9 +1649,18 @@ mod tests {
                     TrackRange::default(),
                 )
                 .unwrap();
-            playback.poll().unwrap();
+            let wire = WireFormat {
+                rate: wire_rate,
+                channels: 1,
+                channel_mask: 0,
+                encoding,
+            };
+            assert_eq!(playback.negotiated_format(), Some(wire));
+            assert_eq!(playback.poll().unwrap().rate_hz, 2_822_400);
             playback.set_rate_override(Some(96_000)).unwrap();
+            assert_eq!(playback.negotiated_format(), Some(wire));
             wait_eof(&mut playback);
+            assert_eq!(playback.negotiated_format(), None);
             let trace = trace.lock().unwrap();
             assert_eq!(trace.opens, 1);
             assert_eq!(trace.requests[0].rate, wire_rate);
@@ -1823,13 +1914,19 @@ mod tests {
                 TrackRange::new(0, Some(41)).unwrap(),
             )
             .unwrap();
+        let wire = playback.negotiated_format().unwrap();
         let epoch = playback.poll().unwrap().epoch;
         assert_eq!(playback.poll().unwrap().absolute_frames, 7);
         playback.pause().unwrap();
+        assert_eq!(playback.negotiated_format(), Some(wire));
         assert_eq!(playback.poll().unwrap().status, PlaybackStatus::Paused);
+        assert_eq!(playback.negotiated_format(), None);
         playback.seek(13).unwrap();
+        assert_eq!(playback.negotiated_format(), None);
         playback.resume().unwrap();
+        assert_eq!(playback.negotiated_format(), Some(wire));
         wait_eof(&mut playback);
+        assert_eq!(playback.negotiated_format(), None);
         assert_ne!(epoch, playback.poll().unwrap().epoch);
         assert_eq!(trace.lock().unwrap().wire, expected(13, 41));
     }
