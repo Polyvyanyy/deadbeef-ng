@@ -1109,7 +1109,7 @@ fn build(
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
-    let status = note("Changes take effect after restarting DeaDBeeF.");
+    let status = note("Some changes require restarting DeaDBeeF.");
     status.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
     let save = gtk::Button::with_label("Save");
