@@ -623,3 +623,7 @@ impl Decoder for Pcm {
 
 #[cfg(feature = "ffmpeg-extra")]
 pub mod ffmpeg_extra;
+#[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+mod ffmpeg_opus;
+#[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+mod opus_layout;

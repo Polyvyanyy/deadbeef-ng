@@ -4,7 +4,7 @@ use crate::chapters::{validate, Chapter};
 use ddb_plugin_api::Media;
 use std::{
     collections::BTreeMap,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read},
     time::Duration,
 };
 
@@ -60,37 +60,43 @@ fn codec(first_packet: &[u8]) -> io::Result<Option<Codec>> {
     }
 }
 
-struct Page {
-    flags: u8,
-    serial: u32,
-    sequence: u32,
-    laces: Vec<u8>,
-    bytes: Vec<u8>,
+pub(super) struct Page {
+    pub flags: u8,
+    pub serial: u32,
+    pub sequence: u32,
+    #[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+    pub granule: u64,
+    pub laces: Vec<u8>,
+    pub bytes: Vec<u8>,
 }
 
 impl Page {
-    fn read(r: &mut dyn Media, bytes_left: &mut usize, pages_left: &mut usize) -> io::Result<Self> {
+    pub(super) fn read(
+        r: &mut (impl Read + ?Sized),
+        bytes_left: &mut usize,
+        pages_left: &mut usize,
+    ) -> io::Result<Self> {
         let mut h = [0; 27];
         *pages_left = pages_left
             .checked_sub(1)
-            .ok_or_else(|| bad("Ogg chapter page limit"))?;
+            .ok_or_else(|| bad("Ogg page limit"))?;
         *bytes_left = bytes_left
             .checked_sub(h.len())
-            .ok_or_else(|| bad("Ogg chapter byte limit"))?;
+            .ok_or_else(|| bad("Ogg byte limit"))?;
         r.read_exact(&mut h)?;
         if &h[..5] != b"OggS\0" || h[5] & !7 != 0 {
-            return Err(bad("invalid Ogg chapter page header"));
+            return Err(bad("invalid Ogg page header"));
         }
         let n = usize::from(h[26]);
         let mut laces = vec![0; n];
         *bytes_left = bytes_left
             .checked_sub(n)
-            .ok_or_else(|| bad("Ogg chapter byte limit"))?;
+            .ok_or_else(|| bad("Ogg byte limit"))?;
         r.read_exact(&mut laces)?;
         let n = laces.iter().map(|&n| usize::from(n)).sum::<usize>();
         *bytes_left = bytes_left
             .checked_sub(n)
-            .ok_or_else(|| bad("Ogg chapter byte limit"))?;
+            .ok_or_else(|| bad("Ogg byte limit"))?;
         let mut bytes = vec![0; n];
         r.read_exact(&mut bytes)?;
         let want = u32::from_le_bytes(h[22..26].try_into().unwrap());
@@ -100,12 +106,14 @@ impl Page {
             (crc << 8) ^ CRC_TABLE[i]
         });
         if actual != want {
-            return Err(bad("Ogg chapter page checksum mismatch"));
+            return Err(bad("Ogg page checksum mismatch"));
         }
         Ok(Self {
             flags: h[5],
             serial: u32::from_le_bytes(h[14..18].try_into().unwrap()),
             sequence: u32::from_le_bytes(h[18..22].try_into().unwrap()),
+            #[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+            granule: u64::from_le_bytes(h[6..14].try_into().unwrap()),
             laces,
             bytes,
         })

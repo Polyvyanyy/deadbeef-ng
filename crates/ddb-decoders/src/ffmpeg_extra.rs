@@ -9,6 +9,21 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+#[cfg(target_os = "linux")]
+pub use crate::ffmpeg_opus::{open_local_opus, OPUS_SEEK_MAX_FRAMES};
+
+#[cfg(not(target_os = "linux"))]
+pub const OPUS_SEEK_MAX_FRAMES: u64 = 30 * 48_000;
+
+/// The verified descriptor-pinned helper is available only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn open_local_opus(_path: &Path, _serial: Option<u32>) -> io::Result<Box<dyn Decoder>> {
+    Err(err(
+        ErrorKind::Unsupported,
+        "verified local Opus requires Linux",
+    ))
+}
+
 fn local_demuxer(path: &Path) -> io::Result<&'static str> {
     let mut b = [0; 16];
     File::open(path)?.read_exact(&mut b)?;
