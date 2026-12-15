@@ -596,7 +596,7 @@ pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
     notice: &gtk::Label,
-    selected: impl Fn() -> Option<EntryId> + 'static,
+    selected: impl Fn() -> Result<Vec<EntryId>, String> + 'static,
 ) {
     let parent = window.downgrade();
     let notice = notice.downgrade();
@@ -607,11 +607,14 @@ pub(crate) fn install(
             window.present();
             return;
         }
-        let Some(id) = selected() else {
-            if let Some(notice) = notice.upgrade() {
-                notice.set_label("Select a track in the playlist.");
+        let entries = match selected() {
+            Ok(entries) => entries,
+            Err(reason) => {
+                if let Some(notice) = notice.upgrade() {
+                    notice.set_label(&reason);
+                }
+                return;
             }
-            return;
         };
         if pending.replace(true) {
             return;
@@ -622,7 +625,6 @@ pub(crate) fn install(
         let opened = opened.clone();
         let pending = pending.clone();
         glib::MainContext::default().spawn_local(async move {
-            let entries = vec![id];
             let reply = ask(
                 service.clone(),
                 FileRequest::TrackPropertiesLoad {
@@ -645,7 +647,7 @@ pub(crate) fn install(
                 other => {
                     if let Some(notice) = notice.upgrade() {
                         notice.set_label(&other.err().unwrap_or_else(|| {
-                            "The player did not return properties for the selected track.".into()
+                            "The player did not return properties for the selected tracks.".into()
                         }));
                     }
                 }

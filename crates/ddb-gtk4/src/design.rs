@@ -40,6 +40,7 @@ struct View {
     panel_ids: RefCell<Vec<u32>>,
     notice: glib::WeakRef<gtk::Label>,
     search_targets: RefCell<Vec<SearchTarget>>,
+    last_playlist_focus: glib::WeakRef<gtk::ListView>,
     layout_revision: Cell<u64>,
     pending_layout: RefCell<Option<String>>,
     saving_layout: Cell<bool>,
@@ -56,44 +57,7 @@ impl View {
         self.selected_entry().map(|entry| entry.id)
     }
 
-    fn selected_entry(&self) -> Option<Entry> {
-        let state = self.player.snapshot();
-        let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
-        let focus = self
-            .window
-            .upgrade()
-            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
-        let mut other = None;
-        for target in self.search_targets.borrow().iter() {
-            let Some(list) = target.list.upgrade().filter(|list| list.is_mapped()) else {
-                continue;
-            };
-            let Some(entry) = PlaylistPane::selected_entry(&list, &tab.entries) else {
-                continue;
-            };
-            if focus.as_ref().is_some_and(|focus| {
-                focus == list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&list)
-            }) {
-                return Some(entry);
-            }
-            other.get_or_insert(entry);
-        }
-        other
-    }
-
-    fn clipboard_scope(&self, list: Option<&gtk::ListView>) -> Option<playlist_clipboard::Scope> {
-        let state = self.player.snapshot();
-        let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
-        let capture = |list: &gtk::ListView| {
-            Some(playlist_clipboard::Scope {
-                tab: tab.clone(),
-                selected: PlaylistPane::checked_selection(list, &tab.entries)?
-                    .map(|entry| entry.id),
-            })
-        };
-        if let Some(list) = list {
-            return list.is_mapped().then(|| capture(list)).flatten();
-        }
+    fn playlist_with_focus(&self) -> Option<gtk::ListView> {
         let focus = self
             .window
             .upgrade()
@@ -104,13 +68,55 @@ impl View {
                 continue;
             };
             if focus.as_ref().is_some_and(|focus| {
-                focus == list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&list)
+                focus == list.upcast_ref::<gtk::Widget>()
+                    || focus.is_ancestor(&list)
+                    || target
+                        .bar
+                        .upgrade()
+                        .is_some_and(|bar| focus.is_ancestor(&bar))
             }) {
-                return capture(&list);
+                return Some(list);
             }
             first.get_or_insert(list);
         }
-        first.as_ref().and_then(capture)
+        self.last_playlist_focus
+            .upgrade()
+            .filter(|list| list.is_mapped())
+            .or(first)
+    }
+
+    fn selected_entry(&self) -> Option<Entry> {
+        let state = self.player.snapshot();
+        let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
+        let list = self.playlist_with_focus()?;
+        PlaylistPane::selected_entry(&list, &tab.entries)
+    }
+
+    fn property_selection(&self) -> Result<Vec<EntryId>, String> {
+        let state = self.player.snapshot();
+        let tab = state
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == state.active)
+            .ok_or("No active playlist.")?;
+        let list = self
+            .playlist_with_focus()
+            .ok_or("Show the active playlist first.")?;
+        PlaylistPane::property_selection(&list, &tab.entries)
+    }
+
+    fn clipboard_scope(&self, list: Option<&gtk::ListView>) -> Option<playlist_clipboard::Scope> {
+        let state = self.player.snapshot();
+        let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
+        let list = match list {
+            Some(list) if list.is_mapped() => list.clone(),
+            Some(_) => return None,
+            None => self.playlist_with_focus()?,
+        };
+        Some(playlist_clipboard::Scope {
+            tab: tab.clone(),
+            selected: PlaylistPane::checked_selection(&list, &tab.entries)?.map(|entry| entry.id),
+        })
     }
 
     fn rebuild(self: &Rc<Self>) {
@@ -137,6 +143,7 @@ impl View {
             content.remove(&old);
         }
         self.search_targets.borrow_mut().clear();
+        self.last_playlist_focus.set(None::<&gtk::ListView>);
         content.append(&render(&layout.root, self));
     }
 
@@ -333,11 +340,21 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 &view.model,
                 settings,
                 view.bookmarks.clone(),
+                view.notice.upgrade().as_ref(),
                 move |entry| {
                     let _ = player.try_command(Command::PlayEntry(entry.id));
                 },
             ) {
                 Ok(pane) => {
+                    let owner = Rc::downgrade(view);
+                    let list = pane.view.downgrade();
+                    let focus = gtk::EventControllerFocus::new();
+                    focus.connect_enter(move |_| {
+                        if let (Some(owner), Some(list)) = (owner.upgrade(), list.upgrade()) {
+                            owner.last_playlist_focus.set(Some(&list));
+                        }
+                    });
+                    pane.view.add_controller(focus);
                     if let Some(clipboard) = &view.clipboard {
                         let weak = Rc::downgrade(view);
                         let list = pane.view.downgrade();
@@ -548,6 +565,7 @@ pub fn surface(
         panel_ids: RefCell::new(Vec::new()),
         notice: notice.downgrade(),
         search_targets: RefCell::new(Vec::new()),
+        last_playlist_focus: glib::WeakRef::new(),
         layout_revision: Cell::new(0),
         pending_layout: RefCell::new(None),
         saving_layout: Cell::new(false),
@@ -575,7 +593,9 @@ pub fn surface(
     if let Some(service) = &view.files {
         let weak = Rc::downgrade(&view);
         crate::track_properties::install(window, service.clone(), notice, move || {
-            weak.upgrade().and_then(|view| view.selected_track())
+            weak.upgrade()
+                .ok_or_else(|| "The playlist has closed.".to_owned())?
+                .property_selection()
         });
         let weak = Rc::downgrade(&view);
         crate::spectrogram::install(

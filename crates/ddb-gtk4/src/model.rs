@@ -1,5 +1,5 @@
-use ddb_core::{PlaybackStatus, Playhead};
-use ddb_plugin_api::{Entry, EntryId};
+use ddb_core::{PlaybackStatus, Playhead, TabSnapshot};
+use ddb_plugin_api::{Entry, EntryId, PlaylistId};
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Clone, Default)]
 pub(crate) struct PlaylistSnapshot {
+    pub tab: Option<PlaylistId>,
     pub entries: Arc<[Entry]>,
     pub name: Arc<str>,
 }
@@ -87,14 +88,24 @@ impl PlaylistModel {
     }
 
     pub fn replace_named(&self, rows: Arc<[Entry]>, name: &str) {
+        self.replace_source(None, rows, name);
+    }
+
+    pub(crate) fn replace_tab(&self, tab: &TabSnapshot) {
+        self.replace_source(Some(tab.id), tab.entries.clone(), &tab.title);
+    }
+
+    fn replace_source(&self, tab: Option<PlaylistId>, rows: Arc<[Entry]>, name: &str) {
         let mut source = self.imp().source.borrow_mut();
-        if (Arc::ptr_eq(&rows, &source.entries) || rows.is_empty() && source.entries.is_empty())
+        if tab == source.tab
+            && (Arc::ptr_eq(&rows, &source.entries) || rows.is_empty() && source.entries.is_empty())
             && &*source.name == name
         {
             return;
         }
         let len = source.entries.len().try_into().unwrap_or(u32::MAX);
         *source = PlaylistSnapshot {
+            tab,
             entries: rows,
             name: name.into(),
         };

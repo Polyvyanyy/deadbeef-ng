@@ -9,7 +9,7 @@ use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -173,12 +173,29 @@ enum Row {
 struct Results {
     source: PlaylistSnapshot,
     rows: Vec<Row>,
+    positions: HashMap<EntryId, u32>,
+    tracks: Vec<u32>,
     matched: usize,
 }
 
 impl Results {
     fn row(&self, position: u32) -> Option<&Row> {
         self.rows.get(position as usize)
+    }
+
+    fn entry(&self, position: u32) -> Option<&Entry> {
+        let Row::Track(index) = self.row(position)? else {
+            return None;
+        };
+        self.source.entries.get(*index)
+    }
+
+    fn same_tab(&self, other: &Self) -> bool {
+        match (self.source.tab, other.source.tab) {
+            (Some(old), Some(new)) => old == new,
+            (None, None) => self.source.name == other.source.name,
+            _ => false,
+        }
     }
 }
 
@@ -265,6 +282,8 @@ fn project(
     cancelled: impl Fn() -> bool,
 ) -> Option<Results> {
     let mut rows = Vec::with_capacity(source.entries.len());
+    let mut positions = HashMap::new();
+    let mut tracks = Vec::new();
     let mut matched = 0;
     let mut group: Option<GroupStats> = None;
     for (index, entry) in source.entries.iter().enumerate() {
@@ -301,6 +320,9 @@ fn project(
                 stats.update(formats, &ctx, index);
             }
         }
+        let position = u32::try_from(rows.len()).ok()?;
+        positions.insert(entry.id, position);
+        tracks.push(position);
         rows.push(Row::Track(index));
         matched += 1;
     }
@@ -310,6 +332,8 @@ fn project(
     Some(Results {
         source,
         rows,
+        positions,
+        tracks,
         matched,
     })
 }
@@ -325,7 +349,12 @@ mod imp {
 
     #[derive(Default)]
     pub struct Projection {
-        pub(super) results: RefCell<Results>,
+        pub(super) results: RefCell<Rc<Results>>,
+        pub(super) primary: Cell<Option<EntryId>>,
+        pub(super) anchor: Cell<Option<EntryId>>,
+        pub(super) fresh: Cell<bool>,
+        pub(super) notice: glib::WeakRef<gtk::Label>,
+        pub(super) bound: RefCell<Option<std::rc::Weak<RefCell<BoundRows>>>>,
         pub(super) materialized: Cell<u64>,
     }
 
@@ -373,16 +402,173 @@ glib::wrapper! {
 impl Projection {
     fn replace(&self, results: Results) {
         let old = self.n_items();
-        self.imp().results.replace(results);
+        self.imp().results.replace(Rc::new(results));
         self.items_changed(0, old, self.n_items());
     }
 
+    fn results(&self) -> Rc<Results> {
+        self.imp().results.borrow().clone()
+    }
+
     fn entry(&self, position: u32) -> Option<Entry> {
-        let data = self.imp().results.borrow();
-        let Row::Track(i) = data.row(position)? else {
-            return None;
+        self.imp().results.borrow().entry(position).cloned()
+    }
+
+    fn primary(&self, id: EntryId, anchor: bool) {
+        self.imp().primary.set(Some(id));
+        if anchor {
+            self.imp().anchor.set(Some(id));
+        }
+    }
+
+    fn explain(&self, text: &str) {
+        if let Some(notice) = self.imp().notice.upgrade() {
+            if !text.is_empty() || notice.text() == SELECTION_LIMIT_NOTICE {
+                notice.set_label(text);
+            }
+        }
+    }
+
+    fn range(&self, selection: &gtk::MultiSelection, target: u32, additive: bool) -> bool {
+        let data = self.results();
+        let Some(entry) = data.entry(target) else {
+            return false;
         };
-        data.source.entries.get(*i).cloned()
+        let anchor = self
+            .imp()
+            .anchor
+            .get()
+            .or(self.imp().primary.get())
+            .unwrap_or(entry.id);
+        let origin = data.positions.get(&anchor).copied().unwrap_or(target);
+        let start = data
+            .tracks
+            .partition_point(|&position| position < origin.min(target));
+        let end = data
+            .tracks
+            .partition_point(|&position| position <= origin.max(target));
+        if end - start > MAX_PROPERTIES_SELECTION {
+            self.explain(SELECTION_LIMIT_NOTICE);
+            return false;
+        }
+        let marks = if additive {
+            selection.selection().copy()
+        } else {
+            gtk::Bitset::new_empty()
+        };
+        for &position in &data.tracks[start..end] {
+            marks.add(position);
+        }
+        if marks.size() > MAX_PROPERTIES_SELECTION as u64 {
+            self.explain(SELECTION_LIMIT_NOTICE);
+            return false;
+        }
+        self.imp().anchor.set(Some(anchor));
+        self.primary(entry.id, false);
+        selection.set_selection(&marks, &gtk::Bitset::new_range(0, self.n_items()));
+        self.explain("");
+        true
+    }
+
+    fn select_all_bounded(&self, selection: &gtk::MultiSelection) -> bool {
+        if !self.imp().fresh.get() {
+            return false;
+        }
+        let data = self.results();
+        if data.tracks.len() > MAX_PROPERTIES_SELECTION {
+            self.explain(SELECTION_LIMIT_NOTICE);
+            return false;
+        }
+        let marks = gtk::Bitset::new_empty();
+        for &position in &data.tracks {
+            marks.add(position);
+        }
+        selection.set_selection(&marks, &gtk::Bitset::new_range(0, self.n_items()));
+        self.explain("");
+        true
+    }
+
+    fn move_range(
+        &self,
+        selection: &gtk::MultiSelection,
+        list: &gtk::ListView,
+        nav: gtk::gdk::Key,
+        additive: bool,
+    ) {
+        let data = self.results();
+        let current = self.imp().primary.get().or_else(|| self.focused_row(list));
+        let current = current
+            .and_then(|id| data.positions.get(&id))
+            .copied()
+            .unwrap_or(0);
+        let index = data.tracks.partition_point(|&position| position < current);
+        let last = data.tracks.len().saturating_sub(1);
+        let start = index.min(last);
+        let page = (list
+            .vadjustment()
+            .map_or(300.0, |adjustment| adjustment.page_size())
+            / 25.0)
+            .round()
+            .clamp(1.0, MAX_PROPERTIES_SELECTION as f64) as usize;
+        let target = match nav {
+            gtk::gdk::Key::Up => start.saturating_sub(1),
+            gtk::gdk::Key::Down => start.saturating_add(1).min(last),
+            gtk::gdk::Key::Home => 0,
+            gtk::gdk::Key::End => last,
+            gtk::gdk::Key::Page_Up => start.saturating_sub(page),
+            gtk::gdk::Key::Page_Down => start.saturating_add(page).min(last),
+            _ => start,
+        };
+        if let Some(&position) = data.tracks.get(target) {
+            if self.range(selection, position, additive) {
+                if let Some(entry) = data.entry(position) {
+                    if let Some(bound) = self
+                        .imp()
+                        .bound
+                        .borrow()
+                        .as_ref()
+                        .and_then(std::rc::Weak::upgrade)
+                    {
+                        if let Some(cells) = bound
+                            .borrow()
+                            .0
+                            .values()
+                            .find(|(id, _)| *id == entry.id)
+                            .and_then(|(_, cells)| cells.upgrade())
+                        {
+                            if let Some(row) = cells.parent().and_then(|stack| stack.parent()) {
+                                row.grab_focus();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn focused_row(&self, list: &gtk::ListView) -> Option<EntryId> {
+        let bound = self.imp().bound.borrow().as_ref()?.upgrade()?;
+        let mut focus = list
+            .root()
+            .and_downcast::<gtk::Window>()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        while let Some(widget) = focus.take() {
+            if widget == *list.upcast_ref::<gtk::Widget>() {
+                break;
+            }
+            if let Some(stack) = widget
+                .clone()
+                .downcast::<gtk::Stack>()
+                .ok()
+                .or_else(|| widget.first_child().and_downcast::<gtk::Stack>())
+            {
+                if let Some((id, _)) = bound.borrow().0.get(&(stack.as_ptr() as usize)) {
+                    return Some(*id);
+                }
+            }
+            focus = widget.parent();
+        }
+        None
     }
 }
 
@@ -471,7 +657,7 @@ impl BoundRows {
 fn row_context(
     cells: &gtk::Box,
     item: &gtk::ListItem,
-    selection: glib::WeakRef<gtk::SingleSelection>,
+    selection: glib::WeakRef<gtk::MultiSelection>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
 ) {
     let cells_ref = cells.downgrade();
@@ -519,7 +705,15 @@ fn row_context(
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
         if let Some(selection) = selection.upgrade() {
-            selection.set_selected(item.position());
+            if let Some(projection) = selection.model().and_downcast::<Projection>() {
+                if !projection.imp().fresh.get() {
+                    return;
+                }
+                projection.primary(entry.id, true);
+            }
+            if !selection.is_selected(item.position()) {
+                selection.select_item(item.position(), true);
+            }
         }
         let popup = gtk::Popover::new();
         popup.set_has_arrow(false);
@@ -574,7 +768,7 @@ fn paint_row_parity(cells: &gtk::Box, position: u32) {
 
 fn make_columns(
     columns: &[Column],
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     source: &PlaylistModel,
     bound: Rc<RefCell<BoundRows>>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
@@ -635,6 +829,48 @@ fn make_columns(
             }
         }
         row_context(&cells, item, select_for_context.clone(), bookmarks.clone());
+        let item_ref = item.downgrade();
+        let selection_ref = select_for_context.clone();
+        let click = gtk::GestureClick::builder()
+            .button(1)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        click.connect_pressed(move |gesture, _, _, _| {
+            let (Some(item), Some(selection)) = (item_ref.upgrade(), selection_ref.upgrade())
+            else {
+                return;
+            };
+            let Some(model) = selection.model().and_downcast::<Projection>() else {
+                return;
+            };
+            if !model.imp().fresh.get() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                return;
+            }
+            let position = item.position();
+            let Some(entry) = model.entry(position) else {
+                return;
+            };
+            let modifiers = gesture.current_event_state();
+            let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                model.range(&selection, position, ctrl);
+                return;
+            }
+            if ctrl
+                && !selection.is_selected(position)
+                && selection.selection().size() >= MAX_PROPERTIES_SELECTION as u64
+            {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                model.explain(SELECTION_LIMIT_NOTICE);
+                return;
+            }
+            // GTK still performs ordinary click/Ctrl-click and double-click activation.
+            model.primary(entry.id, true);
+            model.explain("");
+        });
+        cells.add_controller(click);
         stack.add_named(&cells, Some("track"));
         item.set_child(Some(&stack));
     });
@@ -719,11 +955,14 @@ fn make_columns(
     Ok((header, view))
 }
 
+pub(crate) const MAX_PROPERTIES_SELECTION: usize = 128;
+const SELECTION_LIMIT_NOTICE: &str = "Select at most 128 tracks at a time.";
+
 struct Live {
     source: PlaylistModel,
     model: Projection,
     view: glib::WeakRef<gtk::ListView>,
-    selection: glib::WeakRef<gtk::SingleSelection>,
+    selection: glib::WeakRef<gtk::MultiSelection>,
     generation: Arc<AtomicU64>,
     running: Cell<bool>,
     ready: Cell<Option<u64>>,
@@ -748,7 +987,50 @@ impl Drop for Live {
 impl Live {
     fn refresh(self: &Rc<Self>) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.model.imp().fresh.set(false);
         self.launch();
+    }
+
+    fn publish(self: &Rc<Self>, results: Results) {
+        let (Some(view), Some(selection)) = (self.view.upgrade(), self.selection.upgrade()) else {
+            return;
+        };
+        let imp = self.model.imp();
+        let old = self.model.results();
+        let same_tab = old.same_tab(&results);
+        let marks = selection.selection();
+        let restored = gtk::Bitset::new_empty();
+        if same_tab && marks.size() <= MAX_PROPERTIES_SELECTION as u64 {
+            if let Some((iter, first)) = gtk::BitsetIter::init_first(&marks) {
+                for position in std::iter::once(first).chain(iter) {
+                    if let Some(target) = old
+                        .entry(position)
+                        .and_then(|entry| results.positions.get(&entry.id))
+                    {
+                        restored.add(*target);
+                    }
+                }
+            }
+        }
+        for reference in [&imp.primary, &imp.anchor] {
+            if !same_tab
+                || reference
+                    .get()
+                    .is_some_and(|id| !results.positions.contains_key(&id))
+            {
+                reference.set(None);
+            }
+        }
+        // GTK otherwise tries to recover the previous viewport. Disconnect
+        // the view before swapping the projected rows, and restore <=128 marks.
+        view.set_model(None::<&gtk::SelectionModel>);
+        selection.unselect_all();
+        selection.set_model(None::<&gio::ListModel>);
+        self.model.replace(results);
+        selection.set_model(Some(&self.model));
+        selection.set_selection(&restored, &gtk::Bitset::new_range(0, self.model.n_items()));
+        view.set_model(Some(&selection));
+        imp.fresh.set(true);
     }
 
     fn launch(self: &Rc<Self>) {
@@ -804,18 +1086,7 @@ impl Live {
                             results.source.entries.len()
                         ));
                     }
-                    // A search result is a new view, not an in-place reorder.
-                    // Detach the old viewport before publishing: GTK otherwise
-                    // scans all added objects to recover the old scroll anchor.
-                    if let (Some(view), Some(selection)) =
-                        (live.view.upgrade(), live.selection.upgrade())
-                    {
-                        view.set_model(None::<&gtk::SelectionModel>);
-                        selection.set_model(None::<&gio::ListModel>);
-                        live.model.replace(results);
-                        selection.set_model(Some(&live.model));
-                        view.set_model(Some(&selection));
-                    }
+                    live.publish(results);
                     live.ready.set(Some(number));
                 }
                 Err(_) => {
@@ -844,23 +1115,22 @@ impl PlaylistPane {
         settings: &PlaylistSettings,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
-        Self::with_bookmarks(source, settings, None, activate)
+        Self::with_bookmarks(source, settings, None, None, activate)
     }
 
     pub(crate) fn with_bookmarks(
         source: &PlaylistModel,
         settings: &PlaylistSettings,
         bookmarks: Option<Rc<crate::bookmarks::Actions>>,
+        notice: Option<&gtk::Label>,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
         settings.validate()?;
         let model: Projection = glib::Object::new();
-        let selection = gtk::SingleSelection::builder()
-            .model(&model)
-            .autoselect(false)
-            .can_unselect(true)
-            .build();
+        model.imp().notice.set(notice);
+        let selection = gtk::MultiSelection::new(Some(model.clone()));
         let bound = Rc::new(RefCell::new(BoundRows::default()));
+        model.imp().bound.replace(Some(Rc::downgrade(&bound)));
         let (header, view) = make_columns(
             &settings.columns,
             &selection,
@@ -918,6 +1188,80 @@ impl PlaylistPane {
                 .map(GroupFormats::new)
                 .transpose()?,
         });
+        let keyboard = gtk::EventControllerKey::new();
+        keyboard.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_model = model.downgrade();
+        let weak_view = view.downgrade();
+        let weak_selection = selection.downgrade();
+        keyboard.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk::{Key, ModifierType as Mod};
+            let (Some(model), Some(view), Some(selection)) = (
+                weak_model.upgrade(),
+                weak_view.upgrade(),
+                weak_selection.upgrade(),
+            ) else {
+                return glib::Propagation::Proceed;
+            };
+            let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+            let ctrl = mods.contains(Mod::CONTROL_MASK);
+            if mods == Mod::CONTROL_MASK && key.to_lower() == Key::a {
+                model.select_all_bounded(&selection);
+                return glib::Propagation::Stop;
+            }
+            if mods == Mod::CONTROL_MASK
+                && key == Key::space
+                && selection.selection().size() >= MAX_PROPERTIES_SELECTION as u64
+                && model
+                    .focused_row(&view)
+                    .and_then(|id| model.results().positions.get(&id).copied())
+                    .is_some_and(|position| !selection.is_selected(position))
+            {
+                model.explain(SELECTION_LIMIT_NOTICE);
+                return glib::Propagation::Stop;
+            }
+            if mods.contains(Mod::SHIFT_MASK)
+                && (mods - (Mod::SHIFT_MASK | Mod::CONTROL_MASK)).is_empty()
+                && matches!(
+                    key,
+                    Key::Up
+                        | Key::Down
+                        | Key::Home
+                        | Key::End
+                        | Key::Page_Up
+                        | Key::Page_Down
+                        | Key::space
+                )
+            {
+                if model.imp().fresh.get() {
+                    model.move_range(&selection, &view, key, ctrl);
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        let weak_model = model.downgrade();
+        let weak_view = view.downgrade();
+        keyboard.connect_key_released(move |_, key, _, mods| {
+            if !mods.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+                && matches!(
+                    key,
+                    gtk::gdk::Key::Up
+                        | gtk::gdk::Key::Down
+                        | gtk::gdk::Key::Home
+                        | gtk::gdk::Key::End
+                        | gtk::gdk::Key::Page_Up
+                        | gtk::gdk::Key::Page_Down
+                        | gtk::gdk::Key::space
+                )
+            {
+                if let (Some(model), Some(view)) = (weak_model.upgrade(), weak_view.upgrade()) {
+                    if let Some(id) = model.focused_row(&view) {
+                        model.primary(id, !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK));
+                    }
+                }
+            }
+        });
+        view.add_controller(keyboard);
         let weak = Rc::downgrade(&live);
         let subscription = source.connect_items_changed(move |_, _, _, _| {
             if let Some(live) = weak.upgrade() {
@@ -977,6 +1321,7 @@ impl PlaylistPane {
             if let Some(live) = weak.upgrade() {
                 if live.ready.get() == Some(live.generation.load(Ordering::Relaxed)) {
                     if let Some(entry) = model.entry(position) {
+                        model.primary(entry.id, true);
                         action.borrow_mut()(entry);
                     }
                 }
@@ -992,35 +1337,108 @@ impl PlaylistPane {
         })
     }
 
+    fn visible_selection(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+    ) -> Option<(gtk::MultiSelection, Projection)> {
+        let selection = view.model().and_downcast::<gtk::MultiSelection>()?;
+        let projection = selection.model().and_downcast::<Projection>()?;
+        if !projection.imp().fresh.get()
+            || !Arc::ptr_eq(
+                active_entries,
+                &projection.imp().results.borrow().source.entries,
+            )
+        {
+            return None;
+        }
+        Some((selection, projection))
+    }
+
+    fn bounded_selected(
+        selection: &gtk::MultiSelection,
+        data: &Results,
+        limit: usize,
+    ) -> Result<Vec<EntryId>, ()> {
+        let marks = selection.selection();
+        let mut found = Vec::new();
+        if let Some((iter, first)) = gtk::BitsetIter::init_first(&marks) {
+            for (seen, position) in std::iter::once(first).chain(iter).enumerate() {
+                // A visual range may also contain group headers. Bound the
+                // traversal even for abnormal models with many marked headers.
+                if seen >= 2 * limit + 2 {
+                    return Err(());
+                }
+                if let Some(entry) = data.entry(position) {
+                    if found.len() == limit {
+                        return Err(());
+                    }
+                    found.push(entry.id);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The primary is an independently focused occurrence, not the first mark
+    /// in a bitset. Clicking a new row or using the keyboard can move it.
     pub(crate) fn selected_entry(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Option<Entry> {
-        Self::checked_selection(view, active_entries).flatten()
+        let (selection, projection) = Self::visible_selection(view, active_entries)?;
+        let data = projection.results();
+        let primary = projection
+            .imp()
+            .primary
+            .get()
+            .and_then(|id| data.positions.get(&id))
+            .and_then(|&position| data.entry(position));
+        if let Some(entry) = primary {
+            return Some(entry.clone());
+        }
+        let marks = selection.selection();
+        let (iter, first) = gtk::BitsetIter::init_first(&marks)?;
+        std::iter::once(first)
+            .chain(iter)
+            .take(2)
+            .find_map(|position| data.entry(position).cloned())
     }
 
-    /// None means this view has not yet projected the captured active rows.
-    /// Some(None) means this exact projection currently has no track selected.
+    /// Single-track clipboard scope: no implicit choice among marked rows.
     pub(crate) fn checked_selection(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Option<Option<Entry>> {
-        let selection = view.model().and_downcast::<gtk::SingleSelection>()?;
-        let projection = selection.model().and_downcast::<Projection>()?;
-        let data = projection.imp().results.borrow();
-        if !Arc::ptr_eq(active_entries, &data.source.entries) {
-            return None;
+        let (selection, projection) = Self::visible_selection(view, active_entries)?;
+        let data = projection.results();
+        let entry = Self::bounded_selected(&selection, &data, 1)
+            .ok()
+            .and_then(|ids| ids.first().and_then(|id| data.positions.get(id)).copied())
+            .and_then(|position| data.entry(position).cloned());
+        Some(entry)
+    }
+
+    pub(crate) fn property_selection(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+    ) -> Result<Vec<EntryId>, String> {
+        let (selection, projection) = Self::visible_selection(view, active_entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let data = projection.results();
+        let selected = Self::bounded_selected(&selection, &data, MAX_PROPERTIES_SELECTION)
+            .map_err(|()| {
+                format!("Select at most {MAX_PROPERTIES_SELECTION} tracks for Track Properties.")
+            })?;
+        if selected.is_empty() {
+            return Err("Select one or more playlist tracks.".to_owned());
         }
-        Some(match data.row(selection.selected()) {
-            Some(Row::Track(index)) => data.source.entries.get(*index).cloned(),
-            _ => None,
-        })
+        Ok(selected)
     }
 
     pub fn materialized_rows(&self) -> u64 {
         self.view
             .model()
-            .and_then(|model| model.downcast::<gtk::SingleSelection>().ok())
+            .and_then(|model| model.downcast::<gtk::MultiSelection>().ok())
             .and_then(|selection| selection.model())
             .and_then(|model| model.downcast::<Projection>().ok())
             .map_or(0, |projection| projection.imp().materialized.get())
@@ -1058,6 +1476,7 @@ mod tests {
     #[test]
     fn groups_by_key_and_uses_majority_label_without_merging_separated_runs() {
         let source = PlaylistSnapshot {
+            tab: None,
             name: "Testing".into(),
             entries: vec![
                 row(1, "Studio", "2010", Some(1500)),
@@ -1104,9 +1523,162 @@ mod tests {
         ));
     }
 
+    fn await_gtk(mut ready: impl FnMut() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while !ready() {
+            for _ in 0..20 {
+                if !context.pending() {
+                    break;
+                }
+                context.iteration(false);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "selection projection did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn actual_multi_selection_keeps_visible_occurrence_ids_and_remaps_without_widgets() {
+        use ddb_core::TabSnapshot;
+        use ddb_plugin_api::PlaylistId;
+
+        if std::env::var("DDB_TEST_MULTI_PLAYLIST_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let source = PlaylistModel::default();
+        let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {}).unwrap();
+        let window = gtk::Window::builder()
+            .default_width(950)
+            .default_height(450)
+            .child(&pane.widget)
+            .build();
+        window.present();
+        let selection = pane
+            .view
+            .model()
+            .and_downcast::<gtk::MultiSelection>()
+            .unwrap();
+        let model = || selection.model().and_downcast::<Projection>().unwrap();
+        let mut records = vec![
+            row(10, "Studio", "2010", None),
+            row(11, "Live", "2020", None),
+            row(12, "Studio", "2010", None),
+            row(13, "Encore", "2021", None),
+        ];
+        records[2].track = records[0].track.clone();
+        let mut tab = TabSnapshot {
+            id: PlaylistId(21),
+            revision: 1,
+            title: "Exact occurrence test".into(),
+            entries: records.into(),
+            selected: Arc::from([]),
+        };
+        let is_current = |tab: &TabSnapshot| {
+            let Some(projection) = selection.model().and_downcast::<Projection>() else {
+                return false;
+            };
+            projection.imp().fresh.get()
+                && Arc::ptr_eq(&projection.results().source.entries, &tab.entries)
+        };
+        source.replace_tab(&tab);
+        await_gtk(|| is_current(&tab));
+        let results = model().results();
+        let first = results.positions[&EntryId(10)];
+        let duplicate = results.positions[&EntryId(12)];
+        let mask = gtk::Bitset::new_range(0, selection.n_items());
+        let marked = gtk::Bitset::new_empty();
+        marked.add(0); // a grouping header must never become a track
+        marked.add(first);
+        marked.add(duplicate);
+        selection.set_selection(&marked, &mask);
+        model().primary(EntryId(12), true);
+        assert_eq!(
+            PlaylistPane::property_selection(&pane.view, &tab.entries),
+            Ok(vec![EntryId(10), EntryId(12)])
+        );
+        assert!(matches!(
+            PlaylistPane::checked_selection(&pane.view, &tab.entries),
+            Some(None)
+        ));
+        assert_eq!(
+            PlaylistPane::selected_entry(&pane.view, &tab.entries)
+                .unwrap()
+                .id,
+            EntryId(12)
+        );
+        tab.entries = tab.entries.iter().rev().cloned().collect::<Vec<_>>().into();
+        tab.revision += 1;
+        source.replace_tab(&tab);
+        assert!(PlaylistPane::property_selection(&pane.view, &tab.entries).is_err());
+        await_gtk(|| is_current(&tab));
+        assert_eq!(
+            PlaylistPane::property_selection(&pane.view, &tab.entries),
+            Ok(vec![EntryId(12), EntryId(10)])
+        );
+        assert_eq!(
+            PlaylistPane::selected_entry(&pane.view, &tab.entries)
+                .unwrap()
+                .id,
+            EntryId(12)
+        );
+
+        // The same EntryIds in a different tab must not carry selection.
+        tab.id = PlaylistId(22);
+        source.replace_tab(&tab);
+        await_gtk(|| model().results().source.tab == Some(tab.id) && is_current(&tab));
+        assert!(selection.selection().is_empty());
+        assert!(PlaylistPane::selected_entry(&pane.view, &tab.entries).is_none());
+
+        // GtkMultiSelection materializes one item per newly marked row.
+        // Both input paths reject oversized work *before* passing it to GTK.
+        pane.grouping.set_active(false);
+        let shared = row(1, "", "", None).track;
+        tab.entries = (1_000..101_000)
+            .map(|id| Entry {
+                id: EntryId(id),
+                track: shared.clone(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        tab.revision += 1;
+        source.replace_tab(&tab);
+        await_gtk(|| is_current(&tab));
+        selection.select_item(0, true);
+        model().primary(EntryId(1000), true);
+        let before = pane.materialized_rows();
+        assert!(!model().select_all_bounded(&selection));
+        assert!(!model().range(&selection, 99_999, false));
+        assert!(!model().range(&selection, 99_999, true));
+        assert_eq!(pane.materialized_rows(), before);
+        assert_eq!(selection.selection().size(), 1);
+        assert!(selection.is_selected(0));
+
+        assert!(model().range(&selection, 127, false));
+        assert_eq!(selection.selection().size(), 128);
+        assert!(pane.materialized_rows() - before <= 128);
+        let before_reorder = pane.materialized_rows();
+        tab.entries = tab.entries.iter().rev().cloned().collect::<Vec<_>>().into();
+        tab.revision += 1;
+        source.replace_tab(&tab);
+        await_gtk(|| is_current(&tab));
+        assert_eq!(selection.selection().size(), 128);
+        let new = model().results();
+        assert!(selection.is_selected(new.positions[&EntryId(1000)]));
+        assert!(selection.is_selected(new.positions[&EntryId(1127)]));
+        assert!(!selection.is_selected(new.positions[&EntryId(1128)]));
+        assert!(pane.materialized_rows() - before_reorder < 1000);
+        window.close();
+    }
+
     #[test]
     fn cancelled_search_never_publishes_a_partial_result() {
         let source = PlaylistSnapshot {
+            tab: None,
             name: "".into(),
             entries: vec![row(1, "Studio", "2010", None); 512].into(),
         };

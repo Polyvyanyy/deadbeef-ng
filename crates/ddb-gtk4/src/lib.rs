@@ -231,7 +231,7 @@ pub fn run_with_desktop_settings(
                     .collect();
             }
             if let Some(tab) = state.tabs.iter().find(|t| Some(t.id) == state.active) {
-                model.replace_named(tab.entries.clone(), &tab.title);
+                model.replace_tab(tab);
             } else {
                 model.replace_named(Arc::from([]), "");
             }
