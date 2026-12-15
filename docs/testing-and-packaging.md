@@ -22,6 +22,8 @@ done
 
 The FLAC writer emits verbatim subframes at 16, 20, 24 and 32 valid bits. It leaves the optional stream MD5 unset. Frame CRCs still apply, and the accompanying `.s32le` files hold signed stereo PCM with valid bits left-aligned. The small `tests/fixtures/*.flac` predictor vectors are independently produced by libFLAC from synthetic 32-bit PCM. Run `python3 tests/fixtures/make-compressed-flac.py DESTINATION` to regenerate them with libFLAC 1.5 or later. CUE sheets cover UTF-8, Windows-1251 and GBK. Stored INDEX 00 audio and explicit PREGAP silence are separate. DSF byte groups span the 4096-byte channel block boundary, with DFF interleaved references at the same rates. The SACD image includes stereo and six-channel TOCs and independent one-frame track payloads. It is only a decoder fixture, not a disc authoring template.
 
+For the independent MP3, Vorbis and ALAC codec regressions, install an `ffmpeg` executable with `libmp3lame`, `libvorbis` and the ALAC encoder, then run `cargo test --offline --locked -p ddb-decoders --test native_codecs -- --include-ignored`. FFmpeg creates synthetic test files and the MP3 PCM reference; the tests exercise the native decoders without enabling `ffmpeg-extra`. The AIFF PCM and failed-open resource tests also run without FFmpeg.
+
 Use real binaries for smoke tests:
 
 ```sh

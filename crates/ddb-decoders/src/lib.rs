@@ -1,6 +1,7 @@
 //! Packet-based PCM decoders.
 #![forbid(unsafe_code)]
 
+mod aiff;
 mod flac;
 mod lossless;
 mod mp4_trim;
@@ -9,7 +10,10 @@ use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media}
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use symphonia::core::{
     audio::{AudioBufferRef, SampleBuffer},
-    codecs::{Decoder as Codec, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_NULL},
+    codecs::{
+        Decoder as Codec, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_MP3,
+        CODEC_TYPE_NULL, CODEC_TYPE_VORBIS,
+    },
     errors::Error,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
@@ -85,6 +89,12 @@ impl DecoderFactory for PcmFactory {
             }
             return lossless::decoder(kind, source);
         }
+        if let Some(parts) = aiff::inspect(source.as_mut())? {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown AIFF stream"));
+            }
+            return Ok(aiff::decoder(source, parts));
+        }
         let seekable = source.is_seekable();
         let edits = if seekable {
             let edits = mp4_trim::inspect(source.as_mut()).unwrap_or_default();
@@ -116,10 +126,14 @@ impl DecoderFactory for PcmFactory {
         .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
         let params = track.codec_params.clone();
         let track_id = track.id;
+        let valid_bits = if params.codec == CODEC_TYPE_ALAC {
+            Some(alac_precision(params.extra_data.as_deref())?)
+        } else {
+            params.bits_per_sample.and_then(|b| u8::try_from(b).ok())
+        };
         let codec = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(audio_error)?;
-        let valid_bits = params.bits_per_sample.and_then(|b| u8::try_from(b).ok());
         let mut result = Pcm {
             reader,
             codec,
@@ -136,6 +150,7 @@ impl DecoderFactory for PcmFactory {
                 encoding: Encoding::F32,
             },
             block: PcmBlock::Empty,
+            block_ts: 0,
             offset: 0,
             pos: 0,
         };
@@ -169,6 +184,20 @@ impl DecoderFactory for PcmFactory {
                                 "MP4 presentation interval exceeds position limits",
                             )
                         })?;
+                        // A movie timescale may represent duration only to the
+                        // nearest millisecond. An uncut ALAC track can use its
+                        // exact media duration instead of that rounding.
+                        let length = if params.codec == CODEC_TYPE_ALAC && start == 0 {
+                            result
+                                .total
+                                .filter(|&n| {
+                                    n.abs_diff(length)
+                                        < u64::from(source_rate).div_ceil(u64::from(movie_rate))
+                                })
+                                .unwrap_or(length)
+                        } else {
+                            length
+                        };
                         (start, length)
                     }
                 };
@@ -216,8 +245,23 @@ struct Pcm {
     valid_bits: Option<u8>,
     format: Format,
     block: PcmBlock,
+    block_ts: u64,
     offset: usize,
     pos: u64,
+}
+
+fn alac_precision(cookie: Option<&[u8]>) -> io::Result<u8> {
+    let data = cookie
+        .filter(|v| matches!(v.len(), 24 | 48))
+        .ok_or_else(|| err(ErrorKind::InvalidData, "missing ALAC configuration"))?;
+    let frames = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    if !(1..=65_536).contains(&frames) || !matches!(data[5], 16 | 20 | 24 | 32) {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "unsupported ALAC frame geometry",
+        ));
+    }
+    Ok(data[5])
 }
 
 fn timestamp_to_frame(tb: Option<TimeBase>, ts: u64, rate: u32) -> io::Result<u64> {
@@ -297,6 +341,7 @@ impl Pcm {
             }
             self.offset = 0;
             if self.block.len() != 0 {
+                self.block_ts = packet.ts();
                 return Ok(true);
             }
         }
@@ -351,11 +396,16 @@ impl Decoder for Pcm {
             self.offset = 0;
             return Ok(());
         }
-        let anchor = if self.codec.codec_params().codec == CODEC_TYPE_AAC {
-            absolute.saturating_sub(2048)
-        } else {
-            absolute
+        let codec = self.codec.codec_params().codec;
+        // Synthesis overlap and the MP3 bit reservoir carry state across
+        // packets. Decode and discard input before the requested sample.
+        let preroll = match codec {
+            CODEC_TYPE_AAC => 2048,
+            CODEC_TYPE_MP3 => u64::from(self.format.rate),
+            CODEC_TYPE_VORBIS => 8192,
+            _ => 0,
         };
+        let anchor = absolute.saturating_sub(preroll);
         let ts = if let Some(tb) = self.time_base {
             if tb.numer == 0 || tb.denom == 0 {
                 return Err(err(ErrorKind::InvalidData, "invalid timestamp time base"));
@@ -408,6 +458,25 @@ impl Decoder for Pcm {
         self.block = PcmBlock::Empty;
         self.offset = 0;
         self.pos = found;
+        // The Vorbis decoder uses its first packet after reset only to
+        // establish overlap. Its first nonempty output may start later
+        // than the demuxer seek anchor, so use the packet timestamp.
+        if codec == CODEC_TYPE_VORBIS {
+            if !self.ensure_block()? {
+                return Err(err(
+                    ErrorKind::UnexpectedEof,
+                    "no Vorbis packet at seek target",
+                ));
+            }
+            self.pos = timestamp_to_frame(
+                self.time_base,
+                self.block_ts.saturating_sub(self.start_ts),
+                self.format.rate,
+            )?;
+            if self.pos > absolute {
+                return Err(err(ErrorKind::InvalidData, "Vorbis seek overshot target"));
+            }
+        }
         self.discard_until(absolute)
     }
 
