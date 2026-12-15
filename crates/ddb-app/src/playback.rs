@@ -47,6 +47,7 @@ pub(crate) struct Startup {
     pub options: PlaybackOptions,
     pub profile: ResolvedProfile,
     pub dither: ddb_audio::DitherMode,
+    pub dsp: crate::dsp_settings::Effects,
     pub bookmarks: Option<crate::bookmarks::Config>,
     #[cfg(feature = "dsd")]
     pub dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
@@ -65,6 +66,7 @@ pub fn start(
         options,
         profile,
         dither,
+        dsp,
         bookmarks,
         #[cfg(feature = "dsd")]
         dsd_pcm_fir,
@@ -85,6 +87,14 @@ pub fn start(
         .set_parametric_eq(profile.profile().peq.as_ref().map(peq_preset))
         .map_err(io::Error::other)?;
     audio.set_dither_mode(dither).map_err(io::Error::other)?;
+    audio.set_bs2b(dsp.bs2b).map_err(io::Error::other)?;
+    let dsp_error = match dsp.fir {
+        Ok(fir) => {
+            audio.set_convolver(fir).map_err(io::Error::other)?;
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
     let bookmarks =
         bookmarks.and_then(
             |config| match crate::bookmarks::Coordinator::start(config) {
@@ -115,6 +125,7 @@ pub fn start(
                 LoopSettings {
                     profile,
                     bookmarks,
+                    dsp_error,
                     #[cfg(feature = "gtk4")]
                     bookmark_requests,
                     #[cfg(feature = "dsd")]
@@ -319,6 +330,7 @@ impl SignalReporter {
 struct LoopSettings {
     profile: ResolvedProfile,
     bookmarks: Option<crate::bookmarks::Coordinator>,
+    dsp_error: Option<String>,
     #[cfg(feature = "gtk4")]
     bookmark_requests: Option<BookmarkRequests>,
     #[cfg(feature = "dsd")]
@@ -339,6 +351,7 @@ fn drive(
     let LoopSettings {
         profile,
         mut bookmarks,
+        dsp_error,
         #[cfg(feature = "gtk4")]
         bookmark_requests,
         #[cfg(feature = "dsd")]
@@ -422,6 +435,16 @@ fn drive(
                     };
                     let format = decoder.format();
                     source_format = Some(format);
+                    if !profile.profile().bit_perfect
+                        && (format.encoding != Encoding::DsdMsb || signal.mode == DsdMode::Auto)
+                    {
+                        if let Some(error) = &dsp_error {
+                            return Err(io::Error::other(format!(
+                                "{error}. Change or disable the FIR impulse in DSP preferences"
+                            ))
+                            .into());
+                        }
+                    }
                     if seekable {
                         bookmark_input =
                             metadata.map(|metadata| (metadata, decoder.total_frames()));

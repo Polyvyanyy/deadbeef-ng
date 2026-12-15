@@ -539,6 +539,7 @@ mod tests {
                 options,
                 profile,
                 dither: ddb_audio::DitherMode::Off,
+                dsp: crate::dsp_settings::Settings::default().prepare(),
                 bookmarks: Some(config),
                 #[cfg(feature = "dsd")]
                 dsd_pcm_fir: Ok(None),
