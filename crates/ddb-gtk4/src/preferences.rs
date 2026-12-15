@@ -3,12 +3,14 @@ use crate::{
     chrome,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
-        PreferencesSnapshot, PreferencesValues,
+        PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
+        ReplayGainSourceSetting,
     },
 };
 use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
@@ -49,14 +51,329 @@ fn note(text: &str) -> gtk::Label {
 
 fn row(grid: &gtk::Grid, position: i32, title: &str, value: &impl IsA<gtk::Widget>) {
     let label = gtk::Label::builder().label(title).xalign(0.0).build();
+    let value: &gtk::Widget = value.as_ref();
     value.set_hexpand(true);
+    value.update_property(&[gtk::accessible::Property::Label(title)]);
     grid.attach(&label, 0, position, 1, 1);
     grid.attach(value, 1, position, 1, 1);
 }
 
+const RG_SOURCES: [(ReplayGainSourceSetting, &str); 3] = [
+    (ReplayGainSourceSetting::PlaybackOrder, "By playback order"),
+    (ReplayGainSourceSetting::Track, "Track"),
+    (ReplayGainSourceSetting::Album, "Album"),
+];
+
+const RG_PROCESSING: [(ReplayGainProcessingSetting, &str); 4] = [
+    (ReplayGainProcessingSetting::None, "None"),
+    (ReplayGainProcessingSetting::Gain, "Apply gain"),
+    (
+        ReplayGainProcessingSetting::PreventClipping,
+        "Prevent clipping",
+    ),
+    (
+        ReplayGainProcessingSetting::GainAndPreventClipping,
+        "Apply gain and prevent clipping",
+    ),
+];
+
+fn picker<T: PartialEq + Copy>(choices: &[(T, &str)], current: T) -> gtk::DropDown {
+    let labels = choices.iter().map(|&(_, label)| label).collect::<Vec<_>>();
+    let picker = gtk::DropDown::from_strings(&labels);
+    if let Some(index) = choices.iter().position(|&(value, _)| value == current) {
+        picker.set_selected(index as u32);
+    }
+    picker
+}
+
+fn selected<T: Copy>(choices: &[(T, &str)], picker: &gtk::DropDown) -> T {
+    choices
+        .get(picker.selected() as usize)
+        .unwrap_or(&choices[0])
+        .0
+}
+
+fn gain_scale(value: f64) -> gtk::Scale {
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, -12.0, 12.0, 0.1);
+    scale.set_digits(1);
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk::PositionType::Bottom);
+    scale.set_format_value_func(|_, value| format!("{value:.1} dB"));
+    scale.add_mark(-12.0, gtk::PositionType::Top, Some("−12 dB"));
+    scale.add_mark(0.0, gtk::PositionType::Top, None);
+    scale.add_mark(12.0, gtk::PositionType::Top, Some("+12 dB"));
+    scale.set_value(if value.is_finite() {
+        value.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    });
+    scale
+}
+
+struct PlaybackPage {
+    resume: gtk::CheckButton,
+    pause: gtk::CheckButton,
+    source: gtk::DropDown,
+    processing: gtk::DropDown,
+    preamp: gtk::Scale,
+    missing_preamp: gtk::Scale,
+}
+
+impl PlaybackPage {
+    fn new(values: &PreferencesValues) -> (gtk::Box, Self) {
+        let playback = page();
+        playback.append(&heading("ReplayGain"));
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        let source = picker(&RG_SOURCES, values.rg_source);
+        let processing = picker(&RG_PROCESSING, values.rg_processing);
+        let preamp = gain_scale(values.rg_preamp_db);
+        let missing_preamp = gain_scale(values.rg_missing_preamp_db);
+        row(&grid, 0, "Source mode", &source);
+        row(&grid, 1, "Processing", &processing);
+        row(&grid, 2, "Preamp with ReplayGain tags", &preamp);
+        row(&grid, 3, "Preamp without ReplayGain tags", &missing_preamp);
+        playback.append(&grid);
+        playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        playback.append(&heading("Session"));
+        let resume = gtk::CheckButton::with_label("Resume the previous session on startup");
+        let pause = gtk::CheckButton::with_label("Always resume in a paused state");
+        resume.set_active(values.resume_previous);
+        pause.set_active(values.resume_paused);
+        pause.set_sensitive(resume.is_active());
+        pause.set_margin_start(20);
+        let weak_pause = pause.downgrade();
+        resume.connect_toggled(move |resume| {
+            if let Some(pause) = weak_pause.upgrade() {
+                pause.set_sensitive(resume.is_active());
+            }
+        });
+        playback.append(&resume);
+        playback.append(&pause);
+        (
+            playback,
+            Self {
+                resume,
+                pause,
+                source,
+                processing,
+                preamp,
+                missing_preamp,
+            },
+        )
+    }
+}
+
+struct FolderList {
+    paths: RefCell<Vec<PathBuf>>,
+    labels: gtk::StringList,
+    selection: gtk::SingleSelection,
+}
+
+impl FolderList {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        let labels = gtk::StringList::new(&[]);
+        for path in &paths {
+            labels.append(&path.to_string_lossy());
+        }
+        let selection = gtk::SingleSelection::builder()
+            .model(&labels)
+            .autoselect(false)
+            .can_unselect(true)
+            .build();
+        selection.set_selected(gtk::INVALID_LIST_POSITION);
+        Self {
+            paths: RefCell::new(paths),
+            labels,
+            selection,
+        }
+    }
+
+    fn append(&self, path: PathBuf) -> bool {
+        let position = {
+            let mut paths = self.paths.borrow_mut();
+            if paths.contains(&path) {
+                return false;
+            }
+            let position = paths.len() as u32;
+            paths.push(path.clone());
+            position
+        };
+        self.labels.append(&path.to_string_lossy());
+        self.selection.set_selected(position);
+        true
+    }
+
+    fn remove_selected(&self) -> bool {
+        let selected = self.selection.selected();
+        if selected >= self.labels.n_items() {
+            return false;
+        }
+        self.paths.borrow_mut().remove(selected as usize);
+        self.labels.remove(selected);
+        self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+        true
+    }
+
+    fn view(&self) -> gtk::ListView {
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(|_, item| {
+            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+                let label = gtk::Label::builder()
+                    .xalign(0.0)
+                    .single_line_mode(true)
+                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                    .margin_start(6)
+                    .margin_end(6)
+                    .margin_top(3)
+                    .margin_bottom(3)
+                    .build();
+                item.set_child(Some(&label));
+            }
+        });
+        factory.connect_bind(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            if let (Some(label), Some(path)) = (
+                item.child().and_downcast::<gtk::Label>(),
+                item.item().and_downcast::<gtk::StringObject>(),
+            ) {
+                label.set_label(&path.string());
+                label.set_tooltip_text(Some(&path.string()));
+            }
+        });
+        gtk::ListView::new(Some(self.selection.clone()), Some(factory))
+    }
+}
+
+struct LibraryPage {
+    enabled: gtk::CheckButton,
+    folders: Rc<FolderList>,
+    scan: gtk::CheckButton,
+    links: gtk::CheckButton,
+}
+
+impl LibraryPage {
+    fn new(window: &gtk::Window, values: &PreferencesValues) -> (gtk::Box, Self) {
+        let library = page();
+        let enabled = gtk::CheckButton::with_label("Enable Media Library");
+        enabled.set_active(values.library_enabled);
+        library.append(&enabled);
+        library.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        library.append(&heading("Music folders"));
+        let folders = Rc::new(FolderList::new(values.library_roots.clone()));
+        let scroll = gtk::ScrolledWindow::builder()
+            .has_frame(true)
+            .vexpand(true)
+            .min_content_height(140)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&folders.view())
+            .build();
+        library.append(&scroll);
+        let folder_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let add = gtk::Button::with_label("Add Folder…");
+        let remove = gtk::Button::with_label("Remove");
+        let feedback = note("");
+        feedback.set_hexpand(true);
+        folder_buttons.append(&add);
+        folder_buttons.append(&remove);
+        folder_buttons.append(&feedback);
+        library.append(&folder_buttons);
+        let flags = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let scan = gtk::CheckButton::with_label("Scan music folders on startup");
+        scan.set_active(values.scan_library_on_startup);
+        let links = gtk::CheckButton::with_label("Follow symbolic links within music folders");
+        links.set_active(values.follow_library_links);
+        flags.append(&scan);
+        flags.append(&links);
+        library.append(&flags);
+        library.append(&note(
+            "Removed folders leave the index after it refreshes. Music files are not deleted.",
+        ));
+
+        let enabled_weak = enabled.downgrade();
+        let remove_weak = remove.downgrade();
+        folders.selection.connect_selected_notify(move |selection| {
+            if let (Some(enabled), Some(remove)) = (enabled_weak.upgrade(), remove_weak.upgrade()) {
+                remove.set_sensitive(enabled.is_active() && selection.selected_item().is_some());
+            }
+        });
+        let initial = enabled.is_active();
+        add.set_sensitive(initial);
+        remove.set_sensitive(initial && folders.selection.selected_item().is_some());
+        flags.set_sensitive(initial);
+        let select = folders.selection.clone();
+        let add_weak = add.downgrade();
+        let remove_weak = remove.downgrade();
+        enabled.connect_toggled(move |enabled| {
+            let active = enabled.is_active();
+            if let Some(add) = add_weak.upgrade() {
+                add.set_sensitive(active);
+            }
+            if let Some(remove) = remove_weak.upgrade() {
+                remove.set_sensitive(active && select.selected_item().is_some());
+            }
+            flags.set_sensitive(active);
+        });
+
+        let chosen = folders.clone();
+        let owner = window.downgrade();
+        let enabled_weak = enabled.downgrade();
+        let add_feedback = feedback.clone();
+        add.connect_clicked(move |button| {
+            let Some(window) = owner.upgrade() else {
+                return;
+            };
+            button.set_sensitive(false);
+            let button = button.downgrade();
+            let enabled = enabled_weak.clone();
+            let folder_list = chosen.clone();
+            let feedback = add_feedback.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let dialog = gtk::FileDialog::builder()
+                    .title("Add music folder")
+                    .modal(true)
+                    .build();
+                if let Ok(folder) = dialog.select_folder_future(Some(&window)).await {
+                    if let Some(path) = folder.path() {
+                        if folder_list.append(path) {
+                            feedback.set_label("");
+                        } else {
+                            feedback.set_label("This folder is already listed.");
+                        }
+                    } else {
+                        feedback.set_label("Select a local music folder.");
+                    }
+                }
+                if let (Some(button), Some(enabled)) = (button.upgrade(), enabled.upgrade()) {
+                    button.set_sensitive(enabled.is_active());
+                }
+            });
+        });
+
+        let chosen = folders.clone();
+        remove.connect_clicked(move |_| {
+            if chosen.remove_selected() {
+                feedback.set_label("");
+            }
+        });
+        (
+            library,
+            Self {
+                enabled,
+                folders,
+                scan,
+                links,
+            },
+        )
+    }
+}
+
 struct Form {
     service: Arc<dyn FileControl>,
-    original: PreferencesValues,
     options: Vec<AudioBackend>,
     available: Vec<AudioBackend>,
     backend: gtk::DropDown,
@@ -64,9 +381,9 @@ struct Form {
     device: gtk::Entry,
     device_note: gtk::Label,
     dsd: gtk::DropDown,
-    resume: gtk::CheckButton,
-    scan: gtk::CheckButton,
-    links: gtk::CheckButton,
+    playback: PlaybackPage,
+    library: Option<LibraryPage>,
+    original: PreferencesValues,
     notifications: gtk::CheckButton,
     status: gtk::Label,
     listed: RefCell<Vec<DeviceChoice>>,
@@ -107,11 +424,35 @@ impl Form {
                 Some(value.to_owned())
             },
             dsd,
-            resume_paused: self.resume.is_active(),
-            scan_library_on_startup: self.scan.is_active(),
-            follow_library_links: self.links.is_active(),
+            resume_previous: self.playback.resume.is_active(),
+            resume_paused: self.playback.pause.is_active(),
+            rg_source: selected(&RG_SOURCES, &self.playback.source),
+            rg_processing: selected(&RG_PROCESSING, &self.playback.processing),
+            rg_preamp_db: self.playback.preamp.value(),
+            rg_missing_preamp_db: self.playback.missing_preamp.value(),
+            library_enabled: self
+                .library
+                .as_ref()
+                .map_or(self.original.library_enabled, |page| {
+                    page.enabled.is_active()
+                }),
+            library_roots: self.library.as_ref().map_or_else(
+                || self.original.library_roots.clone(),
+                |page| page.folders.paths.borrow().clone(),
+            ),
+            scan_library_on_startup: self
+                .library
+                .as_ref()
+                .map_or(self.original.scan_library_on_startup, |page| {
+                    page.scan.is_active()
+                }),
+            follow_library_links: self
+                .library
+                .as_ref()
+                .map_or(self.original.follow_library_links, |page| {
+                    page.links.is_active()
+                }),
             notifications: self.notifications.is_active(),
-            ..self.original.clone()
         }
     }
 
@@ -184,7 +525,7 @@ fn build(
         .transient_for(parent)
         .modal(true)
         .default_width(690)
-        .default_height(440)
+        .default_height(550)
         .build();
     let tabs = gtk::Notebook::new();
     tabs.set_vexpand(true);
@@ -251,40 +592,28 @@ fn build(
     audio.append(&grid);
     tabs.append_page(&audio, Some(&gtk::Label::new(Some("Sound"))));
 
-    let playlists = page();
-    playlists.append(&heading("Playlists and session"));
-    let resume = gtk::CheckButton::with_label("Resume the saved track in a paused state");
-    resume.set_active(snapshot.values.resume_paused);
-    playlists.append(&resume);
-    let scan = gtk::CheckButton::with_label("Scan configured music folders on startup");
-    scan.set_active(snapshot.values.scan_library_on_startup);
-    let links = gtk::CheckButton::with_label("Follow symbolic links within music folders");
-    links.set_active(snapshot.values.follow_library_links);
-    if snapshot.medialib_available {
-        playlists.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        playlists.append(&heading("Media Library"));
-        playlists.append(&scan);
-        playlists.append(&links);
-    }
-    tabs.append_page(
-        &playlists,
-        Some(&gtk::Label::new(Some("Playlists & session"))),
-    );
+    let (playback_page, playback) = PlaybackPage::new(&snapshot.values);
+    tabs.append_page(&playback_page, Some(&gtk::Label::new(Some("Playback"))));
 
-    let interface = page();
-    interface.append(&heading("Interface"));
-    interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
     let notifications =
         gtk::CheckButton::with_label("Show a desktop notification when the track changes");
     notifications.set_active(snapshot.values.notifications);
     if snapshot.notifications_available {
+        let interface = page();
+        interface.append(&heading("Interface"));
         interface.append(&notifications);
+        interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
+        tabs.append_page(&interface, Some(&gtk::Label::new(Some("GUI/Misc"))));
     }
-    tabs.append_page(&interface, Some(&gtk::Label::new(Some("Interface"))));
+    let library = snapshot.medialib_available.then(|| {
+        let (library_page, library) = LibraryPage::new(&window, &snapshot.values);
+        tabs.append_page(&library_page, Some(&gtk::Label::new(Some("Media Library"))));
+        library
+    });
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
-    let status = note("");
+    let status = note("Changes take effect after restarting DeaDBeeF.");
     status.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
     let save = gtk::Button::with_label("Save");
@@ -305,9 +634,8 @@ fn build(
         device: device.clone(),
         device_note,
         dsd,
-        resume,
-        scan,
-        links,
+        playback,
+        library,
         notifications,
         status,
         listed: RefCell::new(Vec::new()),
@@ -364,7 +692,9 @@ fn build(
         }
         let form = form.clone();
         let button = button.clone();
+        let tabs = tabs.clone();
         button.set_sensitive(false);
+        tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
             match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
                 Ok(FileReply::Done) => form
@@ -376,6 +706,7 @@ fn build(
                 Err(message) => form.status.set_label(&message),
             }
             button.set_sensitive(true);
+            tabs.set_sensitive(true);
         });
     });
     window
@@ -423,5 +754,216 @@ pub(crate) fn install(
     });
     if let Some(app) = window.application() {
         app.set_accels_for_action("win.preferences", &["<Control>p"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtk::gio;
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Default)]
+    struct PrefService {
+        saved: Mutex<Option<PreferencesValues>>,
+    }
+
+    impl FileControl for PrefService {
+        fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
+            match request {
+                FileRequest::PreferencesDevices { .. } => Ok(FileReply::PreferencesDevices(vec![])),
+                FileRequest::PreferencesSave(values) => {
+                    *self.saved.lock().unwrap() = Some(values);
+                    Ok(FileReply::Done)
+                }
+                _ => Err("unexpected file service request".into()),
+            }
+        }
+    }
+
+    fn descendants<T: glib::object::ObjectType>(widget: &gtk::Widget) -> Vec<T> {
+        let mut widgets = widget
+            .clone()
+            .dynamic_cast::<T>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut child = widget.first_child();
+        while let Some(widget) = child.take() {
+            widgets.extend(descendants(&widget));
+            child = widget.next_sibling();
+        }
+        widgets
+    }
+
+    fn check_button(page: &gtk::Widget, title: &str) -> gtk::CheckButton {
+        descendants::<gtk::CheckButton>(page)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some(title))
+            .unwrap()
+    }
+
+    fn button(page: &gtk::Widget, title: &str) -> gtk::Button {
+        descendants::<gtk::Button>(page)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some(title))
+            .unwrap()
+    }
+
+    #[test]
+    fn preferences_save_typed_playback_library_and_interface_values() {
+        if std::env::var_os("DDB_TEST_GTK").is_none() {
+            return;
+        }
+        gtk::init().expect("run preferences in a private Xvfb session");
+        let app = gtk::Application::builder()
+            .application_id("io.github.deadbeef_rs.PreferencesTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let first = PathBuf::from("/synthetic/First Tunes");
+        let second = PathBuf::from("/synthetic/More Tunes");
+        let seed = PreferencesValues {
+            backend: AudioBackend::Null,
+            device: None,
+            dsd: DsdSetting::Auto,
+            resume_previous: false,
+            resume_paused: true,
+            rg_source: ReplayGainSourceSetting::PlaybackOrder,
+            rg_processing: ReplayGainProcessingSetting::None,
+            rg_preamp_db: 0.0,
+            rg_missing_preamp_db: 0.0,
+            library_enabled: true,
+            library_roots: vec![first.clone(), second.clone()],
+            scan_library_on_startup: true,
+            follow_library_links: false,
+            notifications: false,
+        };
+        let service = Arc::new(PrefService::default());
+        let window = build(
+            &parent,
+            service.clone(),
+            PreferencesSnapshot {
+                values: seed.clone(),
+                backends: vec![AudioBackend::Auto, AudioBackend::Null],
+                current_backend: AudioBackend::Null,
+                medialib_available: true,
+                notifications_available: true,
+            },
+        );
+        window.present();
+        let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
+            .pop()
+            .unwrap();
+        let tab_labels: Vec<_> = (0..notebook.n_pages())
+            .map(|index| {
+                notebook
+                    .tab_label_text(&notebook.nth_page(Some(index)).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            tab_labels,
+            ["Sound", "Playback", "GUI/Misc", "Media Library"]
+        );
+
+        let playback = notebook.nth_page(Some(1)).unwrap();
+        let pause = check_button(&playback, "Always resume in a paused state");
+        assert!(!pause.is_sensitive());
+        assert!(pause.is_active());
+        let resume = check_button(&playback, "Resume the previous session on startup");
+        resume.set_active(true);
+        assert!(pause.is_sensitive());
+        pause.set_active(false);
+        let replaygain = descendants::<gtk::Grid>(&playback).remove(0);
+        replaygain
+            .child_at(1, 0)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap()
+            .set_selected(2);
+        replaygain
+            .child_at(1, 1)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap()
+            .set_selected(3);
+        replaygain
+            .child_at(1, 2)
+            .and_downcast::<gtk::Scale>()
+            .unwrap()
+            .set_value(14.0);
+        replaygain
+            .child_at(1, 3)
+            .and_downcast::<gtk::Scale>()
+            .unwrap()
+            .set_value(-3.4);
+
+        let gui = notebook.nth_page(Some(2)).unwrap();
+        check_button(&gui, "Show a desktop notification when the track changes").set_active(true);
+        let library = notebook.nth_page(Some(3)).unwrap();
+        let enable = check_button(&library, "Enable Media Library");
+        let add = button(&library, "Add Folder…");
+        enable.set_active(false);
+        assert!(!add.is_sensitive());
+        enable.set_active(true);
+        assert!(add.is_sensitive());
+        let view = descendants::<gtk::ListView>(&library).remove(0);
+        let selected = view.model().and_downcast::<gtk::SingleSelection>().unwrap();
+        assert_eq!(selected.n_items(), 2);
+        let remove = button(&library, "Remove");
+        assert!(!remove.is_sensitive());
+        selected.set_selected(0);
+        assert!(remove.is_sensitive());
+        remove.emit_clicked();
+        assert_eq!(selected.n_items(), 1);
+        assert!(!remove.is_sensitive());
+        check_button(&library, "Scan music folders on startup").set_active(false);
+        check_button(&library, "Follow symbolic links within music folders").set_active(true);
+
+        let local = FolderList::new(vec![first.clone()]);
+        assert!(!local.append(first));
+        assert!(local.append(second.clone()));
+        assert_eq!(local.labels.n_items(), 2);
+        assert_eq!(local.selection.selected(), 1);
+        assert!(local.remove_selected());
+        assert_eq!(local.labels.n_items(), 1);
+
+        assert!(service.saved.lock().unwrap().is_none());
+        button(window.upcast_ref(), "Save").emit_clicked();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let context = glib::MainContext::default();
+        let expected = PreferencesValues {
+            resume_previous: true,
+            resume_paused: false,
+            rg_source: ReplayGainSourceSetting::Album,
+            rg_processing: ReplayGainProcessingSetting::GainAndPreventClipping,
+            rg_preamp_db: 12.0,
+            rg_missing_preamp_db: -3.4,
+            library_roots: vec![second],
+            scan_library_on_startup: false,
+            follow_library_links: true,
+            notifications: true,
+            ..seed
+        };
+        loop {
+            for _ in 0..32 {
+                if !context.pending() {
+                    break;
+                }
+                context.iteration(false);
+            }
+            if let Some(values) = service.saved.lock().unwrap().take() {
+                assert_eq!(values, expected);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Save request did not reach the service"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.close();
     }
 }
