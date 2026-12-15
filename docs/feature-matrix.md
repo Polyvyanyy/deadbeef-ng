@@ -547,7 +547,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3384 | gtkui: add Track Cover Art playlist column | ddb-gtk4 | default-feature | Validate the corresponding tray-free GTK4 layout, row action, theme, localization or dialog. | Planned |
 | #3381 | Added a config field to lyrics plugin to search lyrics in specific fields. | ddb-desktop | default-feature | Exercise SNI/artwork/lyrics/notification requests with controlled local fixtures. | Planned |
 | #3380 | lyrics: fall back to "unsynced lyrics" when there is no "lyrics" field | ddb-desktop | default-feature | Exercise SNI/artwork/lyrics/notification requests with controlled local fixtures. | Planned |
-| #3378 | wavpack: simplify DSD compatibility handling | ddb-dsd | Native raw, Fast and High DSD preserve bit coordinates across a mixed stream; synthetic stereo bytes and seeks match `wvunpack`. Multichannel compressed groups and full PCM parity remain unverified. | Implemented |
+| #3378 | wavpack: simplify DSD compatibility handling | ddb-dsd | fix-by-design | Native raw, Fast and High DSD preserve bit coordinates across a mixed stream; synthetic stereo bytes and seeks match `wvunpack`. Multichannel compressed groups and full PCM parity remain unverified. | Implemented |
 | #3377 | Language override preferences for Windows and Linux | ddb-gtk4 | default-feature | Verify the named behavior on the applicable module and record a reproducible acceptance check. | Candidate |
 | #3376 | metacache: shrink the string header | ddb-core | fix-by-design | Verify stable identities, one transaction, safe restore or exact title formatting behavior as applicable. | Planned |
 | #3375 | cocoaui: allow dragging tracks from playlist into other apps | ddb-gtk4 | default-feature | Review the platform-specific patch against its modern Linux replacement before excluding behavior. | Candidate |
@@ -1189,6 +1189,30 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | shared/vectorscope | ddb-audio | Preserve user-visible behavior with Rust ownership and contracts. |
 | shared/windows | ddb-app | Exclude implementation specific to macOS or Windows. |
 
+## Expanded workspace requirements
+
+These local IDs extend the mandatory acceptance checks without renumbering or replacing upstream inventory. Implemented denotes partial or local integration evidence; software samples, GUI, live session and physical outputs are separate conditions. Keep software/physical routes clearly distinguished in test logs.
+
+| ID | Topic | Owner | Disposition | Acceptance check | State |
+| --- | --- | --- | --- | --- | --- |
+| PW-NATIVE | Native DSD over PipeWire | ddb-output-pipewire | default-feature | Verify SPA exact native tuple, MSB/LSB and signed interleave, exclusive route, selected-sink negotiation and no fallback; private manually linked 88.2k words/s software route at 0a38407 captured all 1,441,792 bytes without gaps. Policy auto-link and hardware are unverified. | Implemented |
+| PW-DOP | Opt-in DoP 1.1 over PipeWire | ddb-output-pipewire | default-feature | Exact 176.4k S32LE direct software capture matched 2,883,584 bytes at 0a38407; require S24_3LE, higher carrier rates, invalid route inhibition and independent hardware evidence. | Implemented |
+| DSD-PCM | DSD to 64-bit FIR-decimated PCM | ddb-dsd | default-feature | Check isolated real app 2.8224 MHz to 88.2 kHz path, F32 and S32 negotiation without precision loss, seek and a reference FIR response. | Implemented |
+| ALSA-DIRECT | Exclusive direct ALSA DSD and DoP | ddb-output-alsa | default-feature | Require exact hw:X,Y with native DSD_U32_BE/LE or validated DoP, no default redirection, and explicit busy/disconnect behavior; hardware evidence remains open. | Implemented |
+| SIGNAL-PATH | Live source, DSP, wire and sink diagnostics | ddb-audio | default-feature | Verify epoch-scoped true/false/unknown, measured clock and unity, actual raw topology, DoP mismatch inhibition and GUI click/copy; unknown may not prove bit integrity. | Planned |
+| DSP-PEQ | Parametric EQ and AutoEq/EqualizerAPO import | ddb-dsp | default-feature | Test bounded parser, valid/invalid and partial handling, reference curves, per-track interaction, no RT allocations and bypass. | Planned |
+| DSP-BS2B | BS2B crossfeed | ddb-dsp | default-feature | Compare reference channel response and parameters; verify mono/non-stereo policy, reset and off-RT rebuild. | Planned |
+| DSP-FIR | FIR Convolver WAV import | ddb-dsp | default-feature | Test bounded impulses and all supported channel layouts/rates, verify dry/bypass/latency, off-RT loading and no allocations in processing. | Planned |
+| ANALYTICS | Track DR, true peak and integrated LUFS | ddb-rg | default-feature | Independent reference signals, intersample peaks, sample-peak/true-peak distinction, silence, metadata units, real properties/column values. | Planned |
+| FLAC-MD5 | FLAC STREAMINFO PCM integrity | ddb-decoders | default-feature | Compare external flac test for several valid bit widths and channels; mismatch, unset digest, corrupt audio and seek-independent whole-file scan. | Planned |
+| SMART-LISTS | Bounded dynamic query playlists | ddb-medialib | default-feature | Typed format, sample-rate, genre and rating tests including unknowns, sustained index revisions, persistence and real GUI edits. | Planned |
+| LEGACY-MIGRATION | Legacy config, DBPL, columns, TF and EQ | ddb-playlist | default-feature | Golden and malformed imports and visible dry-run mapping; require explicit apply, atomic new-profile writes, and original fixtures untouched. | Planned |
+| GUI-METER | VU/Peak/LUFS Design Mode widget | ddb-gtk4 | default-feature | Test visual meter readings with known test signals, dropped viz frames, resize and design placement/restart. | Planned |
+| GUI-EXPANSIONS | GTK entry points for DSP, Smart Lists, verification and migration | ddb-gtk4 | default-feature | Real files and app state, errors and cancellation, presets and saved restart, not placeholder panels; include Phase 4 evidence. | Planned |
+| PROBE-AUDIO | Read-only CLI PipeWire and ALSA inventory | ddb-cli | default-feature | Private PipeWire advertised rates and DSD, proc fixture for ALSA hw enumeration, unknown capability vs absent, no playback stream and no user hardware. | Planned |
+| REMOTE-OFF | Default-build remote isolation | packaging | fix-by-design | Default manifest/RPM do not enable remote-api, ordinary compiled app opens no listener; Fedora spec and lockfile MSRV audit remain green. | Planned |
+| REMOTE-API | Opt-in local Web/WebSocket control | ddb-app | optional-module | Explicit enable for loopback and deliberate LAN auth; origin and bounded-input/connection tests, no arbitrary file/network/execution access, separate MSRV build. | Planned |
+
 ## Verification scope and remaining work
 
 The rows above report only the applicable evidence. Verified software output does not establish physical DAC behavior.
@@ -1201,4 +1225,4 @@ The rewrite does not yet provide full original player parity. In particular:
 - GTK4 parity beyond the tested workflows remains open, including parts of tag editing, conversion dialogs, library/artworks, tray/shortcuts on real desktop hosts and other optional UI panels.
 - Title Formatting coverage is a scoped comparison; source-level fixture checks do not cover all original public interfaces. Legacy platforms and APIs marked as dropped are not part of Linux compatibility.
 
-Run `python3 scripts/check-feature-matrix.py` with the original inventory available for a coverage check. The `--release` option additionally rejects pending mandatory verification. A package build is not evidence of full feature parity.
+Run `python3 scripts/check-feature-matrix.py` with the original inventory available for a coverage check. The `--release` option additionally rejects pending mandatory upstream and expanded workspace verification. A package build is not evidence of full feature parity.

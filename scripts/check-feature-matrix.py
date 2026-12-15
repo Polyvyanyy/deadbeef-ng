@@ -15,10 +15,17 @@ SECTIONS = {
     "Merged reference pull requests": "merged",
     "Original plugin compatibility": "plugin",
     "Original core and shared code": "source",
+    "Expanded workspace requirements": "workspace",
 }
 DISPOSITIONS = {"default-feature", "fix-by-design", "optional-module", "dropped-legacy"}
 STATES = {"Candidate", "Planned", "Implemented", "Verified"}
 COUNT = {"issue": 351, "unmerged": 157, "merged": 474}
+WORKSPACE_IDS = (
+    "PW-NATIVE", "PW-DOP", "DSD-PCM", "ALSA-DIRECT", "SIGNAL-PATH",
+    "DSP-PEQ", "DSP-BS2B", "DSP-FIR", "ANALYTICS", "FLAC-MD5", "SMART-LISTS",
+    "LEGACY-MIGRATION", "GUI-METER", "GUI-EXPANSIONS", "PROBE-AUDIO",
+    "REMOTE-OFF", "REMOTE-API",
+)
 
 
 def load_ids(root, collection):
@@ -36,6 +43,7 @@ def inventory(root):
         "plugin": [
             path.name for path in (root / "deadbeef_old" / "plugins").iterdir() if path.is_dir()
         ],
+        "workspace": WORKSPACE_IDS,
         "source": [
             f"{folder}/{path.name}"
             for folder in ("src", "shared")
@@ -74,6 +82,8 @@ def audit(root, matrix, repo, release):
                 if section in COUNT:
                     key, title, owner, disposition, check, status = cells
                     identifier = int(key.removeprefix("#"))
+                elif section == "workspace":
+                    identifier, title, owner, disposition, check, status = cells
                 elif section == "plugin":
                     identifier, owner, disposition, check, status = cells
                     title = identifier
