@@ -2,7 +2,7 @@
 
 use super::{CueReloadPreview, CueSourceStamp, SourceRevision};
 use ddb_cue::{CueSheet, CueTrack};
-use ddb_plugin_api::{EntryId, Track, TrackKey, TrackRange};
+use ddb_plugin_api::{Entry, EntryId, TrackKey, TrackRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -30,6 +30,11 @@ pub struct CrossFileCuePrelude {
     pub program: TrackKey,
     pub program_rate_hz: u32,
     proof: CrossFilePairProof,
+    // Keep the original identities separate from public diagnostic fields.
+    epoch: u64,
+    generation: u64,
+    outgoing: Entry,
+    incoming: Entry,
 }
 
 impl CrossFileCuePrelude {
@@ -46,23 +51,57 @@ impl CrossFileCuePrelude {
     pub fn matches_open_tail_source(&self, opened: &CueSourceStamp) -> bool {
         cfg!(unix) && &self.proof.tail_source == opened
     }
+
+    /// Check the incoming decoder's own open descriptor before suppressing
+    /// its authored silence. A natural transition alone does not prove that
+    /// this path still identifies the reviewed FILE.
+    pub fn matches_open_program_source(&self, opened: &CueSourceStamp) -> bool {
+        cfg!(unix) && &self.proof.program_source == opened
+    }
+
+    pub(crate) fn matches_intent(&self, epoch: u64, generation: u64) -> bool {
+        self.epoch == epoch
+            && self.from_epoch == epoch
+            && self.generation == generation
+            && self.from == self.outgoing.id
+            && self.to == self.incoming.id
+    }
+
+    pub(crate) fn matches_rows(&self, playing: &Entry, current: &Entry, next: &Entry) -> bool {
+        let same = |a: &Entry, b: &Entry| a.id == b.id && Arc::ptr_eq(&a.track, &b.track);
+        same(&self.outgoing, playing)
+            && same(&self.outgoing, current)
+            && self.matches_program(next)
+            && self.stored_tail.uri == current.track.key.uri
+            && self.stored_tail.stream == current.track.key.stream
+            && self.stored_tail.range == self.proof.tail_range
+            && Some(self.tail_rate_hz) == current.track.sample_rate
+    }
+
+    pub(crate) fn matches_program(&self, row: &Entry) -> bool {
+        self.incoming.id == row.id
+            && Arc::ptr_eq(&self.incoming.track, &row.track)
+            && self.program == row.track.key
+            && Some(self.program_rate_hz) == row.track.sample_rate
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CrossFilePairProof {
     tail_source: CueSourceStamp,
+    program_source: CueSourceStamp,
+    tail_range: TrackRange,
     authored_pregap_tail_frames: u64,
 }
-
-type Candidate<'a> = (&'a Arc<Track>, &'a Arc<Track>, CrossFileCuePrelude);
 
 impl CueReloadPreview {
     pub(crate) fn cross_file_candidate(
         &self,
         epoch: u64,
+        generation: u64,
         from: EntryId,
         to: EntryId,
-    ) -> Option<Candidate<'_>> {
+    ) -> Option<CrossFileCuePrelude> {
         let previous = self.rows.iter().find(|row| row.entry == from)?;
         let next = self.rows.iter().find(|row| row.entry == to)?;
         let before = &previous.after.track;
@@ -76,21 +115,27 @@ impl CueReloadPreview {
         {
             return None;
         }
-        Some((
-            &previous.before,
-            &next.before,
-            CrossFileCuePrelude {
-                from_epoch: epoch,
-                from,
-                to,
-                stored_tail: next.after.index00.clone()?,
-                tail_rate_hz: before.sample_rate?,
-                authored_pregap_frames: next.after.pregap_frames,
-                program: after.key.clone(),
-                program_rate_hz: after.sample_rate?,
-                proof: proof.clone(),
+        Some(CrossFileCuePrelude {
+            from_epoch: epoch,
+            from,
+            to,
+            stored_tail: next.after.index00.clone()?,
+            tail_rate_hz: before.sample_rate?,
+            authored_pregap_frames: next.after.pregap_frames,
+            program: after.key.clone(),
+            program_rate_hz: after.sample_rate?,
+            proof: proof.clone(),
+            epoch,
+            generation,
+            outgoing: Entry {
+                id: from,
+                track: previous.before.clone(),
             },
-        ))
+            incoming: Entry {
+                id: to,
+                track: next.before.clone(),
+            },
+        })
     }
 }
 
@@ -183,7 +228,8 @@ pub(super) fn validated_pairs(
                 return None;
             }
             let (_, outgoing) = paths.get(&gap_index.file)?;
-            if outgoing.uri != tail.uri {
+            let (_, incoming) = paths.get(&program_index.file)?;
+            if outgoing.uri != tail.uri || incoming.uri != next.track.key.uri {
                 return None;
             }
             let authored_pregap_tail_frames =
@@ -192,6 +238,8 @@ pub(super) fn validated_pairs(
                 numbers,
                 CrossFilePairProof {
                     tail_source: outgoing.stamp.clone(),
+                    program_source: incoming.stamp.clone(),
+                    tail_range: tail.range,
                     authored_pregap_tail_frames,
                 },
             ))
@@ -210,11 +258,10 @@ fn overlap(a: TrackRange, b: TrackRange) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        import_media_paths, preview_cue_reload, Command, Control, CueCharset, ImportOptions,
-        Player, ProbeSource, ProbedSource, StopAfter,
+        import_media_paths, preview_cue_reload, Command, Control, CrossFileCueCompletion,
+        CueCharset, Event, ImportOptions, Player, ProbeSource, ProbedSource, SeekTarget, StopAfter,
     };
     use ddb_cue::Segment;
-    use ddb_plugin_api::Entry;
     use std::{fs, io, path::Path};
 
     const SPLIT: &str = "\
@@ -456,6 +503,195 @@ FILE disc-b.wav WAVE
         assert!(
             !refreshed.matches_open_tail_source(&CueSourceStamp::from_open_metadata(&metadata_a)?)
         );
+        Ok(())
+    }
+
+    fn started(path: &Path) -> io::Result<(Player, CrossFileCuePrelude)> {
+        let (_, player, rows) = fixture(path, SPLIT)?;
+        let preview = preview_cue_reload(&rows, CueCharset::AUTO, &probe)?;
+        let epoch = player.play_entry_matching(rows[0].id, &rows[0].track.key)?;
+        assert!(player.report_ready(epoch, 44_100, rows[0].track.key.range.len(), true));
+        let plan = player
+            .preflight_cross_file_cue_prelude(&preview, epoch, rows[0].id, rows[1].id)?
+            .unwrap();
+        assert!(player.allows_cross_file_cue(&plan));
+        Ok((player, plan))
+    }
+
+    #[test]
+    fn a_lost_seek_event_invalidates_the_old_drain_even_at_the_same_position() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (player, plan) = started(dir.path())?;
+        let epoch = plan.from_epoch;
+        let seek = |epoch, target| player.apply(Command::Seek { epoch, target });
+        assert!(seek(epoch + 1, SeekTarget::AbsoluteFrames(12)).is_err());
+        assert_eq!(player.latest_seek(epoch), None);
+        assert!(player.allows_cross_file_cue(&plan));
+
+        let full = player.subscribe(1);
+        assert!(player.report_position(epoch, 123));
+        seek(epoch, SeekTarget::RelativeFrames(0))?;
+        assert!(matches!(full.try_recv(), Ok(Event::Changed { .. })));
+        assert!(full.try_recv().is_err());
+        assert_eq!(player.latest_seek(epoch), Some((1, 123)));
+        assert!(!player.allows_cross_file_cue(&plan));
+        let before = player.snapshot();
+        assert_eq!(
+            player.complete_cross_file_cue(&plan),
+            CrossFileCueCompletion::Stale
+        );
+        assert_eq!(before, player.snapshot());
+
+        let preview = preview_cue_reload(&before.tabs[0].entries, CueCharset::AUTO, &probe)?;
+        let fresh = player
+            .preflight_cross_file_cue_prelude(&preview, epoch, plan.from, plan.to)?
+            .unwrap();
+        assert!(player.allows_cross_file_cue(&fresh));
+        let events = player.subscribe(4);
+        seek(epoch, SeekTarget::AbsoluteFrames(u64::MAX))?;
+        let end = before.playhead.length_frames.unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::Seeked {
+                epoch,
+                position_frames: end
+            }
+        );
+        assert!(player.report_position(epoch, 100));
+        assert_eq!(player.latest_seek(epoch), Some((2, end)));
+        assert!(!player.allows_cross_file_cue(&fresh));
+        assert_eq!(
+            player.complete_cross_file_cue(&fresh),
+            CrossFileCueCompletion::Stale
+        );
+        player.apply(Command::PlayEntry(plan.from))?;
+        assert_eq!(player.latest_seek(epoch), None);
+        assert_eq!(player.latest_seek(player.snapshot().playhead.epoch), None);
+        assert_eq!(
+            player.complete_cross_file_cue(&plan),
+            CrossFileCueCompletion::Stale
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn defer_paused_eof_and_distinguish_a_queued_copy_of_the_same_successor() -> io::Result<()> {
+        for queued in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (player, plan) = started(dir.path())?;
+            player.apply(Command::Pause)?;
+            if queued {
+                player.enqueue(&[plan.to, plan.from])?;
+            }
+            let events = player.subscribe(10);
+            let paused = player.snapshot();
+            assert!(!player.allows_cross_file_cue(&plan));
+            assert_eq!(
+                player.complete_cross_file_cue(&plan),
+                CrossFileCueCompletion::Paused
+            );
+            assert_eq!(paused, player.snapshot());
+            assert!(events.try_recv().is_err());
+            assert!(player.recent_history(10).is_empty());
+
+            player.apply(Command::Play)?;
+            assert_eq!(player.allows_cross_file_cue(&plan), !queued);
+            let epoch = plan.from_epoch + 1;
+            let expected = if queued {
+                CrossFileCueCompletion::Other { epoch }
+            } else {
+                CrossFileCueCompletion::Natural { epoch }
+            };
+            assert_eq!(player.complete_cross_file_cue(&plan), expected);
+            let after = player.snapshot();
+            assert_eq!(after.playhead.entry, Some(plan.to));
+            assert_eq!(after.playhead.epoch, epoch);
+            assert!(Arc::ptr_eq(
+                after.playing.as_ref().unwrap(),
+                &plan.incoming.track
+            ));
+            assert_eq!(
+                after.queue.as_ref(),
+                if queued {
+                    std::slice::from_ref(&plan.from)
+                } else {
+                    &[]
+                }
+            );
+            assert_eq!(player.recent_history(10).len(), 1);
+            assert_eq!(
+                player.complete_cross_file_cue(&plan),
+                CrossFileCueCompletion::Stale
+            );
+            assert_eq!(after, player.snapshot());
+            assert_eq!(
+                events
+                    .try_iter()
+                    .filter(|event| matches!(event, Event::Ended { .. }))
+                    .count(),
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_either_row_even_with_equal_values_disallows_a_natural_receipt() -> io::Result<()> {
+        for outgoing in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (player, plan) = started(dir.path())?;
+            let row = if outgoing {
+                &plan.outgoing
+            } else {
+                &plan.incoming
+            };
+            let mut tags = row.track.tags.clone();
+            tags.insert("title".into(), vec!["changed".into()]);
+            assert_eq!(player.refresh_tags_for_entries(&[(row.id, tags)]), 1);
+            assert_eq!(
+                player.refresh_tags_for_entries(&[(row.id, row.track.tags.clone())]),
+                1
+            );
+            assert!(!player.allows_cross_file_cue(&plan));
+            assert_eq!(
+                player.complete_cross_file_cue(&plan),
+                CrossFileCueCompletion::Other {
+                    epoch: plan.from_epoch + 1
+                }
+            );
+            assert_eq!(player.snapshot().playhead.entry, Some(plan.to));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_receipt_cannot_authorize_a_replaced_program_descriptor() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let (player, plan) = started(dir.path())?;
+        let (_original, before) = ddb_vfs::open_local_with_metadata(&plan.program.uri)?;
+        let stamp = CueSourceStamp::from_open_metadata(&before)?;
+        assert!(plan.matches_open_program_source(&stamp));
+        assert!(!plan.matches_open_tail_source(&stamp));
+        assert!(matches!(
+            player.complete_cross_file_cue(&plan),
+            CrossFileCueCompletion::Natural { .. }
+        ));
+
+        let replacement = dir.path().join("new-program.wav");
+        fs::copy(&plan.program.uri, &replacement)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)?
+            .set_times(fs::FileTimes::new().set_modified(before.modified()?))?;
+        fs::rename(&replacement, &plan.program.uri)?;
+        let (_, after) = ddb_vfs::open_local_with_metadata(&plan.program.uri)?;
+        assert_eq!(before.modified()?, after.modified()?);
+        assert_eq!(before.len(), after.len());
+        assert_ne!(before.ino(), after.ino());
+        assert!(!plan.matches_open_program_source(&CueSourceStamp::from_open_metadata(&after)?));
         Ok(())
     }
 

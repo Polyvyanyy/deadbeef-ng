@@ -319,6 +319,9 @@ struct State {
     request_id: u64,
     version: u64,
     playhead: Playhead,
+    // Last accepted (generation, relative position) within this epoch.
+    // Position reports are observations, not user intent.
+    latest_seek: Option<(u64, u64)>,
     signal_path: Option<Arc<SignalPath>>,
     signal_path_failure: Option<Arc<SignalPathFailure>>,
     playing: Option<Entry>,
@@ -356,6 +359,7 @@ impl State {
             next_id: 2,
             request_id: 0,
             version: 0,
+            latest_seek: None,
             playhead: Playhead {
                 linear_gain: 1.0,
                 volume_writable: true,
@@ -510,6 +514,10 @@ impl State {
     }
 
     fn continuous_next(&self, current: EntryId) -> Option<&Entry> {
+        self.continuous_pair(current).map(|(_, next)| next)
+    }
+
+    fn continuous_pair(&self, current: EntryId) -> Option<(&Entry, &Entry)> {
         if self.closed
             || self.playhead.entry != Some(current)
             || self.loop_mode != LoopMode::None
@@ -524,8 +532,28 @@ impl State {
         self.tabs.values().find_map(|tab| {
             let entries = &tab.data.entries;
             let current_position = entries.iter().position(|e| e.id == current)?;
-            entries.get(current_position + 1)
+            Some((
+                &entries[current_position],
+                entries.get(current_position + 1)?,
+            ))
         })
+    }
+
+    fn seek_generation(&self) -> u64 {
+        self.latest_seek.map_or(0, |(generation, _)| generation)
+    }
+
+    fn current_cue_intent(&self, plan: &CrossFileCuePrelude) -> bool {
+        !self.closed
+            && self.playhead.entry == Some(plan.from)
+            && plan.matches_intent(self.playhead.epoch, self.seek_generation())
+    }
+
+    fn sequential_cue_rows(&self, plan: &CrossFileCuePrelude) -> bool {
+        self.playing
+            .as_ref()
+            .zip(self.continuous_pair(plan.from))
+            .is_some_and(|(playing, (current, next))| plan.matches_rows(playing, current, next))
     }
 
     fn new_entries(&mut self, tracks: Vec<Track>) -> io::Result<Vec<Entry>> {
@@ -889,6 +917,7 @@ impl State {
         self.stopped_at = None;
         self.terminal_retry = None;
         self.restoring_saved = false;
+        self.latest_seek = None;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
         self.playhead.source_format = None;
@@ -943,6 +972,7 @@ impl State {
         self.history_from = None;
         self.terminal_retry = None;
         self.restoring_saved = false;
+        self.latest_seek = None;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.status = PlaybackStatus::Stopped;
         self.playhead.position_frames = 0;
@@ -1077,6 +1107,27 @@ impl State {
                 .then(|| self.order.first().copied())
                 .flatten()
         })
+    }
+
+    fn finish_current(&mut self) {
+        let epoch = self.playhead.epoch;
+        // A short, bounded segment can finish between two position reports.
+        // Gapless CUE can report that completion before a separate ready event.
+        if !self.restoring_saved
+            && matches!(
+                self.playhead.status,
+                PlaybackStatus::Playing | PlaybackStatus::Buffering
+            )
+            && self
+                .history_from
+                .zip(self.playhead.length_frames)
+                .is_some_and(|(from, end)| end > from)
+        {
+            self.note_playback();
+        }
+        self.notify(Event::Ended { epoch });
+        self.advance(true);
+        self.changed();
     }
 
     fn advance(&mut self, natural_end: bool) {
@@ -1310,6 +1361,7 @@ impl State {
                     .playhead
                     .length_frames
                     .map_or(target, |limit| target.min(limit));
+                self.latest_seek = Some((self.seek_generation().wrapping_add(1), target));
                 self.playhead.position_frames = target;
                 // Do not carry codec evidence through a seek until the
                 // playback owner confirms the decoder handling it.
@@ -1383,6 +1435,20 @@ impl State {
         }
         Ok(true)
     }
+}
+
+/// Outcome of acknowledging a drained, cross-FILE CUE transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum CrossFileCueCompletion {
+    /// The exact sequential successor is now selected. Check its open file too.
+    Natural { epoch: u64 },
+    /// Normal EOF policy already ran; do not suppress an incoming pregap.
+    Other { epoch: u64 },
+    /// No change. Retry the same completion after resume.
+    Paused,
+    /// Another intent superseded this EOF. Do not report it again.
+    Stale,
 }
 
 pub struct Player {
@@ -2223,27 +2289,64 @@ impl Player {
         current: EntryId,
         expected_next: EntryId,
     ) -> io::Result<Option<CrossFileCuePrelude>> {
-        let Some((before, after, plan)) =
-            preview.cross_file_candidate(epoch, current, expected_next)
+        let generation = self.lock().seek_generation();
+        let Some(plan) = preview.cross_file_candidate(epoch, generation, current, expected_next)
         else {
             return Ok(None);
         };
         let still_sequential = || {
             let state = self.lock();
-            state.playhead.epoch == epoch
-                && state
-                    .playing
-                    .as_ref()
-                    .is_some_and(|row| row.id == current && Arc::ptr_eq(&row.track, before))
-                && state
-                    .continuous_next(current)
-                    .is_some_and(|row| row.id == expected_next && Arc::ptr_eq(&row.track, after))
+            state.current_cue_intent(&plan) && state.sequential_cue_rows(&plan)
         };
         if !still_sequential() {
             return Ok(None);
         }
         preview.verify_measured_inputs()?;
         Ok(still_sequential().then_some(plan))
+    }
+
+    /// Latest accepted seek in this epoch, even if a subscriber missed its event.
+    /// The generation starts at one. The target is exactly the Seeked position:
+    /// frames relative to the current entry, not the start of its source file.
+    pub fn latest_seek(&self, epoch: u64) -> Option<(u64, u64)> {
+        let state = self.lock();
+        state.latest_seek.filter(|_| state.playhead.epoch == epoch)
+    }
+
+    /// One locked producer-side admission decision. No media I/O or snapshot.
+    pub fn allows_cross_file_cue(&self, plan: &CrossFileCuePrelude) -> bool {
+        let state = self.lock();
+        state.playhead.status != PlaybackStatus::Paused
+            && state.current_cue_intent(plan)
+            && state.sequential_cue_rows(plan)
+    }
+
+    /// Call only after the output confirms full drain of this plan. Check
+    /// eligibility before EOF consumes the queue, then confirm the actual
+    /// successor under the same lock. A queue pick of the same row is not
+    /// an uninterrupted continuation. Never additionally call report_ended.
+    pub fn complete_cross_file_cue(&self, plan: &CrossFileCuePrelude) -> CrossFileCueCompletion {
+        let mut state = self.lock();
+        if !state.current_cue_intent(plan) {
+            return CrossFileCueCompletion::Stale;
+        }
+        if state.playhead.status == PlaybackStatus::Paused {
+            return CrossFileCueCompletion::Paused;
+        }
+        let ordinary = state.sequential_cue_rows(plan);
+        state.finish_current();
+        let epoch = state.playhead.epoch;
+        if ordinary
+            && !state.from_queue
+            && state
+                .playing
+                .as_ref()
+                .is_some_and(|row| plan.matches_program(row))
+        {
+            CrossFileCueCompletion::Natural { epoch }
+        } else {
+            CrossFileCueCompletion::Other { epoch }
+        }
     }
 
     /// Prepare the saved session at its previous position without beginning playback.
@@ -2453,23 +2556,7 @@ impl Player {
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
             return false;
         }
-        // A short, bounded segment can finish between two position reports.
-        // Gapless CUE can report that completion before a separate ready event.
-        if !state.restoring_saved
-            && matches!(
-                state.playhead.status,
-                PlaybackStatus::Playing | PlaybackStatus::Buffering
-            )
-            && state
-                .history_from
-                .zip(state.playhead.length_frames)
-                .is_some_and(|(from, end)| end > from)
-        {
-            state.note_playback();
-        }
-        state.notify(Event::Ended { epoch });
-        state.advance(true);
-        state.changed();
+        state.finish_current();
         true
     }
 }
