@@ -1,7 +1,7 @@
 use crate::{timeline, AudioProducer, AudioRender};
 use ddb_dsp::{
-    Bs2bCrossfeed, Bs2bPreset, EqPreset, FirConvolver, FirImpulse, ParametricEq, PeqPreset,
-    PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
+    Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
+    ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
 };
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
@@ -268,6 +268,15 @@ fn scaled_int(value: f64) -> i32 {
     (value * 2_147_483_648.0).round() as i32
 }
 
+fn integer_wire_bits(wire: WireEncoding) -> Option<u8> {
+    match wire {
+        WireEncoding::S16Le => Some(16),
+        WireEncoding::S24PackedLe | WireEncoding::S24Le => Some(24),
+        WireEncoding::S32Le => Some(32),
+        _ => None,
+    }
+}
+
 fn append_s32(dst: &mut Vec<u8>, value: i32, wire: WireEncoding) {
     let bytes = value.to_le_bytes();
     match wire {
@@ -300,6 +309,7 @@ struct Session {
     decoded_f32: Vec<f32>,
     decoded_dsd: Vec<u8>,
     dsd: DsdPacking,
+    dither: Option<IntegerDither>,
     eq: Option<SuperEq>,
     peq: Option<ParametricEq>,
     bs2b: Option<Bs2bCrossfeed>,
@@ -398,6 +408,17 @@ impl Session {
         } else {
             effects.tempo
         };
+        let dither = integer_wire_bits(wire.encoding)
+            .filter(|_| !effects.bit_perfect && effects.dither != DitherMode::Off)
+            .map(|bits| {
+                IntegerDither::new(
+                    effects.dither,
+                    bits,
+                    usize::from(source.channels),
+                    0x0123_4567_89ab_cdef ^ epoch,
+                )
+            })
+            .transpose()?;
         let tempo_ratio = tempo.map_or(1.0, |setting| setting.0);
         let tempo = tempo
             .map(|(speed, semitones)| {
@@ -424,6 +445,7 @@ impl Session {
             decoded_f32: vec![0.0; samples],
             decoded_dsd: vec![0; samples / 8],
             dsd: DsdPacking::new(source.channels),
+            dither,
             eq,
             peq,
             bs2b,
@@ -541,20 +563,24 @@ impl Session {
             }
         };
         match self.source.encoding {
-            Encoding::S32 { .. } => {
+            Encoding::S32 { valid_bits } => {
+                let narrowing = self
+                    .dither
+                    .as_ref()
+                    .is_some_and(|q| valid_bits > q.target_bits());
                 for frame in self.decoded_i32[..count * channels].chunks_exact(channels) {
                     let volume = volume();
-                    for &value in frame {
-                        if float_processing || modified {
+                    for (channel, &value) in frame.iter().enumerate() {
+                        if float_processing || modified || narrowing {
                             let scaled = replay.apply(f64::from(value) / 2_147_483_648.0) * volume;
                             if float_processing {
                                 self.pcm.push(scaled as f32);
                             } else {
-                                append_s32(
-                                    &mut self.output,
-                                    scaled_int(scaled),
-                                    self.wire.encoding,
+                                let code = self.dither.as_mut().map_or_else(
+                                    || scaled_int(scaled),
+                                    |quantizer| quantizer.quantize(scaled, channel),
                                 );
+                                append_s32(&mut self.output, code, self.wire.encoding);
                             }
                         } else {
                             append_s32(&mut self.output, value, self.wire.encoding);
@@ -565,7 +591,7 @@ impl Session {
             Encoding::F32 => {
                 for frame in self.decoded_f32[..count * channels].chunks_exact(channels) {
                     let volume = volume();
-                    for &value in frame {
+                    for (channel, &value) in frame.iter().enumerate() {
                         if !modified
                             && !float_processing
                             && self.wire.encoding == WireEncoding::F32Le
@@ -580,7 +606,11 @@ impl Session {
                             self.output
                                 .extend_from_slice(&(scaled as f32).to_le_bytes());
                         } else {
-                            append_s32(&mut self.output, scaled_int(scaled), self.wire.encoding);
+                            let code = self.dither.as_mut().map_or_else(
+                                || scaled_int(scaled),
+                                |quantizer| quantizer.quantize(scaled, channel),
+                            );
+                            append_s32(&mut self.output, code, self.wire.encoding);
                         }
                     }
                 }
@@ -613,12 +643,22 @@ impl Session {
         Ok(())
     }
 
-    fn format_samples(out: &mut Vec<u8>, samples: &[f32], encoding: WireEncoding) {
-        for sample in samples {
-            if encoding == WireEncoding::F32Le {
+    fn format_samples(
+        out: &mut Vec<u8>,
+        samples: &[f32],
+        wire: WireFormat,
+        dither: &mut Option<IntegerDither>,
+    ) {
+        for (index, sample) in samples.iter().enumerate() {
+            if wire.encoding == WireEncoding::F32Le {
                 out.extend_from_slice(&sample.to_le_bytes());
             } else {
-                append_s32(out, scaled_int(f64::from(*sample)), encoding);
+                let value = f64::from(*sample);
+                let code = dither.as_mut().map_or_else(
+                    || scaled_int(value),
+                    |q| q.quantize(value, index % usize::from(wire.channels)),
+                );
+                append_s32(out, code, wire.encoding);
             }
         }
     }
@@ -628,14 +668,15 @@ impl Session {
         resampler: &mut Option<SincResampler>,
         converted: &mut Vec<f32>,
         output: &mut Vec<u8>,
-        encoding: WireEncoding,
+        wire: WireFormat,
+        dither: &mut Option<IntegerDither>,
     ) -> io::Result<()> {
         if let Some(resampler) = resampler {
             resampler.push(samples, converted)?;
-            Self::format_samples(output, converted, encoding);
+            Self::format_samples(output, converted, wire, dither);
             converted.clear();
         } else {
-            Self::format_samples(output, samples, encoding);
+            Self::format_samples(output, samples, wire, dither);
         }
         Ok(())
     }
@@ -668,7 +709,8 @@ impl Session {
             &mut self.resampler,
             &mut self.converted,
             &mut self.output,
-            self.wire.encoding,
+            self.wire,
+            &mut self.dither,
         )?;
         self.pcm.clear();
         self.tempo_samples.clear();
@@ -689,13 +731,19 @@ impl Session {
                 &mut self.resampler,
                 &mut self.converted,
                 &mut self.output,
-                self.wire.encoding,
+                self.wire,
+                &mut self.dither,
             )?;
             self.tempo_samples.clear();
         }
         if let Some(resampler) = &mut self.resampler {
             resampler.finish(&mut self.converted)?;
-            Self::format_samples(&mut self.output, &self.converted, self.wire.encoding);
+            Self::format_samples(
+                &mut self.output,
+                &self.converted,
+                self.wire,
+                &mut self.dither,
+            );
             self.converted.clear();
         }
         self.finalized = true;
@@ -739,6 +787,7 @@ struct Effects {
     peq: Option<PeqPreset>,
     bs2b: Option<Bs2bPreset>,
     convolver: Option<FirImpulse>,
+    dither: DitherMode,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
     bit_perfect: bool,
@@ -1370,6 +1419,23 @@ impl Playback {
             .is_some_and(|session| session.convolver.is_some())
     }
 
+    /// Set the mode for integer narrowing. Unmodified PCM already representable
+    /// at the sink, float output, exact PCM and DSD transport ignore it.
+    pub fn set_dither_mode(&mut self, mode: DitherMode) -> Result<(), PlaybackError> {
+        if self.effects.dither != mode {
+            self.effects.dither = mode;
+            if !self.effects.bit_perfect
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| integer_wire_bits(session.wire.encoding).is_some())
+            {
+                self.seek(self.current.absolute_frames)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Register settings before the first poll for every entry in a play
     /// plan. Changes do not rewrite PCM already queued to the sink.
     pub fn set_replaygain(&mut self, entry: EntryId, settings: ReplayGain, tags: &TagMap) {
@@ -1532,6 +1598,7 @@ mod tests {
             assert!(matches!(
                 requested.encoding,
                 WireEncoding::S32Le
+                    | WireEncoding::S16Le
                     | WireEncoding::F32Le
                     | WireEncoding::DopS32Le
                     | WireEncoding::NativeDsd {
@@ -1982,6 +2049,7 @@ mod tests {
                 },
             );
             playback.set_rate_override(Some(48_000)).unwrap();
+            playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
             playback
                 .set_convolver(Some(
                     FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
@@ -2025,6 +2093,7 @@ mod tests {
         let trace = sink.trace.clone();
         let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
         playback.set_rate_override(Some(44_100)).unwrap();
+        playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
         playback
             .set_convolver(Some(
                 FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
@@ -2075,6 +2144,130 @@ mod tests {
         assert!(trace.seeks.is_empty());
         assert_eq!(trace.requests[0].rate, 192_000);
         assert_eq!(trace.wire, expected(1, 41));
+    }
+
+    #[test]
+    fn playback_dithers_float_to_integer_but_not_float_out_or_equal_precision_pcm() {
+        let render = |integer: bool, mode| {
+            let sink = Harness {
+                reject_encoding: integer.then_some(WireEncoding::F32Le),
+                ..Harness::default()
+            };
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+            playback.set_dither_mode(mode).unwrap();
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(FloatPcm {
+                        rate: 48_000,
+                        channels: 1,
+                        samples: vec![0.0; 200],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            wait_eof(&mut playback);
+            let bytes = trace.lock().unwrap().wire.clone();
+            assert_eq!(bytes.len(), 800);
+            bytes
+        };
+        assert_eq!(render(false, DitherMode::Tpdf), vec![0; 800]);
+        assert_eq!(render(true, DitherMode::Off), vec![0; 800]);
+        let dithered = render(true, DitherMode::Tpdf);
+        assert_eq!(dithered, render(true, DitherMode::Tpdf));
+        assert!(dithered
+            .chunks_exact(4)
+            .map(|bytes| i32::from_le_bytes(bytes.try_into().unwrap()))
+            .any(|code| code == 1));
+
+        let output = Harness::default();
+        let trace = output.trace.clone();
+        let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+        playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(Synthetic {
+                    pos: 1,
+                    trace: trace.clone(),
+                }),
+                TrackRange::new(1, Some(33)).unwrap(),
+            )
+            .unwrap();
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().wire, expected(1, 33));
+    }
+
+    struct Silence16 {
+        at: u64,
+    }
+
+    impl Decoder for Silence16 {
+        fn format(&self) -> Format {
+            Format {
+                rate: 48_000,
+                channels: 1,
+                channel_mask: 0,
+                encoding: Encoding::S32 { valid_bits: 16 },
+            }
+        }
+        fn total_frames(&self) -> Option<u64> {
+            Some(400)
+        }
+        fn position(&self) -> u64 {
+            self.at
+        }
+        fn seek(&mut self, absolute: u64) -> io::Result<()> {
+            if absolute > 400 {
+                return Err(io::Error::other("test seek outside source"));
+            }
+            self.at = absolute;
+            Ok(())
+        }
+        fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+            let AudioMut::S32(dst) = dst else {
+                return Err(io::Error::other("test sample type"));
+            };
+            let count = dst.len().min((400 - self.at) as usize);
+            dst[..count].fill(0);
+            self.at += count as u64;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn dsp_precision_narrows_into_s16_but_unprocessed_pcm_does_not() {
+        for (gain, mode, expect_noise) in [
+            (1.0, DitherMode::Tpdf, false),
+            (0.5, DitherMode::Off, false),
+            (0.5, DitherMode::Tpdf, true),
+        ] {
+            let output = Harness::default();
+            let trace = output.trace.clone();
+            let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+            playback.set_dither_mode(mode).unwrap();
+            playback.set_gain(gain).unwrap();
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(Silence16 { at: 0 }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            wait_eof(&mut playback);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.requests[0].encoding, WireEncoding::S16Le);
+            assert_eq!(trace.wire.len(), 800);
+            let samples: Vec<_> = trace
+                .wire
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            assert!(samples.iter().all(|v| (-1..=1).contains(v)));
+            assert_eq!(samples.iter().any(|&v| v != 0), expect_noise);
+        }
     }
 
     #[test]

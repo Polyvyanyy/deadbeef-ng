@@ -3,12 +3,14 @@
 
 mod convolver;
 mod crossfeed;
+mod dither;
 mod equalizer;
 mod parametric;
 mod resample;
 
 pub use convolver::{FirConvolver, FirImpulse, MAX_FIR_FRAMES, MAX_IR_WAV_BYTES};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
+pub use dither::{DitherMode, IntegerDither};
 pub use equalizer::{EqPreset, SuperEq, EQ_BANDS_HZ};
 pub use parametric::{ParametricEq, PeqBand, PeqKind, PeqParseError, PeqPreset, MAX_PEQ_BANDS};
 pub use resample::SincResampler;
