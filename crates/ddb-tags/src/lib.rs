@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod dsf;
+mod flac_comments;
 mod selection;
 mod wave_info;
 
@@ -352,9 +353,14 @@ pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
     if parsed.tag(format).is_none() {
         parsed.insert_tag(Tag::new(format));
     }
+    let flac_vorbis =
+        parsed.file_type() == lofty::file::FileType::Flac && format == TagType::VorbisComments;
     let tag = parsed
         .tag_mut(format)
         .ok_or_else(|| invalid("cannot create tag"))?;
+    if flac_vorbis {
+        flac_comments::remove_projected_vendor(&mut file, tag)?;
+    }
     apply_tags(tag, &edit.tags)?;
     if let Some(artwork) = &edit.artwork {
         if !matches!(
