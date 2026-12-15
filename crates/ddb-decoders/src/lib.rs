@@ -9,6 +9,7 @@ pub use flac::{native_flac as is_native_flac, verify_flac_md5, FlacMd5};
 mod lossless;
 mod matroska_chapters;
 mod matroska_flac;
+mod matroska_pcm;
 mod mp4_trim;
 mod musepack;
 mod musepack_sv7;
@@ -186,6 +187,13 @@ impl PcmFactory {
         }
         let params = track.codec_params.clone();
         let track_id = track.id;
+        if matroska {
+            if let Some(format) = matroska_pcm::format(&params)? {
+                return Ok(Box::new(matroska_pcm::MatroskaPcm::open(
+                    reader, track_id, format,
+                )?));
+            }
+        }
         let valid_bits = if params.codec == CODEC_TYPE_ALAC {
             Some(alac_precision(params.extra_data.as_deref())?)
         } else {
