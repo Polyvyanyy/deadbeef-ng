@@ -1,7 +1,7 @@
 //! Map confirmed embedded chapters to normal lossless local playlist ranges.
 
 use ddb_decoders::{read_chapters, resolve_chapter_ranges, ChapterRange};
-use ddb_plugin_api::{DecoderFactory, Track, TrackRange};
+use ddb_plugin_api::{Track, TrackRange};
 use std::{io, path::Path};
 
 const MAX_AUTOMATIC_FILES: usize = 4096;
@@ -11,7 +11,7 @@ fn supported_filename(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["m4b", "m4a", "mp4", "opus", "ogg", "oga"]
+            ["m4b", "m4a", "mp4", "mka", "mkv", "opus", "ogg", "oga"]
                 .iter()
                 .any(|candidate| ext.eq_ignore_ascii_case(candidate))
         })
@@ -36,7 +36,7 @@ fn from_track(track: &Track) -> io::Result<Vec<Track>> {
     }
     // Only create subtracks if the native decoder can honor ranged playback.
     // The optional whole-file FFmpeg fallback cannot play these subtracks.
-    let decoder = ddb_decoders::PcmFactory.open(media, track.key.stream)?;
+    let decoder = ddb_decoders::PcmFactory.open_for_chapters(media, track.key.stream)?;
     let rate = decoder.format().rate;
     let length = decoder.total_frames();
     let ranges = resolve_chapter_ranges(&definitions, rate, length)?;

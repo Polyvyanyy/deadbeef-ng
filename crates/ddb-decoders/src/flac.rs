@@ -649,7 +649,10 @@ impl PacketGeometry {
         let (&first, mut tail) = packet.split_first().ok_or_else(bad)?;
         let mut not_cancelled = || false;
         let header = read_frame_header(
-            &mut Bits::new(&mut tail, &mut not_cancelled), first, self.format, self.block,
+            &mut Bits::new(&mut tail, &mut not_cancelled),
+            first,
+            self.format,
+            self.block,
         )?;
         Ok((header.start, header.count))
     }

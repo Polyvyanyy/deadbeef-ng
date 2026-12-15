@@ -98,10 +98,28 @@ impl DecoderFactory for PcmFactory {
         }
     }
 
-    fn open(
+    fn open(&self, source: Box<dyn Media>, stream: Option<u32>) -> io::Result<Box<dyn Decoder>> {
+        self.open_pcm(source, stream, false)
+    }
+}
+
+impl PcmFactory {
+    /// Use only the exact native Matroska FLAC route for automatic chapters.
+    /// The PCM factory can open other containers for linear playback, but
+    /// they must not be expanded if their range seeks are not verified.
+    pub fn open_for_chapters(
+        &self,
+        source: Box<dyn Media>,
+        stream: Option<u32>,
+    ) -> io::Result<Box<dyn Decoder>> {
+        self.open_pcm(source, stream, true)
+    }
+
+    fn open_pcm(
         &self,
         mut source: Box<dyn Media>,
         stream: Option<u32>,
+        require_verified_matroska_seek: bool,
     ) -> io::Result<Box<dyn Decoder>> {
         if flac::native_flac(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
@@ -159,6 +177,13 @@ impl DecoderFactory for PcmFactory {
                 .find(|t| t.codec_params.codec != CODEC_TYPE_NULL),
         }
         .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
+        if require_verified_matroska_seek && matroska && track.codec_params.codec != CODEC_TYPE_FLAC
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "exact Matroska chapter seek requires native FLAC",
+            ));
+        }
         let params = track.codec_params.clone();
         let track_id = track.id;
         let valid_bits = if params.codec == CODEC_TYPE_ALAC {
