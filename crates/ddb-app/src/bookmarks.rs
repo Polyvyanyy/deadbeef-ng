@@ -65,6 +65,7 @@ impl Config {
 pub(crate) struct LoadedSource {
     pub decoder: Box<dyn Decoder>,
     pub metadata: Metadata,
+    pub codec: Option<ddb_core::SourceCodec>,
 }
 
 #[cfg(feature = "gtk4")]

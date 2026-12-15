@@ -553,7 +553,7 @@ fn handle(
                 ..Context::default()
             };
             return Ok(Program::compile(&format)?
-                .render_with_observed_channels(&context)?
+                .render_with_observed_media(&context, head.source_codec)?
                 .text);
         }
     };

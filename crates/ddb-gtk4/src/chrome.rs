@@ -554,6 +554,9 @@ pub fn playback_status(head: &Playhead) -> String {
         .source_format
         .filter(|format| format.validate().is_ok());
     if let Some(format) = format {
+        if let Some(codec) = head.source_codec {
+            _ = write!(text, " | {}", codec.label());
+        }
         match format.encoding {
             Encoding::S32 { valid_bits } => _ = write!(text, " | {valid_bits}-bit PCM"),
             Encoding::F32 => text.push_str(" | Float PCM (decoded)"),
@@ -745,6 +748,28 @@ mod tests {
                 format!("Playing | Float PCM (decoded) | 96000 Hz | {label} | 0:02 / 0:16")
             );
         }
+    }
+
+    #[test]
+    fn playback_status_separates_the_observed_source_codec_and_decoded_format() {
+        let mut head = Playhead {
+            entry: Some(ddb_plugin_api::EntryId(4)),
+            status: PlaybackStatus::Paused,
+            rate_hz: 96_000,
+            source_format: Some(ddb_plugin_api::Format {
+                rate: 96_000,
+                channels: 2,
+                channel_mask: 3,
+                encoding: Encoding::S32 { valid_bits: 24 },
+            }),
+            source_codec: Some(ddb_core::SourceCodec::Tta),
+            ..Playhead::default()
+        };
+        assert!(playback_status(&head).starts_with("Paused | TTA | 24-bit PCM | 96000 Hz | stereo"));
+        head.source_codec = None;
+        assert!(playback_status(&head).starts_with("Paused | 24-bit PCM"));
+        head.status = PlaybackStatus::Stopped;
+        assert_eq!(playback_status(&head), "Stopped");
     }
 
     #[test]

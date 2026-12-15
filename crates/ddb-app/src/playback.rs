@@ -7,11 +7,13 @@ use ddb_core::{
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
     Control, Event, PlaybackStatus, Player, SignalBackend, SignalDither, SignalDsp,
-    SignalDspStages, SignalPath, SignalProcessing, SignalReplayGain, Snapshot,
+    SignalDspStages, SignalPath, SignalProcessing, SignalReplayGain, Snapshot, SourceCodec,
 };
+#[cfg(feature = "dsd")]
+use ddb_plugin_api::DecoderFactory;
 use ddb_plugin_api::{
-    AlsaRoute, AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, Media,
-    OutputDiagnostics, Track, WireFormat,
+    AlsaRoute, AudioOutput, Decoder, Encoding, EntryId, Format, Media, OutputDiagnostics, Track,
+    WireFormat,
 };
 use std::{
     collections::HashSet,
@@ -509,6 +511,7 @@ fn drive(
     let mut natural_epoch = None;
     let mut divisor = 1u64;
     let mut source_format = None;
+    let mut source_codec = None;
     let mut bookmark_input = None;
     let mut configured_overrides = Vec::new();
     #[cfg(feature = "gtk4")]
@@ -572,6 +575,7 @@ fn drive(
                 gain = Some(head.linear_gain.to_bits());
                 position = None;
                 source_format = None;
+                source_codec = None;
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
                     #[cfg(feature = "gtk4")]
                     let prepared = requested_resume.take().map(|resume| {
@@ -579,21 +583,31 @@ fn drive(
                         (
                             resume.source.decoder,
                             Some(resume.source.metadata),
+                            resume.source.codec,
                             resume.native_position,
                         )
                     });
                     #[cfg(not(feature = "gtk4"))]
                     let prepared = None;
-                    let (decoder, seekable, metadata, bookmark_target) = match prepared {
-                        Some((decoder, metadata, native)) => {
-                            (decoder, true, metadata, Some(native))
-                        }
-                        None => {
-                            let (decoder, seekable, metadata) =
-                                open_with_metadata(track, bookmarks.is_some())?;
-                            (decoder, seekable, metadata, None)
-                        }
+                    let (opened, bookmark_target) = match prepared {
+                        Some((decoder, metadata, codec, native)) => (
+                            ObservedDecoder {
+                                decoder,
+                                seekable: true,
+                                metadata,
+                                codec,
+                            },
+                            Some(native),
+                        ),
+                        None => (open_observed(track, bookmarks.is_some())?, None),
                     };
+                    let ObservedDecoder {
+                        decoder,
+                        seekable,
+                        metadata,
+                        codec,
+                    } = opened;
+                    source_codec = codec;
                     let format = decoder.format();
                     source_format = Some(format);
                     if !profile.profile().bit_perfect
@@ -727,7 +741,7 @@ fn drive(
                         return Ok(());
                     }
                     if let Some(format) = source_format {
-                        player.report_source_format(head.epoch, format);
+                        player.report_decoded_source(head.epoch, format, source_codec);
                         if let (Some(bookmark), Some((metadata, total))) =
                             (&mut bookmarks, &bookmark_input)
                         {
@@ -782,6 +796,9 @@ fn drive(
                             .div_ceil(divisor)
                             .saturating_add(relative),
                     )?;
+                    if let Some(format) = source_format {
+                        player.report_decoded_source(head.epoch, format, source_codec);
+                    }
                     if let Some(bookmark) = &mut bookmarks {
                         bookmark.position(head.epoch, relative, divisor, true);
                     }
@@ -809,7 +826,7 @@ fn drive(
                                     head.seekable,
                                 );
                                 if let Some(format) = source_format {
-                                    player.report_source_format(expected, format);
+                                    player.report_decoded_source(expected, format, source_codec);
                                     if let (Some(bookmark), Some((metadata, total))) =
                                         (&mut bookmarks, &bookmark_input)
                                     {
@@ -1050,11 +1067,20 @@ pub(crate) fn open_bookmark_source(track: &Track) -> io::Result<BookmarkSource> 
             "Bookmarks require a local absolute media path",
         ));
     }
-    let (decoder, seekable, metadata) = open_with_metadata(track, true)?;
+    let ObservedDecoder {
+        decoder,
+        seekable,
+        metadata,
+        codec,
+    } = open_observed(track, true)?;
     let metadata = metadata.filter(|_| seekable).ok_or_else(|| {
         io::Error::other("This decoder cannot verify an exact local bookmark source")
     })?;
-    Ok(BookmarkSource { decoder, metadata })
+    Ok(BookmarkSource {
+        decoder,
+        metadata,
+        codec,
+    })
 }
 
 fn resume_frame(position: u64, old_rate: u32, new_rate: u32, length: Option<u64>) -> u64 {
@@ -1090,6 +1116,30 @@ pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
 type OpenedDecoder = (Box<dyn Decoder>, bool, Option<Metadata>);
 
 pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Result<OpenedDecoder> {
+    open_observed(track, local_identity)
+        .map(|opened| (opened.decoder, opened.seekable, opened.metadata))
+}
+
+struct ObservedDecoder {
+    decoder: Box<dyn Decoder>,
+    seekable: bool,
+    metadata: Option<Metadata>,
+    codec: Option<SourceCodec>,
+}
+
+#[cfg(any(feature = "dsd", feature = "ffmpeg-extra"))]
+impl ObservedDecoder {
+    fn unreported(decoder: Box<dyn Decoder>, seekable: bool, metadata: Option<Metadata>) -> Self {
+        Self {
+            decoder,
+            seekable,
+            metadata,
+            codec: None,
+        }
+    }
+}
+
+fn open_observed(track: &Track, local_identity: bool) -> io::Result<ObservedDecoder> {
     let (source, metadata): (Box<dyn Media>, Option<Metadata>) = if local_identity {
         let (source, metadata) = ddb_vfs::open_local_with_metadata(&track.key.uri)?;
         (source, Some(metadata))
@@ -1108,7 +1158,7 @@ pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Res
     {
         return ddb_dsd::SacdFactory
             .open(source, track.key.stream)
-            .map(|decoder| (decoder, true, metadata));
+            .map(|decoder| ObservedDecoder::unreported(decoder, true, metadata));
     }
     #[cfg(feature = "dsd")]
     let source = {
@@ -1120,14 +1170,20 @@ pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Res
             if ddb_dsd::DsdFactory.probe(&prefix[..size], Some(&track.key.uri)) > 0 {
                 return ddb_dsd::DsdFactory
                     .open(source, track.key.stream)
-                    .map(|decoder| (decoder, true, metadata));
+                    .map(|decoder| ObservedDecoder::unreported(decoder, true, metadata));
             }
         }
         source
     };
     let decoded = ddb_decoders::PcmFactory
-        .open(source, track.key.stream)
-        .map(|decoder| (decoder, seekable, metadata));
+        .open_with_source_codec(source, track.key.stream)
+        .map(|opened| ObservedDecoder {
+            decoder: opened.decoder,
+            seekable,
+            metadata,
+            codec: (opened.source_codec == Some(ddb_decoders::PcmSourceCodec::Tta))
+                .then_some(SourceCodec::Tta),
+        });
     #[cfg(feature = "ffmpeg-extra")]
     let decoded = decoded.or_else(|error| {
         if !seekable || track.cue.is_some() {
@@ -1150,7 +1206,7 @@ pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Res
                     serial,
                     track.key.range,
                 )
-                .map(|decoder| (decoder, true, None));
+                .map(|decoder| ObservedDecoder::unreported(decoder, true, None));
             }
             return Err(error);
         }
@@ -1158,13 +1214,13 @@ pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Res
             if let Ok(decoder) =
                 ddb_decoders::ffmpeg_extra::open_local_opus(&path, track.key.stream)
             {
-                return Ok((decoder, true, None));
+                return Ok(ObservedDecoder::unreported(decoder, true, None));
             }
         }
         // The ordinary FFmpeg fallback opens the path in another process.
         // Our descriptor does not establish the identity of the bytes decoded.
         ddb_decoders::ffmpeg_extra::open_local(&path, track.key.stream)
-            .map(|decoder| (decoder, seekable, None))
+            .map(|decoder| ObservedDecoder::unreported(decoder, seekable, None))
     });
     decoded
 }
