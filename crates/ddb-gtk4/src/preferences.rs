@@ -932,6 +932,8 @@ fn build(
         .default_height(height)
         .build();
     let tabs = gtk::Notebook::new();
+    // Extra settings tabs should scroll rather than widening the entire dialog.
+    tabs.set_scrollable(true);
     tabs.set_vexpand(true);
     let mut module_settings = plugins::SettingsLinks::default();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1441,6 +1443,27 @@ mod tests {
                 .is_some()
         }));
         let footer = window.child().unwrap().last_child().unwrap();
+        if std::env::var("DDB_TEST_PREFERENCES_NARROW_GTK").as_deref() == Ok("1") {
+            // Xvfb 1300×900 at GDK_SCALE=2 yields a 650×450 logical display.
+            assert_eq!(window.default_size(), (618, 394));
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while footer.width() == 0 || footer.height() == 0 {
+                context.iteration(false);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "preferences footer not allocated"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(window.width() <= 618, "window width {}", window.width());
+            assert!(window.height() <= 394, "window height {}", window.height());
+            for button in descendants::<gtk::Button>(&footer) {
+                let bounds = button.compute_bounds(&window).unwrap();
+                assert!(bounds.x() + bounds.width() <= window.width() as f32);
+                assert!(bounds.y() + bounds.height() <= window.height() as f32);
+            }
+        }
         assert!(descendants::<gtk::Button>(&footer)
             .iter()
             .any(|button| button.label().as_deref() == Some("Save")));
