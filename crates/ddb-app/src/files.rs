@@ -119,6 +119,7 @@ pub struct GtkFiles {
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
     converter: crate::conversion::Converter,
+    startup_output: Option<ddb_cli::Output>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     #[cfg(feature = "sleep-inhibition")]
@@ -138,6 +139,7 @@ impl GtkFiles {
             live_visual: None,
             bookmarks: None,
             converter: crate::conversion::Converter::default(),
+            startup_output: None,
             preferences: None,
             active_layout: None,
             #[cfg(feature = "sleep-inhibition")]
@@ -157,6 +159,11 @@ impl GtkFiles {
 
     pub fn with_bookmarks(mut self, bookmarks: Option<crate::bookmarks::Requester>) -> Self {
         self.bookmarks = bookmarks;
+        self
+    }
+
+    pub fn with_startup_output(mut self, output: ddb_cli::Output) -> Self {
+        self.startup_output = Some(output);
         self
     }
 
@@ -233,6 +240,15 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ddb_gtk4::layout::Layout::from_json(layout.as_bytes())
                         .map_err(io::Error::other)?;
                     ddb_core::config::save_active_layout(path, &layout)?;
+                }
+                FileRequest::PluginInventory => {
+                    #[cfg(feature = "medialib")]
+                    let library_running = self.library.is_some();
+                    #[cfg(not(feature = "medialib"))]
+                    let library_running = false;
+                    return Ok(FileReply::PluginInventory(
+                        crate::plugin_inventory::inventory(self.startup_output, library_running),
+                    ));
                 }
                 FileRequest::ConverterPreview(options) => {
                     use ddb_converter::{DitherMode, WavOutputPlan, WavPreset};

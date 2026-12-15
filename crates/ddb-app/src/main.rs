@@ -11,6 +11,8 @@ mod files;
 mod library;
 mod network;
 mod playback;
+#[cfg(feature = "gtk4")]
+mod plugin_inventory;
 mod preferences;
 #[cfg(feature = "remote-api")]
 mod remote;
@@ -330,7 +332,7 @@ fn run(
         #[cfg(feature = "gtk4")]
         {
             let bookmark_available = playback.bookmarks.is_some();
-            let front = files::GtkFiles::new(player.clone());
+            let front = files::GtkFiles::new(player.clone()).with_startup_output(selected);
             let front = front
                 .with_live_visual(visual)
                 .with_bookmarks(playback.bookmarks);
