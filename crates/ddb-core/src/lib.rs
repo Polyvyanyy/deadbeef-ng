@@ -296,3 +296,5 @@ pub mod playlist_paste;
 pub mod search;
 pub mod smart_playlist;
 pub mod track_eq;
+#[cfg(target_os = "linux")]
+pub use player::replaygain_write;

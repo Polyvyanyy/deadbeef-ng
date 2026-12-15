@@ -10,8 +10,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Stamp {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Stamp {
     dev: u64,
     inode: u64,
     len: u64,
@@ -39,7 +39,7 @@ impl From<&Metadata> for Stamp {
     }
 }
 
-pub(super) struct LocalAudio {
+pub(crate) struct LocalAudio {
     parent: PathBuf,
     directory: File,
     name: OsString,
@@ -52,18 +52,18 @@ impl LocalAudio {
         let parent = path
             .parent()
             .filter(|parent| parent.is_absolute())
-            .ok_or_else(|| invalid("front cover requires an absolute local path"))?
+            .ok_or_else(|| invalid("audio metadata requires an absolute local path"))?
             .to_owned();
         let name = path
             .file_name()
-            .ok_or_else(|| invalid("front cover requires a local filename"))?
+            .ok_or_else(|| invalid("audio metadata requires a local filename"))?
             .to_owned();
         let directory = open_directory(&parent)?;
         let named = fd_path(&directory).join(&name);
         let before = fs::symlink_metadata(&named)?;
         if !before.is_file() {
             return Err(invalid(
-                "front cover target must be a regular file, not a symlink",
+                "audio metadata target must be a regular file, not a symlink",
             ));
         }
         let file = OpenOptions::new()
@@ -84,6 +84,20 @@ impl LocalAudio {
 
     pub fn len(&self) -> u64 {
         self.stamp.len
+    }
+
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    pub fn ensure_writable(&self) -> io::Result<()> {
+        if self.stamp.mode & 0o222 == 0 || self.stamp.links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "audio metadata update requires a writable file with no other hard links",
+            ));
+        }
+        Ok(())
     }
 
     fn name_in_directory(&self) -> PathBuf {
@@ -115,14 +129,18 @@ impl LocalAudio {
         self.verify_name()
     }
 
-    pub fn replace_metadata(mut self, original: &[u8], replacement: &[u8]) -> io::Result<()> {
+    pub fn replace_metadata(self, original: &[u8], replacement: &[u8]) -> io::Result<()> {
+        self.replace_metadata_checked(original, replacement, || Ok(()))
+    }
+
+    pub fn replace_metadata_checked(
+        mut self,
+        original: &[u8],
+        replacement: &[u8],
+        recheck: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.verify_metadata(original)?;
-        if self.stamp.mode & 0o222 == 0 || self.stamp.links != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "front cover update requires a writable file with no other hard links",
-            ));
-        }
+        self.ensure_writable()?;
         let mut temp = tempfile::NamedTempFile::new_in(fd_path(&self.directory))?;
         temp.write_all(replacement)?;
         let offset = original.len() as u64;
@@ -144,11 +162,13 @@ impl LocalAudio {
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "cannot preserve original cover target ownership and mode",
+                "cannot preserve original media target ownership and mode",
             ));
         }
         temp.as_file().sync_all()?;
         self.verify_metadata(original)?;
+        recheck()?;
+        self.verify_name()?;
         temp.persist(self.name_in_directory())?;
         Ok(())
     }
@@ -166,7 +186,9 @@ fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
 fn open_directory(path: &Path) -> io::Result<File> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
-        return Err(invalid("front cover target requires an absolute directory"));
+        return Err(invalid(
+            "audio metadata target requires an absolute directory",
+        ));
     }
     let mut options = OpenOptions::new();
     options
@@ -176,7 +198,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
     for component in components {
         let Component::Normal(child) = component else {
             return Err(invalid(
-                "front cover target does not permit parent traversal",
+                "audio metadata target does not permit parent traversal",
             ));
         };
         directory = options.open(fd_path(&directory).join(child))?;
@@ -189,5 +211,5 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 fn stale() -> io::Error {
-    io::Error::other("cover target changed after preview")
+    io::Error::other("media target changed after preview")
 }

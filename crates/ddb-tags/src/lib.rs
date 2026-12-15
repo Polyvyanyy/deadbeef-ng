@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 
 mod dsf;
+#[cfg(target_os = "linux")]
+mod flac_blocks;
 mod flac_comments;
 #[cfg(target_os = "linux")]
+pub mod flac_replaygain;
+#[cfg(target_os = "linux")]
 pub mod front_cover;
+#[cfg(target_os = "linux")]
+mod guarded_audio;
 mod selection;
 mod wave_info;
 

@@ -1,9 +1,8 @@
 //! Preview and apply a single embedded front-cover edit to a whole local FLAC.
 mod image;
-mod local;
 
+use crate::guarded_audio::LocalAudio;
 pub use image::{CoverFormat, CoverImage, MAX_COVER_INPUT_BYTES};
-use local::LocalAudio;
 
 use ddb_plugin_api::{Track, TrackRange};
 use std::{
@@ -11,13 +10,9 @@ use std::{
     path::Path,
 };
 
-const STREAMINFO: u8 = 0;
-const VORBIS_COMMENT: u8 = 4;
-const PICTURE: u8 = 6;
+use crate::flac_blocks::{FlacBlocks, MAX_BLOCK_BYTES, PICTURE, VORBIS_COMMENT};
+
 const FRONT: u32 = 3;
-const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BLOCKS: usize = 4096;
-const MAX_BLOCK_BYTES: usize = 0x00ff_ffff;
 
 #[derive(Debug)]
 pub enum FrontCoverEdit {
@@ -103,7 +98,7 @@ pub fn preview(track: &Track) -> io::Result<FrontCoverPreview> {
     let mut source = LocalAudio::open(path)?;
     let len = source.len();
     let metadata = Metadata::read(&mut source.file, len)?;
-    source.verify_metadata(&metadata.bytes)?;
+    source.verify_metadata(&metadata.layout.bytes)?;
     Ok(FrontCoverPreview { source, metadata })
 }
 
@@ -120,7 +115,7 @@ impl FrontCoverPreview {
         let (change, replacement) = match (metadata.front, edit) {
             (None, FrontCoverEdit::Add(image)) => (
                 FrontCoverChange::Add,
-                Some(metadata.add(picture_bytes(image, &[], false)?)?),
+                Some(metadata.layout.add(picture_bytes(image, &[], false)?)?),
             ),
             (Some(_), FrontCoverEdit::Add(_)) => {
                 return Err(io::Error::new(
@@ -135,154 +130,64 @@ impl FrontCoverPreview {
                 ));
             }
             (Some(index), FrontCoverEdit::Replace(image)) => {
-                let block = metadata.blocks[index];
-                let old = decode_front(&metadata.bytes[block.start + 4..block.end])?;
+                let block = metadata.layout.blocks[index];
+                let old = decode_front(&metadata.layout.bytes[block.start + 4..block.end])?;
                 if old.data == image.bytes {
                     (FrontCoverChange::Unchanged, None)
                 } else {
                     let replacement = picture_bytes(image, old.description, block.last)?;
                     (
                         FrontCoverChange::Replace,
-                        Some(metadata.splice(block, &replacement)?),
+                        Some(metadata.layout.splice(block, &replacement)?),
                     )
                 }
             }
-            (Some(index), FrontCoverEdit::Remove) => {
-                (FrontCoverChange::Remove, Some(metadata.remove(index)?))
-            }
+            (Some(index), FrontCoverEdit::Remove) => (
+                FrontCoverChange::Remove,
+                Some(metadata.layout.remove(index)?),
+            ),
             (None, FrontCoverEdit::Remove) => (FrontCoverChange::Unchanged, None),
         };
         Ok(FrontCoverPlan {
             source,
-            original: metadata.bytes,
+            original: metadata.layout.bytes,
             replacement,
             change,
         })
     }
 }
 
-#[derive(Clone, Copy)]
-struct Block {
-    start: usize,
-    end: usize,
-    last: bool,
-}
-
 struct Metadata {
-    bytes: Vec<u8>,
-    blocks: Vec<Block>,
+    layout: FlacBlocks,
     front: Option<usize>,
     front_info: Option<FrontCoverInfo>,
 }
 
 impl Metadata {
     fn read(reader: &mut impl Read, physical_len: u64) -> io::Result<Self> {
-        let mut signature = [0; 4];
-        reader.read_exact(&mut signature)?;
-        if &signature != b"fLaC" {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "not a native FLAC stream",
-            ));
-        }
-        let mut result = Self {
-            bytes: signature.to_vec(),
-            blocks: Vec::new(),
-            front: None,
-            front_info: None,
-        };
-        for index in 0..MAX_BLOCKS {
-            let mut header = [0; 4];
-            reader.read_exact(&mut header)?;
-            let kind = header[0] & 0x7f;
-            let last = header[0] & 0x80 != 0;
-            let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
-            let start = result.bytes.len();
-            let end = start + 4 + len;
-            if end > MAX_METADATA_BYTES || end as u64 > physical_len {
-                return Err(invalid(
-                    "FLAC metadata block exceeds its file or size bound",
-                ));
-            }
-            if (index == 0 && (kind != STREAMINFO || len != 34))
-                || (index != 0 && kind == STREAMINFO)
-                || kind == 127
-            {
-                return Err(invalid("invalid FLAC metadata block"));
-            }
-            result.bytes.extend(header);
-            result.bytes.resize(end, 0);
-            reader.read_exact(&mut result.bytes[start + 4..end])?;
-            let block = Block { start, end, last };
-            result.blocks.push(block);
-            let body = &result.bytes[start + 4..end];
-            if kind == VORBIS_COMMENT {
+        let layout = FlacBlocks::read(reader, physical_len)?;
+        let mut front = None;
+        let mut front_info = None;
+        for (index, &block) in layout.blocks.iter().enumerate() {
+            let body = layout.body(block);
+            if block.kind == VORBIS_COMMENT {
                 validate_comments(body)?;
             }
-            if kind == PICTURE && be_word(&mut &body[..])? == FRONT {
-                if result.front.is_some() {
+            if block.kind == PICTURE && be_word(&mut &body[..])? == FRONT {
+                if front.is_some() {
                     return Err(invalid(
                         "multiple FLAC front covers need explicit resolution",
                     ));
                 }
-                let front = decode_front(body)?;
-                result.front = Some(index);
-                result.front_info = Some(front.info);
-            }
-            if last {
-                return Ok(result);
+                front = Some(index);
+                front_info = Some(decode_front(body)?.info);
             }
         }
-        Err(invalid("too many FLAC metadata blocks"))
-    }
-
-    fn splice(&self, block: Block, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let len = self.bytes.len() - (block.end - block.start) + bytes.len();
-        if len > MAX_METADATA_BYTES {
-            return Err(invalid("edited FLAC metadata exceeds 64 MiB"));
-        }
-        let mut edited = Vec::with_capacity(len);
-        edited.extend_from_slice(&self.bytes[..block.start]);
-        edited.extend_from_slice(bytes);
-        edited.extend_from_slice(&self.bytes[block.end..]);
-        Ok(edited)
-    }
-
-    fn add(&self, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
-        let &last = self.blocks.last().expect("validated STREAMINFO");
-        if self.blocks.len() >= MAX_BLOCKS {
-            return Err(invalid("too many FLAC metadata blocks after cover edit"));
-        }
-        if self.blocks.len() > 1 {
-            // Insert before the final block so no unrelated block header changes.
-            self.splice(
-                Block {
-                    end: last.start,
-                    ..last
-                },
-                &bytes,
-            )
-        } else {
-            bytes[0] |= 0x80;
-            let mut updated = self.splice(
-                Block {
-                    start: last.end,
-                    ..last
-                },
-                &bytes,
-            )?;
-            updated[last.start] &= 0x7f;
-            Ok(updated)
-        }
-    }
-
-    fn remove(&self, index: usize) -> io::Result<Vec<u8>> {
-        let block = self.blocks[index];
-        let mut edited = self.splice(block, &[])?;
-        if block.last {
-            edited[self.blocks[index - 1].start] |= 0x80;
-        }
-        Ok(edited)
+        Ok(Self {
+            layout,
+            front,
+            front_info,
+        })
     }
 }
 
@@ -310,16 +215,8 @@ fn field<'a>(input: &mut &'a [u8], len: u32) -> io::Result<&'a [u8]> {
     Ok(field)
 }
 
-fn validate_comments(mut body: &[u8]) -> io::Result<()> {
-    let vendor_len = u32::from_le_bytes(word(&mut body)?);
-    field(&mut body, vendor_len)?;
-    let count = u32::from_le_bytes(word(&mut body)?);
-    if count as usize > body.len() / 4 {
-        return Err(invalid("invalid FLAC comment count"));
-    }
-    for _ in 0..count {
-        let len = u32::from_le_bytes(word(&mut body)?);
-        let comment = field(&mut body, len)?;
+fn validate_comments(body: &[u8]) -> io::Result<()> {
+    crate::flac_blocks::visit_comments(body, |comment| {
         if let Some(at) = comment.iter().position(|&b| b == b'=') {
             let key = &comment[..at];
             if [
@@ -336,10 +233,8 @@ fn validate_comments(mut body: &[u8]) -> io::Result<()> {
                 ));
             }
         }
-    }
-    if !body.is_empty() {
-        return Err(invalid("unexpected data after FLAC comments"));
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -448,7 +343,7 @@ mod tests {
         let mut content = [0; 34];
         content[..4].copy_from_slice(&[0, 16, 0, 16]);
         content[10..18].copy_from_slice(&((44_100u64 << 44) | (15 << 36)).to_be_bytes());
-        block(STREAMINFO, &content)
+        block(crate::flac_blocks::STREAMINFO, &content)
     }
 
     fn cover(red: u8) -> CoverImage {

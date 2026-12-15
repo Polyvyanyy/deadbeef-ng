@@ -1,5 +1,8 @@
 #[path = "migration_apply.rs"]
 mod migration_apply;
+#[cfg(target_os = "linux")]
+#[path = "replaygain_write.rs"]
+pub mod replaygain_write;
 #[path = "session.rs"]
 pub(crate) mod session;
 #[path = "smart_tab.rs"]
