@@ -145,17 +145,10 @@ pub fn plan(
             .next()
             .filter(|_| candidates.next().is_none())
             .ok_or(PlanError::UnavailablePlaylist(index))?;
-        let duplicate = tabs.iter().any(|tab| {
-            tab.title == item.name
-                && tab.entries.len() == item.tracks.len()
-                && tab
-                    .entries
-                    .iter()
-                    .zip(&item.tracks)
-                    .all(|(existing, track)| existing.track.as_ref() == track)
-        }) || new_playlists
-            .iter()
-            .any(|pending| pending.name == item.name && pending.tracks == item.tracks);
+        let duplicate = tabs.iter().any(|tab| item.matches_tab(tab))
+            || new_playlists
+                .iter()
+                .any(|pending| pending.name == item.name && pending.tracks == item.tracks);
         if duplicate {
             duplicate_playlists.push(index);
         } else {

@@ -1,3 +1,5 @@
+#[path = "migration_apply.rs"]
+mod migration_apply;
 #[path = "session.rs"]
 pub(crate) mod session;
 #[path = "smart_tab.rs"]

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub(super) const MAX_SESSION_TABS: usize = 10_000;
 const SESSION_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -187,7 +188,8 @@ impl Player {
     /// Restore session and per-tab save targets, never start output on load.
     pub fn load_session(path: &Path) -> io::Result<Self> {
         let session: Session = read_json(path)?;
-        if session.version != 1 || session.tabs.is_empty() || session.tabs.len() > 10_000 {
+        if session.version != 1 || session.tabs.is_empty() || session.tabs.len() > MAX_SESSION_TABS
+        {
             return Err(bad("unsupported session data"));
         }
         let mut state = State::new();

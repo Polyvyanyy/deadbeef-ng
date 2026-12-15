@@ -1,6 +1,6 @@
 //! Read-only preview and planning for explicitly supplied DeaDBeeF migration inputs.
 use crate::{tf, LoopMode, ShuffleMode};
-use ddb_plugin_api::{PlaylistFormat, Track};
+use ddb_plugin_api::{PlaylistFormat, PlaylistId, Track};
 use std::{collections::BTreeMap, io, path::Path};
 
 mod plan;
@@ -8,7 +8,7 @@ pub use plan::{plan, ApplyPlan, PlanError, PreferenceField, Selection};
 
 const CONFIG_LIMIT: usize = 512 * 1024;
 const PRESET_LIMIT: usize = 4096;
-const PLAYLIST_LIMIT: usize = 64;
+pub(crate) const PLAYLIST_LIMIT: usize = 64;
 const PLAYLIST_BYTES_LIMIT: usize = 32 * 1024 * 1024;
 const COLUMN_LIMIT: usize = 128;
 
@@ -88,6 +88,32 @@ pub struct ImportedPlaylist {
     pub source_index: usize,
     pub name: String,
     pub tracks: Vec<Track>,
+}
+
+impl ImportedPlaylist {
+    pub(crate) fn matches_tab(&self, tab: &crate::TabSnapshot) -> bool {
+        tab.title == self.name
+            && tab.entries.len() == self.tracks.len()
+            && tab
+                .entries
+                .iter()
+                .zip(&self.tracks)
+                .all(|(row, track)| row.track.as_ref() == track)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImportedTab {
+    pub source_index: usize,
+    pub tab: PlaylistId,
+}
+
+/// Outcome of committing the new playlist tabs, independent of settings.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlaylistCommit {
+    pub added: Vec<ImportedTab>,
+    /// Sources identical to a live tab or an earlier addition in this batch.
+    pub already_present: Vec<usize>,
 }
 
 /// Raw legacy config values. Older releases used different gain calibration;
@@ -735,8 +761,10 @@ mod tests {
             Some(PlanError::UnavailablePlaylist(4))
         );
 
-        // Simulate the caller creating the proposed new tab, without disk or playback.
-        add(&changes.new_playlists[0])?;
+        let committed = player.apply_migration_playlists(&changes.new_playlists)?;
+        assert_eq!(committed.added.len(), 1);
+        assert_eq!(committed.added[0].source_index, 2);
+        assert_eq!(player.playlist_path(committed.added[0].tab), None);
         let applied = player.snapshot();
         assert_eq!(applied.playhead.status, PlaybackStatus::Stopped);
         assert_eq!(&applied.tabs[..current.tabs.len()], current.tabs.as_ref());
