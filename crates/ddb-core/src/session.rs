@@ -322,6 +322,16 @@ impl Player {
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_atomic(path, |file| {
+        serde_json::to_writer(&mut *file, value).map_err(io::Error::other)?;
+        file.write_all(b"\n")
+    })
+}
+
+pub(crate) fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let path = if path.exists() {
         fs::canonicalize(path)?
     } else {
@@ -335,8 +345,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> 
     if let Ok(existing) = fs::metadata(&path) {
         temp.as_file().set_permissions(existing.permissions())?;
     }
-    serde_json::to_writer(&mut temp, value).map_err(io::Error::other)?;
-    temp.write_all(b"\n")?;
+    write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
