@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -113,7 +114,20 @@ def supplemental(base, supplied, records, checksums, package):
     return result
 
 
-def rust_notices(output, distribution):
+def preserve(original, destination, seen):
+    data = original.read_bytes()
+    digest = hashlib.sha256(data).digest()
+    previous = seen.get(digest)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if previous is not None and previous.read_bytes() == data:
+        destination.symlink_to(os.path.relpath(previous, destination.parent))
+    else:
+        destination.write_bytes(data)
+        destination.chmod(0o644)
+        seen[digest] = destination
+
+
+def rust_notices(output, distribution, seen):
     if distribution == "fedora":
         library_notice = Path("/usr/share/doc/rust/COPYRIGHT-library.html")
         library_dir = Path("/usr/share/doc/rust/licenses")
@@ -129,19 +143,19 @@ def rust_notices(output, distribution):
     if not library_notice.is_file():
         raise ValueError(f"Rust standard-library notice is missing: {library_notice}")
     root = output / "rust-std"
-    root.mkdir()
-    shutil.copyfile(library_notice, root / "COPYRIGHT-library.html")
+    preserve(library_notice, root / "COPYRIGHT-library.html", seen)
     for notice in docs:
         if notice.is_file():
-            shutil.copyfile(notice, root / notice.name)
-    if library_dir.is_dir():
-        for notice in sorted(library_dir.glob("*.txt")):
-            licenses = root / "licenses"
-            licenses.mkdir(exist_ok=True)
-            shutil.copyfile(notice, licenses / notice.name)
+            preserve(notice, root / notice.name, seen)
+    # Toolchain documentation covers components beyond the standard library.
+    # Preserve its local references, not every generic compiler license.
+    linked = set(re.findall(r'href="licenses/([^"#]+)"', library_notice.read_text(encoding="utf-8")))
+    for reference in sorted(linked):
+        relative = Path(reference)
+        preserve(safe_file(library_dir, relative), root / "licenses" / relative, seen)
 
 
-def collect(root, packages, output, all_locked):
+def collect(root, packages, output, all_locked, project_notices, rust_distribution):
     supplied = root / "packaging/licenses"
     records = json.loads((supplied / "upstream.json").read_text(encoding="utf-8"))
     lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
@@ -174,14 +188,18 @@ def collect(root, packages, output, all_locked):
         raise ValueError("the runtime notice bundle is incomplete")
 
     output.mkdir(parents=True, exist_ok=False)
+    seen = {}
+    if project_notices:
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            file = output.parent / name
+            seen[hashlib.sha256(file.read_bytes()).digest()] = file
     rows = ["Package\tDeclared license terms\tNotice source"]
     for label, terms, files, provenance in plans:
         for relative, original in sorted(files.items()):
-            destination = output / label / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(original, destination)
-            destination.chmod(0o644)
+            preserve(original, output / label / relative, seen)
         rows.append(f"{label}\t{terms}\t{provenance}")
+    if rust_distribution:
+        rust_notices(output, rust_distribution, seen)
     shutil.copyfile(supplied / "upstream.json", output / "upstream.json")
     (output / "packages.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
     print(f"recorded {len(plans)} packages; copied notices for {len(plans) - len(missing)}")
@@ -198,16 +216,15 @@ def main():
     parser.add_argument("--all-locked", action="store_true", help="inventory all vendored sources")
     parser.add_argument("--rust-notices", choices=["fedora", "arch"],
                         help="copy standard-library notices from the distribution Rust toolchain")
+    parser.add_argument("--project-notices", action="store_true",
+                        help="reuse the project license files installed beside this directory")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     try:
         index = json.loads(run(root, ["cargo", "metadata", "--format-version", "1",
                                       "--offline", "--locked", "--all-features"]))
-        status = collect(root, select(root, index, args.feature, args.target, args.all_locked),
-                         args.output, args.all_locked)
-        if args.rust_notices:
-            rust_notices(args.output, args.rust_notices)
-        return status
+        return collect(root, select(root, index, args.feature, args.target, args.all_locked),
+                       args.output, args.all_locked, args.project_notices, args.rust_notices)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

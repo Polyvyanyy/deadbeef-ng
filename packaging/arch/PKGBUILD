@@ -64,10 +64,10 @@ package() {
     if [[ $_ffmpeg == 1 ]]; then
         notices=(--feature ffmpeg-extra)
     fi
-    python packaging/collect-licenses.py --rust-notices arch "${notices[@]}" \
-        "$pkgdir/usr/share/licenses/$pkgname/third-party"
     install -Dm0644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm0644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+    python packaging/collect-licenses.py --rust-notices arch --project-notices "${notices[@]}" \
+        "$pkgdir/usr/share/licenses/$pkgname/third-party"
     install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm0644 assets/deadbeef-rs.desktop "$pkgdir/usr/share/applications/deadbeef-rs.desktop"
     install -Dm0644 assets/deadbeef-rs-enqueue.desktop "$pkgdir/usr/share/applications/deadbeef-rs-enqueue.desktop"

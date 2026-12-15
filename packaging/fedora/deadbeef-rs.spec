@@ -54,7 +54,9 @@ cargo build --package ddb-app --release --offline --locked \
 %endif
 
 %install
-python3 packaging/collect-licenses.py --rust-notices fedora \
+install -Dm0644 LICENSE-MIT %{buildroot}%{_licensedir}/%{name}/LICENSE-MIT
+install -Dm0644 LICENSE-APACHE %{buildroot}%{_licensedir}/%{name}/LICENSE-APACHE
+python3 packaging/collect-licenses.py --rust-notices fedora --project-notices \
 %if %{with ffmpeg}
     --feature ffmpeg-extra \
 %endif
@@ -83,7 +85,8 @@ desktop-file-validate assets/deadbeef-rs.desktop assets/deadbeef-rs-enqueue.desk
 appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 
 %files
-%license LICENSE-MIT LICENSE-APACHE
+%license %{_licensedir}/%{name}/LICENSE-MIT
+%license %{_licensedir}/%{name}/LICENSE-APACHE
 %license %{_licensedir}/%{name}/third-party
 %doc README.md
 %{_bindir}/deadbeef-rs
@@ -95,3 +98,7 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 %{_datadir}/bash-completion/completions/deadbeef-rs
 %{_datadir}/zsh/site-functions/_deadbeef-rs
 %{_datadir}/fish/vendor_completions.d/deadbeef-rs.fish
+
+%changelog
+* Tue Dec 15 2026 deadbeef-rs contributors - 0.1.0-1
+- add initial local package

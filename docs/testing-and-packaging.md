@@ -51,7 +51,7 @@ The lockfile and the metadata audit cover optional and target-specific dependenc
 
 Only package a committed, clean revision. The project code is offered under MIT or Apache-2.0; the package license field also records third-party terms. Local source and vendor filenames do not imply a public release URL. Keep the matching source RPM with its binary RPM.
 
-The packaging helper copies original Rust dependency notices for the selected host runtime graph, plus the distribution's Rust standard-library notices. Where the crate archive omits a notice, [the supplement index](../packaging/licenses/upstream.json) records exact release revisions and checksums. The helper fails if a selected runtime crate's notice is missing. To audit the broader set of vendored sources, run `python3 packaging/collect-licenses.py --all-locked NEW_DIRECTORY`. This inventory includes build, test and non-Linux targets. The older Windows-only WinAPI import-library archives lack a revision stamp. Their actual payload and build files match the upstream revision in the supplement index by Git blob hash; their preserved license notices are bound to the published archive checksums in `Cargo.lock`. They are not part of the Linux binary. Review the source bundle before distributing it.
+The packaging helper copies original Rust dependency notices for the selected host runtime graph, plus the distribution's Rust standard-library notices. Where the crate archive omits a notice, [the supplement index](../packaging/licenses/upstream.json) records exact release revisions and checksums. Identical files share their original bytes through relative links. The helper fails if a selected runtime crate's notice is missing. To audit the broader set of vendored sources, run `python3 packaging/collect-licenses.py --all-locked NEW_DIRECTORY`. This inventory includes build, test and non-Linux targets. The older Windows-only WinAPI import-library archives lack a revision stamp. Their actual payload and build files match the upstream revision in the supplement index by Git blob hash; their preserved license notices are bound to the published archive checksums in `Cargo.lock`. They are not part of the Linux binary. Review the source bundle before distributing it.
 
 ```sh
 set -euo pipefail
@@ -75,7 +75,9 @@ git rev-parse HEAD >"$topdir/SOURCES/BUILD-COMMIT"
 rpmbuild --define "_topdir $topdir" -ba "$spec"
 rpmlint "$spec" "$topdir"/SRPMS/*.src.rpm "$topdir"/RPMS/*/*.rpm
 rpm_file=$(find "$topdir/RPMS" -name "deadbeef-rs-$version-*.rpm" -print -quit)
-rpm -ivh --test "$rpm_file"
+# The locally built RPM is unsigned. Verify its digests before a dry run.
+rpm --checksig --nosignature "$rpm_file"
+sudo rpm -ivh --test --nosignature "$rpm_file"
 (
     cd "$topdir/run"
     rpm2cpio "$rpm_file" | cpio -id --quiet
