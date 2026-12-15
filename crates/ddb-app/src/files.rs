@@ -92,6 +92,7 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 pub struct GtkFiles {
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
+    flac_scan: std::sync::Mutex<()>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     #[cfg(feature = "medialib")]
@@ -104,6 +105,7 @@ impl GtkFiles {
         Self {
             player,
             files: std::sync::Mutex::new(()),
+            flac_scan: std::sync::Mutex::new(()),
             preferences: None,
             active_layout: None,
             #[cfg(feature = "medialib")]
@@ -134,10 +136,15 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         request: ddb_gtk4::files::FileRequest,
     ) -> Result<ddb_gtk4::files::FileReply, String> {
         use ddb_gtk4::files::{FileReply, FileRequest};
-        let _guard = self
-            .files
-            .lock()
-            .map_err(|_| "file operation is unavailable")?;
+        let _guard = if matches!(&request, FileRequest::TrackVerifyFlac { .. }) {
+            None
+        } else {
+            Some(
+                self.files
+                    .lock()
+                    .map_err(|_| "file operation is unavailable")?,
+            )
+        };
         let p = self.player.as_ref();
         let operation = || -> io::Result<FileReply> {
             match request {
@@ -166,6 +173,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 FileRequest::TrackPropertiesSave { entries, changes } => {
                     let (updated, failures) = crate::track_properties::save(p, &entries, changes)?;
                     return Ok(FileReply::TrackPropertiesSaved { updated, failures });
+                }
+                FileRequest::TrackVerifyFlac { entry, cancel } => {
+                    let _scan = self.flac_scan.try_lock().map_err(|_| {
+                        io::Error::other("Another FLAC verification is already running")
+                    })?;
+                    return Ok(FileReply::FlacVerification(
+                        crate::track_properties::verify_flac(p, entry, cancel.as_ref())?,
+                    ));
                 }
                 FileRequest::PreferencesLoad => {
                     let prefs = self

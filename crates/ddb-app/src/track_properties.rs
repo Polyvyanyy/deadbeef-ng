@@ -1,13 +1,17 @@
 //! Inspect selected entries and apply explicit edits to whole local files.
 use ddb_core::{Control, Player};
-use ddb_gtk4::files::{TrackPropertiesSnapshot, TrackPropertyValues};
-use ddb_plugin_api::{EntryId, TagMap, Track, TrackRange};
+use ddb_gtk4::files::{FlacVerification, TrackPropertiesSnapshot, TrackPropertyValues};
+use ddb_plugin_api::{EntryId, Media, TagMap, Track, TrackRange};
 use ddb_tags::{Edit, FieldValues, Metadata, Options};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 const SIMPLE_FIELDS: [&str; 8] = [
@@ -58,6 +62,60 @@ fn whole_local(track: &Track) -> Option<(PathBuf, Track)> {
     let mut whole = track.clone();
     whole.key.uri = path.to_str()?.into();
     Some((path, whole))
+}
+
+fn open_local_media(path: &Path) -> io::Result<Box<dyn Media>> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("Cannot open a non-UTF-8 media path"))?;
+    // whole_local returns a canonical absolute filesystem path, never a URL or archive.
+    ddb_vfs::Vfs::new(Duration::ZERO).open(path)
+}
+
+fn flac_capability(rows: &[Arc<Track>]) -> bool {
+    let [track] = rows else { return false };
+    let Some((path, _)) = whole_local(track) else {
+        return false;
+    };
+    open_local_media(&path)
+        .and_then(|mut media| ddb_decoders::is_native_flac(media.as_mut()))
+        .unwrap_or(false)
+}
+
+pub fn verify_flac(
+    player: &Player,
+    entry: EntryId,
+    cancel: &AtomicBool,
+) -> io::Result<FlacVerification> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "FLAC checksum verification cancelled",
+        ));
+    }
+    let tracks = selected(player, &[entry])?;
+    let (path, _) = whole_local(&tracks[0]).ok_or_else(|| {
+        io::Error::other(
+            "FLAC verification requires one complete local file, not a CUE segment or stream",
+        )
+    })?;
+    let source = open_local_media(&path)?;
+    let result = ddb_decoders::verify_flac_md5(source, || cancel.load(Ordering::Acquire))?;
+    Ok(match result {
+        ddb_decoders::FlacMd5::NotAvailable => FlacVerification::NotAvailable,
+        ddb_decoders::FlacMd5::Match { digest, frames } => {
+            FlacVerification::Match { digest, frames }
+        }
+        ddb_decoders::FlacMd5::Mismatch {
+            expected,
+            actual,
+            frames,
+        } => FlacVerification::Mismatch {
+            expected,
+            actual,
+            frames,
+        },
+    })
 }
 
 fn technical(rows: &[Arc<Track>], local: Option<(&PathBuf, &Metadata)>) -> Vec<(String, String)> {
@@ -139,6 +197,7 @@ pub fn load(player: &Player, entries: Vec<EntryId>) -> io::Result<TrackPropertie
         editable,
         read_only_reason: (!editable)
             .then(|| "Only whole local files with readable tags can be edited together".into()),
+        can_verify_flac: flac_capability(&rows),
     })
 }
 
@@ -210,6 +269,32 @@ pub fn save(player: &Player, ids: &[EntryId], changes: TagMap) -> io::Result<(us
 mod tests {
     use super::*;
     use ddb_core::Command;
+
+    #[test]
+    fn flac_capability_comes_from_content_and_pre_cancel_is_distinct() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mislabelled.flac");
+        std::fs::write(&path, pcm_wav(&[1, -2, 3]))?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let track = ddb_playlist::uri_track(path.to_str().unwrap());
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track],
+        })?;
+        let id = player.snapshot().tabs[0].entries[0].id;
+        assert!(!load(&player, vec![id])?.can_verify_flac);
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            verify_flac(&player, id, &cancel).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let cancel = AtomicBool::new(false);
+        assert!(verify_flac(&player, id, &cancel).is_err());
+        assert_eq!(std::fs::read(path)?, pcm_wav(&[1, -2, 3]));
+        Ok(())
+    }
 
     fn pcm_wav(samples: &[i16]) -> Vec<u8> {
         let bytes = 2 * samples.len() as u32;
