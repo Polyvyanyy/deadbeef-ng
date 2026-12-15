@@ -136,6 +136,7 @@ pub struct PreferencesValues {
     pub scan_library_on_startup: bool,
     pub follow_library_links: bool,
     pub notifications: bool,
+    pub prevent_sleep_while_playing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +146,8 @@ pub struct PreferencesSnapshot {
     pub current_backend: AudioBackend,
     pub medialib_available: bool,
     pub notifications_available: bool,
+    /// Whether the app was built with the inhibitor, not whether a provider was found.
+    pub sleep_inhibition_available: bool,
 }
 
 #[derive(Clone, Debug)]

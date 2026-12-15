@@ -678,6 +678,7 @@ impl Form {
                     page.links.is_active()
                 }),
             notifications: self.notifications.is_active(),
+            prevent_sleep_while_playing: self.original.prevent_sleep_while_playing,
         }
     }
 
@@ -1213,6 +1214,7 @@ mod tests {
             scan_library_on_startup: true,
             follow_library_links: false,
             notifications: false,
+            prevent_sleep_while_playing: false,
         };
         let service = Arc::new(PrefService::default());
         let window = build(
@@ -1229,6 +1231,7 @@ mod tests {
                 current_backend: AudioBackend::Null,
                 medialib_available: true,
                 notifications_available: true,
+                sleep_inhibition_available: false,
             },
         );
         window.present();
