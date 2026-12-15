@@ -171,6 +171,15 @@ pub enum StopAfter {
     Entry(EntryId),
 }
 
+#[derive(Clone, Copy)]
+struct ResumePosition {
+    entry: EntryId,
+    position_frames: u64,
+    length_frames: Option<u64>,
+    rate_hz: u32,
+    paused: bool,
+}
+
 struct State {
     tabs: BTreeMap<PlaylistId, Tab>,
     active: PlaylistId,
@@ -190,7 +199,8 @@ struct State {
     queue_return: Option<EntryId>,
     from_queue: bool,
     stopped_at: Option<EntryId>,
-    resume: Option<(EntryId, u64)>,
+    resume: Option<ResumePosition>,
+    restoring_saved: bool,
     failed: BTreeSet<EntryId>,
     recent: VecDeque<HistoryEntry>,
     history_cursor: Option<usize>,
@@ -227,6 +237,7 @@ impl State {
             from_queue: false,
             stopped_at: None,
             resume: None,
+            restoring_saved: false,
             failed: BTreeSet::new(),
             recent: VecDeque::new(),
             history_cursor: None,
@@ -463,20 +474,25 @@ impl State {
 
     fn play(&mut self, entry: Entry, note: bool) {
         self.stopped_at = None;
+        self.restoring_saved = false;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
-        self.playhead.length_frames = entry.track.key.range.len();
-        self.playhead.position_frames = self
-            .resume
-            .take()
-            .filter(|(id, _)| *id == entry.id)
-            .map_or(0, |(_, position)| {
-                self.playhead
-                    .length_frames
-                    .map_or(position, |len| position.min(len))
-            });
-
-        self.playhead.rate_hz = entry.track.sample_rate.unwrap_or(0);
+        let saved = self.resume.take().filter(|saved| saved.entry == entry.id);
+        let source_rate = entry.track.sample_rate.unwrap_or(0);
+        let rate = saved
+            .map(|saved| saved.rate_hz)
+            .filter(|rate| *rate != 0)
+            .unwrap_or(source_rate);
+        self.playhead.rate_hz = rate;
+        let length = saved.and_then(|saved| saved.length_frames).or_else(|| {
+            (rate == source_rate)
+                .then(|| entry.track.key.range.len())
+                .flatten()
+        });
+        self.playhead.length_frames = length;
+        self.playhead.position_frames = saved.map_or(0, |saved| {
+            length.map_or(saved.position_frames, |len| saved.position_frames.min(len))
+        });
         self.playhead.seekable = false;
         self.playhead.status = PlaybackStatus::Buffering;
         self.paused_pending = false;
@@ -494,6 +510,7 @@ impl State {
     }
 
     fn stop(&mut self) {
+        self.restoring_saved = false;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.status = PlaybackStatus::Stopped;
         self.playhead.position_frames = 0;
@@ -753,7 +770,8 @@ impl State {
                     }
                 }
                 PlaybackStatus::Stopped => {
-                    if let Some((_, entry)) = self.resume.and_then(|(id, _)| self.entry(id)) {
+                    if let Some((_, entry)) = self.resume.and_then(|saved| self.entry(saved.entry))
+                    {
                         if self.queue.front().copied() == Some(entry.id) {
                             self.queue.pop_front();
                         }
@@ -1294,7 +1312,12 @@ impl Player {
             request_id: RequestId(0),
             reason: reason.into(),
         });
-        state.skip_failed(current);
+        if state.restoring_saved {
+            // Automatic startup must never play a different row when this one fails.
+            state.stop();
+        } else {
+            state.skip_failed(current);
+        }
         state.changed();
         true
     }
@@ -1322,6 +1345,15 @@ impl Player {
 
     /// Prepare the saved session at its previous position without beginning playback.
     pub fn resume_paused(&self) -> io::Result<bool> {
+        self.resume_saved(true)
+    }
+
+    /// Restore the saved entry and offset on explicit request.
+    ///
+    /// Playing sessions buffer before starting; paused sessions and sessions from
+    /// older versions without a saved mode stay paused. With `always_paused`, both
+    /// modes stay paused. A missing entry leaves the player stopped.
+    pub fn resume_saved(&self, always_paused: bool) -> io::Result<bool> {
         let mut state = self.lock();
         if state.closed {
             return Err(io::Error::new(
@@ -1332,16 +1364,19 @@ impl Player {
         if state.playhead.status != PlaybackStatus::Stopped {
             return Ok(false);
         }
-        let Some((id, _)) = state.resume else {
+        let Some(saved) = state.resume else {
             return Ok(false);
         };
-        let Some((_, entry)) = state.entry(id) else {
+        let Some((_, entry)) = state.entry(saved.entry) else {
             state.resume = None;
             return Ok(false);
         };
         state.play(entry, false);
-        state.playhead.status = PlaybackStatus::Paused;
-        state.paused_pending = true;
+        state.restoring_saved = true;
+        if always_paused || saved.paused {
+            state.playhead.status = PlaybackStatus::Paused;
+            state.paused_pending = true;
+        }
         state.changed();
         Ok(true)
     }
@@ -1358,6 +1393,7 @@ impl Player {
             return false;
         }
         state.failed.clear();
+        state.restoring_saved = false;
         state.playhead.rate_hz = rate_hz;
         state.playhead.length_frames = length_frames;
         state.playhead.seekable = seekable;

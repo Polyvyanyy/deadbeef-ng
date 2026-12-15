@@ -57,12 +57,21 @@ struct SaveTab {
     sort: Option<(String, bool)>,
 }
 #[derive(Serialize, Deserialize)]
+struct PlaybackHint {
+    rate_hz: u32,
+    length_frames: Option<u64>,
+    paused: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Session {
     version: u32,
     tabs: Vec<SaveTab>,
     active: u64,
     queue: Vec<u64>,
     current: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_playback: Option<PlaybackHint>,
     gain: f64,
     shuffle: u8,
     repeat: u8,
@@ -136,16 +145,27 @@ impl Player {
                 ))
             })
             .collect::<io::Result<_>>()?;
+        let current = playhead
+            .entry
+            .map(|entry| ResumePosition {
+                entry,
+                position_frames: playhead.position_frames,
+                length_frames: playhead.length_frames,
+                rate_hz: playhead.rate_hz,
+                paused: playhead.status == PlaybackStatus::Paused,
+            })
+            .or(resume);
         let session = Session {
             version: 1,
             active: active.0,
             queue: queue.into_iter().map(|id| id.0).collect(),
             tabs,
-            current: playhead
-                .entry
-                .map(|entry| (entry, playhead.position_frames))
-                .or(resume)
-                .map(|(entry, offset)| (entry.0, offset)),
+            current: current.map(|saved| (saved.entry.0, saved.position_frames)),
+            current_playback: current.map(|saved| PlaybackHint {
+                rate_hz: saved.rate_hz,
+                length_frames: saved.length_frames,
+                paused: saved.paused,
+            }),
             gain: playhead.linear_gain,
             shuffle: shuffle as u8,
             repeat: repeat as u8,
@@ -268,7 +288,14 @@ impl Player {
         state.all_tabs = session.all_tabs;
         state.playhead.linear_gain = session.gain.clamp(0.0, 4.0);
         if let Some((id, offset)) = session.current.filter(|(id, _)| ids.contains(id)) {
-            state.resume = Some((EntryId(id), offset));
+            let hint = session.current_playback;
+            state.resume = Some(ResumePosition {
+                entry: EntryId(id),
+                position_frames: offset,
+                length_frames: hint.as_ref().and_then(|hint| hint.length_frames),
+                rate_hz: hint.as_ref().map_or(0, |hint| hint.rate_hz),
+                paused: hint.is_none_or(|hint| hint.paused),
+            });
         }
         for (id, at, record) in session.history.into_iter().rev().take(LOG_LIMIT).rev() {
             if let Some(track) = unpack_tracks(&record)?.into_iter().next() {
@@ -362,6 +389,114 @@ mod tests {
         assert_eq!(head.status, PlaybackStatus::Buffering);
         assert_eq!(head.entry, Some(current));
         assert_eq!(head.position_frames, 26400);
+    }
+
+    #[test]
+    fn saved_mode_and_transport_clock_are_restored_only_on_request() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let source = Player::new();
+        let mut track = ddb_playlist::uri_track("image.flac");
+        track.sample_rate = Some(44_100);
+        track.key.range = TrackRange::new(44_100, Some(88_200))?;
+        source.apply(Command::Insert {
+            tab: PlaylistId(1),
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("other.flac"), track],
+        })?;
+        let id = source.snapshot().tabs[0].entries[1].id;
+        source.apply(Command::PlayEntry(id))?;
+        let epoch = source.snapshot().playhead.epoch;
+        assert!(source.report_ready(epoch, 48_000, Some(48_000), true));
+        assert!(source.report_position(epoch, 46_080));
+
+        for saved_paused in [false, true] {
+            if saved_paused {
+                source.apply(Command::Pause)?;
+            }
+            source.save_session(&path)?;
+            // Loading and saving a stopped session must not rewrite its saved mode.
+            Player::load_session(&path)?.save_session(&path)?;
+            for force_paused in [false, true] {
+                let player = Player::load_session(&path)?;
+                assert_eq!(player.snapshot().playhead.entry, None);
+                assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+                assert!(player.resume_saved(force_paused)?);
+                assert!(!player.resume_saved(force_paused)?);
+                let head = player.snapshot().playhead;
+                assert_eq!(head.entry, Some(id));
+                assert_eq!(head.position_frames, 46_080);
+                assert_eq!(head.rate_hz, 48_000);
+                assert_eq!(head.length_frames, Some(48_000));
+                let paused = saved_paused || force_paused;
+                assert_eq!(
+                    head.status,
+                    if paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Buffering
+                    }
+                );
+                assert!(player.report_ready(head.epoch, 48_000, Some(48_000), true));
+                assert_eq!(
+                    player.snapshot().playhead.status,
+                    if paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Playing
+                    }
+                );
+                assert_eq!(player.snapshot().playhead.position_frames, 46_080);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_or_unavailable_saved_entries_do_not_start_another_track() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let source = Player::new();
+        assert!(!source.resume_saved(false)?);
+        source.apply(Command::Insert {
+            tab: PlaylistId(1),
+            at: None,
+            tracks: vec![
+                ddb_playlist::uri_track("missing.flac"),
+                ddb_playlist::uri_track("other.flac"),
+            ],
+        })?;
+        source.apply(Command::Play)?;
+        source.save_session(&path)?;
+        let player = Player::load_session(&path)?;
+        assert!(player.resume_saved(false)?);
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_error(epoch, "saved media unavailable"));
+        assert_eq!(player.snapshot().playhead.entry, None);
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+        assert!(!player.resume_saved(false)?);
+
+        let player = Player::load_session(&path)?;
+        player.apply(Command::Replace {
+            tab: PlaylistId(1),
+            tracks: vec![ddb_playlist::uri_track("new.flac")],
+        })?;
+        assert!(!player.resume_saved(false)?);
+        assert_eq!(player.snapshot().playhead.entry, None);
+
+        let mut legacy: serde_json::Value = read_json(&path)?;
+        legacy.as_object_mut().unwrap().remove("current_playback");
+        write_json(&path, &legacy)?;
+        let player = Player::load_session(&path)?;
+        assert!(player.resume_saved(false)?);
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Paused);
+
+        legacy["current"][0] = serde_json::json!(99);
+        write_json(&path, &legacy)?;
+        let player = Player::load_session(&path)?;
+        assert!(!player.resume_saved(false)?);
+        assert_eq!(player.snapshot().playhead.entry, None);
+        Ok(())
     }
 
     #[test]
