@@ -163,9 +163,9 @@ fn incomplete_2054_sector_fails_before_a_partial_frame() {
 }
 
 #[test]
-fn compressed_area_in_2054_sectors_is_recognized_but_not_decoded() {
+fn compressed_multichannel_area_is_listed_but_not_decoded() {
     let (mut logical, _, _) = synthetic_disc();
-    page(&mut logical, 520)[21] = 0;
+    page(&mut logical, 524)[21] = 0;
     let image = wrap_sectors(&logical, 2054, 6);
     let tracks = read_toc(&mut Bytes(Cursor::new(image.clone()))).unwrap();
     assert_eq!(
@@ -173,12 +173,177 @@ fn compressed_area_in_2054_sectors_is_recognized_but_not_decoded() {
         [1, 65537]
     );
     let error = SacdFactory
-        .open(Box::new(Bytes(Cursor::new(image.clone()))), Some(1))
+        .open(Box::new(Bytes(Cursor::new(image.clone()))), Some(65537))
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert_eq!(error.to_string(), "DST-compressed SACD track");
+    assert_eq!(error.to_string(), "DST-compressed multichannel SACD track");
     assert!(SacdFactory
-        .open(Box::new(Bytes(Cursor::new(image))), Some(65537))
+        .open(Box::new(Bytes(Cursor::new(image))), Some(1))
         .is_ok());
+}
+
+type DstPacket<'a> = (Option<(u8, u8)>, &'a [u8]);
+
+fn dst_page(image: &mut [u8], n: usize, packets: &[DstPacket<'_>]) {
+    let page = page(image, n);
+    page.fill(0);
+    let count = packets.len();
+    let starts = packets.iter().filter(|p| p.0.is_some()).count();
+    page[0] = ((count << 5) | (starts << 2) | 1) as u8;
+    let mut record = 1 + count * 2;
+    let mut data = record + starts * 4;
+    for (i, (start, bytes)) in packets.iter().enumerate() {
+        let flags = if start.is_some() { 0x9000 } else { 0x1000 };
+        u16be(page, 1 + 2 * i, flags | bytes.len() as u16);
+        if let Some((stamp, span)) = start {
+            page[record + 2] = *stamp;
+            page[record + 3] = span << 2;
+            record += 4;
+        }
+        page[data..data + bytes.len()].copy_from_slice(bytes);
+        data += bytes.len();
+    }
+}
+
+fn synthetic_dst() -> (Vec<u8>, [Vec<u8>; 3]) {
+    let (mut image, _, _) = synthetic_disc();
+    let raw = std::array::from_fn(|f| {
+        (0..9408)
+            .map(|i| (i * (7 + f * 2) + f * 11 + 1) as u8)
+            .collect::<Vec<_>>()
+    });
+    let coded = raw.each_ref().map(|raw| [vec![0], raw.clone()].concat());
+    let [a, b, c] = &coded;
+    dst_page(&mut image, 540, &[(Some((0, 5)), &a[..2000])]);
+    for i in 1..4 {
+        dst_page(&mut image, 540 + i, &[(None, &a[i * 2000..(i + 1) * 2000])]);
+    }
+    dst_page(
+        &mut image,
+        544,
+        &[(None, &a[8000..]), (Some((1, 6)), &b[..600])],
+    );
+    for i in 0..4 {
+        dst_page(
+            &mut image,
+            545 + i,
+            &[(None, &b[600 + i * 2000..2600 + i * 2000])],
+        );
+    }
+    dst_page(
+        &mut image,
+        549,
+        &[(None, &b[8600..]), (Some((2, 6)), &c[..1200])],
+    );
+    for i in 0..4 {
+        dst_page(
+            &mut image,
+            550 + i,
+            &[(None, &c[1200 + i * 2000..3200 + i * 2000])],
+        );
+    }
+    dst_page(&mut image, 554, &[(None, &c[9200..])]);
+
+    let area = page(&mut image, 520);
+    area[21] = 0;
+    area[69] = 2;
+    u32be(area, 76, 554);
+    let offsets = page(&mut image, 522);
+    u32be(offsets, 1028, 4);
+    u32be(offsets, 12, 544);
+    u32be(offsets, 1032, 11);
+    let times = page(&mut image, 523);
+    times[14] = 1;
+    times[1034] = 2;
+    (image, raw)
+}
+
+#[test]
+fn dst_packet_assembly_respects_shared_track_sector_and_bit_seeks() {
+    const FRAME: u64 = 37_632;
+    let (logical, raw) = synthetic_dst();
+    let second = [&raw[1][..], &raw[2][..]].concat();
+    for (stride, offset) in [(2048, 0), (2054, 6), (2064, 12)] {
+        let image = wrap_sectors(&logical, stride, offset);
+        let toc = read_toc(&mut Bytes(Cursor::new(image.clone()))).unwrap();
+        assert_eq!(toc[0].frames, FRAME);
+        assert_eq!(toc[1].frames, 2 * FRAME);
+        for (id, expected) in [(1, &raw[0]), (2, &second)] {
+            let mut d = SacdFactory
+                .open(Box::new(Bytes(Cursor::new(image.clone()))), Some(id))
+                .unwrap();
+            assert_eq!(d.format().channels, 2);
+            assert_eq!(d.format().encoding, Encoding::DsdMsb);
+            assert_eq!(d.total_frames(), Some(expected.len() as u64 * 4));
+            let mut out = vec![0; expected.len() + 2];
+            assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), expected.len() * 4);
+            assert_eq!(&out[..expected.len()], expected);
+            assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), 0);
+            for pos in [0, 7999, 18_817, FRAME - 3, FRAME + 5, 3] {
+                if pos + 32 > expected.len() as u64 * 4 {
+                    continue; // At the shorter track's end there is no following frame.
+                }
+                d.seek(pos).unwrap();
+                assert_eq!(d.position(), pos);
+                assert_eq!(d.read(AudioMut::Dsd(&mut out[..8])).unwrap(), 32);
+                let shift = pos % 8;
+                let at = (pos / 8) as usize * 2;
+                for (i, b) in out[..8].iter().enumerate() {
+                    let (first, next) = (expected[at + i], expected[at + i + 2]);
+                    assert_eq!(
+                        *b,
+                        ((u16::from(first) << shift) | (u16::from(next) >> (8 - shift))) as u8
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dst_errors_do_not_advance_position_or_poison_a_valid_seek() {
+    let (mut logical, raw) = synthetic_dst();
+    // Report an incorrect duration for track 2's second stored frame,
+    // so the decoder cannot treat the truncated literal data as silence.
+    page(&mut logical, 549)[8] = 5 << 2;
+    let mut d = SacdFactory
+        .open(Box::new(Bytes(Cursor::new(logical))), Some(2))
+        .unwrap();
+    let mut buf = [0; 4];
+    let err = d.seek(37_632).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(d.position(), 0);
+    d.seek(0).unwrap();
+    assert_eq!(d.read(AudioMut::Dsd(&mut buf)).unwrap(), 16);
+    assert_eq!(buf, raw[1][..4]);
+}
+
+#[test]
+fn dst_routes_arithmetic_frames_and_refuses_other_profiles() {
+    let (mut logical, _, _) = synthetic_disc();
+    let area = page(&mut logical, 520);
+    area[21] = 0;
+    u32be(area, 76, 541);
+    u32be(page(&mut logical, 522), 1028, 2);
+    // The same one-tap mathematical vector used for the DFF decoder:
+    // shared first-order tap -1, constant probability, zero arithmetic point.
+    // Its reconstructed bytes are 0xaa in both channels.
+    let coded = [0xfc, 0x00, 0xff, 0x80];
+    dst_page(&mut logical, 540, &[(Some((0, 2)), &coded[..2])]);
+    dst_page(&mut logical, 541, &[(None, &coded[2..])]);
+    let mut d = SacdFactory
+        .open(Box::new(Bytes(Cursor::new(logical.clone()))), None)
+        .unwrap();
+    let mut out = [0; 9408];
+    assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), 37_632);
+    assert_eq!(out, [0xaa; 9408]);
+
+    // A different mapping is outside the shared native decoder's subset.
+    page(&mut logical, 540)[7] = 0xf8;
+    let err = SacdFactory
+        .open(Box::new(Bytes(Cursor::new(logical))), None)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 }

@@ -1,4 +1,5 @@
 //! Scarlet Book logical sectors and area track lists.
+use crate::dst::{self, BYTES_PER_CHANNEL};
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use std::{
     collections::VecDeque,
@@ -7,13 +8,21 @@ use std::{
 
 const SECTOR: usize = 2048;
 const MASTER: u32 = 510;
-const BITS_PER_FRAME: u64 = 37_632; // DSD64 and 75 audio frames/second.
+const BITS_PER_FRAME: u64 = BYTES_PER_CHANNEL as u64 * 8; // DSD64 at 75 audio frames/s.
+const MAX_DST_FRAME_SECTORS: u32 = 31;
+const MAX_DST_BYTES: usize = 65_536;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 fn unsupported(message: &str) -> io::Error {
     io::Error::new(ErrorKind::Unsupported, message)
+}
+fn timecode(b: &[u8]) -> io::Result<u64> {
+    if b[1] >= 60 || b[2] >= 75 {
+        return Err(invalid("SACD timecode"));
+    }
+    Ok((u64::from(b[0]) * 60 + u64::from(b[1])) * 75 + u64::from(b[2]))
 }
 fn u16be(b: &[u8], offset: usize) -> u16 {
     u16::from_be_bytes([b[offset], b[offset + 1]])
@@ -70,6 +79,8 @@ pub struct SacdTrack {
     pub frames: u64,
     first: u32,
     end: u32,
+    shared_end_sector: bool,
+    first_frame: u64,
     dst: bool,
 }
 
@@ -221,12 +232,14 @@ fn read_area(
         if first < first_audio || first >= end {
             return Err(invalid("SACD track sector count"));
         }
-        let at = 1028 + i * 4;
-        let seconds = u64::from(times[at]) * 60 + u64::from(times[at + 1]);
-        if times[at + 1] >= 60 || times[at + 2] >= 75 {
-            return Err(invalid("SACD timecode"));
-        }
-        let frames = (seconds * 75 + u64::from(times[at + 2])) * BITS_PER_FRAME;
+        let frames = timecode(&times[1028 + i * 4..])? * BITS_PER_FRAME;
+        let first_frame = if typ == 0 {
+            timecode(&times[8 + i * 4..])?
+        } else {
+            0
+        };
+        let shared_end_sector =
+            end < end_audio && i + 1 < count && u32be(&offsets, 8 + (i + 1) * 4) == end;
         let (title, mut performer) = text.as_ref().map_or_else(
             || (String::new(), String::new()),
             |b| track_text(b, i, area[90] & 7),
@@ -244,6 +257,8 @@ fn read_area(
             frames,
             first,
             end,
+            shared_end_sector,
+            first_frame,
             dst: typ == 0,
         });
     }
@@ -303,25 +318,41 @@ impl DecoderFactory for SacdFactory {
             _ => tracks.into_iter().next(),
         }
         .ok_or_else(|| invalid("unknown SACD stream"))?;
-        if track.dst {
-            return Err(unsupported("DST-compressed SACD track"));
+        if track.dst && track.stream >> 16 != 0 {
+            return Err(unsupported("DST-compressed multichannel SACD track"));
         }
         let next_sector = track.first;
-        Ok(Box::new(Sacd {
+        let mut decoder = Sacd {
             source,
             layout,
             track,
             next_sector,
             packets: VecDeque::new(),
             frame: Vec::new(),
+            encoded: Vec::new(),
             frame_no: None,
             pos: 0,
-        }))
+        };
+        if decoder.track.dst {
+            if decoder.track.frames == 0 {
+                return Err(invalid("empty SACD DST track"));
+            }
+            decoder.frame(0)?;
+        }
+        Ok(Box::new(decoder))
     }
+}
+
+#[derive(Clone, Copy)]
+struct DstFrameInfo {
+    timecode: [u8; 3],
+    sectors: u32,
 }
 
 struct Packet {
     start: bool,
+    lsn: u32,
+    dst: Option<DstFrameInfo>,
     data: Vec<u8>,
 }
 struct Sacd {
@@ -331,23 +362,28 @@ struct Sacd {
     next_sector: u32,
     packets: VecDeque<Packet>,
     frame: Vec<u8>,
+    encoded: Vec<u8>,
     frame_no: Option<u64>,
     pos: u64,
 }
 
 impl Sacd {
-    fn fill(&mut self) -> io::Result<bool> {
-        if self.next_sector >= self.track.end {
+    fn fill(&mut self, limit: u32) -> io::Result<bool> {
+        if self.next_sector >= limit {
             return Ok(false);
         }
-        let sector = self.layout.sector(self.source.as_mut(), self.next_sector)?;
+        let lsn = self.next_sector;
+        let sector = self.layout.sector(self.source.as_mut(), lsn)?;
         self.next_sector += 1;
-        if sector[0] & 1 != 0 {
-            return Err(unsupported("DST SACD packet"));
+        let dst = sector[0] & 1 != 0;
+        if dst != self.track.dst {
+            return Err(invalid("SACD sector coding differs from its area"));
         }
         let count = usize::from(sector[0] >> 5);
         let frames = usize::from((sector[0] >> 2) & 7);
-        let mut data = 1 + count * 2 + frames * 3;
+        let records = 1 + count * 2;
+        let mut data = records + frames * if dst { 4 } else { 3 };
+        let mut starts = 0;
         for i in 0..count {
             let header = u16be(&sector, 1 + i * 2);
             let len = usize::from(header & 0x7ff);
@@ -356,21 +392,128 @@ impl Sacd {
                 return Err(invalid("SACD packet outside sector"));
             }
             if (header >> 11) & 7 == 2 {
+                let start = header & 0x8000 != 0;
+                let info = if dst && start {
+                    if starts == frames {
+                        return Err(invalid("missing SACD DST frame information"));
+                    }
+                    let at = records + starts * 4;
+                    starts += 1;
+                    Some(DstFrameInfo {
+                        timecode: [sector[at], sector[at + 1], sector[at + 2]],
+                        sectors: u32::from((sector[at + 3] >> 2) & 0x1f),
+                    })
+                } else {
+                    None
+                };
                 self.packets.push_back(Packet {
-                    start: header & 0x8000 != 0,
+                    start,
+                    lsn,
+                    dst: info,
                     data: sector[data..end].to_vec(),
                 });
             }
             data = end;
         }
+        if dst && starts != frames {
+            return Err(invalid("unmatched SACD DST frame information"));
+        }
         Ok(true)
     }
+
+    fn take_dst_frame(&mut self) -> io::Result<()> {
+        let ordinal = self.frame_no.map_or(0, |n| n + 1);
+        let start_limit = self
+            .next_sector
+            .saturating_add(MAX_DST_FRAME_SECTORS)
+            .min(self.track.end);
+        let first = loop {
+            if self.packets.is_empty() && !self.fill(start_limit)? {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "missing SACD DST frame start",
+                ));
+            }
+            let Some(packet) = self.packets.pop_front() else {
+                continue;
+            };
+            if packet.start {
+                break packet;
+            }
+            // The first sector of a track may start with the previous
+            // track's continuation. No later orphan audio is allowed.
+            if ordinal != 0 || packet.lsn != self.track.first {
+                return Err(invalid("orphan SACD DST continuation"));
+            }
+        };
+        let info = first
+            .dst
+            .ok_or_else(|| invalid("missing SACD DST frame information"))?;
+        if timecode(&info.timecode)? != self.track.first_frame + ordinal {
+            return Err(invalid("unexpected SACD DST frame timecode"));
+        }
+        // A track boundary can be inside a sector. Only the final
+        // frame may take its own continuation before the next start
+        // in that one shared sector.
+        let limit = self.track.end
+            + u32::from(
+                self.track.shared_end_sector && ordinal + 1 == self.track.frames / BITS_PER_FRAME,
+            );
+        let after = first
+            .lsn
+            .checked_add(info.sectors)
+            .filter(|&n| info.sectors != 0 && n <= limit)
+            .ok_or_else(|| invalid("SACD DST frame crosses the track extent"))?;
+
+        if first.data.is_empty() {
+            return Err(invalid("empty SACD DST frame start"));
+        }
+        self.encoded.clear();
+        self.encoded.extend_from_slice(&first.data);
+        let mut last = first.lsn;
+        loop {
+            if self.packets.is_empty() && !self.fill(after)? {
+                break;
+            }
+            let Some(p) = self.packets.front() else {
+                continue;
+            };
+            if p.start || p.lsn >= after {
+                break;
+            }
+            let p = self.packets.pop_front().unwrap();
+            if p.lsn - last > 1 || p.data.is_empty() {
+                return Err(invalid("missing SACD DST continuation data"));
+            }
+            if self.encoded.len() + p.data.len() > MAX_DST_BYTES {
+                return Err(invalid("oversized SACD DST frame"));
+            }
+            self.encoded.extend_from_slice(&p.data);
+            last = p.lsn;
+        }
+        if last + 1 != after {
+            return Err(invalid("short SACD DST frame extent"));
+        }
+        let bytes = BYTES_PER_CHANNEL * usize::from(self.track.channels);
+        if self.encoded.first().is_some_and(|b| b & 0x80 == 0) && self.encoded.len() != bytes + 1 {
+            return Err(invalid("wrong length for plain SACD DST frame"));
+        }
+        self.frame.resize(bytes, 0);
+        dst::decode(
+            &self.encoded,
+            usize::from(self.track.channels),
+            &mut self.frame,
+        )?;
+        self.frame_no = Some(ordinal);
+        Ok(())
+    }
+
     fn take_frame(&mut self) -> io::Result<()> {
         let n = BITS_PER_FRAME as usize / 8 * usize::from(self.track.channels);
         let mut started = false;
         self.frame.clear();
         while self.frame.len() < n {
-            if self.packets.is_empty() && !self.fill()? {
+            if self.packets.is_empty() && !self.fill(self.track.end)? {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "missing SACD frame data",
@@ -395,14 +538,28 @@ impl Sacd {
         self.frame_no = Some(self.frame_no.map_or(0, |x| x + 1));
         Ok(())
     }
+    fn rewind(&mut self) {
+        self.next_sector = self.track.first;
+        self.packets.clear();
+        self.frame_no = None;
+    }
+
     fn frame(&mut self, n: u64) -> io::Result<()> {
         if self.frame_no.is_some_and(|x| x > n) {
-            self.next_sector = self.track.first;
-            self.packets.clear();
-            self.frame_no = None;
+            self.rewind();
         }
         while self.frame_no.is_none_or(|x| x < n) {
-            self.take_frame()?;
+            let result = if self.track.dst {
+                self.take_dst_frame()
+            } else {
+                self.take_frame()
+            };
+            if let Err(error) = result {
+                // A failed assembly must not leave a stale decoded frame
+                // number referring to a partially overwritten buffer.
+                self.rewind();
+                return Err(error);
+            }
         }
         Ok(())
     }
