@@ -25,7 +25,7 @@ const SIMPLE_FIELDS: [&str; 8] = [
     "comment",
 ];
 
-fn selected(player: &Player, ids: &[EntryId]) -> io::Result<Vec<Arc<Track>>> {
+pub(crate) fn selected(player: &Player, ids: &[EntryId]) -> io::Result<Vec<Arc<Track>>> {
     if ids.is_empty() || ids.len() > 128 {
         return Err(io::Error::other("Select one to 128 tracks"));
     }

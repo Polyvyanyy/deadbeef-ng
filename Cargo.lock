@@ -504,6 +504,7 @@ dependencies = [
  "ddb-decoders",
  "ddb-desktop",
  "ddb-dsd",
+ "ddb-dsp",
  "ddb-gtk4",
  "ddb-medialib",
  "ddb-output-alsa",

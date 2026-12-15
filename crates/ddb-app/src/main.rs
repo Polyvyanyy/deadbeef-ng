@@ -15,6 +15,8 @@ mod shortcuts;
 #[cfg(feature = "sleep-inhibition")]
 mod sleep;
 #[cfg(feature = "gtk4")]
+mod spectrogram;
+#[cfg(feature = "gtk4")]
 mod track_properties;
 
 use ddb_cli::{

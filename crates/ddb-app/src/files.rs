@@ -93,6 +93,7 @@ pub struct GtkFiles {
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
+    spectrogram_scan: std::sync::Mutex<()>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     #[cfg(feature = "sleep-inhibition")]
@@ -108,6 +109,7 @@ impl GtkFiles {
             player,
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
+            spectrogram_scan: std::sync::Mutex::new(()),
             preferences: None,
             active_layout: None,
             #[cfg(feature = "sleep-inhibition")]
@@ -149,7 +151,10 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         request: ddb_gtk4::files::FileRequest,
     ) -> Result<ddb_gtk4::files::FileReply, String> {
         use ddb_gtk4::files::{FileReply, FileRequest};
-        let _guard = if matches!(&request, FileRequest::TrackVerifyFlac { .. }) {
+        let _guard = if matches!(
+            &request,
+            FileRequest::TrackVerifyFlac { .. } | FileRequest::TrackSpectrogram { .. }
+        ) {
             None
         } else {
             Some(
@@ -194,6 +199,16 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     return Ok(FileReply::FlacVerification(
                         crate::track_properties::verify_flac(p, entry, cancel.as_ref())?,
                     ));
+                }
+                FileRequest::TrackSpectrogram { entry, cancel } => {
+                    let _scan = self.spectrogram_scan.try_lock().map_err(|_| {
+                        io::Error::other("Another spectrogram is already being analyzed")
+                    })?;
+                    return Ok(FileReply::Spectrogram(crate::spectrogram::analyze(
+                        p,
+                        entry,
+                        cancel.as_ref(),
+                    )?));
                 }
                 FileRequest::PreferencesLoad => {
                     let prefs = self

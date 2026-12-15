@@ -561,7 +561,7 @@ pub(crate) fn probe_track(track: &Track) -> io::Result<ddb_core::ProbedSource> {
     })
 }
 
-fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
+pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
     let source = crate::network::open(&track.key.uri)?;
     let seekable = source.is_seekable();
     #[cfg(feature = "dsd")]
