@@ -1729,9 +1729,10 @@ impl Playback {
             return Ok(());
         }
         if self.session.is_some() {
-            return Err(
-                OutputError::Busy("stop playback before changing the output device".into()).into(),
-            );
+            return Err(OutputError::Busy(
+                "stop playback before changing the output device".into(),
+            )
+            .into());
         }
         self.options.device = device;
         Ok(())
