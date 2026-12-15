@@ -1,10 +1,12 @@
 //! Bounded, metadata-only predicates for smart playlists.
 use ddb_plugin_api::{Encoding, Format, TagMap, Track};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use std::io;
 
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_CLAUSES: usize = 16;
 const MAX_TEXT_BYTES: usize = 256;
+const MAX_NAME_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Compare {
@@ -44,6 +46,70 @@ enum Predicate {
 /// A conjunction of validated predicates. It does not open, probe or guess any source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query(Vec<Predicate>);
+
+/// A named expression with its validated predicate. Only the source text is
+/// serialized; reopening a definition always validates it against this parser.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Definition {
+    name: String,
+    expression: String,
+    #[serde(skip)]
+    query: Query,
+}
+
+impl Definition {
+    pub fn new(name: impl Into<String>, expression: impl Into<String>) -> io::Result<Self> {
+        let name = name.into();
+        if name.is_empty()
+            || name.len() > MAX_NAME_BYTES
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+        {
+            return Err(invalid("invalid smart playlist name"));
+        }
+        let expression = expression.into();
+        if expression.len() > MAX_QUERY_BYTES {
+            return Err(invalid("smart playlist expression exceeds its size limit"));
+        }
+        if expression
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+        {
+            return Err(invalid("control character in smart playlist expression"));
+        }
+        let query = Query::compile(&expression)?;
+        Ok(Self {
+            name,
+            expression,
+            query,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn expression(&self) -> &str {
+        &self.expression
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+}
+
+impl<'de> Deserialize<'de> for Definition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Text {
+            name: String,
+            expression: String,
+        }
+        let Text { name, expression } = Text::deserialize(deserializer)?;
+        Self::new(name, expression).map_err(de::Error::custom)
+    }
+}
 
 impl Query {
     /// Parse one or more predicates separated by `AND` (case insensitive).
@@ -258,6 +324,41 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_definitions_round_trip_only_validated_source() -> io::Result<()> {
+        let expression = "genre HAS \"Jazz\"\nAND rating >= 4";
+        let definition = Definition::new("Джаз", expression)?;
+        let encoded = serde_json::to_value(&definition).map_err(io::Error::other)?;
+        assert_eq!(
+            encoded,
+            serde_json::json!({"name":"Джаз","expression":expression})
+        );
+        let reopened: Definition = serde_json::from_value(encoded).map_err(io::Error::other)?;
+        assert_eq!(reopened, definition);
+        let tags: TagMap = [
+            ("genre".into(), vec!["rock".into(), "JAZZ".into()]),
+            ("rating".into(), vec!["4".into()]),
+        ]
+        .into();
+        assert!(reopened.query().matches_metadata(&tags, None, None));
+
+        for (name, expression) in [
+            (" ", "rating = 5"),
+            ("unsafe\u{0000}", "rating = 5"),
+            ("Good", "shell IS \"run\""),
+            ("Good", "rating >= 500"),
+        ] {
+            let input = serde_json::json!({"name":name,"expression":expression});
+            assert!(serde_json::from_value::<Definition>(input).is_err());
+        }
+        let oversized =
+            serde_json::json!({"name":"Good","expression":" ".repeat(MAX_QUERY_BYTES + 1)});
+        assert!(serde_json::from_value::<Definition>(oversized).is_err());
+        let injected_ast = serde_json::json!({"name":"Good","expression":"rating = 5","query":[]});
+        assert!(serde_json::from_value::<Definition>(injected_ast).is_err());
+        Ok(())
+    }
 
     #[test]
     fn smart_predicates_use_only_typed_source_facts_and_all_tag_values() -> io::Result<()> {
