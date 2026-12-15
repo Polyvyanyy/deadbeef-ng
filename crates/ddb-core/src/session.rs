@@ -429,6 +429,15 @@ mod tests {
                 encoding: ddb_plugin_api::Encoding::S32 { valid_bits: 24 },
             },
         ));
+        assert!(source.report_wire_format(
+            epoch,
+            Some(WireFormat {
+                rate: 48_000,
+                channels: 2,
+                channel_mask: 0,
+                encoding: ddb_plugin_api::WireEncoding::S24PackedLe,
+            }),
+        ));
         assert!(source.report_ready(epoch, 48_000, Some(48_000), true));
         assert!(source.report_position(epoch, 46_080));
 
@@ -450,6 +459,7 @@ mod tests {
                 assert_eq!(head.position_frames, 46_080);
                 assert_eq!(head.rate_hz, 48_000);
                 assert_eq!(head.source_format, None);
+                assert_eq!(head.wire_format, None);
                 assert_eq!(head.length_frames, Some(48_000));
                 let paused = saved_paused || force_paused;
                 assert_eq!(

@@ -570,6 +570,7 @@ impl State {
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
         self.playhead.source_format = None;
+        self.playhead.wire_format = None;
         let saved = self.resume.take().filter(|saved| saved.entry == entry.id);
         let source_rate = entry.track.sample_rate.unwrap_or(0);
         let rate = saved
@@ -611,6 +612,7 @@ impl State {
         self.playhead.seekable = false;
         self.playhead.entry = None;
         self.playhead.source_format = None;
+        self.playhead.wire_format = None;
         self.playing = None;
         self.paused_pending = false;
     }
@@ -1474,10 +1476,12 @@ impl Player {
         }
         let entry = state.playhead.entry;
         let source_format = state.playhead.source_format;
+        let wire_format = state.playhead.wire_format;
         update(&mut state.playhead);
         state.playhead.epoch = epoch;
         state.playhead.entry = entry;
         state.playhead.source_format = source_format;
+        state.playhead.wire_format = wire_format;
         state.changed();
         true
     }
@@ -1597,6 +1601,24 @@ impl Player {
         }
         if state.playhead.source_format != Some(format) {
             state.playhead.source_format = Some(format);
+            state.changed();
+        }
+        true
+    }
+
+    /// Report the accepted output transport format, or `None` after release.
+    ///
+    /// This does not change the source format or the playhead's time base.
+    pub fn report_wire_format(&self, epoch: u64, format: Option<WireFormat>) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch
+            || state.playhead.entry.is_none()
+            || format.is_some_and(|wire| wire.rate == 0 || wire.channels == 0)
+        {
+            return false;
+        }
+        if state.playhead.wire_format != format {
+            state.playhead.wire_format = format;
             state.changed();
         }
         true
@@ -2146,6 +2168,94 @@ mod tests {
         assert_eq!(stopped.source_format, None);
         assert!(!player.report_source_format(recovery.epoch, pcm));
         assert!(!player.report_source_format(stopped.epoch, pcm));
+    }
+
+    #[test]
+    fn wire_format_tracks_output_lifetime_without_replacing_the_source_clock() -> io::Result<()> {
+        use ddb_plugin_api::{BitOrder, DsdWord, Encoding, WireEncoding};
+
+        let (player, _, ids) = loaded();
+        let source = Format {
+            rate: 2_822_400,
+            channels: 2,
+            channel_mask: 0,
+            encoding: Encoding::DsdMsb,
+        };
+        let native = WireFormat {
+            rate: 88_200,
+            channels: 2,
+            channel_mask: 0,
+            encoding: WireEncoding::NativeDsd {
+                word: DsdWord::U32Le,
+                order: BitOrder::LsbFirst,
+            },
+        };
+        let dop = WireFormat {
+            rate: 176_400,
+            encoding: WireEncoding::DopS32Le,
+            ..native
+        };
+        assert!(!player.report_wire_format(player.snapshot().playhead.epoch, Some(native)));
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_source_format(epoch, source));
+        assert!(player.report_wire_format(epoch, Some(native)));
+        assert!(player.report_ready(epoch, source.rate, Some(10_000), true));
+
+        let active = player.snapshot();
+        assert_eq!(active.playhead.wire_format, Some(native));
+        assert_eq!(active.playhead.source_format, Some(source));
+        assert_eq!(active.playhead.rate_hz, source.rate);
+        let events = player.subscribe(8);
+        assert!(player.report_wire_format(epoch, Some(native)));
+        assert!(!player.report_wire_format(epoch, Some(WireFormat { rate: 0, ..native })));
+        assert_eq!(events.try_iter().count(), 0);
+        assert_eq!(player.snapshot(), active);
+
+        assert!(player.report_wire_format(epoch, Some(dop)));
+        let negotiated = player.snapshot();
+        assert_eq!(negotiated.playhead.wire_format, Some(dop));
+        assert_eq!(negotiated.playhead.source_format, Some(source));
+        assert_eq!(negotiated.playhead.rate_hz, source.rate);
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Changed {
+                version: negotiated.version
+            })
+        );
+
+        player.apply(Command::Pause)?;
+        assert!(player.report_wire_format(epoch, None));
+        let released = player.snapshot();
+        assert_eq!(released.playhead.status, PlaybackStatus::Paused);
+        assert_eq!(released.playhead.wire_format, None);
+        assert_eq!(released.playhead.source_format, Some(source));
+        assert!(player.report_wire_format(epoch, None));
+        assert_eq!(player.snapshot().version, released.version);
+
+        player.apply(Command::Play)?;
+        assert!(player.report_wire_format(epoch, Some(dop)));
+        assert!(player.update_playhead(epoch, |head| head.wire_format = None));
+        assert_eq!(player.snapshot().playhead.wire_format, Some(dop));
+        player.apply(Command::Next)?;
+        let next = player.snapshot();
+        assert_eq!(next.playhead.entry, Some(ids[1]));
+        assert_eq!(next.playhead.wire_format, None);
+        assert!(!player.report_wire_format(epoch, Some(native)));
+        assert!(!player.report_wire_format(epoch, None));
+        assert_eq!(player.snapshot(), next);
+
+        assert!(player.report_wire_format(next.playhead.epoch, Some(dop)));
+        assert!(player.report_error(next.playhead.epoch, "simulated output failure"));
+        let recovery = player.snapshot().playhead;
+        assert_eq!(recovery.entry, Some(ids[2]));
+        assert_eq!(recovery.wire_format, None);
+        assert!(player.report_wire_format(recovery.epoch, Some(native)));
+        assert!(player.report_terminal_error(recovery.epoch, "terminal output failure"));
+        let stopped = player.snapshot().playhead;
+        assert_eq!(stopped.status, PlaybackStatus::Stopped);
+        assert_eq!(stopped.wire_format, None);
+        Ok(())
     }
 
     #[test]

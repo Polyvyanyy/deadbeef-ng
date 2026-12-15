@@ -1,7 +1,7 @@
 //! Playback commands and immutable snapshots shared by player front ends.
 #![forbid(unsafe_code)]
 
-use ddb_plugin_api::{Entry, EntryId, Format, PlaylistId, Track};
+use ddb_plugin_api::{Entry, EntryId, Format, PlaylistId, Track, WireFormat};
 use std::sync::{mpsc::Receiver, Arc};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -41,6 +41,8 @@ pub struct Playhead {
     pub rate_hz: u32,
     /// Decoder-reported format before conversion; separate from the playhead clock.
     pub source_format: Option<Format>,
+    /// Transport format accepted by the output; it does not describe the graph or DAC.
+    pub wire_format: Option<WireFormat>,
     pub seekable: bool,
     pub status: PlaybackStatus,
     pub linear_gain: f64,
