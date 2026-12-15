@@ -273,6 +273,16 @@ impl AbxSession {
         })
     }
 
+    // Acquire the lease before replacing the public cursor, so a render
+    // that was already attached to another output can never be rewound.
+    pub(crate) fn renderer_from_start(&self) -> io::Result<AbxRender> {
+        let mut render = self.renderer()?;
+        render.cursor = 0;
+        self.control.pending_seek.store(NO_SEEK, Ordering::Release);
+        self.control.cursor.store(0, Ordering::Release);
+        Ok(render)
+    }
+
     pub fn select(&self, source: AbxListen) -> io::Result<()> {
         if self.answered == self.goal {
             return Err(bad("ABX trials are complete"));
