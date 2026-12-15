@@ -1,5 +1,5 @@
 use super::{
-    format_pod, matches_format, OutputError, Positions, WireEncoding, WireFormat, ITERATION,
+    format_pod, matches_format, probe, OutputError, Positions, WireEncoding, WireFormat, ITERATION,
 };
 use pipewire::{self as pw, spa};
 use spa::{
@@ -15,6 +15,7 @@ use std::{
 };
 
 const MAX_ENUM_FORMATS: u32 = 64;
+const MAX_ENDPOINTS: usize = 64;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// AUX labels are ordinal lanes, not speaker-layout bits. Only layouts that
@@ -72,11 +73,102 @@ fn intersects(advertised: &Pod, fixed: &Pod, wire: WireFormat, route: Option<Pos
     ok && !result.is_null() && matches_format(wire, unsafe { Pod::from_raw(result) }, route)
 }
 
+fn exact_packed_offer(pod: &Pod, mut wire: WireFormat, route: Option<Positions>) -> bool {
+    if !matches!(
+        wire.encoding,
+        WireEncoding::DopS32Le | WireEncoding::Dop24PackedLe
+    ) || (route.is_none() && wire.channel_mask == 0)
+        || pod.as_bytes().len() > 4096
+    {
+        return false;
+    }
+    // Presence of a default, a continuous range or an unspecified raw
+    // format is not a verified alternate carrier. The same advertised POD
+    // must specify packed 24-bit at the exact rate and channel geometry.
+    let Some(offer) = probe::read_format(pod) else {
+        return false;
+    };
+    if offer.kind != probe::Kind::Pcm
+        || !offer.rates.contains(&probe::Rate::Discrete(wire.rate))
+        || !offer.encodings.iter().any(|name| name == "S24LE")
+    {
+        return false;
+    }
+    wire.encoding = WireEncoding::Dop24PackedLe;
+    matches_format(wire, pod, route)
+}
+
 #[derive(Default)]
 struct Advertised {
     exact_aux: Cell<bool>,
     exact_source: Cell<bool>,
     native_aux: Cell<bool>,
+    packed_source: Cell<bool>,
+    packed_aux: Cell<bool>,
+    incomplete: Cell<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PackedLayout {
+    Source,
+    Aux,
+}
+
+impl PackedLayout {
+    pub(crate) fn positions(self, channels: u16) -> Option<Positions> {
+        match self {
+            Self::Source => None,
+            Self::Aux => aux_lanes(channels),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AdvertisedRoute {
+    pub positions: Option<Positions>,
+    pub packed_only: bool,
+    pub exact_packed: Option<PackedLayout>,
+}
+
+impl Advertised {
+    fn route(
+        &self,
+        wire: WireFormat,
+        positions: Positions,
+    ) -> Result<AdvertisedRoute, OutputError> {
+        let exact_packed = if self.incomplete.get() {
+            None
+        } else if self.packed_source.get() {
+            Some(PackedLayout::Source)
+        } else if self.packed_aux.get() {
+            Some(PackedLayout::Aux)
+        } else {
+            None
+        };
+        if self.exact_source.get() {
+            return Ok(AdvertisedRoute {
+                exact_packed,
+                ..Default::default()
+            });
+        }
+        if self.exact_aux.get() {
+            return Ok(AdvertisedRoute {
+                positions: Some(positions),
+                exact_packed,
+                packed_only: false,
+            });
+        }
+        // An explicitly advertised Native DSD AUX layout with no exact match
+        // is not a timeout: let playback try its next native word/bit order.
+        if self.native_aux.get() && matches!(wire.encoding, WireEncoding::NativeDsd { .. }) {
+            return Err(OutputError::Unsupported(wire));
+        }
+        Ok(AdvertisedRoute {
+            positions: None,
+            exact_packed,
+            packed_only: exact_packed.is_some() && wire.encoding == WireEncoding::DopS32Le,
+        })
+    }
 }
 
 fn settled(loop_: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> bool {
@@ -111,23 +203,25 @@ enum Endpoint {
     },
 }
 
-pub(crate) fn advertised_aux_lanes(
+pub(crate) fn advertised_route(
     loop_: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
     sink_id: u32,
     wire: WireFormat,
-) -> Result<Option<Positions>, OutputError> {
+) -> Result<AdvertisedRoute, OutputError> {
     use pw::types::ObjectType;
     let Some(positions) = aux_lanes(wire.channels) else {
-        return Ok(None);
+        return Ok(AdvertisedRoute::default());
     };
     let aux = format_pod(wire, Some(positions))?;
     let original = format_pod(wire, None)?;
     let Ok(registry) = core.get_registry_rc() else {
-        return Ok(None);
+        return Ok(AdvertisedRoute::default());
     };
     let candidates = Rc::new(RefCell::new(Vec::new()));
     let collect = candidates.clone();
+    let truncated = Rc::new(Cell::new(false));
+    let note_truncated = truncated.clone();
     let _globals = registry
         .add_listener_local()
         .global(move |object| {
@@ -137,27 +231,45 @@ pub(crate) fn advertised_aux_lanes(
                         p.get("node.id").and_then(|id| id.parse().ok()) == Some(sink_id)
                             && p.get("port.direction") == Some("in")
                     });
-            if relevant && collect.borrow().len() < 64 {
-                collect.borrow_mut().push(object.to_owned());
+            if relevant {
+                let mut found = collect.borrow_mut();
+                if found.len() < MAX_ENDPOINTS {
+                    found.push(object.to_owned());
+                } else {
+                    note_truncated.set(true);
+                }
             }
         })
         .register();
     if !settled(loop_, core) {
-        return Ok(None);
+        return Ok(AdvertisedRoute::default());
     }
     let found = Rc::new(Advertised::default());
+    found.incomplete.set(truncated.get());
     let aux = Rc::new(aux);
     let original = Rc::new(original);
     let mut endpoints = Vec::new();
     for object in candidates.take() {
-        let found = found.clone();
+        let format_state = found.clone();
         let aux = aux.clone();
         let original = original.clone();
-        let inspect = move |_, id, _, _, pod: Option<&Pod>| {
+        let inspect = move |_, id, index, _, pod: Option<&Pod>| {
             let Some(pod) = pod.filter(|_| id == ParamType::EnumFormat) else {
                 return;
             };
+            let found = &format_state;
+            if index >= MAX_ENUM_FORMATS - 1 || pod.as_bytes().len() > 4096 {
+                found.incomplete.set(true);
+            }
             let (has_aux, native) = offered_layout(pod, &positions[..usize::from(wire.channels)]);
+            let packed = if has_aux {
+                &found.packed_aux
+            } else {
+                &found.packed_source
+            };
+            if !packed.get() && exact_packed_offer(pod, wire, has_aux.then_some(positions)) {
+                packed.set(true);
+            }
             if has_aux {
                 if native {
                     found.native_aux.set(true);
@@ -183,6 +295,8 @@ pub(crate) fn advertised_aux_lanes(
                     _events: events,
                     _proxy: proxy,
                 });
+            } else {
+                found.incomplete.set(true);
             }
         } else if let Ok(proxy) = registry.bind::<pw::port::Port, _>(&object) {
             let events = proxy.add_listener_local().param(inspect).register();
@@ -191,29 +305,127 @@ pub(crate) fn advertised_aux_lanes(
                 _events: events,
                 _proxy: proxy,
             });
+        } else {
+            found.incomplete.set(true);
         }
     }
     if endpoints.is_empty() || !settled(loop_, core) {
-        return Ok(None);
+        return Ok(AdvertisedRoute::default());
     }
-    if found.exact_source.get() {
-        return Ok(None);
-    }
-    if found.exact_aux.get() {
-        return Ok(Some(positions));
-    }
-    // An explicitly advertised Native DSD AUX layout with no exact match is
-    // not a timeout: let playback try its next native word/bit order.
-    if found.native_aux.get() && matches!(wire.encoding, WireEncoding::NativeDsd { .. }) {
-        return Err(OutputError::Unsupported(wire));
-    }
-    Ok(None)
+    found.route(wire, positions)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ddb_plugin_api::{BitOrder, DsdWord, WireEncoding};
+
+    #[test]
+    fn alternate_requires_explicit_discrete_packed_and_exact_geometry() {
+        use spa::{
+            pod::{serialize::PodSerializer, ChoiceValue},
+            utils::{Choice, ChoiceEnum, ChoiceFlags},
+        };
+        use std::io::Cursor;
+        let wire = WireFormat {
+            rate: 352_800,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        };
+        let alternate = WireFormat {
+            encoding: WireEncoding::Dop24PackedLe,
+            ..wire
+        };
+        let bytes = format_pod(alternate, None).unwrap();
+        let packed = Pod::from_bytes(&bytes).unwrap();
+        assert!(exact_packed_offer(packed, wire, None));
+        assert!(!exact_packed_offer(
+            packed,
+            WireFormat {
+                rate: 176_400,
+                ..wire
+            },
+            None
+        ));
+        assert!(!exact_packed_offer(
+            packed,
+            WireFormat {
+                channel_mask: 0,
+                ..wire
+            },
+            None
+        ));
+        assert!(!exact_packed_offer(
+            packed,
+            WireFormat {
+                channels: 1,
+                channel_mask: 4,
+                ..wire
+            },
+            None
+        ));
+        assert!(!exact_packed_offer(
+            packed,
+            WireFormat {
+                encoding: WireEncoding::S32Le,
+                ..wire
+            },
+            None
+        ));
+        let aux = aux_lanes(2).unwrap();
+        let aux_bytes = format_pod(alternate, Some(aux)).unwrap();
+        let aux_offer = Pod::from_bytes(&aux_bytes).unwrap();
+        assert!(!exact_packed_offer(aux_offer, wire, None));
+        assert!(exact_packed_offer(aux_offer, wire, Some(aux)));
+
+        let (_, Value::Object(mut object)) =
+            PodDeserializer::deserialize_from::<Value>(packed.as_bytes()).unwrap()
+        else {
+            panic!("expected a packed format POD");
+        };
+        object
+            .properties
+            .iter_mut()
+            .find(|p| p.key == sys::SPA_FORMAT_AUDIO_rate)
+            .unwrap()
+            .value = Value::Choice(ChoiceValue::Int(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Range {
+                default: 352_800,
+                min: 176_400,
+                max: 705_600,
+            },
+        )));
+        let (range, _) =
+            PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object)).unwrap();
+        assert!(!exact_packed_offer(
+            Pod::from_bytes(&range.into_inner()).unwrap(),
+            wire,
+            None
+        ));
+    }
+
+    #[test]
+    fn exact_requested_carrier_wins_and_incomplete_discovery_does_not_retry() {
+        let wire = WireFormat {
+            rate: 352_800,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::DopS32Le,
+        };
+        let aux = aux_lanes(2).unwrap();
+        let offered = Advertised::default();
+        assert!(!offered.route(wire, aux).unwrap().packed_only);
+        offered.packed_source.set(true);
+        assert!(offered.route(wire, aux).unwrap().packed_only);
+        offered.exact_source.set(true);
+        assert!(!offered.route(wire, aux).unwrap().packed_only);
+        offered.exact_source.set(false);
+        offered.incomplete.set(true);
+        assert!(!offered.route(wire, aux).unwrap().packed_only);
+        assert_eq!(offered.route(wire, aux).unwrap().exact_packed, None);
+    }
 
     #[test]
     fn native_be_pod_uses_dsd_byte_rates_not_word_rates() {

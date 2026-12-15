@@ -39,6 +39,57 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const ITERATION: Duration = Duration::from_millis(8);
 
 type Reply = Sender<Result<(), OutputError>>;
+type OpenReply = Sender<Result<(), OpenFailure>>;
+
+#[derive(Debug, Eq, PartialEq)]
+struct SinkIdentity {
+    core_cookie: u32,
+    global_id: u32,
+    serial: String,
+}
+
+struct DopRetry {
+    selector: String,
+    identity: SinkIdentity,
+    alternate: WireFormat,
+    layout: routing_format::PackedLayout,
+}
+
+impl DopRetry {
+    fn matches(&self, device: Option<&str>, wire: WireFormat) -> bool {
+        device == Some(self.selector.as_str()) && wire == self.alternate
+    }
+
+    fn check_endpoint(&self, identity: Option<&SinkIdentity>) -> Result<(), OutputError> {
+        if identity == Some(&self.identity) {
+            Ok(())
+        } else {
+            Err(OutputError::Unavailable(
+                "the selected PipeWire sink changed before the packed DoP retry".into(),
+            ))
+        }
+    }
+
+    fn check_offer(
+        &self,
+        current: Option<routing_format::PackedLayout>,
+    ) -> Result<(), OutputError> {
+        if current == Some(self.layout) {
+            Ok(())
+        } else {
+            Err(OutputError::Unavailable(
+                "the selected PipeWire sink no longer advertises the exact packed DoP carrier"
+                    .into(),
+            ))
+        }
+    }
+}
+
+struct OpenFailure {
+    error: OutputError,
+    retry: Option<DopRetry>,
+}
+
 enum Control {
     Active(bool, Reply),
     Drain(Reply),
@@ -55,6 +106,7 @@ pub struct PipeWireOutput {
     graph_rate: Arc<AtomicU64>,
     evidence: Arc<diagnostics::Evidence>,
     format: Option<WireFormat>,
+    dop_retry: Option<DopRetry>,
     /// DoP is raw PCM to the graph. Only enable it for a known DoP-capable
     /// physical endpoint; it is never inferred from an integer sample width.
     pub allow_dop: bool,
@@ -85,7 +137,7 @@ struct Sink {
 fn sinks(
     loop_: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
-) -> Result<Vec<Sink>, OutputError> {
+) -> Result<(Vec<Sink>, Option<u32>), OutputError> {
     let registry = core.get_registry().map_err(backend)?;
     let found = Rc::new(RefCell::new(Vec::new()));
     let collect = found.clone();
@@ -119,8 +171,15 @@ fn sinks(
     let seq = core.sync(0).map_err(backend)?;
     let done = Rc::new(Cell::new(false));
     let signal = done.clone();
+    let cookie = Rc::new(Cell::new(None));
+    let identity = cookie.clone();
     let _receive = core
         .add_listener_local()
+        .info(move |info| {
+            if info.id() == pw::core::PW_ID_CORE && info.cookie() != 0 {
+                identity.set(Some(info.cookie()));
+            }
+        })
         .done(move |id, received| {
             if id == pw::core::PW_ID_CORE && seq == received {
                 signal.set(true);
@@ -139,12 +198,13 @@ fn sinks(
     let mut result = found.take();
     result.sort_by(|a, b| a.device.id.cmp(&b.device.id));
     result.dedup_by(|a, b| a.device.id == b.device.id);
-    Ok(result)
+    Ok((result, cookie.get()))
 }
 
 fn devices() -> Result<Vec<OutputDevice>, OutputError> {
     let (loop_, core) = open_core()?;
     let mut result: Vec<_> = sinks(&loop_, &core)?
+        .0
         .into_iter()
         .map(|s| s.device)
         .collect();
@@ -433,6 +493,7 @@ struct Task {
     device: Option<String>,
     format: WireFormat,
     strict_pcm: bool,
+    dop_retry: Option<DopRetry>,
     render: Consumer<Box<dyn Render>>,
     control: Receiver<Control>,
     delay: Arc<AtomicU64>,
@@ -440,11 +501,12 @@ struct Task {
     evidence: Arc<diagnostics::Evidence>,
 }
 
-fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
+fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     let Task {
         device,
         format,
         strict_pcm,
+        dop_retry,
         mut render,
         control,
         delay,
@@ -462,24 +524,35 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         "node.rate" => format!("1/{}", format.rate),
     };
     let named_sink = device.is_some();
-    let sink_id = if let Some(device) = device {
-        let selected = sinks(&loop_, &core)?
+    let (sink, identity) = if let Some(device) = device.as_deref() {
+        let (sinks, cookie) = sinks(&loop_, &core)?;
+        let selected = sinks
             .into_iter()
-            .find(|sink| {
-                sink.device.id == device || sink.serial.as_deref() == Some(device.as_str())
-            })
+            .find(|sink| sink.device.id == device || sink.serial.as_deref() == Some(device))
             .ok_or_else(|| {
                 OutputError::Unavailable(format!("PipeWire sink {device:?} is unavailable"))
             })?;
+        let identity = selected
+            .serial
+            .as_ref()
+            .zip(cookie)
+            .map(|(serial, core_cookie)| SinkIdentity {
+                core_cookie,
+                global_id: selected.global_id,
+                serial: serial.clone(),
+            });
+        if let Some(retry) = &dop_retry {
+            retry.check_endpoint(identity.as_ref())?;
+        }
         props.insert(
             "target.object",
             selected.serial.unwrap_or(selected.device.id),
         );
         props.insert("node.dont-fallback", "true");
         props.insert("node.dont-move", "true");
-        Some(selected.global_id)
+        (Some(selected.global_id), identity)
     } else {
-        None
+        (None, None)
     };
     let dop = matches!(
         format.encoding,
@@ -494,11 +567,37 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         props.insert("channelmix.disable", "true");
         props.insert("node.lock-rate", "true");
     }
-    let route = match sink_id {
+    let offered = match sink {
         Some(id) if format.is_passthrough() || strict_pcm => {
-            routing_format::advertised_aux_lanes(&loop_, &core, id, format)?
+            routing_format::advertised_route(&loop_, &core, id, format)?
         }
-        _ => None,
+        _ => routing_format::AdvertisedRoute::default(),
+    };
+    let route = if let Some(retry) = dop_retry {
+        retry.check_offer(offered.exact_packed)?;
+        retry.layout.positions(format.channels)
+    } else {
+        if offered.packed_only {
+            if let (Some(selector), Some(identity), Some(layout)) =
+                (device, identity, offered.exact_packed)
+            {
+                let _ = ready.send(Err(OpenFailure {
+                    error: OutputError::Unsupported(format),
+                    retry: Some(DopRetry {
+                        selector,
+                        identity,
+                        alternate: WireFormat {
+                            encoding: WireEncoding::Dop24PackedLe,
+                            ..format
+                        },
+                        layout,
+                    }),
+                }));
+                // There was no client stream, no activation, and no media.
+                return Ok(());
+            }
+        }
+        offered.positions
     };
     let pod = format_pod(format, route)?;
     let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
@@ -593,7 +692,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         loop_.loop_().iterate(ITERATION);
     }
     stream.set_active(false).map_err(backend)?;
-    let monitor = sink_id.and_then(|id| {
+    let monitor = sink.and_then(|id| {
         diagnostics::Monitor::new(&core, stream.node_id(), id, format, route, evidence.clone()).ok()
     });
     let _ = ready.send(Ok(()));
@@ -741,6 +840,13 @@ impl AudioOutput for PipeWireOutput {
     }
 
     fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
+        // A positive alternate offer belongs to just the next matching
+        // carrier attempt. A stop, unrelated open or a different endpoint
+        // must not reuse it.
+        let dop_retry = self
+            .dop_retry
+            .take()
+            .filter(|retry| retry.matches(device, requested));
         self.stop()?;
         if (requested.is_passthrough() || self.strict_pcm) && device.is_none()
             || matches!(
@@ -758,6 +864,7 @@ impl AudioOutput for PipeWireOutput {
             device: device.map(str::to_owned),
             format: requested,
             strict_pcm: self.strict_pcm && !requested.is_passthrough(),
+            dop_retry,
             render,
             control,
             delay: self.delay.clone(),
@@ -768,7 +875,10 @@ impl AudioOutput for PipeWireOutput {
             .name("pipewire-output".into())
             .spawn(move || {
                 if let Err(e) = run(task, &res) {
-                    let _ = res.send(Err(e.clone()));
+                    let _ = res.send(Err(OpenFailure {
+                        error: e.clone(),
+                        retry: None,
+                    }));
                     let _ = fault.send(e);
                 }
             })
@@ -779,18 +889,20 @@ impl AudioOutput for PipeWireOutput {
         match rx
             .recv_timeout(IO_TIMEOUT + Duration::from_millis(250))
             .unwrap_or_else(|_| {
-                Err(OutputError::Unavailable(
-                    "PipeWire negotiation timed out".into(),
-                ))
+                Err(OpenFailure {
+                    error: OutputError::Unavailable("PipeWire negotiation timed out".into()),
+                    retry: None,
+                })
             }) {
             Ok(()) => {
                 self.render = Some(render_tx);
                 self.format = Some(requested);
                 Ok(())
             }
-            Err(error) => {
-                let _ = self.stop();
-                Err(error)
+            Err(failure) => {
+                self.stop()?;
+                self.dop_retry = failure.retry;
+                Err(failure.error)
             }
         }
     }
@@ -820,6 +932,7 @@ impl AudioOutput for PipeWireOutput {
     }
 
     fn stop(&mut self) -> Result<(), OutputError> {
+        self.dop_retry = None;
         if let Some(control) = self.control.take() {
             let _ = control.send(Control::Stop);
         }
@@ -964,6 +1077,74 @@ mod tests {
         output.drain().unwrap();
         output.stop().unwrap();
         assert_eq!(output.graph_rate_hz(), None);
+    }
+
+    #[test]
+    fn packed_retry_is_exact_for_one_named_sink_generation_and_offer() {
+        let wire = WireFormat {
+            rate: 352_800,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::Dop24PackedLe,
+        };
+        let retry = DopRetry {
+            selector: "explicit.packed".to_owned(),
+            identity: SinkIdentity {
+                core_cookie: 8,
+                global_id: 17,
+                serial: "110".into(),
+            },
+            alternate: wire,
+            layout: routing_format::PackedLayout::Source,
+        };
+        assert!(retry.matches(Some("explicit.packed"), wire));
+        assert!(!retry.matches(None, wire));
+        assert!(!retry.matches(Some("default"), wire));
+        assert!(!retry.matches(
+            Some("explicit.packed"),
+            WireFormat {
+                rate: 176_400,
+                ..wire
+            }
+        ));
+        assert!(!retry.matches(
+            Some("explicit.packed"),
+            WireFormat {
+                encoding: WireEncoding::S24PackedLe,
+                ..wire
+            }
+        ));
+        assert!(retry.check_endpoint(Some(&retry.identity)).is_ok());
+        for identity in [
+            SinkIdentity {
+                core_cookie: 9,
+                global_id: 17,
+                serial: "110".into(),
+            },
+            SinkIdentity {
+                core_cookie: 8,
+                global_id: 18,
+                serial: "110".into(),
+            },
+            SinkIdentity {
+                core_cookie: 8,
+                global_id: 17,
+                serial: "111".into(),
+            },
+        ] {
+            assert!(matches!(
+                retry.check_endpoint(Some(&identity)),
+                Err(OutputError::Unavailable(_))
+            ));
+        }
+        assert!(retry.check_endpoint(None).is_err());
+        assert!(retry
+            .check_offer(Some(routing_format::PackedLayout::Source))
+            .is_ok());
+        assert!(retry
+            .check_offer(Some(routing_format::PackedLayout::Aux))
+            .is_err());
+        assert!(retry.check_offer(None).is_err());
     }
 
     #[test]

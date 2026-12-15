@@ -1627,6 +1627,8 @@ mod tests {
         trace: Arc<Mutex<Trace>>,
         reject_rate: Option<u32>,
         reject_encoding: Option<WireEncoding>,
+        expected_device: Option<&'static str>,
+        fail_open: Option<OutputError>,
         fail_after_start: Option<OutputError>,
         observed: OutputDiagnostics,
         source: Option<Box<dyn Render>>,
@@ -1639,7 +1641,7 @@ mod tests {
         fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
             Ok(Vec::new())
         }
-        fn open(&mut self, _: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
+        fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
             assert!(matches!(
                 requested.encoding,
                 WireEncoding::S32Le
@@ -1652,8 +1654,14 @@ mod tests {
                         order: BitOrder::MsbFirst,
                     }
             ));
+            if let Some(expected) = self.expected_device {
+                assert_eq!(device, Some(expected));
+            }
             let mut trace = self.trace.lock().unwrap();
             trace.requests.push(requested);
+            if let Some(error) = &self.fail_open {
+                return Err(error.clone());
+            }
             if self.reject_rate == Some(requested.rate)
                 || self.reject_encoding == Some(requested.encoding)
             {
@@ -2150,6 +2158,78 @@ mod tests {
             self.octet += count;
             Ok(count * 8)
         }
+    }
+
+    #[test]
+    fn named_dop_retries_only_an_unsupported_open_and_never_an_output_failure() {
+        const TARGET: &str = "explicit.packed.only";
+        let s32 = WireFormat {
+            rate: 176_400,
+            channels: 1,
+            channel_mask: 0,
+            encoding: WireEncoding::DopS32Le,
+        };
+        let packed = WireFormat {
+            encoding: WireEncoding::Dop24PackedLe,
+            ..s32
+        };
+        let play = |sink: Harness| {
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(
+                Box::new(sink),
+                PlaybackOptions {
+                    device: Some(TARGET.into()),
+                    dsd_mode: DsdMode::Dop,
+                    ..PlaybackOptions::default()
+                },
+            );
+            let started = playback.play(
+                EntryId(1),
+                Box::new(Dsd64 { octet: 0 }),
+                TrackRange::default(),
+            );
+            (playback, started, trace)
+        };
+
+        let (mut playback, started, trace) = play(Harness {
+            reject_encoding: Some(WireEncoding::DopS32Le),
+            expected_device: Some(TARGET),
+            ..Default::default()
+        });
+        started.unwrap();
+        assert_eq!(playback.negotiated_format(), Some(packed));
+        wait_eof(&mut playback);
+        assert_eq!(trace.lock().unwrap().requests, [s32, packed]);
+
+        for poison in [
+            OutputError::Busy("device busy".into()),
+            OutputError::Unavailable("named sink changed".into()),
+            OutputError::Backend("exact clock or volume guard refused".into()),
+        ] {
+            let (playback, started, trace) = play(Harness {
+                expected_device: Some(TARGET),
+                fail_open: Some(poison.clone()),
+                ..Default::default()
+            });
+            assert!(matches!(started, Err(PlaybackError::Output(error)) if error == poison));
+            assert_eq!(playback.negotiated_format(), None);
+            assert_eq!(trace.lock().unwrap().requests, [s32]);
+        }
+
+        // The same Unsupported result after opening is not an offer to
+        // restart on another carrier. It can be a revoked raw-link guard.
+        let (mut playback, started, trace) = play(Harness {
+            expected_device: Some(TARGET),
+            fail_after_start: Some(OutputError::Unsupported(s32)),
+            ..Default::default()
+        });
+        started.unwrap();
+        playback.poll().unwrap();
+        assert!(
+            matches!(playback.poll(), Err(PlaybackError::Output(OutputError::Unsupported(wire))) if wire == s32)
+        );
+        assert_eq!(trace.lock().unwrap().requests, [s32]);
+        assert!(trace.lock().unwrap().wire.is_empty());
     }
 
     #[test]

@@ -253,7 +253,7 @@ fn rate_specs(value: &Value) -> Vec<Rate> {
     rates
 }
 
-fn read_format(pod: &Pod) -> Option<AdvertisedFormat> {
+pub(crate) fn read_format(pod: &Pod) -> Option<AdvertisedFormat> {
     let bytes = pod.as_bytes();
     if bytes.len() > MAX_POD_BYTES {
         return None;
