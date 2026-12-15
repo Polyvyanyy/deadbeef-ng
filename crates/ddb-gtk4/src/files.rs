@@ -35,6 +35,10 @@ pub enum FileRequest {
         entry: EntryId,
         cancel: Arc<AtomicBool>,
     },
+    TrackSpectrogram {
+        entry: EntryId,
+        cancel: Arc<AtomicBool>,
+    },
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryGroups {
@@ -81,7 +85,47 @@ pub enum FileReply {
         failures: Vec<String>,
     },
     FlacVerification(FlacVerification),
+    Spectrogram(SpectrogramData),
     LibraryGroups(Vec<LibraryGroup>),
+}
+
+/// Bounded, independent analysis of a selected source range, not a playback tap.
+#[derive(Clone)]
+pub struct SpectrogramData {
+    pub rate_hz: u32,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub fft_size: usize,
+    pub bins: usize,
+    pub columns: usize,
+    pub frames_per_column: u64,
+    pub floor_dbfs: f32,
+    /// Column-major magnitude in dBFS. Bin frequency is bin × rate / FFT size.
+    pub dbfs: Arc<[f32]>,
+    pub dsd_analysis: Option<DsdSpectrogramInfo>,
+}
+
+impl std::fmt::Debug for SpectrogramData {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result<()> {
+        fmt.debug_struct("SpectrogramData")
+            .field("rate_hz", &self.rate_hz)
+            .field("analyzed_range", &(self.start_frame..self.end_frame))
+            .field("fft_size", &self.fft_size)
+            .field("bins", &self.bins)
+            .field("columns", &self.columns)
+            .field("frames_per_column", &self.frames_per_column)
+            .field("floor_dbfs", &self.floor_dbfs)
+            .field("cells", &self.dbfs.len())
+            .field("dsd_analysis", &self.dsd_analysis)
+            .finish()
+    }
+}
+
+/// Rates from the software analysis decoder, not from playback or a DAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DsdSpectrogramInfo {
+    pub source_bit_rate_hz: u32,
+    pub cutoff_hz: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
