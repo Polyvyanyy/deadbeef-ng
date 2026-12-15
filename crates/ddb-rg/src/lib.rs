@@ -118,6 +118,101 @@ fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
+fn loudness_meter(spec: Format) -> io::Result<EbuR128> {
+    let mut meter = EbuR128::new(
+        u32::from(spec.channels),
+        spec.rate,
+        Mode::I | Mode::SAMPLE_PEAK | Mode::HISTOGRAM,
+    )
+    .map_err(io::Error::other)?;
+    if spec.channel_mask.count_ones() == u32::from(spec.channels) {
+        let channels = (0..32)
+            .filter(|&i| spec.channel_mask & (1u32 << i) != 0)
+            .map(|i| match i {
+                0 | 6 => Channel::Left,
+                1 | 7 => Channel::Right,
+                2 => Channel::Center,
+                4 | 9 => Channel::LeftSurround,
+                5 | 10 => Channel::RightSurround,
+                8 => Channel::Mp180,
+                11 => Channel::Tp000,
+                12 => Channel::Up030,
+                13 => Channel::Up000,
+                14 => Channel::Um030,
+                15 => Channel::Up135,
+                16 => Channel::Up180,
+                17 => Channel::Um135,
+                _ => Channel::Unused,
+            })
+            .collect::<Vec<_>>();
+        meter.set_channel_map(&channels).map_err(io::Error::other)?;
+    }
+    Ok(meter)
+}
+
+/// Maximum input bytes accepted by [`integrated_pcm`].
+pub const MAX_INTEGRATED_PCM_BYTES: usize = 64 * 1024 * 1024;
+
+/// Measure integrated BS.1770/EBU R128 loudness of an already prepared
+/// interleaved float PCM clip, without gain, padding, file I/O or metadata.
+/// `None` means silence, below-gate audio, or too few frames for a gating
+/// block. Mono/stereo may use an unspecified mask; other layouts need
+/// explicitly recognized speakers in standard mask order. The PCM is
+/// borrowed and cancellation is checked between blocks of 4096 frames.
+pub fn integrated_pcm(
+    samples: &[f32],
+    format: Format,
+    cancel: &AtomicBool,
+) -> io::Result<Option<f64>> {
+    checkpoint(cancel)?;
+    if format.encoding != Encoding::F32 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "integrated loudness requires F32 PCM",
+        ));
+    }
+    check_format(format)?;
+    if !(16..=768_000).contains(&format.rate) {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "PCM rate is outside the prepared loudness meter's range",
+        ));
+    }
+    let ch = usize::from(format.channels);
+    let mask = format.channel_mask;
+    if (mask == 0 && ch > 2) || (mask != 0 && mask.count_ones() as usize != ch) || (mask >> 18 != 0)
+    {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "integrated loudness requires a known speaker layout",
+        ));
+    }
+    if samples.len() > MAX_INTEGRATED_PCM_BYTES / size_of::<f32>() {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "prepared loudness clip exceeds 64 MiB",
+        ));
+    }
+    if samples.len() % ch != 0 {
+        return Err(failure("partial interleaved frame in loudness clip"));
+    }
+    if samples.is_empty() {
+        return Ok(None);
+    }
+    let mut meter = loudness_meter(format)?;
+    for block in samples.chunks(4096 * ch) {
+        checkpoint(cancel)?;
+        if block.iter().any(|sample| !sample.is_finite()) {
+            return Err(failure("non-finite PCM in loudness clip"));
+        }
+        meter.add_frames_f32(block).map_err(io::Error::other)?;
+    }
+    checkpoint(cancel)?;
+    let loudness = meter.loudness_global().map_err(io::Error::other)?;
+    checkpoint(cancel)?;
+    Ok(loudness.is_finite().then_some(loudness))
+}
+
 fn scan_one(
     key: &TrackKey,
     prepared: Option<(Format, Option<u64>, u64)>,
@@ -154,34 +249,7 @@ fn scan_one(
     }
     checkpoint(cancel)?;
     let ch = usize::from(spec.channels);
-    let mut meter = EbuR128::new(
-        u32::from(spec.channels),
-        spec.rate,
-        Mode::I | Mode::SAMPLE_PEAK | Mode::HISTOGRAM,
-    )
-    .map_err(io::Error::other)?;
-    if spec.channel_mask.count_ones() == u32::from(spec.channels) {
-        let channels = (0..32)
-            .filter(|&i| spec.channel_mask & (1u32 << i) != 0)
-            .map(|i| match i {
-                0 | 6 => Channel::Left,
-                1 | 7 => Channel::Right,
-                2 => Channel::Center,
-                4 | 9 => Channel::LeftSurround,
-                5 | 10 => Channel::RightSurround,
-                8 => Channel::Mp180,
-                11 => Channel::Tp000,
-                12 => Channel::Up030,
-                13 => Channel::Up000,
-                14 => Channel::Um030,
-                15 => Channel::Up135,
-                16 => Channel::Up180,
-                17 => Channel::Um135,
-                _ => Channel::Unused,
-            })
-            .collect::<Vec<_>>();
-        meter.set_channel_map(&channels).map_err(io::Error::other)?;
-    }
+    let mut meter = loudness_meter(spec)?;
     // The true-peak filter needs a zero-padded tail, which must not enter
     // the integrated loudness histogram or affect the ReplayGain peaks.
     let mut true_peak = (spec.rate < 192_000)
