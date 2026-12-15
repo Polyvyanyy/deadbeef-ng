@@ -1720,14 +1720,20 @@ impl Playback {
             .map_or(VisualRead::Pending { epoch, format }, VisualRead::Pcm)
     }
 
+    /// Select the endpoint for the next play. An unchanged selection is a
+    /// no-op. Changing it requires no open playback session, including when
+    /// paused and the backend has temporarily released its device.
+    /// This does not open or probe the selected endpoint.
     pub fn change_device(&mut self, device: Option<String>) -> Result<(), PlaybackError> {
         if device == self.options.device {
             return Ok(());
         }
-        self.options.device = device;
         if self.session.is_some() {
-            self.seek(self.current.absolute_frames)?;
+            return Err(
+                OutputError::Busy("stop playback before changing the output device".into()).into(),
+            );
         }
+        self.options.device = device;
         Ok(())
     }
 }
@@ -1743,6 +1749,7 @@ mod tests {
     struct Trace {
         opens: usize,
         requests: Vec<WireFormat>,
+        devices: Vec<Option<String>>,
         seeks: Vec<u64>,
         wire: Vec<u8>,
     }
@@ -1872,6 +1879,7 @@ mod tests {
             }
             let mut trace = self.trace.lock().unwrap();
             trace.requests.push(requested);
+            trace.devices.push(device.map(str::to_owned));
             if let Some(error) = &self.fail_open {
                 return Err(error.clone());
             }
@@ -3727,6 +3735,113 @@ mod tests {
             playback.last_output_failure_diagnostics(),
             OutputDiagnostics::default()
         );
+    }
+
+    #[test]
+    fn output_selection_cannot_displace_a_live_or_corked_session() {
+        let output = Harness::default();
+        let trace = output.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(output),
+            PlaybackOptions {
+                device: Some("old".into()),
+                pause_release: Duration::from_secs(60),
+                ..PlaybackOptions::default()
+            },
+        );
+        let source = || {
+            Box::new(Synthetic {
+                pos: 1,
+                trace: trace.clone(),
+            })
+        };
+        let range = TrackRange::new(1, Some(41)).unwrap();
+        let refused = |result| {
+            assert!(matches!(
+                result,
+                Err(PlaybackError::Output(OutputError::Busy(_)))
+            ));
+        };
+        playback.play(EntryId(1), source(), range).unwrap();
+        // Buffering is already an owned session.
+        refused(playback.change_device(Some("new".into())));
+        playback.poll().unwrap();
+        let playing = playback.poll().unwrap();
+        assert_eq!(playing.absolute_frames, 8);
+        let original_wire = playback.negotiated_format();
+        refused(playback.change_device(Some("new".into())));
+        refused(playback.change_device(Some("missing".into())));
+        refused(playback.change_device(None));
+        playback.change_device(Some("old".into())).unwrap();
+        assert_eq!(playback.current, playing);
+        assert_eq!(playback.negotiated_format(), original_wire);
+        playback.pause().unwrap();
+        refused(playback.change_device(Some("new".into())));
+        assert_eq!(playback.poll().unwrap().absolute_frames, 8);
+        assert_eq!(playback.negotiated_format(), original_wire);
+        playback.resume().unwrap();
+        assert_eq!(playback.poll().unwrap().absolute_frames, 15);
+        wait_eof(&mut playback);
+        {
+            let old = trace.lock().unwrap();
+            assert_eq!(old.devices, [Some("old".into())]);
+            assert_eq!(old.opens, 1);
+            assert!(old.seeks.is_empty());
+            assert_eq!(old.wire, expected(1, 41));
+        }
+        playback.stop().unwrap();
+        playback.change_device(Some("new".into())).unwrap();
+        assert_eq!(trace.lock().unwrap().opens, 1);
+        playback.play(EntryId(1), source(), range).unwrap();
+        wait_eof(&mut playback);
+        assert_eq!(
+            trace.lock().unwrap().devices,
+            [Some("old".into()), Some("new".into())]
+        );
+    }
+
+    #[test]
+    fn released_pause_keeps_its_endpoint_until_explicit_stop() {
+        let output = Harness::default();
+        let trace = output.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(output),
+            PlaybackOptions {
+                device: Some("old".into()),
+                pause_release: Duration::ZERO,
+                ..PlaybackOptions::default()
+            },
+        );
+        playback
+            .play(
+                EntryId(1),
+                Box::new(Synthetic {
+                    pos: 1,
+                    trace: trace.clone(),
+                }),
+                TrackRange::new(1, Some(41)).unwrap(),
+            )
+            .unwrap();
+        playback.poll().unwrap();
+        let played = playback.poll().unwrap();
+        playback.pause().unwrap();
+        playback.poll().unwrap();
+        assert_eq!(playback.negotiated_format(), None);
+        assert!(matches!(
+            playback.change_device(Some("new".into())),
+            Err(PlaybackError::Output(OutputError::Busy(_)))
+        ));
+        assert_eq!(
+            playback.poll().unwrap().absolute_frames,
+            played.absolute_frames
+        );
+        assert_eq!(trace.lock().unwrap().devices, [Some("old".into())]);
+        playback.resume().unwrap();
+        wait_eof(&mut playback);
+        let old = trace.lock().unwrap();
+        assert_eq!(old.devices, [Some("old".into()), Some("old".into())]);
+        assert_eq!(old.seeks, [played.absolute_frames]);
+        assert_eq!(old.wire, expected(played.absolute_frames as i32, 41));
     }
 
     #[test]
