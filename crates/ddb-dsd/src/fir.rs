@@ -33,6 +33,14 @@ struct Stage {
     phase: bool,
 }
 
+// The next write index is also the oldest group. Splitting there preserves
+// chronological tap order without indexing the ring modulo its length per tap.
+fn history<T>(ring: &[T], cursor: usize, channels: usize) -> impl Iterator<Item = &[T]> {
+    let (head, tail) = ring.split_at(cursor);
+    tail.chunks_exact(channels)
+        .chain(head.chunks_exact(channels))
+}
+
 /// Streaming 64-bit FIR decimator. The first stage processes byte groups using
 /// an exact lookup of the weighted sum of eight one-bit samples. Further stages
 /// halve the sample rate with anti-aliasing. State is kept across read blocks.
@@ -179,10 +187,13 @@ impl Fir {
             self.bytes[self.cursor..self.cursor + ch].copy_from_slice(group);
             self.cursor = (self.cursor + ch) % self.bytes.len();
             self.work.fill(0.0);
-            for (i, table) in self.tables.iter().enumerate() {
-                let off = (self.cursor + i * ch) % self.bytes.len();
-                for (c, v) in self.work.iter_mut().enumerate() {
-                    *v += table[usize::from(self.bytes[off + c])];
+            for (table, bytes) in self
+                .tables
+                .iter()
+                .zip(history(&self.bytes, self.cursor, ch))
+            {
+                for (v, &byte) in self.work.iter_mut().zip(bytes) {
+                    *v += table[usize::from(byte)];
                 }
             }
             let mut ready = true;
@@ -195,10 +206,9 @@ impl Fir {
                     break;
                 }
                 self.work.fill(0.0);
-                for (i, coef) in s.taps.iter().enumerate() {
-                    let off = (s.cursor + i * ch) % s.ring.len();
-                    for (c, v) in self.work.iter_mut().enumerate() {
-                        *v += coef * s.ring[off + c];
+                for (coef, samples) in s.taps.iter().zip(history(&s.ring, s.cursor, ch)) {
+                    for (v, &sample) in self.work.iter_mut().zip(samples) {
+                        *v += coef * sample;
                     }
                 }
             }
@@ -246,6 +256,22 @@ mod tests {
             channels: 1,
             channel_mask: 4,
             encoding: Encoding::DsdMsb,
+        }
+    }
+
+    #[test]
+    fn wrapped_history_keeps_tap_order_and_channel_groups() {
+        const ROWS: usize = 17;
+        for channels in 1..=6 {
+            let ring: Vec<_> = (0..ROWS * channels).collect();
+            for cursor in (0..ring.len()).step_by(channels) {
+                let mut rows = history(&ring, cursor, channels);
+                for tap in 0..ROWS {
+                    let at = (cursor + tap * channels) % ring.len();
+                    assert_eq!(rows.next(), Some(&ring[at..at + channels]));
+                }
+                assert_eq!(rows.next(), None);
+            }
         }
     }
 
