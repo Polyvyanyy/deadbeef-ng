@@ -275,6 +275,15 @@ mod gtk_settings {
                     .and_then(|value| value.as_bool())
                     .unwrap_or(default)
             };
+            let network_string = |name: &str| {
+                prefs
+                    .components
+                    .get("network")
+                    .and_then(|values| values.get(name))
+                    .and_then(|value| value.as_str())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
             let mut backends = vec![AudioBackend::Auto];
             backends.extend(
                 [Output::PipeWire, Output::Alsa, Output::Null]
@@ -298,6 +307,10 @@ mod gtk_settings {
                         .get("resume_paused")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    stop_after_policy: stop_after_policy(&prefs),
+                    network_user_agent: network_string("user_agent"),
+                    network_proxy_enabled: enabled("network", "proxy_enabled", false),
+                    network_proxy_endpoint: network_string("proxy_endpoint"),
                     rg_source: match replay.source {
                         ReplaySource::PlaybackOrder => ReplayGainSourceSetting::PlaybackOrder,
                         ReplaySource::Track => ReplayGainSourceSetting::Track,
@@ -368,6 +381,16 @@ mod gtk_settings {
             {
                 return Err(error("ReplayGain preamp must be between -12 and +12 dB"));
             }
+            let user_agent = values
+                .network_user_agent
+                .as_deref()
+                .filter(|v| !v.is_empty());
+            let proxy_endpoint = values
+                .network_proxy_endpoint
+                .as_deref()
+                .filter(|v| !v.is_empty());
+            // Validation constructs only VFS options; opening a connection is a separate operation.
+            crate::network::validate(user_agent, values.network_proxy_enabled, proxy_endpoint)?;
             let mut prefs = Preferences::load(&self.path)?;
             let backend = requested(values.backend).map_or("auto", key);
             prefs.set(Some("output"), "backend", backend.into());
@@ -398,6 +421,36 @@ mod gtk_settings {
                 values.resume_previous.into(),
             );
             prefs.set(None, "resume_paused", values.resume_paused.into());
+            prefs.set(
+                None,
+                "stop_after_track_once",
+                values.stop_after_policy.track_once.into(),
+            );
+            prefs.set(
+                None,
+                "stop_after_queue_once",
+                values.stop_after_policy.queue_once.into(),
+            );
+            prefs.set(
+                None,
+                "stop_after_album_once",
+                values.stop_after_policy.album_once.into(),
+            );
+            prefs.set(
+                Some("network"),
+                "user_agent",
+                user_agent.unwrap_or_default().into(),
+            );
+            prefs.set(
+                Some("network"),
+                "proxy_enabled",
+                values.network_proxy_enabled.into(),
+            );
+            prefs.set(
+                Some("network"),
+                "proxy_endpoint",
+                proxy_endpoint.unwrap_or_default().into(),
+            );
             let source = match values.rg_source {
                 ReplayGainSourceSetting::PlaybackOrder => "playback_order",
                 ReplayGainSourceSetting::Track => "track",
@@ -548,6 +601,38 @@ mod gtk_settings {
             assert_eq!(devices.len(), 1);
             assert_eq!(devices[0].id, "hw:CARD=USB_DAC,DEV=3");
             assert_eq!(devices[0].label, "Example headphones (USB_DAC)");
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn network_and_stop_after_preferences_roundtrip_without_connecting() -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let path = scratch.path().join("preferences.json");
+            let settings = Settings::new(path.clone(), Output::Null);
+            let mut options = settings.load()?.values;
+            options.backend = AudioBackend::Null;
+            options.stop_after_policy = ddb_core::StopAfterPolicy {
+                track_once: false,
+                queue_once: true,
+                album_once: false,
+            };
+            options.network_user_agent = Some("Fixture agent".into());
+            options.network_proxy_enabled = true;
+            options.network_proxy_endpoint = Some("http://192.0.2.10:8080".into());
+            settings.save(options.clone())?;
+            let persisted = settings.load()?.values;
+            assert_eq!(persisted.stop_after_policy, options.stop_after_policy);
+            assert_eq!(persisted.network_user_agent, options.network_user_agent);
+            assert_eq!(
+                persisted.network_proxy_endpoint,
+                options.network_proxy_endpoint
+            );
+            assert!(persisted.network_proxy_enabled);
+            let previous = std::fs::read(&path)?;
+            options.network_proxy_endpoint = Some("https://192.0.2.10".into());
+            assert!(settings.save(options).is_err());
+            assert_eq!(std::fs::read(path)?, previous);
             Ok(())
         }
 

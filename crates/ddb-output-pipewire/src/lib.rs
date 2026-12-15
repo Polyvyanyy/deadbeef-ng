@@ -653,7 +653,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
                         format!("{actual} Hz")
                     };
                     return Err(backend(format!(
-                        "PipeWire DoP blocked: graph clock is {observed}, expected {} Hz. A drop-in example for ~/.config/pipewire/pipewire.conf.d/99-ddb-dop.conf: context.properties = {{ default.clock.allowed-rates = [ 44100 48000 {} ] }}",
+                        "PipeWire DoP blocked: graph clock is {observed}, expected {} Hz. A drop-in example for ~/.config/pipewire/pipewire.conf.d/deadbeef-hires.conf: context.properties = {{ default.clock.allowed-rates = [ 44100 48000 {} ] }}",
                         format.rate, format.rate
                     )));
                 }

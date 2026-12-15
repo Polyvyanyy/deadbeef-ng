@@ -15,6 +15,22 @@ fn base() -> Vfs {
     Vfs::new(Duration::from_secs(3))
 }
 
+fn configured(agent: Option<&str>, proxy: bool, endpoint: Option<&str>) -> io::Result<Vfs> {
+    if proxy && endpoint.is_none() {
+        return Err(io::Error::other(
+            "An enabled HTTP proxy requires an endpoint",
+        ));
+    }
+    base()
+        .with_user_agent(agent)?
+        .with_http_proxy(if proxy { endpoint } else { None })
+}
+
+#[cfg(feature = "gtk4")]
+pub(crate) fn validate(agent: Option<&str>, proxy: bool, endpoint: Option<&str>) -> io::Result<()> {
+    configured(agent, proxy, endpoint).map(|_| ())
+}
+
 impl Network {
     fn from_preferences(prefs: &Preferences) -> Self {
         let settings = prefs.components.get("network");
@@ -30,13 +46,7 @@ impl Network {
             .unwrap_or(false);
         let agent = text("user_agent");
         let endpoint = text("proxy_endpoint");
-        if proxy && endpoint.is_none() {
-            return Self::Unavailable("An enabled HTTP proxy requires an endpoint".into());
-        }
-        match base()
-            .with_user_agent(agent)
-            .and_then(|vfs| vfs.with_http_proxy(if proxy { endpoint } else { None }))
-        {
+        match configured(agent, proxy, endpoint) {
             Ok(vfs) => Self::Ready(vfs),
             Err(error) => Self::Unavailable(error.to_string()),
         }

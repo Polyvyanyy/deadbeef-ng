@@ -184,7 +184,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    let stop_after = values.stop_after_policy;
                     prefs.save(values)?;
+                    p.set_stop_after_policy(stop_after);
                 }
                 FileRequest::Inspect { tab } => {
                     return Ok(FileReply::Info {
