@@ -1,10 +1,11 @@
-//! Durable, exact-track overrides for the 18-band graphic SuperEQ.
+//! Durable global settings and exact-track overrides for the 18-band graphic SuperEQ.
 use crate::config::Preferences;
 use ddb_plugin_api::{TrackKey, TrackRange};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io};
 
 const COMPONENT: &str = "dsp";
+const GLOBAL_KEY: &str = "global_supereq_v1";
 const KEY: &str = "track_supereq_v1";
 const MAX_OVERRIDES: usize = 1024;
 const MAX_URI_BYTES: usize = 4096;
@@ -61,6 +62,81 @@ impl SuperEqPreset {
 
     pub fn preamp_db(&self) -> f64 {
         self.preamp_db
+    }
+}
+
+/// The inherited graphic EQ preset, with a separate enable switch. Disabling
+/// it retains all slider settings and does not veto an explicit per-track preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalSuperEq {
+    pub enabled: bool,
+    pub preset: SuperEqPreset,
+}
+
+impl GlobalSuperEq {
+    /// An absent modern key defaults to disabled/flat, regardless of any
+    /// legacy EQ values in the profile. Malformed modern data is an error.
+    pub fn from_preferences(prefs: &Preferences) -> io::Result<Self> {
+        let Some(value) = prefs
+            .components
+            .get(COMPONENT)
+            .and_then(|dsp| dsp.get(GLOBAL_KEY))
+        else {
+            return Ok(Self::default());
+        };
+        if !value
+            .get("preset")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return Err(data_error("global SuperEQ must contain a preset object"));
+        }
+        Self::deserialize(value).map_err(data_error)
+    }
+
+    /// Stage only these settings; saving and audio activation are separate.
+    pub fn write_preferences(&self, prefs: &mut Preferences) -> io::Result<()> {
+        prefs.set(
+            Some(COMPONENT),
+            GLOBAL_KEY,
+            serde_json::to_value(self).map_err(io::Error::other)?,
+        );
+        Ok(())
+    }
+
+    /// Supply this value to the exact per-track resolver. This does not
+    /// determine whether the audio path permits PCM effects.
+    pub fn active_preset(&self) -> Option<SuperEqPreset> {
+        self.enabled.then_some(self.preset)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LegacySuperEqSelection {
+    #[default]
+    KeepCurrent,
+    /// The selected .ddbeq file, not raw legacy configuration coefficients.
+    PresetFile,
+}
+
+/// After an explicit selection, stage the preview's .ddbeq gains as modern
+/// slider values. The preset supplies no enable flag; retain the current one.
+/// Old raw eq.* settings have version-specific calibration and stay preview-only.
+pub fn plan_legacy_super_eq(
+    current: GlobalSuperEq,
+    preview: &crate::migration::Preview,
+    selection: LegacySuperEqSelection,
+) -> io::Result<GlobalSuperEq> {
+    match selection {
+        LegacySuperEqSelection::KeepCurrent => Ok(current),
+        LegacySuperEqSelection::PresetFile => {
+            let chosen = preview.eq_preset.as_ref().ok_or_else(|| {
+                invalid("no valid .ddbeq preset was selected in this migration preview")
+            })?;
+            let preset =
+                SuperEqPreset::new(chosen.bands_db.map(f64::from), f64::from(chosen.preamp_db))?;
+            Ok(GlobalSuperEq { preset, ..current })
+        }
     }
 }
 
@@ -313,6 +389,183 @@ mod tests {
         assert!(state.remove(&stream));
         state.write_preferences(&mut final_prefs)?;
         assert_eq!(final_prefs, unrelated);
+        Ok(())
+    }
+
+    #[test]
+    fn global_bypass_preserves_sliders_and_exact_track_overrides() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("new-profile/preferences.json");
+        let mut prefs = Preferences::default();
+        prefs.set(None, "eq.enable", json!(true));
+        prefs.set(
+            Some(COMPONENT),
+            "fir_wav",
+            json!("/synthetic/older-setting.wav"),
+        );
+        prefs.set(
+            Some("device_profiles"),
+            "untouched",
+            json!({"present": true}),
+        );
+        assert_eq!(
+            GlobalSuperEq::from_preferences(&prefs)?,
+            GlobalSuperEq::default()
+        );
+        assert!(GlobalSuperEq::from_preferences(&prefs)?
+            .active_preset()
+            .is_none());
+
+        let inherit = key(0, Some(441), None);
+        let off = key(441, Some(882), None);
+        let forced = key(0, Some(441), Some(3));
+        let mut tracks = TrackEqOverrides::default();
+        tracks.set(off.clone(), TrackEqOverride::Off)?;
+        tracks.set(forced.clone(), TrackEqOverride::Preset(preset(3.5)))?;
+        tracks.write_preferences(&mut prefs)?;
+        let bypassed = GlobalSuperEq {
+            enabled: false,
+            preset: preset(-2.5),
+        };
+        bypassed.write_preferences(&mut prefs)?;
+        prefs.save(&path)?;
+
+        let mut saved = Preferences::load(&path)?;
+        let mut global = GlobalSuperEq::from_preferences(&saved)?;
+        assert_eq!(global, bypassed);
+        assert_eq!(global.preset.preamp_db(), -2.5);
+        let restored = TrackEqOverrides::from_preferences(&saved)?;
+        assert_eq!(restored, tracks);
+        let resolve =
+            |track, global: GlobalSuperEq| restored.resolve(track, global.active_preset());
+        assert_eq!(resolve(&inherit, global), None);
+        assert_eq!(resolve(&off, global), None);
+        assert_eq!(resolve(&forced, global), Some(preset(3.5)));
+
+        global.enabled = true;
+        global.write_preferences(&mut saved)?;
+        saved.save(&path)?;
+        let saved = Preferences::load(&path)?;
+        let enabled = GlobalSuperEq::from_preferences(&saved)?;
+        assert_eq!(enabled.preset, bypassed.preset);
+        assert_eq!(resolve(&inherit, enabled), Some(preset(-2.5)));
+        assert_eq!(resolve(&off, enabled), None);
+        assert_eq!(resolve(&forced, enabled), Some(preset(3.5)));
+        assert_eq!(TrackEqOverrides::from_preferences(&saved)?, tracks);
+        assert_eq!(saved.core["eq.enable"], json!(true));
+        assert_eq!(
+            saved.components[COMPONENT]["fir_wav"],
+            json!("/synthetic/older-setting.wav")
+        );
+        assert_eq!(
+            saved.components["device_profiles"]["untouched"],
+            json!({"present": true})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_global_settings_do_not_silently_change_inheritance() {
+        let valid = json!({"enabled":false,"preset":{"bands_db":vec![0; 18],"preamp_db":0}});
+        let bad_count = json!({"enabled":false,"preset":{"bands_db":vec![0; 17],"preamp_db":0}});
+        let out_of_range =
+            json!({"enabled":false,"preset":{"bands_db":vec![0; 18],"preamp_db":25}});
+        for bad in [
+            json!({"enabled": true}),
+            json!({"preset": valid["preset"].clone()}),
+            json!({"enabled": "yes", "preset": valid["preset"].clone()}),
+            json!([false, valid["preset"].clone()]),
+            json!({"enabled": false, "preset": [vec![0; 18], 0]}),
+            bad_count,
+            out_of_range,
+            serde_json::Value::Null,
+        ] {
+            let mut prefs = Preferences::default();
+            prefs.set(Some(COMPONENT), GLOBAL_KEY, bad);
+            assert_eq!(
+                GlobalSuperEq::from_preferences(&prefs).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_compatible_ddbeq_candidate_changes_the_staged_sliders() -> io::Result<()> {
+        use crate::migration::{self, Sources};
+        let text = |first: f32, last: f32, preamp: f32| {
+            let mut bands = [0.0f32; 18];
+            bands[0] = first;
+            bands[17] = last;
+            bands
+                .into_iter()
+                .chain(std::iter::once(preamp))
+                .map(|v| format!("{v}\n"))
+                .collect::<String>()
+        };
+        let raw = b"eq.enable 1\neq.preamp 6\neq.band0 8\n";
+        let data = text(-60.0, 24.0, -4.5);
+        let candidate = migration::preview(Sources {
+            config: Some(raw),
+            eq_preset: Some(data.as_bytes()),
+            ..Sources::default()
+        })?;
+        assert_eq!(candidate.config_eq.as_ref().unwrap().enabled, Some(true));
+        let current = GlobalSuperEq {
+            enabled: false,
+            preset: preset(-1.0),
+        };
+        assert_eq!(
+            plan_legacy_super_eq(current, &candidate, LegacySuperEqSelection::default())?,
+            current
+        );
+        let staged = plan_legacy_super_eq(current, &candidate, LegacySuperEqSelection::PresetFile)?;
+        assert!(!staged.enabled);
+        assert_eq!(staged.preset, preset(-4.5));
+        let enabled = GlobalSuperEq {
+            enabled: true,
+            ..current
+        };
+        assert!(
+            plan_legacy_super_eq(enabled, &candidate, LegacySuperEqSelection::PresetFile)?.enabled
+        );
+
+        let config_only = migration::preview(Sources {
+            config: Some(raw),
+            ..Sources::default()
+        })?;
+        assert!(config_only.config_eq.is_some());
+        assert!(
+            plan_legacy_super_eq(current, &config_only, LegacySuperEqSelection::PresetFile)
+                .is_err()
+        );
+
+        let too_high = text(50.0, 0.0, 0.0);
+        let legacy_accepted = migration::preview(Sources {
+            eq_preset: Some(too_high.as_bytes()),
+            ..Sources::default()
+        })?;
+        assert!(legacy_accepted.eq_preset.is_some());
+        assert!(plan_legacy_super_eq(
+            current,
+            &legacy_accepted,
+            LegacySuperEqSelection::PresetFile
+        )
+        .is_err());
+
+        let malformed = migration::preview(Sources {
+            eq_preset: Some(b"1\n2\n"),
+            ..Sources::default()
+        })?;
+        assert!(malformed.eq_preset.is_none());
+        assert!(
+            plan_legacy_super_eq(current, &malformed, LegacySuperEqSelection::PresetFile).is_err()
+        );
+
+        let prefs = Preferences::default();
+        let plan =
+            migration::plan(&candidate, &migration::Selection::default(), &prefs, &[]).unwrap();
+        assert_eq!(plan.preferences, prefs);
+        assert!(plan.changed_preferences.is_empty());
         Ok(())
     }
 
