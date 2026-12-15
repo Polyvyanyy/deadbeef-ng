@@ -17,7 +17,21 @@ fn supported_filename(path: &Path) -> bool {
         })
 }
 
-fn from_track(track: &Track) -> io::Result<Vec<Track>> {
+#[cfg(feature = "ffmpeg-extra")]
+pub fn opus_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|suffix| suffix.to_str())
+        .is_some_and(|suffix| {
+            ["opus", "ogg", "oga"]
+                .iter()
+                .any(|candidate| suffix.eq_ignore_ascii_case(candidate))
+        })
+}
+
+fn from_track(
+    track: &Track,
+    #[cfg(feature = "ffmpeg-extra")] opus_budget: &mut usize,
+) -> io::Result<Vec<Track>> {
     if track.cue.is_some() || track.key.range != TrackRange::default() {
         return Ok(Vec::new());
     }
@@ -34,9 +48,33 @@ fn from_track(track: &Track) -> io::Result<Vec<Track>> {
     if definitions.is_empty() {
         return Ok(Vec::new());
     }
-    // Only create subtracks if the native decoder can honor ranged playback.
-    // The optional whole-file FFmpeg fallback cannot play these subtracks.
-    let decoder = ddb_decoders::PcmFactory.open_for_chapters(media, track.key.stream)?;
+    // The generic FFmpeg fallback is never a chapter decoder. An explicitly
+    // built, locally verified single-link Opus route is the sole exception.
+    let decoder = match ddb_decoders::PcmFactory.open_for_chapters(media, track.key.stream) {
+        Ok(decoder) => decoder,
+        #[cfg(feature = "ffmpeg-extra")]
+        Err(error)
+            if error.kind() == io::ErrorKind::Unsupported
+                && *opus_budget > 0
+                && opus_path(&path) =>
+        {
+            *opus_budget -= 1;
+            let Some(confirmed) =
+                ddb_decoders::ffmpeg_extra::local_opus_chapters(&path, track.key.stream)?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut original = track.clone();
+            original.key.stream = Some(confirmed.serial);
+            return Ok(rows(
+                &original,
+                confirmed.ranges,
+                48_000,
+                Some(confirmed.total_frames),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let rate = decoder.format().rate;
     let length = decoder.total_frames();
     let ranges = resolve_chapter_ranges(&definitions, rate, length)?;
@@ -101,13 +139,21 @@ pub fn expand(tracks: Vec<Track>) -> Vec<Track> {
     let mut files = 0;
     let mut new_rows = 0;
     let mut warnings = 0;
+    // The optional path performs an actual cold decode. A large folder import
+    // must not launch thousands of such proof processes in one request.
+    #[cfg(feature = "ffmpeg-extra")]
+    let mut opus_budget = 32;
     for track in tracks {
         if files < MAX_AUTOMATIC_FILES
             && new_rows < MAX_AUTOMATIC_ROWS
             && ddb_vfs::local_path(&track.key.uri).is_ok_and(|path| supported_filename(&path))
         {
             files += 1;
-            match from_track(&track) {
+            match from_track(
+                &track,
+                #[cfg(feature = "ffmpeg-extra")]
+                &mut opus_budget,
+            ) {
                 Ok(rows) if !rows.is_empty() && new_rows + rows.len() <= MAX_AUTOMATIC_ROWS => {
                     new_rows += rows.len();
                     output.extend(rows);
@@ -167,5 +213,62 @@ mod tests {
         assert!(tracks
             .iter()
             .all(|track| track.key.uri == original.key.uri && track.cue.is_none()));
+    }
+
+    #[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+    #[test]
+    #[ignore = "requires local ffmpeg/ffprobe with the Opus encoder"]
+    fn app_exposes_and_opens_only_the_verified_exact_opus_chapters() -> io::Result<()> {
+        use ddb_plugin_api::AudioMut;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("synthetic.opus");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=427:sample_rate=48000:duration=1.5",
+                "-c:a",
+                "libopus",
+                "-metadata",
+                "CHAPTER001=00:00:00.000",
+                "-metadata",
+                "CHAPTER001NAME=First",
+                "-metadata",
+                "CHAPTER002=00:00:00.500",
+                "-metadata",
+                "CHAPTER002NAME=Second",
+            ])
+            .arg(&path)
+            .status()?;
+        assert!(ok.success());
+        let original = ddb_playlist::uri_track(path.to_str().unwrap());
+        let rows = expand(vec![original]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tags["title"], ["First"]);
+        assert_eq!(rows[1].tags["title"], ["Second"]);
+        assert!(rows[1].key.stream.is_some());
+        let expected = TrackRange {
+            start: 24_000,
+            end: Some(72_000),
+        };
+        assert_eq!(rows[1].key.range, expected);
+        let (mut selected, seekable) = crate::playback::open(&rows[1])?;
+        assert!(seekable);
+        assert_eq!(selected.position(), 24_000);
+        let mut whole = ddb_decoders::ffmpeg_extra::open_local_opus(&path, rows[1].key.stream)?;
+        whole.seek(24_000)?;
+        let mut actual = [0.0; 128];
+        let mut oracle = [0.0; 128];
+        assert_eq!(selected.read(AudioMut::F32(&mut actual))?, 128);
+        assert_eq!(whole.read(AudioMut::F32(&mut oracle))?, 128);
+        assert_eq!(actual.map(f32::to_bits), oracle.map(f32::to_bits));
+        let mut stale = rows[1].clone();
+        stale.key.range.start -= 1;
+        assert!(crate::playback::open(&stale).is_err());
+        Ok(())
     }
 }

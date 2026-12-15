@@ -978,20 +978,39 @@ fn open_with_metadata(track: &Track, bookmark: bool) -> io::Result<OpenedDecoder
         .map(|decoder| (decoder, seekable, metadata));
     #[cfg(feature = "ffmpeg-extra")]
     let decoded = decoded.or_else(|error| {
-        if !seekable
-            || track.cue.is_some()
-            || track.key.range != ddb_plugin_api::TrackRange::default()
-            || track.key.uri.starts_with("zip:")
-            || track.key.uri.starts_with("http:")
-            || track.key.uri.starts_with("https:")
-        {
+        if !seekable || track.cue.is_some() {
             return Err(error);
         }
         let Ok(path) = ddb_vfs::local_path(&track.key.uri) else {
             return Err(error);
         };
-        // FFmpeg opens the path in another process, so our descriptor does
-        // not establish the identity of the bytes that it decoded.
+        if !path.is_absolute() {
+            return Err(error);
+        }
+        if track.key.range != ddb_plugin_api::TrackRange::default() {
+            if let Some(serial) = track
+                .key
+                .stream
+                .filter(|_| crate::chapters::opus_path(&path))
+            {
+                return ddb_decoders::ffmpeg_extra::open_local_opus_chapter(
+                    &path,
+                    serial,
+                    track.key.range,
+                )
+                .map(|decoder| (decoder, true, None));
+            }
+            return Err(error);
+        }
+        if crate::chapters::opus_path(&path) {
+            if let Ok(decoder) =
+                ddb_decoders::ffmpeg_extra::open_local_opus(&path, track.key.stream)
+            {
+                return Ok((decoder, true, None));
+            }
+        }
+        // The ordinary FFmpeg fallback opens the path in another process.
+        // Our descriptor does not establish the identity of the bytes decoded.
         ddb_decoders::ffmpeg_extra::open_local(&path, track.key.stream)
             .map(|decoder| (decoder, seekable, None))
     });
