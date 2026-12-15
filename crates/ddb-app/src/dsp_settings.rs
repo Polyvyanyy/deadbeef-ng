@@ -159,7 +159,10 @@ mod tests {
             wav
         }
 
-        fn measure(source: &Path, prefs: &Preferences) -> io::Result<[f32; 2]> {
+        fn measure(
+            source: &Path,
+            prefs: &Preferences,
+        ) -> io::Result<([f32; 2], ddb_core::SignalDsp)> {
             let player = Arc::new(Player::new());
             let tab = player.snapshot().active.unwrap();
             let row = ddb_playlist::uri_track(source.to_str().unwrap());
@@ -202,7 +205,15 @@ mod tests {
                             if let Some(levels) = &data.levels {
                                 if let [left, right] = levels.channels.as_ref() {
                                     if left.sample_peak > 0.01 {
-                                        return Ok([left.sample_peak, right.sample_peak]);
+                                        let observed = player.snapshot();
+                                        if let Some(dsp) =
+                                            observed.signal_path.as_ref().and_then(|path| path.dsp)
+                                        {
+                                            return Ok((
+                                                [left.sample_peak, right.sample_peak],
+                                                dsp,
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -226,18 +237,22 @@ mod tests {
         std::fs::write(&path, tone())?;
         std::fs::write(&ir, impression())?;
         let mut prefs = Preferences::default();
-        let dry = measure(&path, &prefs)?;
+        let (dry, dry_path) = measure(&path, &prefs)?;
         assert_eq!(dry, [0.5, 0.0]);
+        assert!(dry_path.submitted.is_empty());
         prefs.set(Some("dsp"), "fir_wav", ir.to_str().unwrap().into());
-        let convolved = measure(&path, &prefs)?;
+        let (convolved, fir_path) = measure(&path, &prefs)?;
+        assert!(fir_path.prepared.fir_convolver && fir_path.submitted.fir_convolver);
         assert!(
             (convolved[0] - 0.25).abs() <= 1e-6 && convolved[1] == 0.0,
             "{convolved:?}"
         );
         prefs.set(Some("dsp"), "fir_wav", "".into());
         prefs.set(Some("dsp"), "bs2b", "default".into());
-        let crossfed = measure(&path, &prefs)?;
+        let (crossfed, crossfeed_path) = measure(&path, &prefs)?;
         assert!(crossfed[1] > 0.01, "{crossfed:?}");
+        assert!(crossfeed_path.prepared.bs2b && crossfeed_path.submitted.bs2b);
+        assert!(crossfeed_path.submitted.dither.is_none());
         Ok(())
     }
 }

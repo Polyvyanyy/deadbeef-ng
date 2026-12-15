@@ -5,7 +5,8 @@ use ddb_cli::Output;
 use ddb_core::{
     bookmarks::Observation as BookmarkEvent,
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
-    Control, Event, PlaybackStatus, Player, SignalPath, SignalProcessing, Snapshot,
+    Control, Event, PlaybackStatus, Player, SignalDither, SignalDsp, SignalDspStages, SignalPath,
+    SignalProcessing, Snapshot,
 };
 use ddb_plugin_api::{
     AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, Media, OutputDiagnostics,
@@ -274,6 +275,41 @@ struct Observation {
     source: Option<Format>,
     wire: Option<WireFormat>,
     output: OutputDiagnostics,
+    dsp: Option<SignalDsp>,
+}
+
+impl Observation {
+    fn from_audio(epoch: u64, source: Option<Format>, audio: &Playback) -> Self {
+        let wire = audio.negotiated_format();
+        let dsp = audio.pcm_processing().and_then(|dsp| {
+            if wire != Some(dsp.wire) || dsp.wire.is_passthrough() {
+                return None;
+            }
+            let stages = |reported: ddb_audio::PcmStages| SignalDspStages {
+                parametric_eq: reported.parametric_eq,
+                bs2b: reported.bs2b,
+                fir_convolver: reported.fir_convolver,
+                pitch_tempo: reported.pitch_tempo,
+                resampler: reported.resampler,
+                dither: match reported.dither {
+                    Some(ddb_audio::DitherMode::Tpdf) => Some(SignalDither::Tpdf),
+                    Some(ddb_audio::DitherMode::NoiseShaped) => Some(SignalDither::NoiseShaped),
+                    None | Some(ddb_audio::DitherMode::Off) => None,
+                },
+            };
+            Some(SignalDsp {
+                prepared: stages(dsp.prepared),
+                submitted: stages(dsp.submitted),
+            })
+        });
+        Self {
+            epoch,
+            source,
+            wire,
+            output: audio.output_diagnostics(),
+            dsp,
+        }
+    }
 }
 
 struct SignalReporter {
@@ -329,6 +365,7 @@ impl SignalReporter {
             requested_sink: self.device.clone(),
             actual_sink,
             processing,
+            dsp: observed.dsp,
             expected_dop_rate_hz,
         }
     }
@@ -476,6 +513,7 @@ fn drive(
                                 source: source_format,
                                 wire: None,
                                 output: OutputDiagnostics::default(),
+                                dsp: None,
                             },
                         );
                     }
@@ -603,12 +641,7 @@ fn drive(
                 if !current.ended && (current.entry.is_none() || current.entry == head.entry) {
                     signal.observe(
                         player,
-                        Observation {
-                            epoch: head.epoch,
-                            source: source_format,
-                            wire: audio.negotiated_format(),
-                            output: audio.output_diagnostics(),
-                        },
+                        Observation::from_audio(head.epoch, source_format, &audio),
                     );
                 }
                 if current.volume_writable && gain != Some(head.linear_gain.to_bits()) {
@@ -670,12 +703,7 @@ fn drive(
                                 }
                                 signal.observe(
                                     player,
-                                    Observation {
-                                        epoch: expected,
-                                        source: source_format,
-                                        wire: audio.negotiated_format(),
-                                        output: audio.output_diagnostics(),
-                                    },
+                                    Observation::from_audio(expected, source_format, &audio),
                                 );
                                 let relative = current
                                     .absolute_frames
@@ -759,6 +787,7 @@ fn drive(
                         // previous snapshot records its accepted, not requested, carrier.
                         wire: audio.negotiated_format().or(head.wire_format),
                         output: audio.last_output_failure_diagnostics(),
+                        dsp: None,
                     },
                 );
             }
@@ -1043,6 +1072,7 @@ mod playback_start_tests {
             source,
             wire: None,
             output: OutputDiagnostics::default(),
+            dsp: None,
         });
         assert_eq!(unknown.source, source);
         assert_eq!(unknown.expected_dop_rate_hz, Some(176_400));
@@ -1054,6 +1084,7 @@ mod playback_start_tests {
             epoch: 6,
             source,
             wire,
+            dsp: None,
             output: OutputDiagnostics {
                 graph_rate_hz: Some(48_000),
                 sink_volume_unity: Some(false),
@@ -1070,6 +1101,7 @@ mod playback_start_tests {
         let converted = reporter.describe(Observation {
             epoch: 7,
             source,
+            dsp: Some(SignalDsp::default()),
             wire: wire.map(|wire| WireFormat {
                 rate: 88_200,
                 encoding: WireEncoding::F32Le,

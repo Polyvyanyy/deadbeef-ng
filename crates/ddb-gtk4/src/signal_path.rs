@@ -550,6 +550,7 @@ mod tests {
             requested_sink: Some("synthetic.target".into()),
             actual_sink: None,
             processing: SignalProcessing::Bypassed,
+            dsp: None,
             expected_dop_rate_hz: Some(176_400),
         };
         let mut snapshot = Snapshot {

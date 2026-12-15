@@ -1958,6 +1958,10 @@ impl Player {
                 .is_some_and(|wire| wire.rate == 0 || wire.channels == 0)
             || path.output.graph_rate_hz == Some(0)
             || path.expected_dop_rate_hz == Some(0)
+            || path.dsp.is_some_and(|dsp| {
+                path.wire.is_none_or(|wire| wire.is_passthrough())
+                    || !dsp.submitted.subset_of(dsp.prepared)
+            })
         {
             return false;
         }
@@ -2006,12 +2010,15 @@ impl Player {
         state.playhead.wire_format = format;
         if let Some(path) = &mut state.signal_path {
             let released = format.is_none()
-                && (path.output != OutputDiagnostics::default() || path.actual_sink.is_some());
+                && (path.output != OutputDiagnostics::default()
+                    || path.actual_sink.is_some()
+                    || path.dsp.is_some());
             if path.wire != format || released {
                 let path = Arc::make_mut(path);
                 path.wire = format;
                 path.output = OutputDiagnostics::default();
                 path.actual_sink = None;
+                path.dsp = None;
                 changed = true;
             }
         }
@@ -3064,6 +3071,7 @@ mod tests {
             requested_sink: Some("configured-output".into()),
             actual_sink: Some("observed-output".into()),
             processing: SignalProcessing::Bypassed,
+            dsp: None,
             expected_dop_rate_hz: Some(176_400),
         };
         assert!(player.report_wire_format(epoch, Some(wire)));
@@ -3116,6 +3124,61 @@ mod tests {
         player.apply(Command::Next)?;
         assert_eq!(player.snapshot().signal_path, None);
         assert_eq!(player.snapshot().signal_path_failure, None);
+        Ok(())
+    }
+
+    #[test]
+    fn listed_dsp_is_scoped_to_accepted_pcm_and_forgotten_after_release() -> io::Result<()> {
+        use crate::{SignalDsp, SignalDspStages};
+        let (player, _, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        let pcm = WireFormat {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: ddb_plugin_api::WireEncoding::F32Le,
+        };
+        let bs2b = SignalDspStages {
+            bs2b: true,
+            ..Default::default()
+        };
+        let mut path = SignalPath {
+            epoch,
+            wire: Some(pcm),
+            dsp: Some(SignalDsp {
+                prepared: bs2b,
+                submitted: Default::default(),
+            }),
+            ..Default::default()
+        };
+        assert!(player.report_signal_path(path.clone()));
+        path.dsp.as_mut().unwrap().submitted = SignalDspStages {
+            resampler: true,
+            ..Default::default()
+        };
+        assert!(!player.report_signal_path(path.clone()));
+        path.dsp.as_mut().unwrap().submitted = bs2b;
+        assert!(player.report_signal_path(path));
+        assert!(
+            player
+                .snapshot()
+                .signal_path
+                .as_ref()
+                .unwrap()
+                .dsp
+                .unwrap()
+                .submitted
+                .bs2b
+        );
+        assert!(player.report_wire_format(epoch, None));
+        assert!(player
+            .snapshot()
+            .signal_path
+            .as_ref()
+            .unwrap()
+            .dsp
+            .is_none());
         Ok(())
     }
 

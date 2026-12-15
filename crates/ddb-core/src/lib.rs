@@ -145,6 +145,47 @@ pub enum SignalProcessing {
     DsdToPcm,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalDither {
+    Tpdf,
+    NoiseShaped,
+}
+
+/// Listed PCM processors; this does not attempt to infer segment-specific
+/// EQ or ReplayGain or anything downstream of the application's output.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SignalDspStages {
+    pub parametric_eq: bool,
+    pub bs2b: bool,
+    pub fir_convolver: bool,
+    pub pitch_tempo: bool,
+    pub resampler: bool,
+    pub dither: Option<SignalDither>,
+}
+
+impl SignalDspStages {
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    pub(crate) fn subset_of(self, prepared: Self) -> bool {
+        (!self.parametric_eq || prepared.parametric_eq)
+            && (!self.bs2b || prepared.bs2b)
+            && (!self.fir_convolver || prepared.fir_convolver)
+            && (!self.pitch_tempo || prepared.pitch_tempo)
+            && (!self.resampler || prepared.resampler)
+            && (self.dither.is_none() || self.dither == prepared.dither)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SignalDsp {
+    /// Prepared for this transport, not yet necessarily rendered.
+    pub prepared: SignalDspStages,
+    /// Confirmed on media submitted within this transport, not at the DAC.
+    pub submitted: SignalDspStages,
+}
+
 /// Observations for one active playback epoch; an absent value is unknown.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SignalPath {
@@ -155,6 +196,7 @@ pub struct SignalPath {
     pub requested_sink: Option<String>,
     pub actual_sink: Option<String>,
     pub processing: SignalProcessing,
+    pub dsp: Option<SignalDsp>,
     pub expected_dop_rate_hz: Option<u32>,
 }
 
