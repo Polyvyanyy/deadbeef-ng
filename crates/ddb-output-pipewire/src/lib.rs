@@ -479,6 +479,17 @@ fn exact_clock(time: &pw::sys::pw_time, rate: u32) -> bool {
     time.rate.num != 0 && u64::from(time.rate.num) * u64::from(rate) == u64::from(time.rate.denom)
 }
 
+fn dop_clock_refused(
+    qualified: bool,
+    observed_hz: Option<u32>,
+    expected_hz: u32,
+    clock_ok: bool,
+    grace_elapsed: bool,
+) -> bool {
+    !clock_ok
+        && (grace_elapsed || (qualified && observed_hz.is_some_and(|rate| rate != expected_hz)))
+}
+
 fn device_delay(time: &pw::sys::pw_time, rate: u32) -> u64 {
     let duration = (time.delay.max(0) as u128 * time.rate.num as u128 * rate as u128)
         .checked_div(time.rate.denom as u128)
@@ -698,6 +709,7 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     let _ = ready.send(Ok(()));
     let mut draining = None::<(Instant, Reply, bool)>;
     let mut active_at = None;
+    let mut dop_clock_qualified = false;
     loop {
         match control.try_recv() {
             Ok(Control::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
@@ -706,8 +718,9 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                     clock.store(false, Ordering::Release);
                 }
                 let result = stream.set_active(active).map_err(backend);
-                if result.is_ok() {
+                if result.is_ok() && (!dop || active != active_at.is_some()) {
                     active_at = active.then(Instant::now);
+                    dop_clock_qualified = false;
                 }
                 let _ = reply.send(result);
             }
@@ -760,6 +773,7 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         if let Some(monitor) = &monitor {
             monitor.publish();
         }
+        let mut observed_hz = None;
         if let Some(time) = stream_time(&stream) {
             delay.store(device_delay(&time, format.rate), Ordering::Relaxed);
             let hz = time
@@ -768,9 +782,12 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                 .checked_div(time.rate.num)
                 .filter(|hz| exact_clock(&time, *hz))
                 .unwrap_or(0);
+            observed_hz = (hz != 0).then_some(hz);
             graph_rate.store(u64::from(hz), Ordering::Relaxed);
             if exact_rate && active_at.is_some() {
-                clock.store(exact_clock(&time, format.rate), Ordering::Release);
+                let exact = exact_clock(&time, format.rate);
+                clock.store(exact, Ordering::Release);
+                dop_clock_qualified |= dop && exact;
             }
         }
         if let Some(active_at) = active_at {
@@ -782,7 +799,16 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                 if evidence.raw_link_verified() == Some(false) {
                     return Err(backend("PipeWire DoP blocked: the selected sink did not negotiate a direct, exact raw link. Use a PipeWire path without DSP conversion."));
                 }
-                if waited && !clock.load(Ordering::Acquire) {
+                // Grace is for initial negotiation or unavailable timing.
+                // An explicit change away from this activation's exact clock
+                // is already conclusive; we have closed the RT clock gate.
+                if dop_clock_refused(
+                    dop_clock_qualified,
+                    observed_hz,
+                    format.rate,
+                    clock.load(Ordering::Acquire),
+                    waited,
+                ) {
                     let actual = graph_rate.load(Ordering::Relaxed);
                     let observed = if actual == 0 {
                         "unknown".to_owned()
@@ -972,6 +998,27 @@ impl Drop for PipeWireOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dop_clock_refuses_a_known_change_without_reusing_startup_grace() {
+        let target = 176_400;
+        let wrong = Some(48_000);
+        assert!(!dop_clock_refused(false, wrong, target, false, false));
+        assert!(dop_clock_refused(false, wrong, target, false, true));
+        assert!(dop_clock_refused(true, wrong, target, false, false));
+
+        for qualified in [false, true] {
+            assert!(!dop_clock_refused(qualified, None, target, false, false));
+            assert!(dop_clock_refused(qualified, None, target, false, true));
+            assert!(!dop_clock_refused(
+                qualified,
+                Some(target),
+                target,
+                true,
+                true
+            ));
+        }
+    }
 
     struct FiniteTone {
         format: WireFormat,
