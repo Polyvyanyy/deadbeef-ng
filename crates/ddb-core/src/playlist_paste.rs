@@ -22,6 +22,16 @@ pub struct PasteTarget {
     pub(crate) position: PastePosition,
 }
 
+impl std::fmt::Debug for PasteTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteTarget")
+            .field("tab", &self.tab)
+            .field("revision", &self.revision)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PasteTarget {
     /// Bind intent to a visible playlist and an exact occurrence or its end.
     /// It is not tied to which playlist or rows are later selected.
