@@ -42,6 +42,8 @@ struct BookmarkResume {
 pub(crate) struct Started {
     pub audio: JoinHandle<()>,
     #[cfg(feature = "gtk4")]
+    pub abx: Option<Arc<crate::abx::Bridge>>,
+    #[cfg(feature = "gtk4")]
     pub bookmarks: Option<BookmarkRequester>,
 }
 
@@ -76,6 +78,20 @@ pub fn start(
         #[cfg(feature = "gtk4")]
         visual,
     } = startup;
+    #[cfg(feature = "gtk4")]
+    let (abx, abx_worker) = if headless {
+        (None, None)
+    } else {
+        let (bridge, worker) = crate::abx::connect(
+            player.clone(),
+            stop.clone(),
+            kind,
+            &options,
+            profile.profile().bit_perfect,
+            profile.profile().peq.as_ref().map(peq_preset),
+        );
+        (Some(bridge), Some(worker))
+    };
     let output = output(kind, &options, profile.profile().bit_perfect)?;
     let signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
     let mut audio = Playback::new(output, options);
@@ -146,6 +162,8 @@ pub fn start(
                     dsp_error,
                     graphic_eq,
                     #[cfg(feature = "gtk4")]
+                    abx: abx_worker,
+                    #[cfg(feature = "gtk4")]
                     bookmark_requests,
                     #[cfg(feature = "dsd")]
                     dsd_pcm_fir,
@@ -158,11 +176,13 @@ pub fn start(
     Ok(Started {
         audio,
         #[cfg(feature = "gtk4")]
+        abx,
+        #[cfg(feature = "gtk4")]
         bookmarks: bookmark_control,
     })
 }
 
-fn output(
+pub(crate) fn output(
     kind: Output,
     _options: &PlaybackOptions,
     _exact: bool,
@@ -448,6 +468,8 @@ struct LoopSettings {
     dsp_error: Option<String>,
     graphic_eq: TrackEqOverrides,
     #[cfg(feature = "gtk4")]
+    abx: Option<crate::abx::Worker>,
+    #[cfg(feature = "gtk4")]
     bookmark_requests: Option<BookmarkRequests>,
     #[cfg(feature = "dsd")]
     dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
@@ -470,6 +492,8 @@ fn drive(
         dsp_error,
         graphic_eq,
         #[cfg(feature = "gtk4")]
+        mut abx,
+        #[cfg(feature = "gtk4")]
         bookmark_requests,
         #[cfg(feature = "dsd")]
         dsd_pcm_fir,
@@ -490,6 +514,17 @@ fn drive(
     #[cfg(feature = "gtk4")]
     let mut requested_resume: Option<BookmarkResume> = None;
     while !stop.load(Ordering::Acquire) {
+        #[cfg(feature = "gtk4")]
+        if abx
+            .as_mut()
+            .is_some_and(|abx| abx.pulse(player, &mut audio))
+        {
+            // While the comparison owns the output, do not enter the normal
+            // media route; epoch-changing core commands still reach its watch.
+            // Preserve normal seeks queued for the subsequent playback epoch.
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
         #[cfg(feature = "gtk4")]
@@ -989,6 +1024,8 @@ fn drive(
         }
         thread::sleep(Duration::from_millis(10));
     }
+    #[cfg(feature = "gtk4")]
+    drop(abx);
     let _ = audio.stop();
     if let Some(bookmark) = bookmarks {
         bookmark.shutdown();

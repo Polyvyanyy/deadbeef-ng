@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "gtk4")]
+mod abx;
+#[cfg(feature = "gtk4")]
+mod abx_source;
+#[cfg(feature = "gtk4")]
 mod audio_analysis;
 mod audio_probe;
 mod bookmarks;
@@ -349,6 +353,7 @@ fn run(
             let front = files::GtkFiles::new(player.clone()).with_startup_output(selected);
             let front = front
                 .with_live_visual(visual)
+                .with_abx(playback.abx)
                 .with_bookmarks(playback.bookmarks);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());

@@ -112,6 +112,7 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 
 #[cfg(feature = "gtk4")]
 pub struct GtkFiles {
+    abx: Option<std::sync::Arc<crate::abx::Bridge>>,
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
@@ -138,6 +139,7 @@ pub struct GtkFiles {
 impl GtkFiles {
     pub fn new(player: std::sync::Arc<Player>) -> Self {
         Self {
+            abx: None,
             player,
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
@@ -159,6 +161,11 @@ impl GtkFiles {
             #[cfg(feature = "medialib")]
             library: None,
         }
+    }
+
+    pub fn with_abx(mut self, service: Option<std::sync::Arc<crate::abx::Bridge>>) -> Self {
+        self.abx = service;
+        self
     }
 
     pub fn with_live_visual(
@@ -211,6 +218,10 @@ impl GtkFiles {
 
 #[cfg(feature = "gtk4")]
 impl ddb_gtk4::files::FileControl for GtkFiles {
+    fn abx(&self) -> Option<std::sync::Arc<dyn ddb_gtk4::abx_control::AbxControl>> {
+        self.abx.clone().map(|service| service as _)
+    }
+
     fn can_convert(&self) -> bool {
         true
     }

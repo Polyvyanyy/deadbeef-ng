@@ -44,7 +44,7 @@ fn saved_options(prefs: &Preferences) -> PlaybackOptions {
     options
 }
 
-fn named_pipewire_sink(name: &str) -> bool {
+pub(crate) fn named_pipewire_sink(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name.trim() == name
