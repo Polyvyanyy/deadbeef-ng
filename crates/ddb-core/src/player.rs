@@ -189,7 +189,7 @@ struct State {
     queue: VecDeque<EntryId>,
     queue_return: Option<EntryId>,
     from_queue: bool,
-    next_after_stop: Option<EntryId>,
+    stopped_at: Option<EntryId>,
     resume: Option<(EntryId, u64)>,
     failed: BTreeSet<EntryId>,
     recent: VecDeque<HistoryEntry>,
@@ -225,7 +225,7 @@ impl State {
             queue: VecDeque::new(),
             queue_return: None,
             from_queue: false,
-            next_after_stop: None,
+            stopped_at: None,
             resume: None,
             failed: BTreeSet::new(),
             recent: VecDeque::new(),
@@ -462,6 +462,7 @@ impl State {
     }
 
     fn play(&mut self, entry: Entry, note: bool) {
+        self.stopped_at = None;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
         self.playhead.length_frames = entry.track.key.range.len();
@@ -535,13 +536,11 @@ impl State {
         order
     }
 
-    fn refresh_order(&mut self) {
+    fn refresh_order(&mut self, current: Option<EntryId>) {
         if !self.order.is_empty() {
             return;
         }
-        let playing_tab = self
-            .playhead
-            .entry
+        let playing_tab = current
             .and_then(|id| self.entry(id))
             .map_or(self.active, |(tab, _)| tab);
         let entries: Vec<_> = self
@@ -577,7 +576,7 @@ impl State {
     }
 
     fn successor(&mut self, current: Option<EntryId>, natural_end: bool) -> Option<EntryId> {
-        self.refresh_order();
+        self.refresh_order(current);
         let pos = current.and_then(|id| self.order.iter().position(|x| *x == id));
         if natural_end && self.loop_mode == LoopMode::Track {
             return current;
@@ -609,53 +608,73 @@ impl State {
     }
 
     fn advance(&mut self, natural_end: bool) {
-        let current = self.playhead.entry;
-        let successor = self.successor(current, natural_end);
+        let stopped_at = self.stopped_at.take();
+        let current = self.playhead.entry.or(stopped_at);
+
+        // Deleted queue rows should not keep Stop After Queue armed past its last track.
+        while self
+            .queue
+            .front()
+            .is_some_and(|id| self.entry(*id).is_none())
+        {
+            self.queue.pop_front();
+        }
+        let queued = self.queue.front().copied();
+        let successor = if self.from_queue {
+            self.queue_return
+        } else {
+            self.successor(current, natural_end)
+        };
         let stop = natural_end
             && match self.stop_after {
                 StopAfter::Off => false,
                 StopAfter::Track => true,
                 StopAfter::Entry(id) => current == Some(id),
-                StopAfter::Queue => self.from_queue && self.queue.is_empty(),
+                StopAfter::Queue => self.from_queue && queued.is_none(),
                 StopAfter::Album => self
                     .playing
                     .as_ref()
-                    .zip(successor.and_then(|id| self.entry(id)))
+                    .zip(queued.or(successor).and_then(|id| self.entry(id)))
                     .is_none_or(|(old, (_, new))| {
                         self.group(&old.track, ShuffleMode::Albums)
                             != self.group(&new.track, ShuffleMode::Albums)
                     }),
             };
         if stop {
-            self.next_after_stop = self
-                .queue
-                .front()
-                .copied()
-                .or(self.queue_return)
-                .or_else(|| self.successor(current, false));
-            self.queue_return = None;
-            self.from_queue = false;
+            let next = queued.or_else(|| {
+                if self.from_queue {
+                    self.queue_return
+                } else {
+                    self.successor(current, false)
+                }
+            });
+            if let Some((tab, entry)) = next.and_then(|id| self.entry(id)) {
+                if let Some(value) = self.tabs.get_mut(&tab) {
+                    value.data.selected = Arc::from([entry.id]);
+                }
+            }
+            // Keep the interrupted track and queue context. Play/Next must
+            // advance from that boundary instead of restarting at the active tab.
+            self.stopped_at = current;
             self.stop_after = StopAfter::Off;
             self.stop();
             return;
         }
-        while let Some(id) = self.queue.pop_front() {
-            if let Some((_, entry)) = self.entry(id) {
-                if !self.from_queue {
-                    self.queue_return = self.successor(current, false);
-                }
-                self.from_queue = true;
-                self.play(entry, true);
-                return;
+        if let Some((_, entry)) = self.queue.pop_front().and_then(|id| self.entry(id)) {
+            if !self.from_queue {
+                self.queue_return = if natural_end {
+                    self.successor(current, false)
+                } else {
+                    successor
+                };
             }
+            self.from_queue = true;
+            self.play(entry, true);
+            return;
         }
-        let next = if self.from_queue {
-            self.queue_return.take()
-        } else {
-            successor
-        };
         self.from_queue = false;
-        if let Some((_, entry)) = next.and_then(|id| self.entry(id)) {
+        self.queue_return = None;
+        if let Some((_, entry)) = successor.and_then(|id| self.entry(id)) {
             self.play(entry, true);
         } else {
             self.stop();
@@ -688,7 +707,7 @@ impl State {
                 return;
             }
         }
-        self.refresh_order();
+        self.refresh_order(Some(current));
         let first = self
             .order
             .iter()
@@ -734,9 +753,7 @@ impl State {
                     }
                 }
                 PlaybackStatus::Stopped => {
-                    if let Some((_, entry)) =
-                        self.next_after_stop.take().and_then(|id| self.entry(id))
-                    {
+                    if let Some((_, entry)) = self.resume.and_then(|(id, _)| self.entry(id)) {
                         if self.queue.front().copied() == Some(entry.id) {
                             self.queue.pop_front();
                         }
@@ -749,7 +766,6 @@ impl State {
             },
             Command::PlayEntry(id) => {
                 let (tab, entry) = self.entry(id).ok_or_else(|| bad("unknown entry"))?;
-                self.next_after_stop = None;
                 self.resume = None;
                 self.queue_return = None;
                 self.from_queue = false;
@@ -771,7 +787,8 @@ impl State {
             Command::Stop => {
                 self.from_queue = false;
                 self.queue_return = None;
-                self.next_after_stop = None;
+                self.stopped_at = None;
+                self.resume = None;
                 self.stop();
             }
             Command::Next => self.advance(false),
@@ -1322,7 +1339,6 @@ impl Player {
             state.resume = None;
             return Ok(false);
         };
-        state.next_after_stop = None;
         state.play(entry, false);
         state.playhead.status = PlaybackStatus::Paused;
         state.paused_pending = true;
@@ -1450,6 +1466,134 @@ mod tests {
         let queued = player.snapshot().playhead.epoch;
         assert!(player.report_ended(queued));
         assert_eq!(player.snapshot().playhead.entry, Some(ids[1]));
+    }
+
+    fn insert_named(player: &Player, tab: PlaylistId, names: &[&str]) -> Vec<EntryId> {
+        player
+            .apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: names
+                    .iter()
+                    .map(|&name| ddb_playlist::uri_track(name))
+                    .collect(),
+            })
+            .unwrap();
+        player
+            .snapshot()
+            .tabs
+            .iter()
+            .find(|row| row.id == tab)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    fn finish(player: &Player, expected: EntryId) {
+        let head = player.snapshot().playhead;
+        assert_eq!(head.entry, Some(expected));
+        assert!(player.report_ready(head.epoch, 44_100, Some(1_000), true));
+        assert!(player.report_ended(head.epoch));
+    }
+
+    #[test]
+    fn queue_continues_the_interrupted_playlist() {
+        for cross_tab in [false, true] {
+            for use_next in [false, true] {
+                let player = Player::new();
+                let songs = player.snapshot().active.unwrap();
+                let (ids, queued, queue_tab) = if cross_tab {
+                    let ids = insert_named(&player, songs, &["A", "B", "C", "D"]);
+                    let queue_tab = player.create_tab("Requests").unwrap();
+                    (
+                        ids,
+                        insert_named(&player, queue_tab, &["X", "Y"])[0],
+                        Some(queue_tab),
+                    )
+                } else {
+                    let ids = insert_named(&player, songs, &["A", "B", "C", "D", "X", "Y"]);
+                    let queued = ids[4];
+                    (ids, queued, None)
+                };
+                player.try_command(Command::PlayEntry(ids[0])).unwrap();
+                finish(&player, ids[0]);
+                player.enqueue(&[queued]).unwrap();
+                finish(&player, ids[1]);
+                if let Some(tab) = queue_tab {
+                    player
+                        .try_command(Command::Select {
+                            tab,
+                            entries: vec![queued],
+                        })
+                        .unwrap();
+                    // Invalidate the order cache while playing X. The next two
+                    // entries must still follow the original tab, not the visible one.
+                    player.rename_tab(tab, "Incoming".into()).unwrap();
+                }
+                if use_next {
+                    let head = player.snapshot().playhead;
+                    assert_eq!(head.entry, Some(queued));
+                    player.try_command(Command::Next).unwrap();
+                    assert!(!player.report_ended(head.epoch));
+                } else {
+                    finish(&player, queued);
+                }
+                finish(&player, ids[2]);
+                assert_eq!(player.snapshot().playhead.entry, Some(ids[3]));
+                assert_eq!(player.snapshot().active, queue_tab.or(Some(songs)));
+                assert!(player.snapshot().queue.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stop_after_moves_selection_and_preserves_the_queue_return() {
+        for stale_queue_tail in [false, true] {
+            let player = Player::new();
+            let songs = player.snapshot().active.unwrap();
+            let ids = insert_named(&player, songs, &["A", "B", "C", "D", "E"]);
+            let requests = player.create_tab("Requests").unwrap();
+            let queued = insert_named(&player, requests, &["X", "Y"]);
+            player.try_command(Command::PlayEntry(ids[0])).unwrap();
+            player.set_stop_after(StopAfter::Track);
+
+            // An explicit Next skips the current track without triggering the stop.
+            player.try_command(Command::Next).unwrap();
+            finish(&player, ids[1]);
+            let stopped = player.snapshot();
+            assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(stopped.tabs[0].selected.as_ref(), &[ids[2]]);
+            player.try_command(Command::Play).unwrap();
+            assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
+
+            player.set_stop_after(StopAfter::Track);
+            player.enqueue(&queued).unwrap();
+            finish(&player, ids[2]);
+            let stopped = player.snapshot();
+            assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(stopped.tabs[1].selected.as_ref(), &queued[..1]);
+            assert_eq!(stopped.queue.as_ref(), queued.as_slice());
+
+            player.try_command(Command::Play).unwrap();
+            assert_eq!(player.snapshot().playhead.entry, Some(queued[0]));
+            player.set_stop_after(StopAfter::Queue);
+            if stale_queue_tail {
+                player.remove_entries(requests, &queued[1..]).unwrap();
+                finish(&player, queued[0]);
+            } else {
+                finish(&player, queued[0]);
+                finish(&player, queued[1]);
+            }
+            let stopped = player.snapshot();
+            assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(stopped.tabs[0].selected.as_ref(), &[ids[3]]);
+            assert!(stopped.queue.is_empty());
+            player.try_command(Command::Next).unwrap();
+            finish(&player, ids[3]);
+            assert_eq!(player.snapshot().playhead.entry, Some(ids[4]));
+        }
     }
 
     #[test]

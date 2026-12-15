@@ -268,7 +268,6 @@ impl Player {
         state.all_tabs = session.all_tabs;
         state.playhead.linear_gain = session.gain.clamp(0.0, 4.0);
         if let Some((id, offset)) = session.current.filter(|(id, _)| ids.contains(id)) {
-            state.next_after_stop = Some(EntryId(id));
             state.resume = Some((EntryId(id), offset));
         }
         for (id, at, record) in session.history.into_iter().rev().take(LOG_LIMIT).rev() {
@@ -336,10 +335,14 @@ mod tests {
             .apply(Command::Insert {
                 tab: PlaylistId(1),
                 at: None,
-                tracks: vec![ddb_playlist::uri_track("sine.wav")],
+                tracks: ["intro.wav", "sine.wav"]
+                    .into_iter()
+                    .map(ddb_playlist::uri_track)
+                    .collect(),
             })
             .unwrap();
-        player.apply(Command::Play).unwrap();
+        let current = player.snapshot().tabs[0].entries[1].id;
+        player.apply(Command::PlayEntry(current)).unwrap();
         let epoch = player.snapshot().playhead.epoch;
         assert!(player.report_ready(epoch, 48000, Some(96000), true));
         assert!(player.report_position(epoch, 26400));
@@ -351,6 +354,13 @@ mod tests {
         assert!(restored.resume_paused().unwrap());
         let head = restored.snapshot().playhead;
         assert_eq!(head.status, PlaybackStatus::Paused);
+        assert_eq!(head.entry, Some(current));
+        assert_eq!(head.position_frames, 26400);
+        let restored = Player::load_session(&path).unwrap();
+        restored.apply(Command::Play).unwrap();
+        let head = restored.snapshot().playhead;
+        assert_eq!(head.status, PlaybackStatus::Buffering);
+        assert_eq!(head.entry, Some(current));
         assert_eq!(head.position_frames, 26400);
     }
 
