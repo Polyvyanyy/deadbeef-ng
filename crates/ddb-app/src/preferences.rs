@@ -758,6 +758,35 @@ mod gtk_settings {
             })
         }
 
+        pub fn playlist_picker_folder(&self) -> io::Result<Option<PathBuf>> {
+            let prefs = Preferences::load(&self.path)?;
+            Ok(prefs
+                .components
+                .get("playlist_picker")
+                .and_then(|values| values.get("last_folder"))
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && path.is_dir()))
+        }
+
+        pub fn remember_playlist_picker_folder(&self, folder: &std::path::Path) -> io::Result<()> {
+            let text = folder
+                .to_str()
+                .filter(|_| folder.is_absolute() && folder.is_dir())
+                .ok_or_else(|| error("Choose an existing local playlist folder"))?;
+            let mut prefs = Preferences::load(&self.path)?;
+            let previous = prefs
+                .components
+                .get("playlist_picker")
+                .and_then(|values| values.get("last_folder"))
+                .and_then(|value| value.as_str());
+            if previous != Some(text) {
+                prefs.set(Some("playlist_picker"), "last_folder", text.into());
+                prefs.save(&self.path)?;
+            }
+            Ok(())
+        }
+
         pub fn save_cue_discovery(
             &self,
             settings: ddb_gtk4::files::CueDiscoverySettings,

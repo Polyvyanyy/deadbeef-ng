@@ -633,6 +633,20 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 FileRequest::OpenPlaylist(path) => {
                     p.open_playlist(&path)?;
                 }
+                FileRequest::PlaylistPickerFolder => {
+                    return Ok(FileReply::PlaylistPickerFolder(
+                        self.preferences
+                            .as_ref()
+                            .map(crate::preferences::Settings::playlist_picker_folder)
+                            .transpose()?
+                            .flatten(),
+                    ));
+                }
+                FileRequest::RememberPlaylistPickerFolder(folder) => {
+                    if let Some(settings) = &self.preferences {
+                        settings.remember_playlist_picker_folder(&folder)?;
+                    }
+                }
                 FileRequest::Add(paths) => add(p, paths, true)?,
                 FileRequest::MigrationPreview(inputs) => {
                     let wizard = self
@@ -822,6 +836,37 @@ mod tests {
     use super::*;
     use ddb_gtk4::files::{FileControl, FileReply, FileRequest, SaveRequest};
     use std::sync::Arc;
+
+    #[test]
+    fn playlist_picker_location_persists_and_drops_a_missing_directory() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let initial = tmp.path().join("save");
+        let next = initial.join("nested");
+        std::fs::create_dir_all(&next)?;
+        let preferences = tmp.path().join("profiles/preferences.json");
+        let service = || {
+            GtkFiles::new(Arc::new(Player::new())).with_preferences(
+                crate::preferences::Settings::new(preferences.clone(), ddb_cli::Output::Null),
+            )
+        };
+        let get = |files: &GtkFiles| match files.execute(FileRequest::PlaylistPickerFolder) {
+            Ok(FileReply::PlaylistPickerFolder(folder)) => folder,
+            reply => panic!("unexpected folder reply: {reply:?}"),
+        };
+        let remember = |files: &GtkFiles, path: &std::path::Path| {
+            files.execute(FileRequest::RememberPlaylistPickerFolder(path.to_owned()))
+        };
+        let before = service();
+        assert_eq!(get(&before), None);
+        assert!(remember(&before, &initial).is_ok());
+        assert!(remember(&before, &next).is_ok());
+        assert_eq!(get(&service()), Some(next.clone()));
+        assert!(remember(&before, std::path::Path::new("relative")).is_err());
+        assert_eq!(get(&service()), Some(next.clone()));
+        std::fs::remove_dir(next)?;
+        assert_eq!(get(&service()), None);
+        Ok(())
+    }
 
     #[test]
     fn clipboard_service_accepts_only_native_data_at_the_captured_position() -> io::Result<()> {

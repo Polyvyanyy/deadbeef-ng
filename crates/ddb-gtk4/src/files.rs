@@ -23,6 +23,8 @@ pub enum FileRequest {
         tab: PlaylistId,
     },
     OpenPlaylist(PathBuf),
+    PlaylistPickerFolder,
+    RememberPlaylistPickerFolder(PathBuf),
     Add(Vec<PathBuf>),
     NewTab,
     LoadActiveLayout,
@@ -194,6 +196,7 @@ pub struct SaveRequest {
 pub enum FileReply {
     Done,
     ActiveLayout(Option<String>),
+    PlaylistPickerFolder(Option<PathBuf>),
     Info {
         source: Option<PathBuf>,
         dirty: bool,
@@ -1032,6 +1035,32 @@ async fn pick_save_options(
     .await
 }
 
+async fn playlist_picker_folder(
+    service: &Arc<dyn FileControl>,
+    source: Option<&Path>,
+) -> Option<PathBuf> {
+    // Save As for a bound tab always starts beside that tab's own file.
+    if let Some(folder) = source.and_then(Path::parent).filter(|p| p.is_absolute()) {
+        return Some(folder.to_path_buf());
+    }
+    match ask(service.clone(), FileRequest::PlaylistPickerFolder).await {
+        Ok(FileReply::PlaylistPickerFolder(folder)) => folder,
+        _ => None,
+    }
+}
+
+async fn remember_playlist_choice(service: &Arc<dyn FileControl>, path: &Path) {
+    if let Some(folder) = path.parent().filter(|p| p.is_absolute()) {
+        // This convenience preference must not block opening or saving the
+        // selected file if the profile directory is temporarily unwritable.
+        let _ = ask(
+            service.clone(),
+            FileRequest::RememberPlaylistPickerFolder(folder.to_path_buf()),
+        )
+        .await;
+    }
+}
+
 async fn operate(
     operation: Operation,
     window: gtk::ApplicationWindow,
@@ -1077,10 +1106,14 @@ async fn operate(
                 .title("Open playlist")
                 .modal(true)
                 .build();
+            if let Some(folder) = playlist_picker_folder(&service, None).await {
+                dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+            }
             let Ok(file) = dialog.open_future(Some(&window)).await else {
                 return Ok(false);
             };
             let path = file.path().ok_or("Select a local playlist")?;
+            remember_playlist_choice(&service, &path).await;
             ask(service, FileRequest::OpenPlaylist(path)).await?;
         }
         Operation::Save | Operation::SaveAs | Operation::Close => {
@@ -1164,7 +1197,7 @@ async fn operate(
                     .title("Save playlist as")
                     .modal(true)
                     .build();
-                if let Some(folder) = source.as_ref().and_then(|path| path.parent()) {
+                if let Some(folder) = playlist_picker_folder(&service, source.as_deref()).await {
                     dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
                 }
                 let suggestion = source
@@ -1177,6 +1210,7 @@ async fn operate(
                     return Ok(false);
                 };
                 let path = file.path().ok_or("Select a local destination")?;
+                remember_playlist_choice(&service, &path).await;
                 if !path
                     .extension()
                     .and_then(|ext| ext.to_str())
