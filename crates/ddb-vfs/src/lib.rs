@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use ddb_plugin_api::{Media, VfsProvider};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -29,13 +29,31 @@ pub fn local_path(uri: &str) -> io::Result<PathBuf> {
     }
 }
 
+fn open_regular(path: &Path) -> io::Result<File> {
+    if !path.metadata()?.is_file() {
+        return Err(unsupported("not a regular media file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(unsupported("not a regular media file"));
+    }
+    Ok(file)
+}
+
 struct Local {
     file: File,
     len: u64,
 }
 impl Local {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = open_regular(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(unsupported("not a regular media file"));
@@ -148,7 +166,7 @@ pub fn zip_uri(archive: &Path, entry: &str) -> io::Result<String> {
     Ok(url.into())
 }
 
-fn split_archive(uri: &str) -> io::Result<(PathBuf, String)> {
+pub fn zip_parts(uri: &str) -> io::Result<(PathBuf, String)> {
     let url = Url::parse(uri).map_err(io::Error::other)?;
     if url.scheme() != "zip" || url.host_str() != Some("local") {
         return Err(invalid("invalid ZIP URI"));
@@ -175,7 +193,7 @@ fn regular_zip_file(entry: &zip::read::ZipFile<'_>) -> bool {
 }
 
 pub fn list_zip(path: &Path) -> io::Result<Vec<String>> {
-    let mut zip = zip::ZipArchive::new(File::open(path)?).map_err(zip_err)?;
+    let mut zip = zip::ZipArchive::new(open_regular(path)?).map_err(zip_err)?;
     if zip.len() > ARCHIVE_ENTRIES {
         return Err(invalid("ZIP entry count exceeds limit"));
     }
@@ -193,8 +211,8 @@ pub fn list_zip(path: &Path) -> io::Result<Vec<String>> {
 }
 
 fn open_zip(uri: &str) -> io::Result<Box<dyn Media>> {
-    let (path, name) = split_archive(uri)?;
-    let file = File::open(&path)?;
+    let (path, name) = zip_parts(uri)?;
+    let file = open_regular(&path)?;
     let file_len = file.metadata()?.len();
     let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
     if archive.len() > ARCHIVE_ENTRIES {
@@ -329,26 +347,55 @@ fn response_err(e: ureq::Error) -> io::Error {
     }
 }
 
-impl Http {
-    fn connect(url: &str, timeout: Duration) -> io::Result<Self> {
-        let parsed = Url::parse(url).map_err(io::Error::other)?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(unsupported("unsupported stream protocol"));
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(invalid("credentials in media URL are unsupported"));
-        }
-        let client = ureq::AgentBuilder::new()
-            .timeout_connect(timeout)
-            .timeout_read(timeout)
-            .redirects(5)
-            .build();
+fn validate_http_target(url: &Url) -> io::Result<()> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(unsupported("unsupported stream protocol"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid("credentials in media URL are unsupported"));
+    }
+    Ok(())
+}
+
+fn initial_response(client: &ureq::Agent, mut url: Url) -> io::Result<(Url, ureq::Response)> {
+    for _ in 0..=5 {
+        validate_http_target(&url)?;
         let response = client
-            .get(url)
+            .get(url.as_str())
             .set("Icy-MetaData", "1")
             .set("Accept-Encoding", "identity")
             .call()
             .map_err(response_err)?;
+        if response.status() == 200 {
+            return Ok((url, response));
+        }
+        if !matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
+            return Err(invalid(format!(
+                "unexpected HTTP status {}",
+                response.status()
+            )));
+        }
+        let location = response
+            .header("Location")
+            .ok_or_else(|| invalid("media redirect without a location"))?;
+        let next = url.join(location).map_err(io::Error::other)?;
+        if url.scheme() == "https" && next.scheme() != "https" {
+            return Err(invalid("media redirect would downgrade HTTPS"));
+        }
+        url = next;
+    }
+    Err(invalid("too many media redirects"))
+}
+
+impl Http {
+    fn connect(url: &str, timeout: Duration) -> io::Result<Self> {
+        let parsed = Url::parse(url).map_err(io::Error::other)?;
+        let client = ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .redirects(0)
+            .build();
+        let (url, response) = initial_response(&client, parsed)?;
         let length = response
             .header("Content-Length")
             .and_then(|s| s.parse().ok());
@@ -388,7 +435,7 @@ impl Http {
         };
         Ok(Self {
             client,
-            url: url.to_owned(),
+            url: url.into(),
             input,
             info,
             position: 0,
@@ -431,6 +478,12 @@ impl Seek for Http {
             request = request.set("If-Range", value);
         }
         let response = request.call().map_err(response_err)?;
+        if response
+            .header("Content-Encoding")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+        {
+            return Err(invalid("encoded HTTP range response"));
+        }
         let expected = response
             .header("Content-Range")
             .and_then(|s| s.strip_prefix("bytes "))
@@ -534,6 +587,65 @@ mod tests {
             assert!(reader.seek(SeekFrom::Start(9)).is_err());
         }
     }
+
+    #[test]
+    fn http_range_request_repositions_byte_reader() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            thread,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for (offset, body) in [(None, "abcdefgh"), (Some(4), "efgh")] {
+                let (mut socket, _) = server.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut reader = BufReader::new(&socket);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    req.push(line.trim().to_ascii_lowercase());
+                }
+                if let Some(start) = offset {
+                    assert!(req
+                        .iter()
+                        .any(|line| line == &format!("range: bytes={start}-")));
+                    assert!(req.iter().any(|line| line == "if-range: \"media-v1\""));
+                    write!(
+                        socket,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-7/8\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    write!(socket, "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\n").unwrap();
+                }
+                write!(
+                    socket,
+                    "Content-Length: {}\r\nETag: \"media-v1\"\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut media = Vfs::new(Duration::from_secs(2))
+            .open(&format!("http://{address}/file"))
+            .unwrap();
+        let mut sample = [0; 2];
+        media.read_exact(&mut sample).unwrap();
+        assert_eq!(&sample, b"ab");
+        assert_eq!(media.byte_len(), Some(8));
+        assert_eq!(media.seek(SeekFrom::Start(4)).unwrap(), 4);
+        media.read_exact(&mut sample).unwrap();
+        assert_eq!(&sample, b"ef");
+        handle.join().unwrap();
+    }
+
     #[test]
     fn icy_metadata_is_not_audio() {
         let mut raw = b"abc\x02".to_vec();

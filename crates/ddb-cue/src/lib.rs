@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod flac;
+pub use flac::read_flac_cuesheet;
+
 use ddb_plugin_api::{CueRef, TagMap, Track, TrackKey, TrackRange};
 use encoding_rs::{Encoding, UTF_8};
 use std::{collections::BTreeMap, io, path::Path};

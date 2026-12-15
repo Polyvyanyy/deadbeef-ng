@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod dsf;
+
 use ddb_plugin_api::{Media, MetadataProvider, TagMap, TrackKey};
 use lofty::{
     config::{ParseOptions, WriteOptions},
@@ -126,7 +128,28 @@ fn parse<R: Read + Seek>(source: R, options: &Options) -> io::Result<TaggedFile>
         .map_err(error)
 }
 
-fn metadata(parsed: &TaggedFile, options: &Options) -> Metadata {
+fn id3v23_values<'a>(key: &str, value: &'a str) -> Vec<&'a str> {
+    if !matches!(
+        key,
+        "artist" | "artists" | "album artist" | "composer" | "genre" | "lyricist"
+    ) {
+        return vec![value];
+    }
+    let mut at = 0;
+    let mut values = Vec::new();
+    for (offset, separator) in value.match_indices(" / ") {
+        let after = offset + separator.len();
+        if value[at..offset].trim().is_empty() || value[after..].trim().is_empty() {
+            continue;
+        }
+        values.push(&value[at..offset]);
+        at = after;
+    }
+    values.push(&value[at..]);
+    values
+}
+
+fn metadata(parsed: &TaggedFile, options: &Options, id3v23: bool) -> Metadata {
     let mut tags = TagMap::new();
     let mut artwork = Vec::new();
     let mut sources: Vec<_> = parsed.tags().iter().collect();
@@ -157,10 +180,18 @@ fn metadata(parsed: &TaggedFile, options: &Options) -> Metadata {
                 {
                     key = "band".into();
                 }
+                let canonical = key.clone();
                 let values = fields.entry(key).or_default();
                 for value in value.split_terminator('\0') {
-                    if !values.iter().any(|old| old == value) {
-                        values.push(value.to_owned());
+                    let parts = if id3v23 && tag.tag_type() == TagType::Id3v2 {
+                        id3v23_values(&canonical, value)
+                    } else {
+                        vec![value]
+                    };
+                    for part in parts {
+                        if !values.iter().any(|old| old == part) {
+                            values.push(part.to_owned());
+                        }
                     }
                 }
             }
@@ -196,9 +227,19 @@ fn metadata(parsed: &TaggedFile, options: &Options) -> Metadata {
     }
 }
 
-pub fn read<R: Read + Seek>(source: R, options: &Options) -> io::Result<Metadata> {
+pub fn read<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<Metadata> {
+    if let Some(tagged) = dsf::read(&mut source, options)? {
+        return Ok(tagged);
+    }
+    let mut prefix = [0; 4];
+    let id3v23 = match source.read_exact(&mut prefix) {
+        Ok(()) => &prefix == b"ID3\x03",
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error),
+    };
+    source.rewind()?;
     let parsed = parse(source, options)?;
-    Ok(metadata(&parsed, options))
+    Ok(metadata(&parsed, options, id3v23))
 }
 
 pub fn read_path(path: &Path, options: &Options) -> io::Result<Metadata> {
@@ -226,8 +267,53 @@ pub struct Edit {
     pub target: Option<TagSource>,
 }
 
+fn apply_tags(tag: &mut Tag, edits: &TagMap) -> io::Result<()> {
+    let format = tag.tag_type();
+    for (canonical, values) in edits {
+        let canonical = canonical.to_lowercase();
+        let mut key = item_key(format, &canonical);
+        if let ItemKey::Unknown(raw) = &mut key {
+            if format == TagType::VorbisComments {
+                *raw = raw.to_uppercase();
+            }
+        }
+        if key.map_key(format, true).is_none() {
+            return Err(invalid("field is not writable in selected tag format"));
+        }
+        let normalized = name(&key);
+        // Vorbis and APE keys are case-insensitive, including keys unknown to
+        // the portable table. Replace aliases rather than storing a second field.
+        tag.retain(|item| {
+            item.key() != &key && !name(item.key()).eq_ignore_ascii_case(&normalized)
+        });
+        for value in values {
+            if value.contains('\0') {
+                return Err(invalid("tag values must not contain NUL"));
+            }
+            let item = TagItem::new(key.clone(), ItemValue::Text(value.to_owned()));
+            if matches!(key, ItemKey::Unknown(_)) {
+                if matches!(
+                    format,
+                    TagType::Id3v1 | TagType::RiffInfo | TagType::AiffText
+                ) {
+                    return Err(invalid("arbitrary tag keys unsupported by selected format"));
+                }
+                tag.push_unchecked(item);
+            } else if !tag.push(item) {
+                return Err(invalid("field is not writable in selected tag format"));
+            }
+        }
+    }
+    Ok(())
+}
 pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
     let path = fs::canonicalize(path)?;
+    if !fs::metadata(&path)?.is_file() {
+        return Err(invalid("not a regular media file"));
+    }
+    if dsf::write(&path, edit)? {
+        return Ok(());
+    }
     let file = fs::File::open(&path)?;
     let original = file.metadata()?;
     if !original.is_file() || original.permissions().readonly() {
@@ -255,30 +341,7 @@ pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
     let tag = parsed
         .tag_mut(format)
         .ok_or_else(|| invalid("cannot create tag"))?;
-    for (canonical, values) in &edit.tags {
-        let key = item_key(format, canonical);
-        if key.map_key(format, true).is_none() {
-            return Err(invalid("field is not writable in selected tag format"));
-        }
-        tag.remove_key(&key);
-        for value in values {
-            if value.contains('\0') {
-                return Err(invalid("tag values must not contain NUL"));
-            }
-            let item = TagItem::new(key.clone(), ItemValue::Text(value.to_owned()));
-            if matches!(key, ItemKey::Unknown(_)) {
-                if matches!(
-                    format,
-                    TagType::Id3v1 | TagType::RiffInfo | TagType::AiffText
-                ) {
-                    return Err(invalid("arbitrary tag keys unsupported by selected format"));
-                }
-                tag.push_unchecked(item);
-            } else if !tag.push(item) {
-                return Err(invalid("field is not writable in selected tag format"));
-            }
-        }
-    }
+    apply_tags(tag, &edit.tags)?;
     if let Some(artwork) = &edit.artwork {
         if !matches!(
             format,
@@ -417,6 +480,32 @@ mod tests {
         assert_eq!(found.tags["title"], ["Title"]);
         assert_eq!(found.sample_rate, Some(44100));
     }
+    #[test]
+    fn replacing_unmapped_vorbis_field_uses_case_insensitive_identity() {
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.push_unchecked(TagItem::new(
+            ItemKey::Unknown("CUESHEET".into()),
+            ItemValue::Text("old".into()),
+        ));
+        apply_tags(
+            &mut tag,
+            &TagMap::from([("cuesheet".into(), vec!["new".into()])]),
+        )
+        .unwrap();
+        assert_eq!(tag.items().count(), 1);
+        assert_eq!(tag.items().next().unwrap().value().text(), Some("new"));
+    }
+
+    #[test]
+    fn legacy_id3_artist_values_split_spaced_slashes_only() {
+        assert_eq!(
+            id3v23_values("artist", "AC/DC / Другой"),
+            ["AC/DC", "Другой"]
+        );
+        assert_eq!(id3v23_values("artist", " / Single"), [" / Single"]);
+        assert_eq!(id3v23_values("title", "Up / Down"), ["Up / Down"]);
+    }
+
     #[test]
     fn guess_tags_and_popm_roundtrip() {
         let tags = guess_tags(

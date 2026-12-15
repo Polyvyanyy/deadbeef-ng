@@ -1,0 +1,384 @@
+use super::*;
+use ddb_plugin_api::{PlaylistFormat, TrackRange};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+    time::{Duration, SystemTime},
+};
+
+const SESSION_LIMIT: u64 = 256 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct Key {
+    uri: String,
+    stream: Option<u32>,
+    start: u64,
+    end: Option<u64>,
+}
+
+impl From<&TrackKey> for Key {
+    fn from(key: &TrackKey) -> Self {
+        Self {
+            uri: key.uri.clone(),
+            stream: key.stream,
+            start: key.range.start,
+            end: key.range.end,
+        }
+    }
+}
+impl TryFrom<Key> for TrackKey {
+    type Error = io::Error;
+    fn try_from(key: Key) -> io::Result<Self> {
+        Ok(Self {
+            uri: key.uri,
+            stream: key.stream,
+            range: TrackRange::new(key.start, key.end)?,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SaveOrigin {
+    path: PathBuf,
+    entries: Vec<Key>,
+}
+#[derive(Serialize, Deserialize)]
+struct SaveTab {
+    id: u64,
+    name: String,
+    ids: Vec<u64>,
+    tracks: serde_json::Value,
+    selected: Vec<u64>,
+    manual: Vec<u64>,
+    origin: Option<SaveOrigin>,
+    locked: bool,
+    duplicate_filter: bool,
+    sort: Option<(String, bool)>,
+}
+#[derive(Serialize, Deserialize)]
+struct Session {
+    version: u32,
+    tabs: Vec<SaveTab>,
+    active: u64,
+    queue: Vec<u64>,
+    current: Option<(u64, u64)>,
+    gain: f64,
+    shuffle: u8,
+    repeat: u8,
+    all_tabs: bool,
+    history: Vec<(u64, u64, serde_json::Value)>,
+}
+
+fn pack_tracks(tracks: &[Track]) -> io::Result<serde_json::Value> {
+    serde_json::from_slice(&ddb_playlist::Format::Json.export(tracks, "", false)?)
+        .map_err(io::Error::other)
+}
+
+fn unpack_tracks(value: &serde_json::Value) -> io::Result<Vec<Track>> {
+    ddb_playlist::Format::Json.import(&serde_json::to_vec(value).map_err(io::Error::other)?, "")
+}
+
+impl Player {
+    pub fn save_session(&self, path: &Path) -> io::Result<()> {
+        let (tabs, active, queue, playhead, resume, shuffle, repeat, all_tabs, recent) = {
+            let state = self.lock();
+            (
+                state.tabs.clone(),
+                state.active,
+                state.queue.clone(),
+                state.playhead,
+                state.resume,
+                state.shuffle,
+                state.loop_mode,
+                state.all_tabs,
+                state.recent.clone(),
+            )
+        };
+        let tabs = tabs
+            .values()
+            .map(|tab| -> io::Result<SaveTab> {
+                let rows: Vec<_> = tab
+                    .data
+                    .entries
+                    .iter()
+                    .map(|row| (*row.track).clone())
+                    .collect();
+                Ok(SaveTab {
+                    id: tab.data.id.0,
+                    name: tab.data.title.clone(),
+                    ids: tab.data.entries.iter().map(|row| row.id.0).collect(),
+                    tracks: pack_tracks(&rows)?,
+                    selected: tab.data.selected.iter().map(|id| id.0).collect(),
+                    manual: tab.manual.iter().map(|id| id.0).collect(),
+                    locked: tab.locked,
+                    duplicate_filter: tab.duplicate_filter,
+                    sort: tab.sort.as_ref().map(|s| (s.raw.clone(), s.ascending)),
+                    origin: tab.origin.as_ref().map(|origin| SaveOrigin {
+                        path: origin.path.clone(),
+                        entries: origin.signature.iter().map(Key::from).collect(),
+                    }),
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        let history = recent
+            .iter()
+            .map(|entry| -> io::Result<_> {
+                let at = entry
+                    .timestamp
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                Ok((
+                    entry.entry.id.0,
+                    at,
+                    pack_tracks(std::slice::from_ref(&entry.entry.track))?,
+                ))
+            })
+            .collect::<io::Result<_>>()?;
+        let session = Session {
+            version: 1,
+            active: active.0,
+            queue: queue.into_iter().map(|id| id.0).collect(),
+            tabs,
+            current: playhead
+                .entry
+                .map(|entry| (entry, playhead.position_frames))
+                .or(resume)
+                .map(|(entry, offset)| (entry.0, offset)),
+            gain: playhead.linear_gain,
+            shuffle: shuffle as u8,
+            repeat: repeat as u8,
+            all_tabs,
+            history,
+        };
+        write_json(path, &session)
+    }
+
+    /// Restore session and per-tab save targets, never start output on load.
+    pub fn load_session(path: &Path) -> io::Result<Self> {
+        let session: Session = read_json(path)?;
+        if session.version != 1 || session.tabs.is_empty() || session.tabs.len() > 10_000 {
+            return Err(bad("unsupported session data"));
+        }
+        let mut state = State::new();
+        state.tabs.clear();
+        let mut ids = BTreeSet::new();
+        let mut claimed_paths = BTreeSet::new();
+        let mut highest = 1;
+        for row in session.tabs {
+            let id = PlaylistId(row.id);
+            let mut tab = Tab::new(id, row.name);
+            let tracks = unpack_tracks(&row.tracks)?;
+            if id.0 == 0 || state.tabs.contains_key(&id) || row.ids.len() != tracks.len() {
+                return Err(bad("invalid session playlist"));
+            }
+            highest = highest.max(id.0);
+            let mut entries = Vec::with_capacity(tracks.len());
+            let mut tab_ids = BTreeSet::new();
+            for (id, track) in row.ids.into_iter().zip(tracks) {
+                if id == 0 || !ids.insert(id) {
+                    return Err(bad("duplicate session entry"));
+                }
+                highest = highest.max(id);
+                let id = EntryId(id);
+                tab_ids.insert(id);
+                entries.push(Entry {
+                    id,
+                    track: Arc::new(track),
+                });
+            }
+            tab.manual = row
+                .manual
+                .into_iter()
+                .map(EntryId)
+                .filter(|id| tab_ids.contains(id))
+                .collect();
+            if tab.manual.len() != tab_ids.len()
+                || tab.manual.iter().copied().collect::<BTreeSet<_>>() != tab_ids
+            {
+                tab.manual = entries.iter().map(|e| e.id).collect();
+            }
+            tab.replace(entries);
+            tab.data.selected = row
+                .selected
+                .into_iter()
+                .map(EntryId)
+                .filter(|id| tab_ids.contains(id))
+                .collect();
+            tab.origin = row
+                .origin
+                .map(|origin| -> io::Result<_> {
+                    if !origin.path.is_absolute() || !claimed_paths.insert(origin.path.clone()) {
+                        return Err(bad("invalid or duplicate playlist save path"));
+                    }
+                    Ok(Origin {
+                        path: origin.path,
+                        signature: origin
+                            .entries
+                            .into_iter()
+                            .map(TrackKey::try_from)
+                            .collect::<io::Result<_>>()?,
+                    })
+                })
+                .transpose()?;
+            tab.locked = row.locked;
+            tab.duplicate_filter = row.duplicate_filter;
+            tab.sort = row
+                .sort
+                .map(|(raw, ascending)| -> io::Result<_> {
+                    Ok(Sort {
+                        expression: crate::tf::Program::compile(&raw)?,
+                        raw,
+                        ascending,
+                    })
+                })
+                .transpose()?;
+            state.tabs.insert(id, tab);
+        }
+        state.active = PlaylistId(session.active);
+        if !state.tabs.contains_key(&state.active) {
+            state.active = *state
+                .tabs
+                .keys()
+                .next()
+                .ok_or_else(|| bad("session has no playlists"))?;
+        }
+        state.next_id = highest
+            .checked_add(1)
+            .ok_or_else(|| bad("invalid session entry identifiers"))?;
+        state.queue = session
+            .queue
+            .into_iter()
+            .filter(|id| ids.contains(id))
+            .map(EntryId)
+            .collect();
+        state.shuffle = match session.shuffle {
+            1 => ShuffleMode::Tracks,
+            2 => ShuffleMode::Albums,
+            3 => ShuffleMode::Folders,
+            _ => ShuffleMode::None,
+        };
+        state.loop_mode = match session.repeat {
+            1 => LoopMode::Track,
+            2 => LoopMode::Album,
+            3 => LoopMode::Playlist,
+            _ => LoopMode::None,
+        };
+        state.all_tabs = session.all_tabs;
+        state.playhead.linear_gain = session.gain.clamp(0.0, 4.0);
+        if let Some((id, offset)) = session.current.filter(|(id, _)| ids.contains(id)) {
+            state.next_after_stop = Some(EntryId(id));
+            state.resume = Some((EntryId(id), offset));
+        }
+        for (id, at, record) in session.history.into_iter().rev().take(LOG_LIMIT).rev() {
+            if let Some(track) = unpack_tracks(&record)?.into_iter().next() {
+                let timestamp = SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(at))
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                state.recent.push_back(HistoryEntry {
+                    entry: Entry {
+                        id: EntryId(id),
+                        track: Arc::new(track),
+                    },
+                    timestamp,
+                });
+            }
+        }
+        Ok(Self {
+            state: Mutex::new(state),
+        })
+    }
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let path = if path.exists() {
+        fs::canonicalize(path)?
+    } else {
+        std::path::absolute(path)?
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| bad("missing session directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(existing) = fs::metadata(&path) {
+        temp.as_file().set_permissions(existing.permissions())?;
+    }
+    serde_json::to_writer(&mut temp, value).map_err(io::Error::other)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(SESSION_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SESSION_LIMIT {
+        return Err(bad("session exceeds size limit"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resume_paused_is_opt_in_and_retains_relative_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let player = Player::new();
+        assert!(!player.resume_paused().unwrap());
+        player
+            .apply(Command::Insert {
+                tab: PlaylistId(1),
+                at: None,
+                tracks: vec![ddb_playlist::uri_track("sine.wav")],
+            })
+            .unwrap();
+        player.apply(Command::Play).unwrap();
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48000, Some(96000), true));
+        assert!(player.report_position(epoch, 26400));
+        player.save_session(&path).unwrap();
+        let restored = Player::load_session(&path).unwrap();
+        restored.save_session(&path).unwrap();
+        let restored = Player::load_session(&path).unwrap();
+        assert_eq!(restored.snapshot().playhead.status, PlaybackStatus::Stopped);
+        assert!(restored.resume_paused().unwrap());
+        let head = restored.snapshot().playhead;
+        assert_eq!(head.status, PlaybackStatus::Paused);
+        assert_eq!(head.position_frames, 26400);
+    }
+
+    #[test]
+    fn save_as_target_persists_per_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = Player::new();
+        let a = PlaylistId(1);
+        let b = player.create_tab("Another").unwrap();
+        for (id, song, name) in [(a, "one.flac", "a.json"), (b, "two.flac", "b.json")] {
+            player
+                .apply(Command::Insert {
+                    tab: id,
+                    at: None,
+                    tracks: vec![ddb_playlist::uri_track(song)],
+                })
+                .unwrap();
+            player
+                .save_playlist(id, Some(&dir.path().join(name)), false, false)
+                .unwrap();
+        }
+        let path = dir.path().join("session.json");
+        player.save_session(&path).unwrap();
+        let restored = Player::load_session(&path).unwrap();
+        assert_eq!(restored.snapshot().tabs.len(), 2);
+        assert_eq!(restored.playlist_path(a), player.playlist_path(a));
+        assert_eq!(restored.playlist_path(b), player.playlist_path(b));
+        assert!(!restored.playlist_dirty(b).unwrap());
+        assert_eq!(restored.snapshot().playhead.linear_gain, 1.0);
+    }
+}

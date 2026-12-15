@@ -31,6 +31,8 @@ pub struct Context<'a> {
     pub position_frames: Option<u64>,
     pub rate: u32,
     pub channels: Option<u16>,
+    pub selected_seconds: Option<u64>,
+    pub playback_bitrate: Option<u32>,
     pub playing: bool,
     pub paused: bool,
     pub random_seed: u64,
@@ -213,6 +215,7 @@ struct Eval<'a, 'b> {
     random: u64,
     style: Style,
     steps: usize,
+    value_index: Option<usize>,
 }
 
 impl Program {
@@ -240,6 +243,7 @@ impl Program {
             random: context.random_seed.max(1),
             style: Style::default(),
             steps: 0,
+            value_index: None,
         };
         Ok(eval.nodes(&self.0, false)?.body)
     }
@@ -280,8 +284,23 @@ fn file_stem(s: &str) -> &str {
     let b = basename(s);
     b.rsplit_once('.').map_or(b, |(head, _)| head)
 }
-fn duration(frames: u64, rate: u32) -> Option<u64> {
-    frames.checked_div(u64::from(rate))
+fn frame_millis(frames: u64, rate: u32, round: bool) -> Option<u64> {
+    let rate = u128::from(rate);
+    let amount = u128::from(frames) * 1000 + if round { rate / 2 } else { 0 };
+    amount
+        .checked_div(rate)
+        .and_then(|value| u64::try_from(value).ok())
+}
+fn time_ms(millis: u64) -> String {
+    format!("{}.{:03}", time(millis / 1000), millis % 1000)
+}
+fn precise_seconds(millis: u64, decimals: u8) -> String {
+    if decimals == 2 {
+        let hundredths = millis.saturating_add(5) / 10;
+        format!("{}.{:02}", hundredths / 100, hundredths % 100)
+    } else {
+        format!("{}.{:03}", millis / 1000, millis % 1000)
+    }
 }
 fn time(seconds: u64) -> String {
     if seconds >= 3600 {
@@ -303,7 +322,7 @@ fn crc32(s: &str) -> u32 {
     })
 }
 fn roman(mut n: i128) -> String {
-    if !(1..4000).contains(&n) {
+    if !(1..=100_000).contains(&n) {
         return String::new();
     }
     let mut out = String::new();
@@ -350,9 +369,11 @@ impl Eval<'_, '_> {
         let uri = self.ctx.track.map(|t| t.key.uri.as_str());
         let tag = |names: &[&str]| {
             names.iter().find_map(|name| {
-                self.exact_tag(name)
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.join(", "))
+                let values = self.exact_tag(name).filter(|v| !v.is_empty())?;
+                match self.value_index {
+                    Some(index) if values.len() > 1 => values.get(index).cloned(),
+                    _ => Some(values.join(", ")),
+                }
             })
         };
         let rate = if self.ctx.rate != 0 {
@@ -361,9 +382,22 @@ impl Eval<'_, '_> {
             self.ctx.track.and_then(|t| t.sample_rate).unwrap_or(0)
         };
         let length_frames = self.ctx.track.and_then(|t| t.key.range.len());
-        let length = length_frames
-            .and_then(|n| duration(n, rate))
-            .or_else(|| tag(&["duration"]).and_then(|s| s.parse().ok()));
+        let length_ms = length_frames
+            .and_then(|n| frame_millis(n, rate, true))
+            .or_else(|| tag(&["duration_ms"]).and_then(|s| s.parse().ok()))
+            .or_else(|| {
+                tag(&["duration"])
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|s| s.checked_mul(1000))
+            });
+        let rounded_seconds = length_ms.map(|ms| ms.saturating_add(500) / 1000);
+        let position_ms = self
+            .ctx
+            .position_frames
+            .and_then(|n| frame_millis(n, rate, false));
+        let remaining_ms = position_ms
+            .zip(length_ms)
+            .map(|(pos, total)| total.saturating_sub(pos));
         match name {
             "title" => tag(&["title"]).or_else(|| uri.map(|u| file_stem(u).to_owned())),
             "artist" => tag(&[
@@ -397,31 +431,29 @@ impl Eval<'_, '_> {
             "directoryname" => uri
                 .and_then(|u| path_text(u).rsplit_once('/'))
                 .map(|(head, _)| basename(head).to_owned()),
-            "path" | "path_raw" => uri.map(str::to_owned),
-            "length" => length.map(time),
-            "length_seconds" => length.map(|n| n.to_string()),
+            "path" => uri.map(|u| u.strip_prefix("file://").unwrap_or(u).to_owned()),
+            "_path_raw" | "path_raw" => uri.and_then(|u| {
+                if u.starts_with('/') {
+                    Some(format!("file://{u}"))
+                } else if u.contains("://") {
+                    Some(u.to_owned())
+                } else {
+                    None
+                }
+            }),
+            "length" => rounded_seconds.map(time),
+            "length_seconds" => rounded_seconds.map(|n| n.to_string()),
+            "length_ex" => length_ms.map(time_ms),
+            "length_seconds_fp" => length_ms.map(|ms| precise_seconds(ms, 3)),
             "length_samples" => length_frames.map(|n| n.to_string()),
-            "playback_time" => self
-                .ctx
-                .position_frames
-                .and_then(|n| duration(n, rate))
-                .map(time),
-            "playback_time_seconds" => self
-                .ctx
-                .position_frames
-                .and_then(|n| duration(n, rate))
-                .map(|n| n.to_string()),
-            "playback_time_ms" => self
-                .ctx
-                .position_frames
-                .and_then(|n| n.saturating_mul(1000).checked_div(u64::from(rate)))
-                .map(|n| n.to_string()),
-            "playback_time_remaining" => self
-                .ctx
-                .position_frames
-                .and_then(|n| duration(n, rate))
-                .zip(length)
-                .map(|(a, b)| time(b.saturating_sub(a))),
+            "playback_time" => position_ms.map(|ms| time(ms / 1000)),
+            "playback_time_seconds" => position_ms.map(|ms| precise_seconds(ms, 2)),
+            "playback_time_ms" => position_ms.map(time_ms),
+            "playback_time_remaining" => remaining_ms.map(|ms| time(ms / 1000)),
+            "playback_time_remaining_seconds" => remaining_ms.map(|ms| precise_seconds(ms, 2)),
+            "playback_bitrate" => self.ctx.playback_bitrate.map(|n| n.to_string()),
+            "selection_playback_time" => self.ctx.selected_seconds.map(time),
+            "_deadbeef_version" => Some(env!("CARGO_PKG_VERSION").to_owned()),
             "samplerate" | "sample rate" => (rate != 0).then(|| rate.to_string()),
             "channels" => self
                 .ctx
@@ -503,6 +535,19 @@ impl Eval<'_, '_> {
                 .map_or_else(|| Ok(Value::default()), |nodes| this.nodes(nodes, optional))
         };
         let truth = |x| Value::text("", x);
+        if name == "itematindex" {
+            if args.len() != 2 {
+                return Ok(Value::default());
+            }
+            let i = parse_int(&eval(self, 0)?.body.text);
+            let Ok(i) = usize::try_from(i) else {
+                return Ok(Value::default());
+            };
+            let before = self.value_index.replace(i);
+            let value = self.nodes(&args[1], true);
+            self.value_index = before;
+            return value;
+        }
         if matches!(
             name,
             "if" | "if2" | "if3" | "ifequal" | "ifgreater" | "iflonger" | "select"
@@ -663,7 +708,7 @@ impl Eval<'_, '_> {
                 || a.to_owned(),
                 |i| format!("{}{}", &a[..i], if args.len() > 1 { b } else { " (...)" }),
             ),
-            "hex" => format!("{:0>width$}", format!("{:X}", n(0)), width = count(n(1))),
+            "hex" => format!("{:0>width$}", format!("{:x}", n(0)), width = count(n(1))),
             "num" => format!("{:0width$}", n(0), width = count(n(1))),
             "insert" => {
                 let at = take_chars(a, count(n(2))).len();
@@ -845,19 +890,6 @@ impl Eval<'_, '_> {
                 return Ok(Value::default());
             }
             "year" => a.chars().take(4).collect(),
-            "itematindex" => {
-                let Some(item) = self.ctx.items.get(count(n(0))) else {
-                    return Ok(Value::default());
-                };
-                return Ok(Value::text(
-                    item.tags
-                        .get(b)
-                        .and_then(|v| v.first())
-                        .cloned()
-                        .unwrap_or_default(),
-                    item.tags.contains_key(b),
-                ));
-            }
             "get" => {
                 return Ok(self
                     .variables
@@ -904,6 +936,22 @@ mod tests {
         assert_eq!(eval("$div(5,2)$progress2(3,5,5,★,☆)", &track), "3★★★☆☆");
         assert_eq!(eval("$strcmp(a,a)$if($strcmp(a,a),Y,N)", &track), "Y");
     }
+    #[test]
+    fn index_selects_one_field_value_without_leaking_into_other_fields() {
+        let mut track = ddb_playlist::uri_track("/music/record.flac");
+        track
+            .tags
+            .insert("artist".into(), vec!["Ágnes".into(), "小川".into()]);
+        track.tags.insert("title".into(), vec!["Track".into()]);
+        assert_eq!(
+            eval("$itematindex(1,%artist% - %title%) [%artist%]", &track),
+            "小川 - Track Ágnes, 小川"
+        );
+        assert_eq!(eval("$itematindex(10,%artist%)", &track), "");
+        assert_eq!(eval("$itematindex(10,%title%)", &track), "Track");
+        assert_eq!(eval("$hex(170,4) $roman(4001)", &track), "00aa MMMMI");
+    }
+
     #[test]
     fn bounded_render_and_styles() {
         let track = ddb_playlist::uri_track("test.flac");

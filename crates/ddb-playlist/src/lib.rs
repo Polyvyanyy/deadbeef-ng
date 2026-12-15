@@ -473,14 +473,17 @@ fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
 }
 
 pub fn losses(format: Format, tracks: &[Track]) -> usize {
-    if format == Format::Json {
-        return 0;
-    }
-    tracks.iter().filter(|track| unrepresentable(track)).count()
+    tracks
+        .iter()
+        .filter(|track| !can_represent(format, track))
+        .count()
 }
 
-fn unrepresentable(track: &Track) -> bool {
-    track.cue.is_some() || track.key.stream.is_some() || track.key.range.start != 0
+pub fn can_represent(format: Format, track: &Track) -> bool {
+    format == Format::Json
+        || (track.cue.is_none()
+            && track.key.stream.is_none()
+            && track.key.range == TrackRange::default())
 }
 
 impl PlaylistFormat for Format {
@@ -589,7 +592,7 @@ impl PlaylistFormat for Format {
             out.push_str("#EXTM3U\n");
         }
         let mut count = 0;
-        for track in tracks.iter().filter(|t| !unrepresentable(t)) {
+        for track in tracks.iter().filter(|t| can_represent(*self, t)) {
             count += 1;
             let location = uri(&track.key.uri);
             if location.is_empty() || location.contains(['\r', '\n']) {

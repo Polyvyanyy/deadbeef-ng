@@ -1,3 +1,6 @@
+#[path = "session.rs"]
+pub(crate) mod session;
+
 use crate::*;
 use ddb_plugin_api::TrackKey;
 use std::{
@@ -36,6 +39,7 @@ struct Tab {
 #[derive(Clone)]
 struct Sort {
     expression: crate::tf::Program,
+    raw: String,
     ascending: bool,
 }
 
@@ -186,6 +190,8 @@ struct State {
     queue_return: Option<EntryId>,
     from_queue: bool,
     next_after_stop: Option<EntryId>,
+    resume: Option<(EntryId, u64)>,
+    failed: BTreeSet<EntryId>,
     recent: VecDeque<HistoryEntry>,
     history_cursor: Option<usize>,
     undo: VecDeque<Edit>,
@@ -220,6 +226,8 @@ impl State {
             queue_return: None,
             from_queue: false,
             next_after_stop: None,
+            resume: None,
+            failed: BTreeSet::new(),
             recent: VecDeque::new(),
             history_cursor: None,
             undo: VecDeque::new(),
@@ -456,8 +464,17 @@ impl State {
     fn play(&mut self, entry: Entry, note: bool) {
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
-        self.playhead.position_frames = 0;
         self.playhead.length_frames = entry.track.key.range.len();
+        self.playhead.position_frames = self
+            .resume
+            .take()
+            .filter(|(id, _)| *id == entry.id)
+            .map_or(0, |(_, position)| {
+                self.playhead
+                    .length_frames
+                    .map_or(position, |len| position.min(len))
+            });
+
         self.playhead.rate_hz = entry.track.sample_rate.unwrap_or(0);
         self.playhead.seekable = false;
         self.playhead.status = PlaybackStatus::Buffering;
@@ -645,7 +662,62 @@ impl State {
         }
     }
 
+    fn skip_failed(&mut self, current: EntryId) {
+        self.failed.insert(current);
+        while let Some(id) = self.queue.pop_front() {
+            if !self.failed.contains(&id) {
+                if let Some((_, entry)) = self.entry(id) {
+                    if !self.from_queue {
+                        self.queue_return = self.successor(Some(current), false);
+                    }
+                    self.from_queue = true;
+                    self.play(entry, true);
+                    return;
+                }
+            }
+        }
+        if self.from_queue {
+            self.from_queue = false;
+            if let Some((_, entry)) = self
+                .queue_return
+                .take()
+                .filter(|id| !self.failed.contains(id))
+                .and_then(|id| self.entry(id))
+            {
+                self.play(entry, true);
+                return;
+            }
+        }
+        self.refresh_order();
+        let first = self
+            .order
+            .iter()
+            .position(|id| *id == current)
+            .map_or(0, |index| index + 1);
+        let end = if self.loop_mode == LoopMode::Playlist {
+            first
+        } else {
+            0
+        };
+        let next = self.order[first..]
+            .iter()
+            .chain(self.order[..end].iter())
+            .find(|id| !self.failed.contains(id))
+            .and_then(|id| self.entry(*id));
+        if let Some((_, entry)) = next {
+            self.play(entry, true);
+        } else {
+            self.stop();
+        }
+    }
+
     fn apply(&mut self, command: Command) -> io::Result<()> {
+        if matches!(
+            command,
+            Command::Play | Command::PlayEntry(_) | Command::Stop | Command::Next | Command::Prev
+        ) {
+            self.failed.clear();
+        }
         match command {
             Command::Play | Command::Toggle => match self.playhead.status {
                 PlaybackStatus::Playing | PlaybackStatus::Buffering
@@ -678,6 +750,7 @@ impl State {
             Command::PlayEntry(id) => {
                 let (tab, entry) = self.entry(id).ok_or_else(|| bad("unknown entry"))?;
                 self.next_after_stop = None;
+                self.resume = None;
                 self.queue_return = None;
                 self.from_queue = false;
                 if self.active != tab {
@@ -1003,12 +1076,13 @@ impl Player {
                 .ok_or_else(|| bad("playlist filename is not UTF-8"))?,
         )?;
         ddb_playlist::save(&candidate, &tracks, relative, allow_lossy)?;
-        let signature = if ddb_playlist::losses(fmt, &tracks) == 0 {
-            snapshot.iter().map(|e| e.track.key.clone()).collect()
-        } else {
-            // A lossy export is not a faithful save of the editable tab.
-            return Ok(());
-        };
+        // Keep omitted subtracks unsaved in the tab, but bind the successful
+        // Save As to the newly written file.
+        let signature = snapshot
+            .iter()
+            .filter(|entry| ddb_playlist::can_represent(fmt, &entry.track))
+            .map(|entry| entry.track.key.clone())
+            .collect();
         let mut state = self.lock();
         if let Some(tab) = state.tabs.get_mut(&id) {
             tab.origin = Some(Origin {
@@ -1050,6 +1124,65 @@ impl Player {
         state.changed();
     }
 
+    pub fn remove_entries(&self, id: PlaylistId, entries: &[EntryId]) -> io::Result<()> {
+        let mut state = self.lock();
+        let before = state.editable(id)?.clone();
+        let remove: BTreeSet<_> = entries.iter().copied().collect();
+        if !before
+            .data
+            .entries
+            .iter()
+            .any(|entry| remove.contains(&entry.id))
+        {
+            return Ok(());
+        }
+        let tab = state
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        tab.manual.retain(|entry| !remove.contains(entry));
+        tab.replace(
+            before
+                .data
+                .entries
+                .iter()
+                .filter(|entry| !remove.contains(&entry.id))
+                .cloned()
+                .collect(),
+        );
+        state.remember([(id, before)]);
+        state.changed();
+        Ok(())
+    }
+
+    pub fn copy_entries(
+        &self,
+        source: PlaylistId,
+        destination: PlaylistId,
+        entries: &[EntryId],
+        before: Option<EntryId>,
+    ) -> io::Result<()> {
+        let mut state = self.lock();
+        let source = state
+            .tabs
+            .get(&source)
+            .ok_or_else(|| bad("unknown source playlist"))?;
+        let requested: BTreeSet<_> = entries.iter().copied().collect();
+        let tracks: Vec<_> = source
+            .data
+            .entries
+            .iter()
+            .filter(|entry| requested.contains(&entry.id))
+            .map(|entry| (*entry.track).clone())
+            .collect();
+        if tracks.len() != requested.len() {
+            return Err(bad("unknown source entry"));
+        }
+        state.insert(destination, before, tracks, false)?;
+        state.changed();
+        Ok(())
+    }
+
     pub fn set_playlist_rules(
         &self,
         id: PlaylistId,
@@ -1080,8 +1213,9 @@ impl Player {
             .tabs
             .get_mut(&id)
             .ok_or_else(|| bad("unknown playlist"))?;
-        tab.sort = expression.map(|expression| Sort {
+        tab.sort = expression.zip(pattern).map(|(expression, raw)| Sort {
             expression,
+            raw: raw.to_owned(),
             ascending,
         });
         let mut rows = tab.data.entries.to_vec();
@@ -1136,13 +1270,64 @@ impl Player {
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
             return false;
         }
+        let Some(current) = state.playhead.entry else {
+            return false;
+        };
         state.notify(Event::Failure {
             request_id: RequestId(0),
             reason: reason.into(),
         });
-        state.advance(false);
+        state.skip_failed(current);
         state.changed();
         true
+    }
+
+    /// Preview an uninterrupted sequential continuation without consuming the queue.
+    pub fn continuous_next(&self, current: EntryId) -> Option<Entry> {
+        let state = self.lock();
+        if state.closed
+            || state.playhead.entry != Some(current)
+            || state.loop_mode != LoopMode::None
+            || state.shuffle != ShuffleMode::None
+            || state.stop_after != StopAfter::Off
+            || !state.queue.is_empty()
+            || state.from_queue
+            || state.all_tabs
+        {
+            return None;
+        }
+        state.tabs.values().find_map(|tab| {
+            let entries = &tab.data.entries;
+            let current_position = entries.iter().position(|e| e.id == current)?;
+            entries.get(current_position + 1).cloned()
+        })
+    }
+
+    /// Prepare the saved session at its previous position without beginning playback.
+    pub fn resume_paused(&self) -> io::Result<bool> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "player has shut down",
+            ));
+        }
+        if state.playhead.status != PlaybackStatus::Stopped {
+            return Ok(false);
+        }
+        let Some((id, _)) = state.resume else {
+            return Ok(false);
+        };
+        let Some((_, entry)) = state.entry(id) else {
+            state.resume = None;
+            return Ok(false);
+        };
+        state.next_after_stop = None;
+        state.play(entry, false);
+        state.playhead.status = PlaybackStatus::Paused;
+        state.paused_pending = true;
+        state.changed();
+        Ok(true)
     }
 
     pub fn report_ready(
@@ -1156,6 +1341,7 @@ impl Player {
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() || rate_hz == 0 {
             return false;
         }
+        state.failed.clear();
         state.playhead.rate_hz = rate_hz;
         state.playhead.length_frames = length_frames;
         state.playhead.seekable = seekable;
@@ -1264,6 +1450,31 @@ mod tests {
         let queued = player.snapshot().playhead.epoch;
         assert!(player.report_ended(queued));
         assert_eq!(player.snapshot().playhead.entry, Some(ids[1]));
+    }
+
+    #[test]
+    fn continuous_next_obeys_playback_control_policy() {
+        let (player, _, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0])).unwrap();
+        assert_eq!(player.continuous_next(ids[0]).unwrap().id, ids[1]);
+        player.set_stop_after(StopAfter::Track);
+        assert!(player.continuous_next(ids[0]).is_none());
+        player.set_stop_after(StopAfter::Off);
+        player.enqueue(&[ids[2]]).unwrap();
+        assert!(player.continuous_next(ids[0]).is_none());
+    }
+
+    #[test]
+    fn invalid_streams_do_not_loop_on_repeat_playlist() {
+        let (player, _, ids) = loaded();
+        player.apply(Command::SetLoop(LoopMode::Playlist)).unwrap();
+        player.apply(Command::PlayEntry(ids[0])).unwrap();
+        for id in ids {
+            let head = player.snapshot().playhead;
+            assert_eq!(head.entry, Some(id));
+            assert!(player.report_error(head.epoch, "unavailable"));
+        }
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
     }
 
     #[test]

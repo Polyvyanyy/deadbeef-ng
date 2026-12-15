@@ -9,5 +9,6 @@ license.workspace = true
 [dependencies]
 ddb-plugin-api.workspace = true
 lofty = "=0.22.2"
+id3 = "=1.16.4"
 tempfile = "=3.14.0"
 regex = "1"
