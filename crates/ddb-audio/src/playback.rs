@@ -1054,6 +1054,10 @@ impl Playback {
         Ok(())
     }
 
+    /// Set the requested output rate for PCM processing, or keep the decoder's
+    /// presentation rate with `None`. This does not change the position clock.
+    /// Passthrough and bit-perfect PCM never use the override. A change to the
+    /// active non-exact PCM rate reopens that output from the current position.
     pub fn set_rate_override(&mut self, rate: Option<u32>) -> Result<(), PlaybackError> {
         if rate.is_some_and(|r| !(8_000..=768_000).contains(&r)) {
             return Err(invalid("invalid sample rate override"));
@@ -1062,10 +1066,10 @@ impl Playback {
             return Ok(());
         }
         self.rate_override = rate;
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| !s.wire.is_passthrough())
+        if !self.effects.bit_perfect
+            && self.session.as_ref().is_some_and(|s| {
+                !s.wire.is_passthrough() && s.wire.rate != rate.unwrap_or(s.source.rate)
+            })
         {
             self.seek(self.current.absolute_frames)?;
         }
@@ -1179,6 +1183,7 @@ mod tests {
     #[derive(Default)]
     struct Trace {
         opens: usize,
+        requests: Vec<WireFormat>,
         seeks: Vec<u64>,
         wire: Vec<u8>,
     }
@@ -1223,6 +1228,7 @@ mod tests {
     }
 
     struct FloatPcm {
+        rate: u32,
         samples: Vec<f32>,
         at: usize,
     }
@@ -1230,7 +1236,7 @@ mod tests {
     impl Decoder for FloatPcm {
         fn format(&self) -> Format {
             Format {
-                rate: 48_000,
+                rate: self.rate,
                 channels: 1,
                 channel_mask: 0,
                 encoding: Encoding::F32,
@@ -1269,6 +1275,7 @@ mod tests {
     #[derive(Default)]
     struct Harness {
         trace: Arc<Mutex<Trace>>,
+        reject_rate: Option<u32>,
         source: Option<Box<dyn Render>>,
         active: bool,
     }
@@ -1280,9 +1287,19 @@ mod tests {
         fn open(&mut self, _: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
             assert!(matches!(
                 requested.encoding,
-                WireEncoding::S32Le | WireEncoding::F32Le
+                WireEncoding::S32Le
+                    | WireEncoding::F32Le
+                    | WireEncoding::DopS32Le
+                    | WireEncoding::NativeDsd {
+                        word: DsdWord::U32Le,
+                        order: BitOrder::MsbFirst,
+                    }
             ));
             let mut trace = self.trace.lock().unwrap();
+            trace.requests.push(requested);
+            if self.reject_rate == Some(requested.rate) {
+                return Err(OutputError::Unsupported(requested));
+            }
             trace.opens += 1;
             trace.wire.clear();
             Ok(())
@@ -1397,6 +1414,171 @@ mod tests {
     }
 
     #[test]
+    fn pcm_rate_override_changes_transport_without_changing_the_position_clock() {
+        const FRAMES: u64 = 200;
+        for (presentation, override_rate, wire_rate, wire_frames) in [
+            (44_100, None, 44_100, 200),
+            (44_100, Some(88_200), 88_200, 400),
+            (48_000, Some(192_000), 192_000, 800),
+            (48_000, Some(96_000), 96_000, 400),
+        ] {
+            let sink = Harness::default();
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+            playback.set_rate_override(override_rate).unwrap();
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(FloatPcm {
+                        rate: presentation,
+                        samples: vec![0.5; FRAMES as usize],
+                        at: 0,
+                    }),
+                    TrackRange::new(0, Some(FRAMES)).unwrap(),
+                )
+                .unwrap();
+            playback.poll().unwrap();
+            if override_rate.is_none() {
+                playback.set_rate_override(Some(presentation)).unwrap();
+                assert!(playback.set_rate_override(Some(7_999)).is_err());
+                assert!(playback.set_rate_override(Some(768_001)).is_err());
+            }
+            wait_eof(&mut playback);
+            let position = playback.poll().unwrap();
+            assert_eq!(position.rate_hz, presentation);
+            assert_eq!(position.absolute_frames, FRAMES);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.requests[0].rate, wire_rate);
+            assert_eq!(trace.requests[0].encoding, WireEncoding::F32Le);
+            assert_eq!(trace.wire.len(), 4 * wire_frames);
+            assert!(trace
+                .wire
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .any(|sample| (sample - 0.5).abs() < 0.01));
+        }
+    }
+
+    #[test]
+    fn incompatible_rate_override_does_not_open_at_the_source_rate() {
+        let sink = Harness {
+            reject_rate: Some(96_000),
+            ..Default::default()
+        };
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        playback.set_rate_override(Some(8_000)).unwrap();
+        playback.set_rate_override(Some(768_000)).unwrap();
+        playback.set_rate_override(Some(96_000)).unwrap();
+        let error = playback.play(
+            EntryId(1),
+            Box::new(FloatPcm {
+                rate: 44_100,
+                samples: vec![0.5],
+                at: 0,
+            }),
+            TrackRange::default(),
+        );
+        assert!(matches!(
+            error,
+            Err(PlaybackError::Output(OutputError::Unsupported(format))) if format.rate == 96_000
+        ));
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 0);
+        assert_eq!(trace.requests.len(), 2);
+        assert!(trace.requests.iter().all(|format| format.rate == 96_000));
+    }
+
+    struct Dsd64 {
+        octet: usize,
+    }
+    impl Dsd64 {
+        const OCTETS: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0xfe, 0xdc, 0xba, 0x98];
+    }
+    impl Decoder for Dsd64 {
+        fn format(&self) -> Format {
+            Format {
+                rate: 2_822_400,
+                channels: 1,
+                channel_mask: 0,
+                encoding: Encoding::DsdMsb,
+            }
+        }
+
+        fn total_frames(&self) -> Option<u64> {
+            Some(Self::OCTETS.len() as u64 * 8)
+        }
+
+        fn position(&self) -> u64 {
+            self.octet as u64 * 8
+        }
+
+        fn seek(&mut self, absolute: u64) -> io::Result<()> {
+            if absolute % 8 != 0 || absolute / 8 > Self::OCTETS.len() as u64 {
+                return Err(io::Error::other("test DSD seek outside complete octets"));
+            }
+            self.octet = (absolute / 8) as usize;
+            Ok(())
+        }
+
+        fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+            let AudioMut::Dsd(dst) = dst else {
+                return Err(io::Error::other("unexpected DSD sample type"));
+            };
+            let count = dst.len().min(Self::OCTETS.len() - self.octet);
+            dst[..count].copy_from_slice(&Self::OCTETS[self.octet..self.octet + count]);
+            self.octet += count;
+            Ok(count * 8)
+        }
+    }
+
+    #[test]
+    fn native_dsd_and_dop_ignore_pcm_rate_override_without_reopening() {
+        for (mode, wire_rate, expected) in [
+            (
+                DsdMode::Native,
+                88_200,
+                &[0x78, 0x56, 0x34, 0x12, 0x98, 0xba, 0xdc, 0xfe][..],
+            ),
+            (
+                DsdMode::Dop,
+                176_400,
+                &[
+                    0, 0x34, 0x12, 0x05, 0, 0x78, 0x56, 0xfa, 0, 0xdc, 0xfe, 0x05, 0, 0x98, 0xba,
+                    0xfa,
+                ][..],
+            ),
+        ] {
+            let sink = Harness::default();
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(
+                Box::new(sink),
+                PlaybackOptions {
+                    dsd_mode: mode,
+                    ..PlaybackOptions::default()
+                },
+            );
+            playback.set_rate_override(Some(48_000)).unwrap();
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(Dsd64 { octet: 0 }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            playback.poll().unwrap();
+            playback.set_rate_override(Some(96_000)).unwrap();
+            wait_eof(&mut playback);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.requests[0].rate, wire_rate);
+            assert!(trace.requests[0].is_passthrough());
+            assert_eq!(trace.wire, expected);
+        }
+    }
+
+    #[test]
     fn bitperfect_bypasses_rate_override_gain_eq_and_replaygain() {
         let sink = Harness::default();
         let trace = sink.trace.clone();
@@ -1434,8 +1616,14 @@ mod tests {
             )
             .unwrap();
         assert!(playback.set_gain(0.1).is_err());
+        playback.poll().unwrap();
+        playback.set_rate_override(Some(96_000)).unwrap();
         wait_eof(&mut playback);
-        assert_eq!(trace.lock().unwrap().wire, expected(1, 41));
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 1);
+        assert!(trace.seeks.is_empty());
+        assert_eq!(trace.requests[0].rate, 192_000);
+        assert_eq!(trace.wire, expected(1, 41));
     }
 
     #[test]
@@ -1505,6 +1693,7 @@ mod tests {
         playback
             .play_sequence(
                 Box::new(FloatPcm {
+                    rate: 48_000,
                     samples: input,
                     at: 0,
                 }),
@@ -1532,6 +1721,7 @@ mod tests {
             .play(
                 EntryId(1),
                 Box::new(FloatPcm {
+                    rate: 48_000,
                     samples: vec![2.0],
                     at: 0,
                 }),
