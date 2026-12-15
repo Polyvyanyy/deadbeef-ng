@@ -25,6 +25,8 @@ pub enum FileRequest {
         backend: AudioBackend,
     },
     PreferencesSave(PreferencesValues),
+    /// Inspect a local WAV impulse response without saving or activating it.
+    DspInspectFir(PathBuf),
     DeviceProfileLoad {
         backend: AudioBackend,
         device: String,
@@ -110,6 +112,7 @@ pub enum FileReply {
     },
     Loss(usize),
     Preferences(PreferencesSnapshot),
+    DspFir(DspFirInfo),
     PreferencesDevices(Vec<DeviceChoice>),
     DeviceProfile {
         profile: DeviceProfile,
@@ -203,6 +206,37 @@ pub struct PcmFirSetting {
     pub gain_db: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bs2bSetting {
+    #[default]
+    Off,
+    Default,
+    ChuMoy,
+    JanMeier,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DitherSetting {
+    #[default]
+    Off,
+    Tpdf,
+    NoiseShaped,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DspSettings {
+    pub bs2b: Bs2bSetting,
+    pub fir_wav: Option<PathBuf>,
+    pub dither: DitherSetting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DspFirInfo {
+    pub rate_hz: u32,
+    pub channels: u16,
+    pub frames: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesValues {
     pub backend: AudioBackend,
@@ -215,6 +249,7 @@ pub struct PreferencesValues {
     pub resume_previous: bool,
     pub resume_paused: bool,
     pub bookmark_autosave: bool,
+    pub dsp: DspSettings,
     pub bookmark_min_duration_seconds: u64,
     pub stop_after_policy: StopAfterPolicy,
     pub network_user_agent: Option<String>,
