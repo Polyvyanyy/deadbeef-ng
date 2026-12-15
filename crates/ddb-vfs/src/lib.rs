@@ -11,6 +11,7 @@ use url::Url;
 
 const ARCHIVE_MAX: u64 = 1024 * 1024 * 1024;
 const ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_USER_AGENT_BYTES: usize = 256;
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -357,9 +358,50 @@ fn validate_http_target(url: &Url) -> io::Result<()> {
     Ok(())
 }
 
-fn initial_response(client: &ureq::Agent, mut url: Url) -> io::Result<(Url, ureq::Response)> {
+fn parse_http_proxy(endpoint: &str) -> io::Result<ureq::Proxy> {
+    let bad_proxy = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "proxy must be http://host[:port] using a DNS name or IPv4 address",
+        )
+    };
+    let authority = endpoint.strip_prefix("http://").ok_or_else(bad_proxy)?;
+    if authority.is_empty()
+        || authority.len() > 260
+        || authority.ends_with(':')
+        || !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(bad_proxy());
+    }
+    let url = Url::parse(endpoint).map_err(|_| bad_proxy())?;
+    let host = url.host_str().ok_or_else(bad_proxy)?;
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if url.port() == Some(0)
+        || name.len() > 253
+        || name.split('.').any(|label| {
+            let bytes = label.as_bytes();
+            bytes.len() > 63
+                || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        })
+    {
+        return Err(bad_proxy());
+    }
+    ureq::Proxy::new(url.as_str()).map_err(|_| bad_proxy())
+}
+
+fn initial_response(
+    client: &ureq::Agent,
+    mut url: Url,
+    proxied: bool,
+) -> io::Result<(Url, ureq::Response)> {
     for _ in 0..=5 {
         validate_http_target(&url)?;
+        if proxied && url.scheme() != "http" {
+            return Err(unsupported("the HTTP proxy cannot open HTTPS media"));
+        }
         let response = client
             .get(url.as_str())
             .set("Icy-MetaData", "1")
@@ -388,14 +430,21 @@ fn initial_response(client: &ureq::Agent, mut url: Url) -> io::Result<(Url, ureq
 }
 
 impl Http {
-    fn connect(url: &str, timeout: Duration) -> io::Result<Self> {
+    fn connect(url: &str, options: &Vfs) -> io::Result<Self> {
         let parsed = Url::parse(url).map_err(io::Error::other)?;
-        let client = ureq::AgentBuilder::new()
-            .timeout_connect(timeout)
-            .timeout_read(timeout)
-            .redirects(0)
-            .build();
-        let (url, response) = initial_response(&client, parsed)?;
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(options.timeout)
+            .timeout_read(options.timeout)
+            .try_proxy_from_env(false)
+            .redirects(0);
+        if let Some(value) = &options.user_agent {
+            builder = builder.user_agent(value);
+        }
+        if let Some(proxy) = &options.http_proxy {
+            builder = builder.proxy(proxy.clone());
+        }
+        let client = builder.build();
+        let (url, response) = initial_response(&client, parsed, options.http_proxy.is_some())?;
         let length = response
             .header("Content-Length")
             .and_then(|s| s.parse().ok());
@@ -513,23 +562,60 @@ impl Media for Http {
 
 pub struct Vfs {
     timeout: Duration,
+    user_agent: Option<String>,
+    http_proxy: Option<ureq::Proxy>,
 }
 impl Default for Vfs {
     fn default() -> Self {
-        Self {
-            timeout: Duration::from_secs(12),
-        }
+        Self::new(Duration::from_secs(12))
     }
 }
 impl Vfs {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            user_agent: None,
+            http_proxy: None,
+        }
     }
+
+    /// Set the User-Agent for HTTP and HTTPS sources, including ICY and seeks.
+    ///
+    /// Use `None` for the default. A custom value must be at most 256 bytes of
+    /// printable ASCII with at least one non-space character. Local and ZIP
+    /// sources are unaffected.
+    pub fn with_user_agent(mut self, user_agent: Option<&str>) -> io::Result<Self> {
+        if let Some(value) = user_agent {
+            if value.len() > MAX_USER_AGENT_BYTES
+                || value.trim().is_empty()
+                || value.bytes().any(|b| !(b' '..=b'~').contains(&b))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "User-Agent must contain 1–256 printable ASCII bytes and not be blank",
+                ));
+            }
+        }
+        self.user_agent = user_agent.map(str::to_owned);
+        Ok(self)
+    }
+
+    /// Use an explicitly configured forward proxy for plain HTTP only.
+    ///
+    /// Accepts `http://host[:port]` with a DNS name or IPv4 address. Credentials,
+    /// paths, queries, fragments and other proxy protocols are not supported.
+    /// While enabled, HTTPS and HTTPS redirects fail rather than bypassing the
+    /// proxy. `None` disables it; environment and system proxy settings are ignored.
+    pub fn with_http_proxy(mut self, endpoint: Option<&str>) -> io::Result<Self> {
+        self.http_proxy = endpoint.map(parse_http_proxy).transpose()?;
+        Ok(self)
+    }
+
     pub fn open(&self, uri: &str) -> io::Result<Box<dyn Media>> {
         <Self as VfsProvider>::open(self, uri)
     }
     pub fn stream(&self, uri: &str) -> io::Result<(Box<dyn Media>, StreamInfo)> {
-        let http = Http::connect(uri, self.timeout)?;
+        let http = Http::connect(uri, self)?;
         let info = http.info.clone();
         Ok((Box::new(http), info))
     }
@@ -537,7 +623,8 @@ impl Vfs {
 impl VfsProvider for Vfs {
     fn supports(&self, uri: &str) -> bool {
         Url::parse(uri).map_or(true, |u| {
-            matches!(u.scheme(), "file" | "zip" | "http" | "https")
+            matches!(u.scheme(), "file" | "zip" | "http")
+                || (u.scheme() == "https" && self.http_proxy.is_none())
         })
     }
     fn open(&self, uri: &str) -> io::Result<Box<dyn Media>> {
@@ -554,7 +641,31 @@ impl VfsProvider for Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    fn read_request(socket: &TcpStream) -> Vec<String> {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        BufReader::new(socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect()
+    }
+
+    fn header<'a>(request: &'a [String], name: &str) -> Option<&'a str> {
+        request[1..]
+            .iter()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    }
+
     #[test]
     fn zip_formats_seek_from_end_and_back() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -576,6 +687,8 @@ mod tests {
         assert_eq!(list_zip(tmp.path()).unwrap(), ["deflated", "stored"]);
         for name in ["stored", "deflated"] {
             let mut reader = Vfs::default()
+                .with_user_agent(Some("MusicPlayer/1.0"))
+                .unwrap()
                 .open(&zip_uri(tmp.path(), name).unwrap())
                 .unwrap();
             assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 8);
@@ -590,33 +703,17 @@ mod tests {
 
     #[test]
     fn http_range_request_repositions_byte_reader() {
-        use std::{
-            io::{BufRead, BufReader},
-            net::TcpListener,
-            thread,
-        };
+        const CUSTOM: &str = "MusicPlayer/1.0 (Range Test)";
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = server.local_addr().unwrap();
         let handle = thread::spawn(move || {
             for (offset, body) in [(None, "abcdefgh"), (Some(4), "efgh")] {
                 let (mut socket, _) = server.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut req = Vec::new();
-                let mut reader = BufReader::new(&socket);
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                    req.push(line.trim().to_ascii_lowercase());
-                }
+                let req = read_request(&socket);
+                assert_eq!(header(&req, "user-agent"), Some(CUSTOM));
                 if let Some(start) = offset {
-                    assert!(req
-                        .iter()
-                        .any(|line| line == &format!("range: bytes={start}-")));
-                    assert!(req.iter().any(|line| line == "if-range: \"media-v1\""));
+                    assert_eq!(header(&req, "range"), Some("bytes=4-"));
+                    assert_eq!(header(&req, "if-range"), Some("\"media-v1\""));
                     write!(
                         socket,
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-7/8\r\n"
@@ -634,6 +731,8 @@ mod tests {
             }
         });
         let mut media = Vfs::new(Duration::from_secs(2))
+            .with_user_agent(Some(CUSTOM))
+            .unwrap()
             .open(&format!("http://{address}/file"))
             .unwrap();
         let mut sample = [0; 2];
@@ -643,6 +742,191 @@ mod tests {
         assert_eq!(media.seek(SeekFrom::Start(4)).unwrap(), 4);
         media.read_exact(&mut sample).unwrap();
         assert_eq!(&sample, b"ef");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn http_user_agent_is_validated_without_affecting_local_reads() {
+        for invalid in [
+            "",
+            "  ",
+            "Music\tPlayer",
+            "A\r",
+            "A\n",
+            "A\0",
+            "\u{7f}",
+            "Musik ♫",
+        ] {
+            assert_eq!(
+                Vfs::default()
+                    .with_user_agent(Some(invalid))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let boundary = "X".repeat(MAX_USER_AGENT_BYTES);
+        assert!(Vfs::default().with_user_agent(Some(&boundary)).is_ok());
+        let too_long = boundary + "X";
+        assert!(Vfs::default().with_user_agent(Some(&too_long)).is_err());
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"local").unwrap();
+        let mut media = Vfs::default()
+            .with_user_agent(Some("MusicPlayer/1.0"))
+            .unwrap()
+            .open(file.path().to_str().unwrap())
+            .unwrap();
+        let mut data = Vec::new();
+        media.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"local");
+    }
+
+    #[test]
+    fn http_proxy_requires_an_uncredentialed_host_and_optional_port() {
+        for invalid in [
+            "",
+            "http://",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://localhost:abc",
+            "http://localhost/",
+            "http://localhost/proxy",
+            "http://localhost?query",
+            "http://localhost#fragment",
+            "http://user@localhost",
+            "https://localhost:8080",
+            "socks5://localhost:1080",
+            "http://[::1]:8080",
+            "http://localhost\n",
+            "http://.example.invalid",
+        ] {
+            assert_eq!(
+                Vfs::default()
+                    .with_http_proxy(Some(invalid))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{invalid:?}"
+            );
+        }
+        for valid in ["http://proxy.example.invalid", "http://127.0.0.1:8080"] {
+            assert!(Vfs::default().with_http_proxy(Some(valid)).is_ok());
+        }
+    }
+
+    #[test]
+    fn explicit_http_proxy_forwards_requests_and_rejects_https() {
+        const CUSTOM: &str = "MusicPlayer/1.0 (Proxy Test)";
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for (target, response) in [
+                (
+                    "http://example.invalid/sample?part=1",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio",
+                ),
+                (
+                    "http://example.invalid/upgrade",
+                    "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/media\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let request = read_request(&socket);
+                assert_eq!(request.first().unwrap(), &format!("GET {target} HTTP/1.1"));
+                assert_eq!(header(&request, "host"), Some("example.invalid"));
+                assert_eq!(header(&request, "user-agent"), Some(CUSTOM));
+                assert_eq!(header(&request, "proxy-authorization"), None);
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let client = Vfs::new(Duration::from_secs(2))
+            .with_user_agent(Some(CUSTOM))
+            .unwrap()
+            .with_http_proxy(Some(&format!("http://{address}")))
+            .unwrap();
+        assert!(client.supports("http://example.invalid/sample?part=1"));
+        assert!(!client.supports("https://example.invalid/media"));
+        assert_eq!(
+            client
+                .open("https://example.invalid/media")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        let mut body = Vec::new();
+        client
+            .open("http://example.invalid/sample?part=1")
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"audio");
+        assert_eq!(
+            client
+                .open("http://example.invalid/upgrade")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(client
+            .with_http_proxy(None)
+            .unwrap()
+            .supports("https://example.invalid/media"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn default_and_custom_user_agent_reach_http_and_icy() {
+        const CUSTOM: &str = "MusicPlayer/1.0 (Radio Test)";
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for (path, expected) in [
+                ("/default", "ureq/2.12.1"),
+                ("/station", CUSTOM),
+                ("/icy", CUSTOM),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let request = read_request(&socket);
+                assert_eq!(request.first().unwrap(), &format!("GET {path} HTTP/1.1"));
+                assert_eq!(header(&request, "user-agent"), Some(expected));
+                assert_eq!(header(&request, "icy-metadata"), Some("1"));
+                match path {
+                    "/default" => write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap(),
+                    "/station" => write!(socket, "HTTP/1.1 302 Found\r\nLocation: /icy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
+                    _ => {
+                        let mut body = b"abc\x01".to_vec();
+                        body.extend_from_slice(b"StreamTitle='A';");
+                        body.extend_from_slice(b"def");
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nicy-metaint: 3\r\nicy-name: Example Radio\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                        socket.write_all(&body).unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = Vfs::new(Duration::from_secs(2));
+        let mut media = client.open(&format!("http://{address}/default")).unwrap();
+        let mut data = Vec::new();
+        media.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"ok");
+        let (mut media, info) = client
+            .with_user_agent(Some(CUSTOM))
+            .unwrap()
+            .stream(&format!("http://{address}/station"))
+            .unwrap();
+        assert!(!media.is_seekable());
+        data.clear();
+        media.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"abcdef");
+        assert_eq!(info.snapshot().station.as_deref(), Some("Example Radio"));
+        assert_eq!(info.snapshot().stream_title.as_deref(), Some("A"));
         handle.join().unwrap();
     }
 

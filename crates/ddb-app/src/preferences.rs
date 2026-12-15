@@ -54,6 +54,21 @@ pub fn resume_requested(prefs: &Preferences) -> Option<bool> {
     resume.then_some(force_paused)
 }
 
+pub fn stop_after_policy(prefs: &Preferences) -> ddb_core::StopAfterPolicy {
+    let once = |key| {
+        prefs
+            .core
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    };
+    ddb_core::StopAfterPolicy {
+        track_once: once("stop_after_track_once"),
+        queue_once: once("stop_after_queue_once"),
+        album_once: once("stop_after_album_once"),
+    }
+}
+
 #[cfg(feature = "medialib")]
 pub fn library_enabled(prefs: &Preferences) -> bool {
     prefs

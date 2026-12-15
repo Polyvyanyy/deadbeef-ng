@@ -171,6 +171,37 @@ pub enum StopAfter {
     Entry(EntryId),
 }
 
+/// Whether each stop-after mode switches off after reaching its boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopAfterPolicy {
+    pub track_once: bool,
+    pub queue_once: bool,
+    pub album_once: bool,
+}
+
+impl Default for StopAfterPolicy {
+    fn default() -> Self {
+        Self {
+            track_once: true,
+            queue_once: true,
+            album_once: true,
+        }
+    }
+}
+
+impl StopAfterPolicy {
+    fn resets(self, mode: StopAfter) -> bool {
+        match mode {
+            StopAfter::Off => false,
+            StopAfter::Track => self.track_once,
+            StopAfter::Queue => self.queue_once,
+            StopAfter::Album => self.album_once,
+            // An entry targets one specific occurrence, not every subsequent track.
+            StopAfter::Entry(_) => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ResumePosition {
     entry: EntryId,
@@ -195,6 +226,7 @@ struct State {
     random: u64,
     all_tabs: bool,
     stop_after: StopAfter,
+    stop_after_policy: StopAfterPolicy,
     queue: VecDeque<EntryId>,
     queue_return: Option<EntryId>,
     from_queue: bool,
@@ -232,6 +264,7 @@ impl State {
             random: 0x7129_67ba_f04e_7ab1,
             all_tabs: false,
             stop_after: StopAfter::Off,
+            stop_after_policy: StopAfterPolicy::default(),
             queue: VecDeque::new(),
             queue_return: None,
             from_queue: false,
@@ -312,6 +345,8 @@ impl State {
             playing: self.playing.as_ref().map(|entry| entry.track.clone()),
             loop_mode: self.loop_mode,
             shuffle: self.shuffle,
+            stop_after: self.stop_after,
+            stop_after_policy: self.stop_after_policy,
         }
     }
 
@@ -675,7 +710,9 @@ impl State {
             // Keep the interrupted track and queue context. Play/Next must
             // advance from that boundary instead of restarting at the active tab.
             self.stopped_at = current;
-            self.stop_after = StopAfter::Off;
+            if self.stop_after_policy.resets(self.stop_after) {
+                self.stop_after = StopAfter::Off;
+            }
             self.stop();
             return;
         }
@@ -1150,8 +1187,23 @@ impl Player {
         changed
     }
 
+    /// Select a stop-after mode without changing playback or its reset policy.
     pub fn set_stop_after(&self, mode: StopAfter) {
-        self.lock().stop_after = mode;
+        let mut state = self.lock();
+        if state.stop_after != mode {
+            state.stop_after = mode;
+            state.changed();
+        }
+    }
+
+    /// Change the reset policy for future boundaries without arming any mode.
+    /// This runtime policy is not stored in the playback session.
+    pub fn set_stop_after_policy(&self, policy: StopAfterPolicy) {
+        let mut state = self.lock();
+        if state.stop_after_policy != policy {
+            state.stop_after_policy = policy;
+            state.changed();
+        }
     }
 
     pub fn set_all_tabs(&self, enabled: bool) {
@@ -1650,6 +1702,165 @@ mod tests {
             finish(&player, ids[3]);
             assert_eq!(player.snapshot().playhead.entry, Some(ids[4]));
         }
+    }
+
+    #[test]
+    fn stop_after_track_can_rearm_but_a_specific_entry_is_always_one_shot() {
+        for (track_once, single_entry) in [(true, false), (false, false), (false, true)] {
+            let (player, _, ids) = loaded();
+            let policy = StopAfterPolicy {
+                track_once,
+                ..Default::default()
+            };
+            let mode = if single_entry {
+                StopAfter::Entry(ids[0])
+            } else {
+                StopAfter::Track
+            };
+            player.set_stop_after_policy(policy);
+            player.set_stop_after(mode);
+            let armed = player.snapshot();
+            assert_eq!(armed.stop_after_policy, policy);
+            assert_eq!(armed.stop_after, mode);
+            assert_eq!(armed.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(armed.playhead.entry, None);
+
+            player.apply(Command::PlayEntry(ids[0])).unwrap();
+            finish(&player, ids[0]);
+            let stopped = player.snapshot();
+            assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(stopped.tabs[0].selected.as_ref(), &[ids[1]]);
+            let repeat = !track_once && !single_entry;
+            assert_eq!(
+                stopped.stop_after,
+                if repeat { mode } else { StopAfter::Off }
+            );
+
+            player.apply(Command::Play).unwrap();
+            finish(&player, ids[1]);
+            let head = player.snapshot().playhead;
+            if repeat {
+                assert_eq!(head.status, PlaybackStatus::Stopped);
+                assert_eq!(player.snapshot().tabs[0].selected.as_ref(), &[ids[2]]);
+            } else {
+                assert_eq!(head.entry, Some(ids[2]));
+            }
+        }
+    }
+
+    #[test]
+    fn stop_after_album_honors_its_own_reset_policy() {
+        for album_once in [true, false] {
+            let player = Player::new();
+            let tab = player.snapshot().active.unwrap();
+            let tracks = ["A", "A", "B", "B", "C"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, album)| {
+                    let mut row = ddb_playlist::uri_track(format!("{i}.flac"));
+                    row.tags.insert("album".into(), vec![album.into()]);
+                    row
+                })
+                .collect();
+            player
+                .apply(Command::Insert {
+                    tab,
+                    at: None,
+                    tracks,
+                })
+                .unwrap();
+            let rows = player.snapshot();
+            let ids: Vec<_> = rows.tabs[0].entries.iter().map(|row| row.id).collect();
+            player.set_stop_after_policy(StopAfterPolicy {
+                album_once,
+                ..Default::default()
+            });
+            player.set_stop_after(StopAfter::Album);
+
+            player.apply(Command::Play).unwrap();
+            finish(&player, ids[0]);
+            finish(&player, ids[1]);
+            let stopped = player.snapshot();
+            assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(stopped.tabs[0].selected.as_ref(), &[ids[2]]);
+            assert_eq!(
+                stopped.stop_after,
+                if album_once {
+                    StopAfter::Off
+                } else {
+                    StopAfter::Album
+                }
+            );
+
+            player.apply(Command::Next).unwrap();
+            finish(&player, ids[2]);
+            finish(&player, ids[3]);
+            if album_once {
+                assert_eq!(player.snapshot().playhead.entry, Some(ids[4]));
+            } else {
+                assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+                assert_eq!(player.snapshot().tabs[0].selected.as_ref(), &[ids[4]]);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_after_queue_can_remain_armed_without_starting_on_reload() -> io::Result<()> {
+        for queue_once in [true, false] {
+            let player = Player::new();
+            let source = player.snapshot().active.unwrap();
+            let ids = insert_named(&player, source, &["A", "B", "C"]);
+            let requests = player.create_tab("Requests")?;
+            let queued = insert_named(&player, requests, &["X", "Y"]);
+            player.set_stop_after_policy(StopAfterPolicy {
+                queue_once,
+                ..Default::default()
+            });
+            player.set_stop_after(StopAfter::Queue);
+
+            player.apply(Command::PlayEntry(ids[0]))?;
+            player.enqueue(&[queued[0]])?;
+            finish(&player, ids[0]);
+            finish(&player, queued[0]);
+            let stopped = player.snapshot();
+            assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+            assert_eq!(stopped.tabs[0].selected.as_ref(), &[ids[1]]);
+            assert_eq!(
+                stopped.stop_after,
+                if queue_once {
+                    StopAfter::Off
+                } else {
+                    StopAfter::Queue
+                }
+            );
+
+            let dir = tempfile::tempdir()?;
+            let session = dir.path().join("session.json");
+            player.save_session(&session)?;
+            assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+            let loaded = Player::load_session(&session)?;
+            assert_eq!(loaded.snapshot().stop_after, StopAfter::Off);
+            assert_eq!(
+                loaded.snapshot().stop_after_policy,
+                StopAfterPolicy::default()
+            );
+            assert!(!loaded.resume_saved(false)?);
+            assert_eq!(loaded.snapshot().playhead.entry, None);
+            assert_eq!(loaded.snapshot().playhead.status, PlaybackStatus::Stopped);
+
+            player.apply(Command::Play)?;
+            player.enqueue(&[queued[1]])?;
+            finish(&player, ids[1]);
+            finish(&player, queued[1]);
+            if queue_once {
+                assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
+            } else {
+                assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+                player.apply(Command::Play)?;
+                assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
+            }
+        }
+        Ok(())
     }
 
     #[test]

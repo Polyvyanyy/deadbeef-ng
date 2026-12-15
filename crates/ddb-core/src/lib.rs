@@ -112,6 +112,8 @@ pub struct Snapshot {
     pub playing: Option<Arc<Track>>,
     pub loop_mode: LoopMode,
     pub shuffle: ShuffleMode,
+    pub stop_after: StopAfter,
+    pub stop_after_policy: StopAfterPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,7 +154,7 @@ pub trait Control: Send + Sync {
 mod player;
 pub mod tf;
 
-pub use player::{HistoryEntry, Player, StopAfter};
+pub use player::{HistoryEntry, Player, StopAfter, StopAfterPolicy};
 
 mod ingest;
 pub use ingest::*;

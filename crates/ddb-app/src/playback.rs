@@ -369,7 +369,7 @@ pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {
 }
 
 fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
-    let source = ddb_vfs::Vfs::new(Duration::from_secs(3)).open(&track.key.uri)?;
+    let source = crate::network::open(&track.key.uri)?;
     let seekable = source.is_seekable();
     #[cfg(feature = "dsd")]
     if seekable

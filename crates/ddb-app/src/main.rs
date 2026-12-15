@@ -3,6 +3,7 @@
 mod files;
 #[cfg(feature = "medialib")]
 mod library;
+mod network;
 mod playback;
 mod preferences;
 #[cfg(feature = "hotkeys")]
@@ -165,6 +166,7 @@ fn run(
         .map(|paths| ddb_core::config::Preferences::load(&paths.preferences))
         .transpose()?
         .unwrap_or_default();
+    network::configure(&prefs);
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
     let (selected, audio_options) = preferences::audio_setup(selection, &prefs)?;
     let (player, state_path) = match state_path {
@@ -179,6 +181,7 @@ fn run(
         None => (Player::new(), None),
     };
     let player = Arc::new(player);
+    player.set_stop_after_policy(preferences::stop_after_policy(&prefs));
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     if !inputs.is_empty() {
