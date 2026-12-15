@@ -218,3 +218,97 @@ fn flac_20bit_variable_mode_with_equal_block_sizes_and_seek_table() {
         assert_eq!(out[..count], expected[start..start + count]);
     }
 }
+
+#[test]
+fn cold_flac_seek_can_skip_most_of_a_file_without_seek_table() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Metered {
+        inner: Bytes,
+        read: Arc<AtomicUsize>,
+    }
+    impl Read for Metered {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(b)?;
+            self.read.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl Seek for Metered {
+        fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(p)
+        }
+    }
+    impl Media for Metered {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            self.inner.byte_len()
+        }
+    }
+    let blocks = 2600;
+    let mut info = [0u8; 34];
+    info[..2].copy_from_slice(&256u16.to_be_bytes());
+    info[2..4].copy_from_slice(&256u16.to_be_bytes());
+    info[10..18]
+        .copy_from_slice(&((44_100u64 << 44) | (15 << 36) | (blocks * 256) as u64).to_be_bytes());
+    let mut encoded = b"fLaC\x80\0\0\x22".to_vec();
+    encoded.extend(info);
+    for block in 0..blocks {
+        let mut frame = vec![0xff, 0xf8, 0x89, 0x08];
+        if block < 128 {
+            frame.push(block as u8);
+        } else if block < 2048 {
+            frame.extend([0xc0 | ((block >> 6) as u8), 0x80 | (block as u8 & 63)]);
+        } else {
+            frame.extend([
+                0xe0 | ((block >> 12) as u8),
+                0x80 | ((block >> 6) as u8 & 63),
+                0x80 | (block as u8 & 63),
+            ]);
+        }
+        frame.push(frame.iter().fold(0u8, |mut crc, &v| {
+            crc ^= v;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 128 != 0 { 7 } else { 0 };
+            }
+            crc
+        }));
+        frame.push(2);
+        for i in 0..256 {
+            frame.extend(((block * 11 + i) as i16).to_be_bytes());
+        }
+        let crc = frame.iter().fold(0u16, |mut crc, &b| {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+            }
+            crc
+        });
+        frame.extend(crc.to_be_bytes());
+        encoded.extend(frame);
+    }
+    let file_bytes = encoded.len();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut d = PcmFactory
+        .open(
+            Box::new(Metered {
+                inner: Bytes(Cursor::new(encoded)),
+                read: counter.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+    let target = 2420;
+    d.seek((target * 256 + 213) as u64).unwrap();
+    let mut b = [0; 32];
+    assert_eq!(d.read(AudioMut::S32(&mut b)).unwrap(), 32);
+    assert_eq!(
+        b,
+        std::array::from_fn(|i| (target * 11 + 213 + i as i32) << 16)
+    );
+    assert!(counter.load(Ordering::Relaxed) < file_bytes / 2);
+}

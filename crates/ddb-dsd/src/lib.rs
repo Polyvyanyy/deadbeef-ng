@@ -8,3 +8,8 @@ mod fir;
 mod sacd;
 pub use fir::Fir;
 pub use sacd::{read_toc, SacdFactory, SacdTrack};
+
+mod wavpack;
+
+mod pcm;
+pub use pcm::PcmDecoder;

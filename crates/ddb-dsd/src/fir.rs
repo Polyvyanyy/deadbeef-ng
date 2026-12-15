@@ -53,7 +53,7 @@ impl Fir {
     pub fn new(dsd: Format, divisor: u32, cutoff_hz: f64, gain_db: f64) -> io::Result<Self> {
         dsd.validate()?;
         if dsd.encoding != Encoding::DsdMsb
-            || !matches!(divisor, 8 | 16 | 32)
+            || (!divisor.is_power_of_two() || !(8..=256).contains(&divisor))
             || dsd.channels > 6
             || dsd.rate % divisor != 0
             || !cutoff_hz.is_finite()

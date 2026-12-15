@@ -21,7 +21,10 @@ fn span(at: u64, n: u64, limit: u64) -> io::Result<u64> {
 pub struct DsdFactory;
 impl DecoderFactory for DsdFactory {
     fn probe(&self, b: &[u8], _: Option<&str>) -> u8 {
-        if b.starts_with(b"DSD ") || (b.starts_with(b"FRM8") && b.get(12..16) == Some(b"DSD ")) {
+        if crate::wavpack::probe(b)
+            || b.starts_with(b"DSD ")
+            || (b.starts_with(b"FRM8") && b.get(12..16) == Some(b"DSD "))
+        {
             100
         } else {
             0
@@ -41,6 +44,10 @@ impl DecoderFactory for DsdFactory {
         let desc = match &get::<4>(&mut source)? {
             b"DSD " => dsf(source.as_mut())?,
             b"FRM8" => dff(source.as_mut())?,
+            b"wvpk" => {
+                source.seek(SeekFrom::Start(0))?;
+                return crate::wavpack::open(source);
+            }
             _ => return Err(invalid("not a DSD container")),
         };
         Ok(Box::new(Raw {

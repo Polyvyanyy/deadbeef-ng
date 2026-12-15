@@ -138,6 +138,55 @@ impl Flac {
     }
 
     fn next_block(&mut self) -> io::Result<bool> {
+        self.decode_block(true)
+    }
+
+    fn candidate(&mut self, start: u64, limit: u64) -> io::Result<Option<(u64, u64)>> {
+        let count = (limit - start).min(32 * 1024) as usize;
+        let mut bytes = vec![0; count];
+        self.r.seek(SeekFrom::Start(start))?;
+        self.r.read_exact(&mut bytes)?;
+        for (i, _) in bytes
+            .windows(2)
+            .enumerate()
+            .filter(|(_, x)| x[0] == 0xff && matches!(x[1], 0xf8 | 0xf9))
+            .take(32)
+        {
+            let offset = start + i as u64;
+            self.r.seek(SeekFrom::Start(offset))?;
+            self.byte_pos = offset;
+            // Only a complete frame whose header and body checksums match
+            // may be used as a starting point.
+            if self.decode_block(false).is_ok_and(|got| got) {
+                return Ok(Some((self.block_start, offset - self.first)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn accelerate_seek(&mut self, target: u64, mut best: (u64, u64), upper: u64) -> (u64, u64) {
+        let mut low = self.first + best.1;
+        let mut high = upper;
+        for _ in 0..18 {
+            if high.saturating_sub(low) <= 128 * 1024 {
+                break;
+            }
+            let mid = low + (high - low) / 2;
+            match self.candidate(mid, high).ok().flatten() {
+                Some((sample, offset)) if sample <= target && sample > best.0 => {
+                    best = (sample, offset);
+                    if target < self.block_end {
+                        break;
+                    }
+                    low = self.first + offset + 1;
+                }
+                _ => high = mid,
+            }
+        }
+        best
+    }
+
+    fn decode_block(&mut self, cache_index: bool) -> io::Result<bool> {
         let offset = self.byte_pos;
         if self.file_size == Some(offset) {
             return Ok(false);
@@ -306,7 +355,7 @@ impl Flac {
         }
         self.block_start = frame_start;
         self.block_end = frame_end;
-        if frame_start != 0 && frame_start % 16 == 0 {
+        if cache_index && frame_start != 0 && frame_start % 16 == 0 {
             let at = self.index.partition_point(|&(s, _)| s < frame_start);
             if self.index.get(at).is_none_or(|&(s, _)| s != frame_start) {
                 self.index.insert(at, (frame_start, offset - self.first));
@@ -338,7 +387,13 @@ impl Decoder for Flac {
             return Ok(());
         }
         let at = self.index.partition_point(|&(s, _)| s <= target);
-        let (anchor, offset) = at.checked_sub(1).map_or((0, 0), |i| self.index[i]);
+        let hint = at.checked_sub(1).map_or((0, 0), |i| self.index[i]);
+        let upper = self
+            .index
+            .get(at)
+            .map(|&(_, offset)| self.first + offset)
+            .or(self.file_size);
+        let (anchor, offset) = upper.map_or(hint, |end| self.accelerate_seek(target, hint, end));
         self.r.seek(SeekFrom::Start(self.first + offset))?;
         self.byte_pos = self.first + offset;
         let mut next = anchor;

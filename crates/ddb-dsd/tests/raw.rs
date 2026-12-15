@@ -87,3 +87,39 @@ fn dsdiff_interleaving_and_padding() {
     assert_eq!(d.read(AudioMut::Dsd(&mut b)).unwrap(), 8);
     assert_eq!(b, [0x34, 0xbc]);
 }
+
+fn wv_dsd_block(data: &[u8], group: u32, total: u32) -> Vec<u8> {
+    let crc = data.iter().fold(u32::MAX, |crc, &b| {
+        crc.wrapping_mul(3).wrapping_add(u32::from(b))
+    });
+    let flags = 0x8000_0000u32 | (9 << 23) | 0x1800;
+    let mut b = b"wvpk".to_vec();
+    b.extend((28 + data.len() as u32).to_le_bytes());
+    b.extend(0x410u16.to_le_bytes());
+    b.extend([0, 0]);
+    b.extend(total.to_le_bytes());
+    b.extend(group.to_le_bytes());
+    b.extend((data.len() as u32 / 2).to_le_bytes());
+    b.extend(flags.to_le_bytes());
+    b.extend(crc.to_le_bytes());
+    b.extend([14, (data.len() as u8 + 2) / 2, 3, 0]);
+    b.extend_from_slice(data);
+    b
+}
+#[test]
+fn wavpack_dsd_native_rate_crc_and_bit_seek_across_blocks() {
+    let mut encoded = wv_dsd_block(&[0x12, 0x9a, 0x34, 0xbc], 0, 4);
+    encoded.extend(wv_dsd_block(&[0x56, 0xde, 0x78, 0xf0], 2, 4));
+    assert_eq!(DsdFactory.probe(&encoded[..32], Some("wv")), 100);
+    let mut d = DsdFactory
+        .open(Box::new(Bytes(Cursor::new(encoded))), None)
+        .unwrap();
+    assert_eq!(d.total_frames(), Some(32));
+    assert_eq!(d.format().rate, 2_822_400);
+    let mut b = [0; 8];
+    assert_eq!(d.read(AudioMut::Dsd(&mut b)).unwrap(), 32);
+    assert_eq!(b, [0x12, 0x9a, 0x34, 0xbc, 0x56, 0xde, 0x78, 0xf0]);
+    d.seek(12).unwrap();
+    assert_eq!(d.read(AudioMut::Dsd(&mut b[..4])).unwrap(), 16);
+    assert_eq!(&b[..4], &[0x45, 0xcd, 0x67, 0xef]);
+}
