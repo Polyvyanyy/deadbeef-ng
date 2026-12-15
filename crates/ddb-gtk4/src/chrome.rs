@@ -174,7 +174,13 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
             ("Find…", "win.find-playlist"),
         ],
     );
-    section(&edit, &[("Preferences…", "win.preferences")]);
+    section(
+        &edit,
+        &[
+            ("Track Properties…", "win.track-properties"),
+            ("Preferences…", "win.preferences"),
+        ],
+    );
     let view = gio::Menu::new();
     section(
         &view,

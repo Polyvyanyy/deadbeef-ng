@@ -1,0 +1,607 @@
+//! Metadata and technical details for the selected playlist entry.
+use crate::{
+    chrome,
+    files::{
+        ask, FileControl, FileReply, FileRequest, TrackPropertiesSnapshot, TrackPropertyValues,
+    },
+};
+use ddb_plugin_api::{EntryId, TagMap};
+use gtk::{glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Unchanged,
+    Replace,
+    Remove,
+}
+
+fn field_change(
+    original: &TrackPropertyValues,
+    intent: Intent,
+    values: Vec<String>,
+) -> Result<Option<Vec<String>>, &'static str> {
+    match intent {
+        Intent::Unchanged => Ok(None),
+        Intent::Remove => Ok(match original {
+            TrackPropertyValues::Absent => None,
+            TrackPropertyValues::Common(values) if values.is_empty() => None,
+            _ => Some(Vec::new()),
+        }),
+        Intent::Replace => {
+            if matches!(original, TrackPropertyValues::Common(old) if *old == values) {
+                return Ok(None);
+            }
+            if values.is_empty() || values.iter().any(String::is_empty) {
+                return Err("enter a value or explicitly remove it");
+            }
+            Ok(Some(values))
+        }
+    }
+}
+
+fn pending_removal(original: &TrackPropertyValues) -> Intent {
+    match original {
+        TrackPropertyValues::Absent => Intent::Unchanged,
+        TrackPropertyValues::Common(values) if values.is_empty() => Intent::Unchanged,
+        _ => Intent::Remove,
+    }
+}
+
+fn note(text: &str) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    label.add_css_class("dim-label");
+    label
+}
+
+fn icon(name: &str, label: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(name);
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some(label));
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button
+}
+
+fn inset(widget: &impl IsA<gtk::Widget>, margin: i32) {
+    widget.set_margin_start(margin);
+    widget.set_margin_end(margin);
+    widget.set_margin_top(margin);
+    widget.set_margin_bottom(margin);
+}
+
+struct Value {
+    widget: gtk::Box,
+    buffer: gtk::TextBuffer,
+}
+
+struct Field {
+    name: String,
+    original: TrackPropertyValues,
+    intent: Cell<Intent>,
+    editable: bool,
+    list: gtk::Box,
+    empty: gtk::Label,
+    values: RefCell<Vec<Value>>,
+}
+
+impl Field {
+    fn new(name: String, original: TrackPropertyValues, editable: bool) -> (gtk::Box, Rc<Self>) {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.set_margin_top(5);
+        row.set_margin_bottom(5);
+        let label = gtk::Label::builder()
+            .label(&name)
+            .xalign(0.0)
+            .valign(gtk::Align::Start)
+            .width_chars(16)
+            .max_width_chars(16)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        label.set_tooltip_text(Some(&name));
+        label.set_margin_top(6);
+        row.append(&label);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        list.set_hexpand(true);
+        let empty = note("");
+        empty.set_margin_top(6);
+        list.append(&empty);
+        row.append(&list);
+        let field = Rc::new(Self {
+            name,
+            original,
+            intent: Cell::new(Intent::Unchanged),
+            editable,
+            list,
+            empty,
+            values: RefCell::new(Vec::new()),
+        });
+        if let TrackPropertyValues::Common(values) = &field.original {
+            for value in values {
+                field.add_value(value);
+            }
+        }
+        field.refresh_note();
+        if editable {
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            actions.set_valign(gtk::Align::Start);
+            let add = icon("list-add-symbolic", "Add a value");
+            let clear = icon("edit-clear-symbolic", "Clear this field");
+            let weak = Rc::downgrade(&field);
+            add.connect_clicked(move |_| {
+                if let Some(field) = weak.upgrade() {
+                    field.intent.set(Intent::Replace);
+                    field.add_value("").grab_focus();
+                }
+            });
+            let weak = Rc::downgrade(&field);
+            clear.connect_clicked(move |_| {
+                if let Some(field) = weak.upgrade() {
+                    field.clear();
+                }
+            });
+            actions.append(&add);
+            actions.append(&clear);
+            row.append(&actions);
+        }
+        (row, field)
+    }
+
+    fn add_value(self: &Rc<Self>, text: &str) -> gtk::TextView {
+        let holder = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let view = gtk::TextView::builder()
+            .accepts_tab(false)
+            .cursor_visible(self.editable)
+            .editable(self.editable)
+            .hexpand(true)
+            .left_margin(6)
+            .right_margin(6)
+            .top_margin(4)
+            .bottom_margin(4)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .build();
+        view.update_property(&[gtk::accessible::Property::Label(&self.name)]);
+        let buffer = view.buffer();
+        buffer.set_text(text);
+        let frame = gtk::Frame::new(None);
+        frame.set_child(Some(&view));
+        frame.set_hexpand(true);
+        holder.append(&frame);
+        if self.editable {
+            let weak = Rc::downgrade(self);
+            buffer.connect_changed(move |_| {
+                if let Some(field) = weak.upgrade() {
+                    field.intent.set(Intent::Replace);
+                }
+            });
+            let remove = icon("list-remove-symbolic", "Remove this value");
+            let weak = Rc::downgrade(self);
+            let own_row = holder.downgrade();
+            remove.connect_clicked(move |_| {
+                if let (Some(field), Some(row)) = (weak.upgrade(), own_row.upgrade()) {
+                    field.remove_value(&row);
+                }
+            });
+            holder.append(&remove);
+        }
+        self.list.append(&holder);
+        self.values.borrow_mut().push(Value {
+            widget: holder,
+            buffer,
+        });
+        self.refresh_note();
+        view
+    }
+
+    fn remove_value(&self, row: &gtk::Box) {
+        let mut values = self.values.borrow_mut();
+        let Some(index) = values.iter().position(|value| value.widget == *row) else {
+            return;
+        };
+        self.list.remove(&values.remove(index).widget);
+        // Deleting the last original value is an explicit deletion. Discarding
+        // a new, unsaved value on a mixed field must not clear its source tags.
+        self.intent.set(if values.is_empty() {
+            match self.original {
+                TrackPropertyValues::Common(_) => pending_removal(&self.original),
+                _ => Intent::Unchanged,
+            }
+        } else {
+            Intent::Replace
+        });
+        drop(values);
+        self.refresh_note();
+    }
+
+    fn clear(&self) {
+        for value in self.values.borrow_mut().drain(..) {
+            self.list.remove(&value.widget);
+        }
+        self.intent.set(pending_removal(&self.original));
+        self.refresh_note();
+    }
+
+    fn refresh_note(&self) {
+        let empty = self.values.borrow().is_empty();
+        self.empty.set_visible(empty);
+        if empty {
+            self.empty
+                .set_label(if self.intent.get() == Intent::Remove {
+                    "Will be removed when saved"
+                } else if self.original == TrackPropertyValues::Mixed {
+                    "Different values; adding a value replaces them"
+                } else {
+                    "Not set"
+                });
+        }
+    }
+
+    fn change(&self) -> Result<Option<Vec<String>>, &'static str> {
+        if self.intent.get() != Intent::Replace {
+            return field_change(&self.original, self.intent.get(), Vec::new());
+        }
+        let values = self
+            .values
+            .borrow()
+            .iter()
+            .map(|value| {
+                let (start, end) = value.buffer.bounds();
+                value.buffer.text(&start, &end, true).to_string()
+            })
+            .collect();
+        field_change(&self.original, self.intent.get(), values)
+    }
+}
+
+fn field_name(text: &str) -> Option<String> {
+    let name = text.trim();
+    (!name.is_empty()
+        && name.len() <= 128
+        && !name.contains('=')
+        && !name.chars().any(char::is_control))
+    .then(|| name.to_lowercase())
+}
+
+type Fields = Rc<RefCell<Vec<Rc<Field>>>>;
+
+fn metadata(editable: bool, fields: Vec<(String, TrackPropertyValues)>) -> (gtk::Box, Fields) {
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    inset(&panel, 12);
+    if editable {
+        panel.append(&note(
+            "Edit values individually. Only fields you change are written.",
+        ));
+    }
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    let editors = Rc::new(RefCell::new(Vec::new()));
+    for (name, values) in fields {
+        let (row, field) = Field::new(name, values, editable);
+        list.append(&row);
+        editors.borrow_mut().push(field);
+    }
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&list)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    panel.append(&scroll);
+    if editable {
+        let new = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let input = gtk::Entry::builder()
+            .placeholder_text("Custom tag name")
+            .hexpand(true)
+            .build();
+        input.update_property(&[gtk::accessible::Property::Label("Custom tag name")]);
+        let add = gtk::Button::with_label("Add Field");
+        let feedback = note("");
+        new.append(&input);
+        new.append(&add);
+        panel.append(&new);
+        panel.append(&feedback);
+
+        let fields = editors.clone();
+        let input_ref = input.downgrade();
+        add.connect_clicked(move |_| {
+            let Some(input) = input_ref.upgrade() else {
+                return;
+            };
+            let Some(name) = field_name(&input.text()) else {
+                feedback.set_label("Enter a valid tag name.");
+                return;
+            };
+            if fields
+                .borrow()
+                .iter()
+                .any(|field| field.name.to_lowercase() == name)
+            {
+                feedback.set_label("That field is already listed.");
+                return;
+            }
+            let (row, field) = Field::new(name, TrackPropertyValues::Absent, true);
+            list.append(&row);
+            field.intent.set(Intent::Replace);
+            field.add_value("").grab_focus();
+            fields.borrow_mut().push(field);
+            feedback.set_label("");
+            input.set_text("");
+        });
+        let add_ref = add.downgrade();
+        input.connect_activate(move |_| {
+            if let Some(add) = add_ref.upgrade() {
+                add.emit_clicked();
+            }
+        });
+    }
+    (panel, editors)
+}
+
+fn technical(details: Vec<(String, String)>) -> gtk::ScrolledWindow {
+    let grid = gtk::Grid::builder()
+        .row_spacing(9)
+        .column_spacing(18)
+        .build();
+    inset(&grid, 12);
+    if details.is_empty() {
+        grid.attach(
+            &note("The player did not report any technical details."),
+            0,
+            0,
+            2,
+            1,
+        );
+    }
+    for (i, (name, value)) in details.into_iter().enumerate() {
+        let label = note(&name);
+        label.set_valign(gtk::Align::Start);
+        let value = gtk::Label::builder()
+            .label(&value)
+            .xalign(0.0)
+            .selectable(true)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .hexpand(true)
+            .build();
+        grid.attach(&label, 0, i as i32, 1, 1);
+        grid.attach(&value, 1, i as i32, 1, 1);
+    }
+    gtk::ScrolledWindow::builder()
+        .child(&grid)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build()
+}
+
+fn dialog(
+    parent: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    snapshot: TrackPropertiesSnapshot,
+    notice: glib::WeakRef<gtk::Label>,
+) -> gtk::Window {
+    let window = gtk::Window::builder()
+        .title("Track Properties")
+        .modal(true)
+        .transient_for(parent)
+        .default_width(710)
+        .default_height(545)
+        .build();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let heading = note(if snapshot.entries.len() == 1 {
+        "1 track"
+    } else {
+        "Selected tracks"
+    });
+    inset(&heading, 8);
+    root.append(&heading);
+    let tabs = gtk::Notebook::new();
+    tabs.set_vexpand(true);
+    let (metadata, fields) = metadata(snapshot.editable, snapshot.fields);
+    tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
+    tabs.append_page(
+        &technical(snapshot.technical),
+        Some(&gtk::Label::new(Some("Technical"))),
+    );
+    root.append(&tabs);
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    footer.add_css_class("ddb-status");
+    let feedback = note(if snapshot.editable {
+        ""
+    } else {
+        snapshot
+            .read_only_reason
+            .as_deref()
+            .unwrap_or("These tags are read-only.")
+    });
+    feedback.set_hexpand(true);
+    let close = gtk::Button::with_label("Close");
+    footer.append(&feedback);
+    footer.append(&close);
+    let weak = window.downgrade();
+    close.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+
+    if snapshot.editable {
+        let save = gtk::Button::with_label("Save Tags");
+        save.add_css_class("suggested-action");
+        footer.append(&save);
+        let ids = snapshot.entries;
+        let owner = window.downgrade();
+        save.connect_clicked(move |button| {
+            let mut changes = TagMap::new();
+            for field in fields.borrow().iter() {
+                match field.change() {
+                    Ok(Some(values)) => { changes.insert(field.name.clone(), values); }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        feedback.set_label(&format!("{}: {reason}.", field.name));
+                        return;
+                    }
+                }
+            }
+            if changes.is_empty() {
+                feedback.set_label("No changes to save.");
+                return;
+            }
+            button.set_sensitive(false);
+            tabs.set_sensitive(false);
+            feedback.set_label("Saving tags…");
+            let entries = ids.clone();
+            let service = service.clone();
+            let button = button.clone();
+            let feedback = feedback.clone();
+            let tabs = tabs.clone();
+            let window = owner.clone();
+            let notice = notice.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let count = entries.len();
+                let mut retry = true;
+                match ask(service, FileRequest::TrackPropertiesSave { entries, changes }).await {
+                    Ok(FileReply::TrackPropertiesSaved { updated, failures })
+                        if updated == count && failures.is_empty() => {
+                        if let Some(notice) = notice.upgrade() {
+                            notice.set_label("Saved track properties.");
+                        }
+                        if let Some(window) = window.upgrade() {
+                            window.close();
+                        }
+                    }
+                    Ok(FileReply::TrackPropertiesSaved { updated, failures }) => {
+                        retry = updated == 0;
+                        let reasons = failures.join(" · ");
+                        feedback.set_label(&if retry {
+                            format!("No tags saved. {reasons}")
+                        } else {
+                            format!("{updated} of {count} tracks updated. Reopen before retrying. {reasons}")
+                        });
+                    }
+                    Err(message) => feedback.set_label(&message),
+                    _ => feedback.set_label("The player did not confirm the save."),
+                }
+                button.set_sensitive(retry);
+                tabs.set_sensitive(true);
+            });
+        });
+    }
+    root.append(&footer);
+    window.set_child(Some(&root));
+    window
+}
+
+pub(crate) fn install(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    notice: &gtk::Label,
+    selected: impl Fn() -> Option<EntryId> + 'static,
+) {
+    let parent = window.downgrade();
+    let notice = notice.downgrade();
+    let pending = Rc::new(Cell::new(false));
+    let opened = Rc::new(RefCell::new(glib::WeakRef::<gtk::Window>::new()));
+    chrome::action(window, "track-properties", move || {
+        if let Some(window) = opened.borrow().upgrade() {
+            window.present();
+            return;
+        }
+        let Some(id) = selected() else {
+            if let Some(notice) = notice.upgrade() {
+                notice.set_label("Select a track in the playlist.");
+            }
+            return;
+        };
+        if pending.replace(true) {
+            return;
+        }
+        let service = service.clone();
+        let parent = parent.clone();
+        let notice = notice.clone();
+        let opened = opened.clone();
+        let pending = pending.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let entries = vec![id];
+            let reply = ask(
+                service.clone(),
+                FileRequest::TrackPropertiesLoad {
+                    entries: entries.clone(),
+                },
+            )
+            .await;
+            pending.set(false);
+            match reply {
+                Ok(FileReply::TrackProperties(snapshot)) if snapshot.entries == entries => {
+                    if let Some(parent) = parent.upgrade() {
+                        if let Some(notice) = notice.upgrade() {
+                            notice.set_label("");
+                        }
+                        let properties = dialog(&parent, service, snapshot, notice);
+                        opened.replace(properties.downgrade());
+                        properties.present();
+                    }
+                }
+                other => {
+                    if let Some(notice) = notice.upgrade() {
+                        notice.set_label(&other.err().unwrap_or_else(|| {
+                            "The player did not return properties for the selected track.".into()
+                        }));
+                    }
+                }
+            }
+        });
+    });
+    if let Some(app) = window.application() {
+        app.set_accels_for_action("win.track-properties", &["<Alt>Return", "<Alt>KP_Enter"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_and_mixed_tags_are_distinct_from_explicit_removal() {
+        let values = vec!["A".into(), "B\nsecond line".into()];
+        let common = TrackPropertyValues::Common(values.clone());
+        assert_eq!(
+            field_change(&common, Intent::Unchanged, Vec::new()),
+            Ok(None)
+        );
+        assert_eq!(field_change(&common, Intent::Replace, values), Ok(None));
+        assert_eq!(
+            field_change(&TrackPropertyValues::Mixed, Intent::Unchanged, Vec::new()),
+            Ok(None)
+        );
+        assert_eq!(
+            field_change(&TrackPropertyValues::Mixed, Intent::Remove, Vec::new()),
+            Ok(Some(Vec::new()))
+        );
+        assert_eq!(
+            field_change(&common, Intent::Remove, Vec::new()),
+            Ok(Some(Vec::new()))
+        );
+        assert_eq!(
+            field_change(&TrackPropertyValues::Absent, Intent::Remove, Vec::new()),
+            Ok(None)
+        );
+        assert!(field_change(&TrackPropertyValues::Mixed, Intent::Replace, Vec::new()).is_err());
+        assert!(field_change(&common, Intent::Replace, vec![String::new()]).is_err());
+        let changed = vec!["B\nsecond line".into(), " A ".into()];
+        assert_eq!(
+            field_change(&common, Intent::Replace, changed.clone()),
+            Ok(Some(changed))
+        );
+    }
+
+    #[test]
+    fn custom_names_are_normalized_without_allowing_control_characters() {
+        assert_eq!(field_name(" Label "), Some("label".into()));
+        assert_eq!(field_name("field\nname"), None);
+        assert_eq!(field_name("field=name"), None);
+    }
+}

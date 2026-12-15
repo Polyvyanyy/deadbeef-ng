@@ -858,6 +858,24 @@ impl PlaylistPane {
         })
     }
 
+    pub(crate) fn selected_id(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+    ) -> Option<EntryId> {
+        let selection = view.model().and_downcast::<gtk::SingleSelection>()?;
+        let projection = selection.model().and_downcast::<Projection>()?;
+        let data = projection.imp().results.borrow();
+        // Reject a selection still displayed while a newly active tab is
+        // waiting for its asynchronous playlist projection.
+        if !Arc::ptr_eq(active_entries, &data.source.entries) {
+            return None;
+        }
+        let Row::Track(index) = data.row(selection.selected())? else {
+            return None;
+        };
+        data.source.entries.get(*index).map(|entry| entry.id)
+    }
+
     pub fn materialized_rows(&self) -> u64 {
         self.view
             .model()

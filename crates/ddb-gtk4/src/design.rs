@@ -5,12 +5,14 @@ use crate::{
     playlist::{PlaylistPane, PlaylistSettings},
 };
 use ddb_core::{Command, Control};
+use ddb_plugin_api::EntryId;
 use gtk::{gio, glib, prelude::*};
 use std::{cell::RefCell, io::Read, rc::Rc, sync::Arc};
 
 struct SearchTarget {
     bar: glib::WeakRef<gtk::SearchBar>,
     entry: glib::WeakRef<gtk::SearchEntry>,
+    list: glib::WeakRef<gtk::ListView>,
     group: gtk::CheckButton,
 }
 
@@ -32,6 +34,31 @@ impl View {
         if let Some(label) = self.notice.upgrade() {
             label.set_label(message);
         }
+    }
+
+    fn selected_track(&self) -> Option<EntryId> {
+        let state = self.player.snapshot();
+        let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
+        let focus = self
+            .window
+            .upgrade()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        let mut other = None;
+        for target in self.search_targets.borrow().iter() {
+            let Some(list) = target.list.upgrade().filter(|list| list.is_mapped()) else {
+                continue;
+            };
+            let Some(id) = PlaylistPane::selected_id(&list, &tab.entries) else {
+                continue;
+            };
+            if focus.as_ref().is_some_and(|focus| {
+                focus == list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&list)
+            }) {
+                return Some(id);
+            }
+            other.get_or_insert(id);
+        }
+        other
     }
 
     fn rebuild(&self) {
@@ -92,6 +119,19 @@ fn add_choices(choice: &gtk::StringList, ids: &mut Vec<u32>, node: &Node, depth:
     }
 }
 
+fn split_limit(allocated: i32, maximum: i32) -> Option<i32> {
+    let limit = allocated.min(maximum);
+    (limit > 1).then_some(limit)
+}
+
+fn split_extent(pane: &gtk::Paned) -> i32 {
+    if pane.orientation() == gtk::Orientation::Vertical {
+        pane.height()
+    } else {
+        pane.width()
+    }
+}
+
 fn render(node: &Node, view: &View) -> gtk::Widget {
     match &node.kind {
         Kind::Split {
@@ -114,15 +154,21 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
             let id = node.id;
             let weak_editor = Rc::downgrade(&view.editor);
             pane.add_tick_callback(move |pane, _| {
-                let size = pane.max_position();
-                if size <= 0 {
+                // Before the first allocation GTK can report G_MAXINT as the
+                // position limit. Applying a ratio to that value pins the
+                // divider against one edge when the real limits arrive.
+                let Some(size) = split_limit(split_extent(pane), pane.max_position()) else {
                     return glib::ControlFlow::Continue;
-                }
-                pane.set_position((f64::from(size) * ratio).round() as i32);
+                };
+                let minimum = pane.min_position().clamp(0, size);
+                let position = (f64::from(size) * ratio).round() as i32;
+                pane.set_position(position.clamp(minimum, size));
                 let weak_editor = weak_editor.clone();
                 pane.connect_position_notify(move |pane| {
-                    let size = pane.max_position();
-                    if let (true, Some(editor)) = (size > 0, weak_editor.upgrade()) {
+                    if let (Some(size), Some(editor)) = (
+                        split_limit(split_extent(pane), pane.max_position()),
+                        weak_editor.upgrade(),
+                    ) {
                         editor
                             .borrow_mut()
                             .adjust_ratio(id, pane.position() as f32 / size as f32);
@@ -156,6 +202,7 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
                     view.search_targets.borrow_mut().push(SearchTarget {
                         bar: pane.search_bar.downgrade(),
                         entry: pane.search.downgrade(),
+                        list: pane.view.downgrade(),
                         group: pane.grouping.clone(),
                     });
                     pane.widget.upcast()
@@ -247,6 +294,20 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
             .vexpand(true)
             .build()
             .upcast(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_limit;
+
+    #[test]
+    fn divider_waits_for_allocation_before_using_gtk_position_limit() {
+        assert_eq!(split_limit(0, i32::MAX), None);
+        assert_eq!(split_limit(1, i32::MAX), None);
+        assert_eq!(split_limit(1_142, i32::MAX), Some(1_142));
+        assert_eq!(split_limit(1_142, 1_138), Some(1_138));
+        assert_eq!(split_limit(560, 555), Some(555));
     }
 }
 
@@ -345,6 +406,12 @@ pub fn surface(
     window.add_action(&find);
     if let Some(app) = window.application() {
         app.set_accels_for_action("win.find-playlist", &["<Control>f"]);
+    }
+    if let Some(service) = &view.files {
+        let weak = Rc::downgrade(&view);
+        crate::track_properties::install(window, service.clone(), notice, move || {
+            weak.upgrade().and_then(|view| view.selected_track())
+        });
     }
     view.rebuild();
 

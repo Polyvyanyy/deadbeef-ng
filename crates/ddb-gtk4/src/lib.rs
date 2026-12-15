@@ -9,6 +9,7 @@ mod library;
 pub mod model;
 pub mod playlist;
 mod preferences;
+mod track_properties;
 
 use ddb_core::{Command, Control, Event};
 use gtk::{gio, glib, prelude::*};
