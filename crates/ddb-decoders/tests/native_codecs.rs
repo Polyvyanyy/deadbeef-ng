@@ -1052,3 +1052,146 @@ fn xiph_ogg_flac_chapters_are_exact_at_cold_seek_and_eof() {
         assert!(PcmFactory.open(source(chained), serial).is_ok());
     }
 }
+
+#[test]
+fn tta_source_identity_uses_the_open_decoder_not_the_filename() {
+    use ddb_decoders::PcmSourceCodec;
+    use std::fs::File;
+
+    #[derive(Default)]
+    struct ReadStats {
+        bytes: AtomicUsize,
+        highest: AtomicUsize,
+    }
+
+    impl ReadStats {
+        fn snapshot(&self) -> (usize, usize) {
+            (
+                self.bytes.load(Ordering::Relaxed),
+                self.highest.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    struct CountedFile {
+        file: File,
+        len: u64,
+        at: u64,
+        stats: Arc<ReadStats>,
+    }
+
+    impl Read for CountedFile {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = self.file.read(out)?;
+            self.at += n as u64;
+            self.stats.bytes.fetch_add(n, Ordering::Relaxed);
+            self.stats
+                .highest
+                .fetch_max(self.at as usize, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountedFile {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.at = self.file.seek(to)?;
+            Ok(self.at)
+        }
+    }
+
+    impl Media for CountedFile {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.len)
+        }
+    }
+
+    let dir = Scratch::new("tta-source-identity");
+    let misleading_tta = dir.0.join("actually-wave.tta");
+    let misleading_wav = dir.0.join("actually-true-audio.wav");
+    let misleading_magic = dir.0.join("bad-header.tta");
+    let rate = 96_000;
+    let frames = 100_391;
+    let pcm = waveform(rate, frames, 2);
+
+    wav24(&misleading_tta, &pcm, rate, 2);
+    let mut compressed = oxideav_tta::encode(&pcm, 2, 24, rate).unwrap();
+    fs::write(&misleading_wav, &compressed).unwrap();
+    compressed[18] ^= 1; // Leave TTA1 intact, but invalidate the header's checksum.
+    fs::write(&misleading_magic, &compressed).unwrap();
+
+    let source = |path: &Path| {
+        let file = File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let stats = Arc::new(ReadStats::default());
+        let media = CountedFile {
+            file,
+            len,
+            at: 0,
+            stats: stats.clone(),
+        };
+        (Box::new(media), stats)
+    };
+
+    let (media, _) = source(&misleading_tta);
+    let wav = PcmFactory.open_with_source_codec(media, None).unwrap();
+    assert_eq!(wav.source_codec, None);
+
+    let (media, stats) = source(&misleading_wav);
+    let identified = PcmFactory.open_with_source_codec(media, None).unwrap();
+    assert_eq!(identified.source_codec, Some(PcmSourceCodec::Tta));
+    assert_eq!(identified.source_codec.unwrap().label(), "TTA");
+    assert_eq!(identified.decoder.format().rate, rate);
+    assert_eq!(identified.decoder.format().channels, 2);
+    assert_eq!(
+        identified.decoder.format().encoding,
+        Encoding::S32 { valid_bits: 24 }
+    );
+    assert_eq!(identified.decoder.format(), wav.decoder.format());
+    assert_eq!(identified.decoder.total_frames(), Some(u64::from(frames)));
+
+    let (media, old_stats) = source(&misleading_wav);
+    let old = PcmFactory.open(media, None).unwrap();
+    let (bytes, highest) = stats.snapshot();
+    assert_eq!((bytes, highest), old_stats.snapshot());
+    // Opening may reread the header, but must stop at the two-frame seek
+    // table for both opens. The first compressed packet starts at byte 34.
+    assert!(bytes <= 128 && highest <= 34);
+
+    let check = |mut d: Box<dyn Decoder>| {
+        assert_eq!(d.position(), 0);
+        let mut out = [0; 644];
+        for start in [0, 100_306, 3, 100_390] {
+            d.seek(start).unwrap();
+            assert_eq!(d.position(), start);
+            let end = u64::from(frames).min(start + 103);
+            while d.position() < end {
+                let at = d.position() as usize;
+                let got = d
+                    .read(AudioMut::S32(&mut out[..(end as usize - at) * 2]))
+                    .unwrap();
+                assert!(got > 0);
+                for (&s, &native) in out[..got * 2].iter().zip(&pcm[at * 2..]) {
+                    assert_eq!(s, native << 8);
+                }
+            }
+            if end == u64::from(frames) {
+                assert_eq!(d.read(AudioMut::S32(&mut out)).unwrap(), 0);
+            }
+        }
+    };
+    check(identified.decoder);
+    check(old);
+    check(wav.decoder);
+
+    let (media, _) = source(&misleading_magic);
+    let failure = PcmFactory
+        .open_with_source_codec(media, None)
+        .err()
+        .unwrap();
+    assert_eq!(failure.kind(), io::ErrorKind::InvalidData);
+    assert!(failure.to_string().contains("TTA header checksum"));
+}

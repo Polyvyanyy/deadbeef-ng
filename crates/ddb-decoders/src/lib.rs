@@ -83,6 +83,40 @@ fn probe(mss: MediaSourceStream) -> io::Result<Box<dyn FormatReader>> {
         .map_err(audio_error)
 }
 
+/// Source codec identity established by a successfully opened native decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PcmSourceCodec {
+    /// True Audio, through the native TTA decoder.
+    Tta,
+}
+
+impl PcmSourceCodec {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tta => "TTA",
+        }
+    }
+}
+
+/// A PCM decoder and its source identity, when this factory reports it.
+#[non_exhaustive]
+pub struct OpenedPcm {
+    pub decoder: Box<dyn Decoder>,
+    /// Not a tag, file extension, decoded PCM format or output format.
+    /// None means not reported; it does not imply a codec is unknown.
+    pub source_codec: Option<PcmSourceCodec>,
+}
+
+impl OpenedPcm {
+    fn unreported(decoder: Box<dyn Decoder>) -> Self {
+        Self {
+            decoder,
+            source_codec: None,
+        }
+    }
+}
+
 /// Built-in decoder factory for supported PCM formats.
 pub struct PcmFactory;
 
@@ -104,11 +138,24 @@ impl DecoderFactory for PcmFactory {
     }
 
     fn open(&self, source: Box<dyn Media>, stream: Option<u32>) -> io::Result<Box<dyn Decoder>> {
-        self.open_pcm(source, stream, false)
+        self.open_with_source_codec(source, stream)
+            .map(|opened| opened.decoder)
     }
 }
 
 impl PcmFactory {
+    /// Open the same native PCM decoder as `DecoderFactory::open` while
+    /// retaining any verified codec identity. Currently only TTA reports
+    /// an identity. This performs no extra reads or decoding, and does not
+    /// verify the integrity of the whole audio stream.
+    pub fn open_with_source_codec(
+        &self,
+        source: Box<dyn Media>,
+        stream: Option<u32>,
+    ) -> io::Result<OpenedPcm> {
+        self.open_pcm(source, stream, false)
+    }
+
     /// Use the exact native Matroska FLAC route or a verified single-link
     /// Ogg Vorbis or 16/24-bit FLAC timeline for chapters. Whole-file opening
     /// does not require a bounded, complete Ogg link census.
@@ -118,6 +165,7 @@ impl PcmFactory {
         stream: Option<u32>,
     ) -> io::Result<Box<dyn Decoder>> {
         self.open_pcm(source, stream, true)
+            .map(|opened| opened.decoder)
     }
 
     fn open_pcm(
@@ -125,12 +173,12 @@ impl PcmFactory {
         mut source: Box<dyn Media>,
         stream: Option<u32>,
         require_verified_chapter_seek: bool,
-    ) -> io::Result<Box<dyn Decoder>> {
+    ) -> io::Result<OpenedPcm> {
         if flac::native_flac(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown FLAC stream"));
             }
-            return Ok(Box::new(flac::Flac::open(source)?));
+            return Ok(OpenedPcm::unreported(Box::new(flac::Flac::open(source)?)));
         }
         if let Some(kind) = lossless::open(&mut source)? {
             if stream.is_some_and(|id| id != 0) {
@@ -139,19 +187,24 @@ impl PcmFactory {
                     "unknown standalone audio stream",
                 ));
             }
-            return lossless::decoder(kind, source);
+            let source_codec =
+                matches!(kind, lossless::Kind::Tta(_)).then_some(PcmSourceCodec::Tta);
+            return Ok(OpenedPcm {
+                decoder: lossless::decoder(kind, source)?,
+                source_codec,
+            });
         }
         if let Some(parts) = aiff::inspect(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown AIFF stream"));
             }
-            return Ok(aiff::decoder(source, parts));
+            return Ok(OpenedPcm::unreported(aiff::decoder(source, parts)));
         }
         if let Some(parts) = rf64::inspect(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown RF64 stream"));
             }
-            return Ok(rf64::decoder(source, parts));
+            return Ok(OpenedPcm::unreported(rf64::decoder(source, parts)));
         }
         let seekable = source.is_seekable();
         let source_bytes = source.byte_len();
@@ -222,13 +275,15 @@ impl PcmFactory {
         }
         if matroska {
             if let Some(format) = matroska_pcm::format(&params)? {
-                return Ok(Box::new(matroska_pcm::MatroskaPcm::open(
-                    reader,
-                    track_id,
-                    format,
-                    complete_pcm_bytes,
-                    seek_bytes.expect("Matroska input has a read budget"),
-                )?));
+                return Ok(OpenedPcm::unreported(Box::new(
+                    matroska_pcm::MatroskaPcm::open(
+                        reader,
+                        track_id,
+                        format,
+                        complete_pcm_bytes,
+                        seek_bytes.expect("Matroska input has a read budget"),
+                    )?,
+                )));
             }
         }
         let valid_bits = if params.codec == CODEC_TYPE_ALAC {
@@ -331,15 +386,15 @@ impl PcmFactory {
                     .map_or(length, |n| length.min(n.saturating_sub(start)));
                 if length > 0 && start.checked_add(length).is_some() {
                     result.discard_until(start)?;
-                    return Ok(Box::new(mp4_trim::Trimmed {
+                    return Ok(OpenedPcm::unreported(Box::new(mp4_trim::Trimmed {
                         inner: Box::new(result),
                         start,
                         length,
-                    }));
+                    })));
                 }
             }
         }
-        Ok(Box::new(result))
+        Ok(OpenedPcm::unreported(Box::new(result)))
     }
 }
 
