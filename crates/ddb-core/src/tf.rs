@@ -19,13 +19,23 @@ enum Node {
 #[derive(Clone, Debug)]
 pub struct Program(Vec<Node>);
 
+/// Built-in playlist columns, which take their text from the row rather than a template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    FileNumber,
+    Playing,
+}
+
 #[derive(Default)]
 pub struct Context<'a> {
     pub track: Option<&'a Track>,
     pub playlist: Option<&'a str>,
     pub items: &'a [Track],
+    /// One-based visible row index.
     pub list_index: Option<usize>,
+    pub column: Option<Column>,
     pub list_total: Option<usize>,
+    /// One-based positions of this row in the queue, in playback order.
     pub queue_indices: &'a [usize],
     pub queue_total: usize,
     pub position_frames: Option<u64>,
@@ -36,6 +46,10 @@ pub struct Context<'a> {
     pub playing: bool,
     pub paused: bool,
     pub random_seed: u64,
+    /// Omit fields that advance while playback is running.
+    pub suppress_dynamic: bool,
+    /// Return a five-digit key for plain numeric track numbers.
+    pub sortable_track_number: bool,
     /// Preserve control characters for multiline consumers. Playlist labels
     /// normalize line breaks and tabs to underscores by default.
     pub multiline: bool,
@@ -298,6 +312,22 @@ impl Program {
     }
 
     pub fn render(&self, context: &Context<'_>) -> io::Result<Rendered> {
+        if let Some(column) = context.column {
+            let text = match column {
+                Column::FileNumber => context
+                    .list_index
+                    .map_or_else(String::new, |index| index.to_string()),
+                Column::Playing => queue_positions(context.queue_indices)
+                    .map_or_else(String::new, |positions| format!("({positions})")),
+            };
+            if text.len() > LIMIT {
+                return Err(invalid("title format column exceeds output limit"));
+            }
+            return Ok(Rendered {
+                text,
+                styles: Vec::new(),
+            });
+        }
         let mut eval = Eval {
             ctx: context,
             variables: BTreeMap::new(),
@@ -308,11 +338,32 @@ impl Program {
         };
         let mut body = eval.nodes(&self.0, false)?.body;
         if !context.multiline {
-            // All replacements are one byte wide, so existing span indices remain valid.
-            body.text = body.text.replace(['\r', '\n', '\t'], "_");
+            // Every replacement is one byte wide: existing style indices remain valid.
+            body.text = body.text.replace(|ch: char| ch.is_ascii_control(), "_");
         }
         Ok(body)
     }
+}
+
+fn queue_positions(indices: &[usize]) -> Option<String> {
+    (!indices.is_empty()).then(|| {
+        indices
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
+fn natural_size(bytes: u64) -> String {
+    for (unit, name) in [(1_u64 << 30, "GB"), (1 << 20, "MB"), (1 << 10, "KB")] {
+        if bytes >= unit {
+            let unit = u128::from(unit);
+            let milli = (u128::from(bytes) * 1000 + unit / 2) / unit;
+            return format!("{}.{:03} {name}", milli / 1000, milli % 1000);
+        }
+    }
+    format!("{bytes} B")
 }
 
 fn parse_int(value: &str) -> i128 {
@@ -478,64 +529,129 @@ impl Eval<'_, '_> {
             .map(Vec::as_slice)
     }
 
+    fn tag(&self, names: &[&str]) -> Option<String> {
+        names.iter().find_map(|name| {
+            let values = self.exact_tag(name).filter(|v| !v.is_empty())?;
+            match self.value_index {
+                Some(index) if values.len() > 1 => values.get(index).cloned(),
+                _ => Some(values.join(", ")),
+            }
+            .filter(|s| !s.is_empty())
+        })
+    }
+
+    fn channels(&self) -> Option<String> {
+        let raw = self
+            .ctx
+            .channels
+            .map(|n| n.to_string())
+            .or_else(|| self.tag(&["channels", ":channels"]));
+        // Unknown channels use the historic stereo display for real track rows.
+        let raw = raw.or_else(|| self.ctx.track.map(|_| "stereo".to_owned()))?;
+        Some(match raw.parse::<u16>() {
+            Ok(1) => "mono".to_owned(),
+            Ok(2) => "stereo".to_owned(),
+            _ => raw,
+        })
+    }
+
     fn field(&self, name: &str) -> Option<String> {
         let uri = self.ctx.track.map(|t| t.key.uri.as_str());
         let display = || uri.map(media_path);
-        let tag = |names: &[&str]| {
-            names.iter().find_map(|name| {
-                let values = self.exact_tag(name).filter(|v| !v.is_empty())?;
-                match self.value_index {
-                    Some(index) if values.len() > 1 => values.get(index).cloned(),
-                    _ => Some(values.join(", ")),
-                }
-                .filter(|s| !s.is_empty())
-            })
+        let tag = |names: &[&str]| self.tag(names);
+        // Only compute these fields on demand; title/artist/album columns do
+        // not need to inspect duration tags or playback state for every row.
+        let rate = || {
+            if self.ctx.rate != 0 {
+                self.ctx.rate
+            } else {
+                self.ctx
+                    .track
+                    .and_then(|t| t.sample_rate)
+                    .or_else(|| {
+                        tag(&["samplerate", "sample rate", ":samplerate"])
+                            .and_then(|s| s.parse().ok())
+                    })
+                    .unwrap_or(0)
+            }
         };
-        let rate = if self.ctx.rate != 0 {
-            self.ctx.rate
-        } else {
-            self.ctx.track.and_then(|t| t.sample_rate).unwrap_or(0)
+        let length_frames = || self.ctx.track.and_then(|t| t.key.range.len());
+        let length_ms = || {
+            length_frames()
+                .and_then(|n| frame_millis(n, rate(), true))
+                .or_else(|| tag(&["duration_ms"]).and_then(|s| s.parse().ok()))
+                .or_else(|| {
+                    tag(&["duration"])
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|s| s.checked_mul(1000))
+                })
         };
-        let length_frames = self.ctx.track.and_then(|t| t.key.range.len());
-        let length_ms = length_frames
-            .and_then(|n| frame_millis(n, rate, true))
-            .or_else(|| tag(&["duration_ms"]).and_then(|s| s.parse().ok()))
-            .or_else(|| {
-                tag(&["duration"])
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .and_then(|s| s.checked_mul(1000))
-            });
-        let rounded_seconds = length_ms.map(|ms| ms.saturating_add(500) / 1000);
-        let position_ms = self
-            .ctx
-            .position_frames
-            .and_then(|n| frame_millis(n, rate, false));
-        let remaining_ms = position_ms
-            .zip(length_ms)
-            .map(|(pos, total)| total.saturating_sub(pos));
+        let rounded_seconds = || length_ms().map(|ms| ms.saturating_add(500) / 1000);
+        let position_ms = || {
+            (!self.ctx.suppress_dynamic)
+                .then_some(self.ctx.position_frames)
+                .flatten()
+                .and_then(|n| frame_millis(n, rate(), false))
+        };
+        let remaining_ms = || {
+            position_ms()
+                .zip(length_ms())
+                .map(|(pos, total)| total.saturating_sub(pos))
+        };
+        let file_size = || tag(&["filesize", "file_size", ":file_size"]);
+        const ARTIST: &[&str] = &[
+            "artist",
+            "album artist",
+            "albumartist",
+            "band",
+            "composer",
+            "performer",
+        ];
+        const ALBUM_ARTIST: &[&str] = &[
+            "album artist",
+            "albumartist",
+            "band",
+            "artist",
+            "composer",
+            "performer",
+        ];
         match name {
             "title" => {
                 tag(&["title"]).or_else(|| display().map(|path| file_stem(&path).to_owned()))
             }
-            "artist" => tag(&[
-                "artist",
-                "album artist",
-                "albumartist",
-                "composer",
-                "performer",
-            ]),
-            "album artist" => tag(&["album artist", "albumartist", "band", "artist", "composer"]),
+            "artist" => tag(ARTIST),
+            "album artist" => tag(ALBUM_ARTIST),
+            "album" => tag(&["album", "venue"]),
             "track artist" => {
-                let artist = tag(&["artist"])?;
-                (artist != self.field("album artist").unwrap_or_default()).then_some(artist)
+                let artist = tag(ARTIST)?;
+                (artist != tag(ALBUM_ARTIST).unwrap_or_default()).then_some(artist)
+            }
+            "artist sort" | "artistsort" => {
+                tag(&["artistsort", "artist sort", "artist_sort_order"])
+            }
+            "album artist sort" | "albumartistsort" => tag(&[
+                "albumartistsort",
+                "album artist sort",
+                "album_artist_sort_order",
+            ]),
+            "album sort" | "albumsort" => {
+                tag(&["albumsort", "album sort", "album_title_sort_order"])
+            }
+            "title sort" | "titlesort" => {
+                tag(&["titlesort", "title sort", "track_title_sort_order"])
             }
             "tracknumber" => tag(&["track", "tracknumber", "track number"]).map(|s| {
                 let raw = s.split('/').next().unwrap_or("");
-                if raw.len() == 1 && raw.as_bytes()[0].is_ascii_digit() {
-                    format!("0{raw}")
-                } else {
-                    raw.to_owned()
+                if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+                    if self.ctx.sortable_track_number {
+                        if let Ok(number) = raw.parse::<u128>() {
+                            return format!("{number:05}");
+                        }
+                    } else if raw.len() == 1 {
+                        return format!("0{raw}");
+                    }
                 }
+                raw.to_owned()
             }),
             "track number" | "track" => tag(&["track", "tracknumber", "track number"])
                 .map(|s| s.split('/').next().unwrap_or("").to_owned()),
@@ -566,44 +682,50 @@ impl Eval<'_, '_> {
                     None
                 }
             }),
-            "length" => rounded_seconds.map(time),
-            "length_seconds" => rounded_seconds.map(|n| n.to_string()),
-            "length_ex" => length_ms.map(time_ms),
-            "length_seconds_fp" => length_ms.map(|ms| precise_seconds(ms, 3)),
-            "length_samples" => length_frames.map(|n| n.to_string()),
-            "playback_time" => position_ms.map(|ms| time(ms / 1000)),
-            "playback_time_seconds" => position_ms.map(|ms| precise_seconds(ms, 2)),
-            "playback_time_ms" => position_ms.map(time_ms),
-            "playback_time_remaining" => remaining_ms.map(|ms| time(ms / 1000)),
-            "playback_time_remaining_seconds" => remaining_ms.map(|ms| precise_seconds(ms, 2)),
-            "playback_bitrate" => self.ctx.playback_bitrate.map(|n| n.to_string()),
+            "length" => rounded_seconds().map(time),
+            "length_seconds" => rounded_seconds().map(|n| n.to_string()),
+            "length_ex" => length_ms().map(time_ms),
+            "length_seconds_fp" => length_ms().map(|ms| precise_seconds(ms, 3)),
+            "length_samples" => length_frames().map(|n| n.to_string()),
+            "playback_time" => position_ms().map(|ms| time(ms / 1000)),
+            "playback_time_seconds" => position_ms().map(|ms| precise_seconds(ms, 2)),
+            "playback_time_ms" => position_ms().map(time_ms),
+            "playback_time_remaining" => remaining_ms().map(|ms| time(ms / 1000)),
+            "playback_time_remaining_seconds" => remaining_ms().map(|ms| precise_seconds(ms, 2)),
+            "playback_bitrate" => self
+                .ctx
+                .playback_bitrate
+                .filter(|_| !self.ctx.suppress_dynamic)
+                .map(|n| n.to_string()),
             "selection_playback_time" => self.ctx.selected_seconds.map(time),
             "_deadbeef_version" => Some(env!("CARGO_PKG_VERSION").to_owned()),
-            "samplerate" | "sample rate" => (rate != 0).then(|| rate.to_string()),
-            "channels" => self
-                .ctx
-                .channels
-                .map(|n| n.to_string())
-                .or_else(|| tag(&["channels"])),
+            "samplerate" | "sample rate" => {
+                let value = rate();
+                (value != 0).then(|| value.to_string())
+            }
+            "channels" => self.channels(),
+            "bitrate" => tag(&["bitrate", ":bitrate"]),
+            "codec" => tag(&["codec", "filetype", ":filetype"]),
+            "filesize" => file_size(),
+            "filesize_natural" => file_size()
+                .and_then(|size| size.parse().ok())
+                .map(natural_size),
+            "replaygain_album_gain" => tag(&["replaygain_album_gain", ":replaygain_albumgain"]),
+            "replaygain_album_peak" => tag(&["replaygain_album_peak", ":replaygain_albumpeak"]),
+            "replaygain_track_gain" => tag(&["replaygain_track_gain", ":replaygain_trackgain"]),
+            "replaygain_track_peak" => tag(&["replaygain_track_peak", ":replaygain_trackpeak"]),
             "_playlist_name" => self.ctx.playlist.map(str::to_owned),
-            "list_index" => self.ctx.list_index.map(|n| {
-                format!(
-                    "{n:0w$}",
-                    w = self.ctx.list_total.unwrap_or(1).to_string().len()
-                )
-            }),
+            "list_index" => Some(format!(
+                "{n:0width$}",
+                n = self.ctx.list_index.unwrap_or(0),
+                width = self.ctx.list_total.unwrap_or(1).to_string().len()
+            )),
             "list_total" => self.ctx.list_total.map(|n| n.to_string()),
             "queue_index" => self.ctx.queue_indices.first().map(|n| n.to_string()),
-            "queue_indexes" => (!self.ctx.queue_indices.is_empty()).then(|| {
-                self.ctx
-                    .queue_indices
-                    .iter()
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }),
+            "queue_indexes" => queue_positions(self.ctx.queue_indices),
             "queue_total" => Some(self.ctx.queue_total.to_string()),
-            "isplaying" => (self.ctx.track.is_some() && self.ctx.playing).then_some("1".into()),
+            "isplaying" => (self.ctx.track.is_some() && (self.ctx.playing || self.ctx.paused))
+                .then_some("1".into()),
             "ispaused" => (self.ctx.track.is_some() && self.ctx.paused).then_some("1".into()),
             name => tag(&[name]),
         }
@@ -1084,19 +1206,10 @@ impl Eval<'_, '_> {
                     Value::text(s.clone(), !s.is_empty())
                 }));
             }
-            "channels" => {
-                let channels = self
-                    .field("channels")
-                    .and_then(|x| x.parse::<u16>().ok())
-                    .unwrap_or(2);
-                return Ok(Value::text(
-                    match channels {
-                        1 => "mono".into(),
-                        2 => "stereo".into(),
-                        x => x.to_string(),
-                    },
-                    true,
-                ));
+            "channels" if args.is_empty() => {
+                return Ok(self
+                    .channels()
+                    .map_or_else(Value::default, |label| Value::text(label, true)));
             }
             "rgb" => {
                 if args.len() != 3 && !args.is_empty() {
@@ -1283,6 +1396,87 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn technical_fields_and_tag_aliases_match_column_labels() {
+        let mut track = ddb_playlist::uri_track("/music/live.flac");
+        track.tags = std::collections::BTreeMap::from([
+            (":CHANNELS".into(), vec!["1".into()]),
+            (":SAMPLERATE".into(), vec!["96000".into()]),
+            (":FILE_SIZE".into(), vec!["1572864".into()]),
+            (":FILETYPE".into(), vec!["FLAC".into()]),
+            (":BITRATE".into(), vec!["711".into()]),
+            (":REPLAYGAIN_TRACKGAIN".into(), vec!["-4.26 dB".into()]),
+            ("band".into(), vec!["North Ensemble".into()]),
+            ("venue".into(), vec!["Studio Four".into()]),
+            ("artist_sort_order".into(), vec!["Ensemble, North".into()]),
+        ]);
+        assert_eq!(
+            eval(
+                "%channels%|$channels()|%samplerate%|%codec%|%bitrate%|%filesize_natural%",
+                &track
+            ),
+            "mono|mono|96000|FLAC|711|1.500 MB"
+        );
+        assert_eq!(
+            eval(
+                "%artist%|%album artist%|%album%|%replaygain_track_gain%|%artistsort%",
+                &track
+            ),
+            "North Ensemble|North Ensemble|Studio Four|-4.26 dB|Ensemble, North"
+        );
+    }
+
+    #[test]
+    fn column_context_and_paused_metadata_use_the_selected_row() {
+        let mut track = ddb_playlist::uri_track("row.flac");
+        track.sample_rate = Some(48_000);
+        track.key.range.end = Some(144_000);
+        let mut context = Context {
+            track: Some(&track),
+            list_index: Some(3),
+            list_total: Some(123),
+            queue_indices: &[2, 5],
+            queue_total: 7,
+            position_frames: Some(36_000),
+            paused: true,
+            ..Default::default()
+        };
+        let pattern = Program::compile("%list_index%|%list_total%|%queue_indexes%|%queue_total%|%isplaying%|%ispaused%|%playback_time_ms%|%playback_time_remaining_seconds%").unwrap();
+        assert_eq!(
+            pattern.render(&context).unwrap().text,
+            "003|123|2,5|7|1|1|0:00.750|2.25"
+        );
+        context.suppress_dynamic = true;
+        assert_eq!(
+            pattern.render(&context).unwrap().text,
+            "003|123|2,5|7|1|1||"
+        );
+        context.column = Some(Column::Playing);
+        assert_eq!(pattern.render(&context).unwrap().text, "(2,5)");
+        context.column = Some(Column::FileNumber);
+        assert_eq!(pattern.render(&context).unwrap().text, "3");
+    }
+
+    #[test]
+    fn sortable_numbers_do_not_coerce_lettered_tracks() {
+        let format = Program::compile("%tracknumber%").unwrap();
+        let mut track = ddb_playlist::uri_track("row.flac");
+        for (raw, sortable) in [
+            ("7", "00007"),
+            ("0008", "00008"),
+            ("7B", "7B"),
+            ("A03", "A03"),
+        ] {
+            track.tags.insert("track".into(), vec![raw.to_owned()]);
+            let ctx = Context {
+                track: Some(&track),
+                sortable_track_number: true,
+                ..Default::default()
+            };
+            assert_eq!(format.render(&ctx).unwrap().text, sortable);
+        }
     }
 
     #[test]
