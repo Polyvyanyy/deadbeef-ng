@@ -2,7 +2,7 @@ use crate::{timeline, AudioProducer, AudioRender};
 use ddb_dsp::{EqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq};
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
-    OutputDevice, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
+    OutputDevice, OutputDiagnostics, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
 };
 use std::{
     collections::BTreeMap,
@@ -695,6 +695,7 @@ pub struct Playback {
     options: PlaybackOptions,
     session: Option<Session>,
     current: PlaybackPosition,
+    last_output_failure: OutputDiagnostics,
     paused_at: Option<Instant>,
     released: bool,
     gain: f64,
@@ -710,6 +711,7 @@ impl Playback {
             options,
             session: None,
             current: PlaybackPosition::default(),
+            last_output_failure: OutputDiagnostics::default(),
             paused_at: None,
             released: false,
             gain: 1.0,
@@ -734,6 +736,21 @@ impl Playback {
             return None;
         }
         self.session.as_ref().map(|session| session.wire)
+    }
+
+    /// Latest optional output observations for this open playback session.
+    pub fn output_diagnostics(&self) -> OutputDiagnostics {
+        if self.negotiated_format().is_some() {
+            self.output.diagnostics()
+        } else {
+            OutputDiagnostics::default()
+        }
+    }
+
+    /// The observations captured before cleanup following a failed `poll()`.
+    /// Starting a new plan or calling `stop()` clears the previous observations.
+    pub fn last_output_failure_diagnostics(&self) -> OutputDiagnostics {
+        self.last_output_failure
     }
 
     fn negotiate(&mut self, input: Format) -> Result<WireFormat, PlaybackError> {
@@ -876,7 +893,9 @@ impl Playback {
     pub fn poll(&mut self) -> Result<PlaybackPosition, PlaybackError> {
         let result = self.poll_inner();
         if result.is_err() {
+            let diagnostics = self.output.diagnostics();
             let _ = self.stop();
+            self.last_output_failure = diagnostics;
         }
         result
     }
@@ -1043,6 +1062,7 @@ impl Playback {
     pub fn stop(&mut self) -> Result<(), PlaybackError> {
         let epoch = self.current.epoch.wrapping_add(1);
         self.session = None;
+        self.last_output_failure = OutputDiagnostics::default();
         self.paused_at = None;
         self.released = false;
         self.current = PlaybackPosition {
@@ -1290,6 +1310,8 @@ mod tests {
         trace: Arc<Mutex<Trace>>,
         reject_rate: Option<u32>,
         reject_encoding: Option<WireEncoding>,
+        fail_after_start: Option<OutputError>,
+        observed: OutputDiagnostics,
         source: Option<Box<dyn Render>>,
         active: bool,
     }
@@ -1340,8 +1362,18 @@ mod tests {
             self.active = false;
             Ok(())
         }
+        fn diagnostics(&self) -> OutputDiagnostics {
+            if self.active {
+                self.observed
+            } else {
+                OutputDiagnostics::default()
+            }
+        }
         fn poll_error(&mut self) -> Option<OutputError> {
             if self.active {
+                if let Some(error) = self.fail_after_start.take() {
+                    return Some(error);
+                }
                 if let Some(source) = &mut self.source {
                     let mut out = [0_u8; 28];
                     let report = source.render(&mut out);
@@ -1891,6 +1923,49 @@ mod tests {
             .collect();
         assert_eq!(trace.seeks, []);
         assert_eq!(trace.wire, reference);
+    }
+
+    #[test]
+    fn output_failure_observations_survive_terminal_cleanup() {
+        let observed = OutputDiagnostics {
+            graph_rate_hz: Some(48_000),
+            sink_volume_unity: Some(false),
+            raw_link_verified: Some(true),
+        };
+        let mut output = crate::FallbackOutput::default();
+        output
+            .register(
+                "mock",
+                Box::new(Harness {
+                    fail_after_start: Some(OutputError::Backend("test failure".into())),
+                    observed,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 44_100,
+                    samples: vec![0.5; 32],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        playback.poll().unwrap();
+        assert_eq!(playback.output_diagnostics(), observed);
+        assert!(playback.poll().is_err());
+        assert_eq!(playback.negotiated_format(), None);
+        assert_eq!(playback.output_diagnostics(), OutputDiagnostics::default());
+        assert_eq!(playback.last_output_failure_diagnostics(), observed);
+        playback.stop().unwrap();
+        assert_eq!(
+            playback.last_output_failure_diagnostics(),
+            OutputDiagnostics::default()
+        );
     }
 
     #[test]

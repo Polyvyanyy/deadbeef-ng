@@ -1,4 +1,6 @@
-use ddb_plugin_api::{AudioOutput, OutputDevice, OutputError, Render, WireFormat};
+use ddb_plugin_api::{
+    AudioOutput, OutputDevice, OutputDiagnostics, OutputError, Render, WireFormat,
+};
 
 /// Preference-ordered output routing. An explicitly selected backend/device
 /// never silently falls back; automatic routing tries only registered outputs.
@@ -122,6 +124,13 @@ impl AudioOutput for FallbackOutput {
     }
     fn poll_error(&mut self) -> Option<OutputError> {
         self.control().ok()?.poll_error()
+    }
+    fn diagnostics(&self) -> OutputDiagnostics {
+        self.active
+            .and_then(|i| self.outputs.get(i))
+            .map_or_else(OutputDiagnostics::default, |(_, output)| {
+                output.diagnostics()
+            })
     }
     fn stop(&mut self) -> Result<(), OutputError> {
         if let Some(i) = self.active.take() {
