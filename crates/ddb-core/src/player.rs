@@ -3217,7 +3217,7 @@ mod tests {
             wire: Some(pcm),
             dsp: Some(SignalDsp {
                 prepared: bs2b,
-                submitted: Default::default(),
+                ..Default::default()
             }),
             ..Default::default()
         };

@@ -627,7 +627,7 @@ mod tests {
                     dither: Some(SignalDither::NoiseShaped),
                     ..Default::default()
                 },
-                submitted: Default::default(),
+                ..Default::default()
             },
         );
         let pending = processing_text(&path).unwrap();
@@ -701,6 +701,7 @@ mod tests {
                     ..submitted
                 },
                 submitted,
+                ..Default::default()
             },
         );
         let mut snapshot = Snapshot {

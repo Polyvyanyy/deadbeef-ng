@@ -195,7 +195,9 @@ mod tests {
         ) -> io::Result<([f32; 2], ddb_core::SignalDsp)> {
             let player = Arc::new(Player::new());
             let tab = player.snapshot().active.unwrap();
-            let row = ddb_playlist::uri_track(source.to_str().unwrap());
+            let mut row = ddb_playlist::uri_track(source.to_str().unwrap());
+            row.tags
+                .insert("replaygain_track_gain".into(), vec!["-6.0 dB".into()]);
             player.apply(Command::Insert {
                 tab,
                 at: None,
@@ -302,6 +304,18 @@ mod tests {
         per_track.write_preferences(&mut prefs)?;
         let (off, _) = measure(&path, &prefs)?;
         assert_eq!(off, dry);
+
+        GlobalSuperEq::default().write_preferences(&mut prefs)?;
+        per_track.remove(&ddb_playlist::uri_track(path.to_str().unwrap()).key);
+        per_track.write_preferences(&mut prefs)?;
+        prefs.set(Some("replaygain"), "source", "track".into());
+        prefs.set(Some("replaygain"), "processing", "gain".into());
+        let (gain, gain_path) = measure(&path, &prefs)?;
+        assert!(
+            (gain[0] - 0.5 * 10.0_f32.powf(-6.0 / 20.0)).abs() < 0.005,
+            "{gain:?}"
+        );
+        assert_eq!(gain_path.replaygain, ddb_core::SignalReplayGain::Applied);
         Ok(())
     }
 }

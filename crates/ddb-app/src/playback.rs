@@ -7,7 +7,7 @@ use ddb_core::{
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
     Control, Event, PlaybackStatus, Player, SignalDither, SignalDsp, SignalDspStages, SignalPath,
-    SignalProcessing, Snapshot,
+    SignalProcessing, SignalReplayGain, Snapshot,
 };
 use ddb_plugin_api::{
     AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, Media, OutputDiagnostics,
@@ -318,6 +318,11 @@ impl Observation {
             Some(SignalDsp {
                 prepared: stages(dsp.prepared),
                 submitted: stages(dsp.submitted),
+                replaygain: match dsp.replaygain {
+                    ddb_audio::ReplayGainEvidence::NotObserved => SignalReplayGain::NotObserved,
+                    ddb_audio::ReplayGainEvidence::Applied => SignalReplayGain::Applied,
+                    ddb_audio::ReplayGainEvidence::Untracked => SignalReplayGain::Untracked,
+                },
             })
         });
         Self {

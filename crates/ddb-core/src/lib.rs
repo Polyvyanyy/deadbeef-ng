@@ -179,11 +179,23 @@ impl SignalDspStages {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SignalReplayGain {
+    /// No non-unity adjustment has been confirmed on this transport.
+    #[default]
+    NotObserved,
+    /// A non-unity adjustment changed at least one submitted PCM frame.
+    Applied,
+    /// The processing stages do not allow exact attribution on this path.
+    Untracked,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SignalDsp {
     /// Prepared for this transport, not yet necessarily rendered.
     pub prepared: SignalDspStages,
     /// Confirmed on media submitted within this transport, not at the DAC.
     pub submitted: SignalDspStages,
+    pub replaygain: SignalReplayGain,
 }
 
 /// Observations for one active playback epoch; an absent value is unknown.
