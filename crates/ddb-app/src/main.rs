@@ -3,6 +3,8 @@
 mod audio_probe;
 mod bookmarks;
 mod chapters;
+#[cfg(all(feature = "gtk4", test))]
+mod conversion;
 mod dsp_settings;
 mod files;
 #[cfg(feature = "medialib")]

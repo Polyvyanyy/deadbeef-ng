@@ -500,6 +500,7 @@ dependencies = [
  "base64",
  "ddb-audio",
  "ddb-cli",
+ "ddb-converter",
  "ddb-core",
  "ddb-decoders",
  "ddb-desktop",
