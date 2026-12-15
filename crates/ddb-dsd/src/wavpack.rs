@@ -1,6 +1,11 @@
-//! Native WavPack DSD storage blocks (uncompressed mode).
+//! Native WavPack DSD storage and fast compression blocks.
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, Media};
-use std::io::{self, ErrorKind, SeekFrom};
+use std::{
+    borrow::Cow,
+    io::{self, ErrorKind, SeekFrom},
+};
+
+const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) const DSD_FLAG: u32 = 0x8000_0000;
 pub(crate) fn probe(bytes: &[u8]) -> bool {
@@ -45,7 +50,7 @@ fn read_block(source: &mut dyn Media, at: u64) -> io::Result<Block> {
     }
     let len = le32(&header, 4)
         .checked_sub(24)
-        .filter(|n| *n <= 32 * 1024 * 1024)
+        .filter(|n| (*n as usize) <= MAX_BLOCK_BYTES)
         .ok_or_else(|| invalid("WavPack DSD block size"))? as usize;
     let next = at
         .checked_add(32 + len as u64)
@@ -116,15 +121,31 @@ fn read_block(source: &mut dyn Media, at: u64) -> io::Result<Block> {
         }
     }
     let (data, factor, mode) = native.ok_or_else(|| invalid("missing WavPack DSD payload"))?;
-    if mode != 0 {
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "compressed WavPack DSD blocks are not supported",
-        ));
-    }
-    if count == 0 || count.checked_mul(internal) != Some(data.len()) {
-        return Err(invalid("WavPack DSD byte count mismatch"));
-    }
+    let decoded_len = count
+        .checked_mul(internal)
+        .filter(|&n| n != 0 && n <= MAX_BLOCK_BYTES)
+        .ok_or_else(|| invalid("WavPack DSD decoded block size"))?;
+    let data = match mode {
+        0 if decoded_len == data.len() => Cow::Borrowed(data),
+        0 => return Err(invalid("WavPack DSD byte count mismatch")),
+        1 => Cow::Owned(crate::wavpack_fast::decode(
+            data,
+            decoded_len,
+            internal == 2,
+        )?),
+        3 => {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "WavPack DSD high compression is not supported",
+            ))
+        }
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "unknown WavPack DSD mode",
+            ))
+        }
+    };
     let rate = rate_override
         .unwrap_or(nominal_rate)
         .checked_mul(factor)
@@ -140,7 +161,7 @@ fn read_block(source: &mut dyn Media, at: u64) -> io::Result<Block> {
     let bytes = if duplicate {
         data.iter().flat_map(|&b| [b, b]).collect()
     } else {
-        data.to_vec()
+        data.into_owned()
     };
     Ok(Block {
         bytes,

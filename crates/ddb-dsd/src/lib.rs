@@ -10,6 +10,7 @@ pub use fir::Fir;
 pub use sacd::{read_toc, SacdFactory, SacdTrack};
 
 mod wavpack;
+mod wavpack_fast;
 
 mod pcm;
 pub use pcm::PcmDecoder;

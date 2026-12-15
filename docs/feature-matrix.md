@@ -547,7 +547,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3384 | gtkui: add Track Cover Art playlist column | ddb-gtk4 | default-feature | Validate the corresponding tray-free GTK4 layout, row action, theme, localization or dialog. | Planned |
 | #3381 | Added a config field to lyrics plugin to search lyrics in specific fields. | ddb-desktop | default-feature | Exercise SNI/artwork/lyrics/notification requests with controlled local fixtures. | Planned |
 | #3380 | lyrics: fall back to "unsynced lyrics" when there is no "lyrics" field | ddb-desktop | default-feature | Exercise SNI/artwork/lyrics/notification requests with controlled local fixtures. | Planned |
-| #3378 | wavpack: simplify DSD compatibility handling | ddb-dsd | fix-by-design | Distinguish byte/bit rates and leave WavPack PCM unchanged. | Planned |
+| #3378 | wavpack: simplify DSD compatibility handling | ddb-dsd | fix-by-design | Native raw and Fast DSD blocks preserve bit coordinates across a mixed stream; synthetic bytes and seeks match `wvunpack`. WavPack High DSD and full PCM parity remain unverified. | Implemented |
 | #3377 | Language override preferences for Windows and Linux | ddb-gtk4 | default-feature | Verify the named behavior on the applicable module and record a reproducible acceptance check. | Candidate |
 | #3376 | metacache: shrink the string header | ddb-core | fix-by-design | Verify stable identities, one transaction, safe restore or exact title formatting behavior as applicable. | Planned |
 | #3375 | cocoaui: allow dragging tracks from playlist into other apps | ddb-gtk4 | default-feature | Review the platform-specific patch against its modern Linux replacement before excluding behavior. | Candidate |
@@ -1196,7 +1196,7 @@ Current integration suites exercise exact FLAC seeks with and without seek table
 
 The rewrite does not yet provide full original player parity. In particular:
 
-- Compressed SACD/DFF DST and compressed WavPack-DSD are unsupported. APE support is partial; native Opus, Musepack, trackers and several historical codecs are not verified as defaults. The optional local FFmpeg adapter supplies PCM fallback for verified formats only.
+- Compressed SACD/DFF DST and WavPack-DSD High are unsupported. Native WavPack-DSD raw/Fast and Musepack SV7/SV8 were verified on synthetic files; their complete historical-format coverage is not established. APE support is partial; native Opus, trackers and several historical codecs remain unverified. Optional local FFmpeg supplies PCM fallback for verified formats only.
 - Physical DoP/native DSD device lock, hot-unplug, highest advertised rates and click-free transitions need an idle compatible device and explicit hardware testing.
 - GTK4 parity beyond the tested workflows remains open, including parts of tag editing, conversion dialogs, library/artworks, tray/shortcuts on real desktop hosts and other optional UI panels.
 - Title Formatting coverage is a scoped comparison; source-level fixture checks do not cover all original public interfaces. Legacy platforms and APIs marked as dropped are not part of Linux compatibility.
