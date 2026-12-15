@@ -25,7 +25,10 @@ const TRIAL_SHIFT: u32 = 3;
 pub enum AbxListen {
     A,
     B,
+    /// Concealed A or B for this trial.
     X,
+    /// The other excerpt, also concealed, on the same frame cursor.
+    Y,
 }
 
 impl AbxListen {
@@ -34,6 +37,7 @@ impl AbxListen {
             Self::A => 0,
             Self::B => 1,
             Self::X => 2,
+            Self::Y => 3,
         }
     }
 
@@ -41,6 +45,7 @@ impl AbxListen {
         match route & LISTEN_MASK {
             1 => Self::B,
             2 => Self::X,
+            3 => Self::Y,
             _ => Self::A,
         }
     }
@@ -200,7 +205,7 @@ struct Control {
 }
 
 /// Blind session controller. The renderer sees only its private routing bit,
-/// and UI-facing methods expose only the public A/B/X selection.
+/// and UI-facing methods expose only the public A/B/X/Y selection.
 pub struct AbxSession {
     pair: Arc<PreparedPair>,
     control: Arc<Control>,
@@ -300,8 +305,9 @@ impl AbxSession {
         self.control.pending_seek.store(0, Ordering::Release);
     }
 
-    /// Record an answer for a trial after X has rendered. Correctness is not
-    /// returned here; both choices start the next trial in the public A mode.
+    /// Answer whether X was A or B after X has rendered. Listening only to Y
+    /// does not qualify. Correctness is not returned here; both choices start
+    /// the next trial in the public A mode.
     pub fn answer(&mut self, answer: AbxAnswer) -> io::Result<()> {
         let trial = usize::from(self.answered);
         if self.answered == self.goal {
@@ -376,12 +382,14 @@ impl Render for AbxRender {
         let channels = usize::from(self.pair.wire.channels);
         let route = self.control.route.load(Ordering::Acquire);
         let listen = AbxListen::from_route(route);
-        let samples =
-            if listen == AbxListen::B || (listen == AbxListen::X && route & SECRET_BIT != 0) {
-                &self.pair.b
-            } else {
-                &self.pair.a
-            };
+        let x_is_b = route & SECRET_BIT != 0;
+        let b = match listen {
+            AbxListen::A => false,
+            AbxListen::B => true,
+            AbxListen::X => x_is_b,
+            AbxListen::Y => !x_is_b,
+        };
+        let samples = if b { &self.pair.b } else { &self.pair.a };
 
         let frames = (dst.len() / (channels * 4)).min(self.pair.frames as usize - self.cursor);
         let begin = self.cursor * channels;
@@ -475,6 +483,59 @@ mod tests {
         assert!(session.progress().paused);
         assert!(session.answer(AbxAnswer::A).is_err());
         assert_eq!(read(&mut render, 1).0, RenderReport::default());
+    }
+
+    #[test]
+    fn y_is_complementary_on_the_same_cursor_without_exposing_the_assignment() {
+        let a = [0.125, 0.25, 0.375, 0.5, 0.625];
+        let b = a.map(|x| -x);
+        let exercise = |x_is_b: bool| {
+            let mut bits = [0; MAX_ABX_TRIALS as usize / 8];
+            bits[0] = u8::from(x_is_b);
+            let mut session =
+                AbxSession::with_assignments(excerpt(&a, -20.0), excerpt(&b, -20.0), 2, bits)
+                    .unwrap();
+            let mut render = session.renderer().unwrap();
+            let mut public = Vec::new();
+            let original_x = if x_is_b { &b } else { &a };
+            let original_y = if x_is_b { &a } else { &b };
+            for (i, (listen, expected)) in [
+                (AbxListen::A, &a),
+                (AbxListen::Y, original_y),
+                (AbxListen::X, original_x),
+                (AbxListen::Y, original_y),
+                (AbxListen::B, &b),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                session.select(listen).unwrap();
+                let (report, pcm) = read(&mut render, 1);
+                assert_eq!(pcm, expected[i..i + 1]);
+                assert_eq!(session.progress().listening, listen);
+                assert_eq!(session.progress().position_frames, i as u64 + 1);
+                assert_eq!(session.progress().result, None);
+                if i == 1 {
+                    let err = session.answer(AbxAnswer::A).unwrap_err();
+                    assert_eq!(err.to_string(), "listen to X before answering this trial");
+                }
+                public.push((
+                    session.wire_format(),
+                    render.format(),
+                    report,
+                    session.progress(),
+                ));
+            }
+            session.answer(AbxAnswer::A).unwrap();
+            assert_eq!(session.progress().answered, 1);
+            assert_eq!(session.progress().result, None);
+            public
+        };
+        assert_eq!(
+            exercise(false),
+            exercise(true),
+            "identity changed public metadata"
+        );
     }
 
     #[test]
