@@ -106,7 +106,7 @@ pub struct SpectrogramData {
 }
 
 impl std::fmt::Debug for SpectrogramData {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result<()> {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fmt.debug_struct("SpectrogramData")
             .field("rate_hz", &self.rate_hz)
             .field("analyzed_range", &(self.start_frame..self.end_frame))
