@@ -288,6 +288,44 @@ mod tests {
     use ddb_plugin_api::{Track, TrackKey};
 
     #[test]
+    fn clipboard_actions_share_the_selection_submenu_instead_of_expanding_edit() {
+        let edit = gio::Menu::new();
+        append_selection(&edit, true);
+        assert_eq!(edit.n_items(), 1);
+        let options = edit.item_link(0, "submenu").unwrap();
+        assert_eq!(options.n_items(), 2);
+        let edits = options.item_link(0, "section").unwrap();
+        assert_eq!(edits.n_items(), 2);
+        let clipboard = options.item_link(1, "section").unwrap();
+        let actions = (0..clipboard.n_items())
+            .map(|item| {
+                clipboard
+                    .item_attribute_value(item, "action", Some(glib::VariantTy::STRING))
+                    .unwrap()
+                    .get::<String>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            [
+                "win.playlist-copy",
+                "win.playlist-paste-before",
+                "win.playlist-paste-end"
+            ]
+        );
+        let edit_without_clipboard = gio::Menu::new();
+        append_selection(&edit_without_clipboard, false);
+        assert_eq!(
+            edit_without_clipboard
+                .item_link(0, "submenu")
+                .unwrap()
+                .n_items(),
+            1
+        );
+    }
+
+    #[test]
     fn all_menu_targets_sort_by_real_fields_or_the_original_order() -> std::io::Result<()> {
         let mut track = Track {
             key: TrackKey {
