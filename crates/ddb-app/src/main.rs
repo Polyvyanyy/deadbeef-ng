@@ -259,6 +259,7 @@ fn run(
         selected,
         audio_options,
         device_profile,
+        preferences::dither_mode(&prefs),
         headless,
     )?;
     let stop_ipc = stop.clone();

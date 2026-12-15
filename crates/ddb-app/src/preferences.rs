@@ -109,6 +109,36 @@ pub fn prevent_sleep(prefs: &Preferences) -> bool {
         == Some(true)
 }
 
+pub fn dither_mode(prefs: &Preferences) -> ddb_audio::DitherMode {
+    use ddb_audio::DitherMode;
+    match prefs
+        .components
+        .get("output")
+        .and_then(|out| out.get("dither"))
+        .and_then(|choice| choice.as_str())
+    {
+        Some("tpdf") => DitherMode::Tpdf,
+        Some("noise_shaped") => DitherMode::NoiseShaped,
+        _ => DitherMode::Off,
+    }
+}
+
+#[cfg(test)]
+mod dither_tests {
+    use super::*;
+    #[test]
+    fn only_explicit_known_dither_choices_are_enabled() {
+        let mut prefs = Preferences::default();
+        assert_eq!(dither_mode(&prefs), ddb_audio::DitherMode::Off);
+        prefs.set(Some("output"), "dither", "tpdf".into());
+        assert_eq!(dither_mode(&prefs), ddb_audio::DitherMode::Tpdf);
+        prefs.set(Some("output"), "dither", "noise_shaped".into());
+        assert_eq!(dither_mode(&prefs), ddb_audio::DitherMode::NoiseShaped);
+        prefs.set(Some("output"), "dither", "invalid".into());
+        assert_eq!(dither_mode(&prefs), ddb_audio::DitherMode::Off);
+    }
+}
+
 pub fn stop_after_policy(prefs: &Preferences) -> ddb_core::StopAfterPolicy {
     let once = |key| {
         prefs

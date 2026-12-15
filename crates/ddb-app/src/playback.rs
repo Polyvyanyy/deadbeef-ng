@@ -27,6 +27,7 @@ pub fn start(
     kind: Output,
     options: PlaybackOptions,
     profile: ResolvedProfile,
+    dither: ddb_audio::DitherMode,
     headless: bool,
 ) -> io::Result<JoinHandle<()>> {
     let output = output(kind, &options, profile.profile().bit_perfect)?;
@@ -41,6 +42,7 @@ pub fn start(
     audio
         .set_parametric_eq(profile.profile().peq.as_ref().map(peq_preset))
         .map_err(io::Error::other)?;
+    audio.set_dither_mode(dither).map_err(io::Error::other)?;
     let events = player.subscribe(128);
     thread::Builder::new()
         .name("playback-control".into())
