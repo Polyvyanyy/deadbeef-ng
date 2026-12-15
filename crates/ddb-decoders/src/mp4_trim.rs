@@ -3,15 +3,15 @@ use ddb_plugin_api::{AudioMut, Decoder, Format, Media};
 use std::io::{self, ErrorKind, SeekFrom};
 
 #[derive(Clone, Copy)]
-struct Atom {
-    id: [u8; 4],
-    begin: u64,
-    end: u64,
+pub(super) struct Atom {
+    pub id: [u8; 4],
+    pub begin: u64,
+    pub end: u64,
 }
 fn bad(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
-fn get<const N: usize>(r: &mut dyn Media, n: u64) -> io::Result<[u8; N]> {
+pub(super) fn get<const N: usize>(r: &mut dyn Media, n: u64) -> io::Result<[u8; N]> {
     r.seek(SeekFrom::Start(n))?;
     let mut b = [0; N];
     r.read_exact(&mut b)?;
@@ -22,7 +22,8 @@ fn atom(r: &mut dyn Media, at: u64, limit: u64) -> io::Result<Atom> {
     let size = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let (size, skip) = match size {
         0 => (limit - at, 8),
-        1 => (u64::from_be_bytes(get(r, at + 8)?), 16),
+        1 if limit - at >= 16 => (u64::from_be_bytes(get(r, at + 8)?), 16),
+        1 => return Err(bad("short MP4 extended atom header")),
         _ => (u64::from(size), 8),
     };
     let end = at
@@ -35,7 +36,7 @@ fn atom(r: &mut dyn Media, at: u64, limit: u64) -> io::Result<Atom> {
         end,
     })
 }
-fn children(r: &mut dyn Media, mut at: u64, end: u64) -> io::Result<Vec<Atom>> {
+pub(super) fn children(r: &mut dyn Media, mut at: u64, end: u64) -> io::Result<Vec<Atom>> {
     let mut output = Vec::new();
     while at < end {
         if end - at < 8 || output.len() >= 65_536 {
@@ -47,7 +48,7 @@ fn children(r: &mut dyn Media, mut at: u64, end: u64) -> io::Result<Vec<Atom>> {
     }
     Ok(output)
 }
-fn first(r: &mut dyn Media, parent: Atom, id: &[u8; 4]) -> io::Result<Option<Atom>> {
+pub(super) fn first(r: &mut dyn Media, parent: Atom, id: &[u8; 4]) -> io::Result<Option<Atom>> {
     Ok(children(r, parent.begin, parent.end)?
         .into_iter()
         .find(|a| &a.id == id))
