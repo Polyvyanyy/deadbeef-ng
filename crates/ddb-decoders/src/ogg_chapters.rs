@@ -1,4 +1,4 @@
-//! Bounded header-only chapter discovery for Ogg Vorbis and Opus.
+//! Bounded chapter discovery for Ogg Vorbis, Opus and FLAC.
 
 use crate::chapters::{validate, Chapter};
 use ddb_plugin_api::Media;
@@ -35,8 +35,8 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
-#[derive(Clone, Copy)]
-enum Codec {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Codec {
     Vorbis,
     Opus,
     Flac,
@@ -54,6 +54,17 @@ fn codec(first_packet: &[u8]) -> io::Result<Option<Codec>> {
         }
         Ok(Some(Codec::Opus))
     } else if first_packet.starts_with(b"\x7fFLAC") {
+        // Ogg FLAC mapping 1.0: the identification packet contains
+        // a 34-byte native STREAMINFO block before any comment packet.
+        if first_packet.len() != 51 || first_packet.get(9..17) != Some(b"fLaC\0\0\0\x22") {
+            return Err(bad("invalid Ogg FLAC identification header"));
+        }
+        if first_packet[5..7] != [1, 0] {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "unsupported Ogg FLAC mapping version",
+            ));
+        }
         Ok(Some(Codec::Flac))
     } else {
         Ok(None)
@@ -118,10 +129,11 @@ impl Page {
     }
 }
 
-/// A first-link comment packet is not evidence that the file's audio
-/// ends with that link. Only complete, checksummed single-link Vorbis is
-/// eligible for automatic native chapter ranges.
-pub(super) fn vorbis_chapter_end(r: &mut dyn Media, stream: Option<u32>) -> io::Result<u64> {
+/// A first-link comment packet does not establish the whole timeline.
+pub(super) fn verify_chapter_link(
+    r: &mut dyn Media,
+    stream: Option<u32>,
+) -> io::Result<(Codec, u64)> {
     const MAX_BYTES: u64 = 128 * 1024 * 1024;
     const MAX_PAGES: usize = 131_072;
     let mut left = r
@@ -137,25 +149,29 @@ pub(super) fn vorbis_chapter_end(r: &mut dyn Media, stream: Option<u32>) -> io::
     let deadline = Instant::now() + Duration::from_secs(5);
     r.rewind()?;
     let head = Page::read(r, &mut left, &mut pages)?;
-    if head.flags != 2
-        || head.sequence != 0
-        || head.granule != 0
-        || head.laces != [30]
-        || !matches!(codec(&head.bytes)?, Some(Codec::Vorbis))
-    {
-        return Err(io::Error::new(
+    let unsupported = || {
+        io::Error::new(
             ErrorKind::Unsupported,
-            "native Ogg chapters require a single Vorbis link",
-        ));
+            "native Ogg chapters require a single Vorbis or FLAC link",
+        )
+    };
+    if head.flags != 2 || head.sequence != 0 || head.granule != 0 {
+        return Err(unsupported());
     }
+    let kind = match (head.laces.as_slice(), codec(&head.bytes)?) {
+        ([30], Some(Codec::Vorbis)) => Codec::Vorbis,
+        ([51], Some(Codec::Flac)) => Codec::Flac,
+        _ => return Err(unsupported()),
+    };
     if stream.is_some_and(|id| id != head.serial) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "unknown Vorbis chapter stream",
+            "unknown Ogg chapter stream",
         ));
     }
     let mut sequence = 1;
     let mut continued = false;
+    let mut last_granule = 0;
     while left != 0 {
         if pages == 0 || Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -172,7 +188,13 @@ pub(super) fn vorbis_chapter_end(r: &mut dyn Media, stream: Option<u32>) -> io::
         }
         if page.sequence != sequence || (page.flags & 1 != 0) != continued || page.laces.is_empty()
         {
-            return Err(bad("discontinuous Vorbis chapter link"));
+            return Err(bad("discontinuous Ogg chapter link"));
+        }
+        if kind == Codec::Flac && page.granule != u64::MAX {
+            if page.granule < last_granule {
+                return Err(bad("nonmonotonic Ogg FLAC granule"));
+            }
+            last_granule = page.granule;
         }
         sequence += 1;
         continued = page.laces.last() == Some(&255);
@@ -186,11 +208,11 @@ pub(super) fn vorbis_chapter_end(r: &mut dyn Media, stream: Option<u32>) -> io::
             ));
         }
         if continued || page.granule == 0 || page.granule == u64::MAX {
-            return Err(bad("missing Vorbis chapter EOS granule"));
+            return Err(bad("missing Ogg chapter EOS granule"));
         }
-        return Ok(page.granule);
+        return Ok((kind, page.granule));
     }
-    Err(bad("missing Vorbis chapter EOS page"))
+    Err(bad("missing Ogg chapter EOS page"))
 }
 
 pub(super) fn read(r: &mut dyn Media, stream: Option<u32>) -> io::Result<Vec<Chapter>> {
@@ -215,7 +237,7 @@ pub(super) fn read(r: &mut dyn Media, stream: Option<u32>) -> io::Result<Vec<Cha
             .map(|&n| usize::from(n))
             .sum::<usize>();
         let mapped = codec(&p.bytes[..id_len])?;
-        if matches!(mapped, Some(Codec::Vorbis | Codec::Opus)) && id_packet + 1 != p.laces.len() {
+        if mapped.is_some() && id_packet + 1 != p.laces.len() {
             return Err(bad("extra packets on Ogg identification page"));
         }
         if streams.insert(p.serial, mapped).is_some() {
@@ -232,7 +254,7 @@ pub(super) fn read(r: &mut dyn Media, stream: Option<u32>) -> io::Result<Vec<Cha
         // Match default PCM probing: first supported stream in serial order.
         streams.into_iter().find_map(|(id, c)| c.map(|c| (id, c)))
     };
-    let Some((id, codec @ (Codec::Vorbis | Codec::Opus))) = selected else {
+    let Some((id, codec)) = selected else {
         return Ok(Vec::new());
     };
     let mut sequence = 1;
@@ -324,14 +346,28 @@ pub(super) fn opus_comments(packet: &[u8]) -> io::Result<Vec<Chapter>> {
 }
 
 fn comments(codec: Codec, packet: &[u8]) -> io::Result<Vec<Chapter>> {
-    let header = match codec {
-        Codec::Vorbis => b"\x03vorbis".as_slice(),
-        Codec::Opus => b"OpusTags".as_slice(),
-        Codec::Flac => return Ok(Vec::new()),
+    let mut b = match codec {
+        Codec::Flac => {
+            let Some((header, payload)) = packet.split_at_checked(4) else {
+                return Err(bad("short Ogg FLAC comment block"));
+            };
+            let declared = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+            if header[0] & 0x7f != 4 || declared as usize != payload.len() {
+                return Err(bad("invalid Ogg FLAC comment block"));
+            }
+            payload
+        }
+        Codec::Vorbis | Codec::Opus => {
+            let header = if codec == Codec::Vorbis {
+                b"\x03vorbis".as_slice()
+            } else {
+                b"OpusTags".as_slice()
+            };
+            packet
+                .strip_prefix(header)
+                .ok_or_else(|| bad("missing Ogg comment header"))?
+        }
     };
-    let mut b = packet
-        .strip_prefix(header)
-        .ok_or_else(|| bad("missing Ogg comment header"))?;
     take_sized(&mut b)?; // vendor
     let count = take_u32(&mut b)?;
     if count > MAX_COMMENTS || count > b.len() / 4 {
@@ -369,8 +405,11 @@ fn comments(codec: Codec, packet: &[u8]) -> io::Result<Vec<Chapter>> {
             }
         }
     }
-    if matches!(codec, Codec::Vorbis) && b.first().is_none_or(|flag| flag & 1 == 0) {
+    if codec == Codec::Vorbis && b.first().is_none_or(|flag| flag & 1 == 0) {
         return Err(bad("missing Vorbis comment framing bit"));
+    }
+    if codec == Codec::Flac && !b.is_empty() {
+        return Err(bad("trailing data in Ogg FLAC comment block"));
     }
     let result = map
         .into_values()

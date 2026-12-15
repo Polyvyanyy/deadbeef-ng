@@ -937,3 +937,118 @@ fn explicit_aac_range_checks_whole_presentation_budget_not_the_selected_clip() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires local Xiph FLAC and FFmpeg command-line oracles"]
+fn xiph_ogg_flac_chapters_are_exact_at_cold_seek_and_eof() {
+    use ddb_decoders::{read_chapters, resolve_chapter_ranges};
+
+    let dir = Scratch::new("ogg-flac-chapters");
+    let source = dir.0.join("source.wav");
+    let input16 = dir.0.join("source16.wav");
+    let encoded = dir.0.join("chapters.oga");
+    let oracle = dir.0.join("reference.s32le");
+    for (bits, rate, total) in [(16, 44_100, 107_119), (24, 96_000, 229_117)] {
+        let input = if bits == 16 { &input16 } else { &source };
+        wav24(&source, &waveform(rate, total, 2), rate, 2);
+        if bits == 16 {
+            ffi_oracle(&source, &["-c:a", "pcm_s16le"], &input16);
+        }
+        let starts = [0, 4095, u64::from(rate + 17), u64::from(total - 137)];
+        let titles = ["Start", "Frame edge", "Глава", "Tail"];
+        let mut encoder = Command::new("flac");
+        encoder.args([
+            "--silent",
+            "--force",
+            "--verify",
+            "--ogg",
+            "--no-padding",
+            "--no-seektable",
+            "--blocksize=4096",
+            "--serial-number=270544960",
+        ]);
+        for (i, (frame, title)) in starts.into_iter().zip(titles).enumerate() {
+            let ns = frame * 1_000_000_000 / u64::from(rate);
+            encoder.arg(format!(
+                "--tag=CHAPTER{:03}=00:00:{:02}.{:09}",
+                i + 1,
+                ns / 1_000_000_000,
+                ns % 1_000_000_000,
+            ));
+            encoder.arg(format!("--tag=CHAPTER{:03}NAME={title}", i + 1));
+        }
+        let status = encoder.arg("-o").arg(&encoded).arg(input).status().unwrap();
+        assert!(status.success());
+        ffi_oracle(&encoded, &["-c:a", "pcm_s32le", "-f", "s32le"], &oracle);
+        let expected: Vec<_> = fs::read(&oracle)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(expected.len(), total as usize * 2);
+
+        let serial = Some(270_544_960);
+        let bytes = fs::read(&encoded).unwrap();
+        let source = |b| {
+            Box::new(Bytes {
+                data: Cursor::new(b),
+                dropped: None,
+            })
+        };
+        let mut metadata = source(bytes.clone());
+        metadata.seek(SeekFrom::Start(19)).unwrap();
+        let chapters = read_chapters(metadata.as_mut(), serial).unwrap();
+        assert_eq!(metadata.stream_position().unwrap(), 19);
+        assert_eq!(
+            chapters
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            titles
+        );
+        let open = || {
+            PcmFactory
+                .open_for_chapters(source(bytes.clone()), serial)
+                .unwrap()
+        };
+        let check = |d: &mut dyn Decoder, start: u64, end: u64| {
+            d.seek(start).unwrap();
+            assert_eq!(d.position(), start);
+            let mut got = [0; 522];
+            while d.position() < end {
+                let pos = d.position() as usize;
+                let want = ((end as usize - pos) * 2).min(got.len());
+                let n = d.read(AudioMut::S32(&mut got[..want])).unwrap();
+                assert!(n > 0);
+                assert_eq!(&got[..n * 2], &expected[pos * 2..(pos + n) * 2]);
+            }
+            if end == u64::from(total) {
+                assert_eq!(d.read(AudioMut::S32(&mut got)).unwrap(), 0);
+            }
+        };
+
+        let mut linear = open();
+        assert_eq!(linear.format().encoding, Encoding::S32 { valid_bits: bits });
+        assert_eq!((linear.format().rate, linear.format().channels), (rate, 2));
+        assert_eq!(linear.total_frames(), Some(u64::from(total)));
+        check(linear.as_mut(), 0, u64::from(total));
+        let ranges = resolve_chapter_ranges(&chapters, rate, linear.total_frames()).unwrap();
+        for (i, (actual, start)) in ranges.iter().zip(starts).enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(u64::from(total));
+            assert_eq!((actual.range.start, actual.range.end), (start, Some(end)));
+            check(open().as_mut(), start, end);
+            check(open().as_mut(), end, (end + 19).min(u64::from(total)));
+        }
+        for start in [starts[2], 4097, 1, starts[3], 4096] {
+            check(linear.as_mut(), start, (start + 2019).min(u64::from(total)));
+        }
+
+        let chained = [bytes.as_slice(), bytes.as_slice()].concat();
+        let error = PcmFactory
+            .open_for_chapters(source(chained.clone()), serial)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(PcmFactory.open(source(chained), serial).is_ok());
+    }
+}

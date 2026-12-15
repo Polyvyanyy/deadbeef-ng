@@ -109,9 +109,9 @@ impl DecoderFactory for PcmFactory {
 }
 
 impl PcmFactory {
-    /// Use the exact native Matroska FLAC route or verified single-link
-    /// Vorbis for chapters in those containers. Whole-file opening does not
-    /// require a bounded, complete Vorbis link census.
+    /// Use the exact native Matroska FLAC route or a verified single-link
+    /// Ogg Vorbis or 16/24-bit FLAC timeline for chapters. Whole-file opening
+    /// does not require a bounded, complete Ogg link census.
     pub fn open_for_chapters(
         &self,
         source: Box<dyn Media>,
@@ -165,8 +165,8 @@ impl PcmFactory {
             None
         };
         let matroska = magic == Some([0x1a, 0x45, 0xdf, 0xa3]);
-        let vorbis_end = if require_verified_chapter_seek && magic == Some(*b"OggS") {
-            Some(ogg_chapters::vorbis_chapter_end(source.as_mut(), stream)?)
+        let ogg_link = if require_verified_chapter_seek && magic == Some(*b"OggS") {
+            Some(ogg_chapters::verify_chapter_link(source.as_mut(), stream)?)
         } else {
             None
         };
@@ -212,6 +212,14 @@ impl PcmFactory {
         }
         let params = track.codec_params.clone();
         let track_id = track.id;
+        if ogg_link.is_some_and(|(kind, _)| kind == ogg_chapters::Codec::Flac)
+            && !matches!(params.bits_per_sample, Some(16 | 24))
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "exact Ogg FLAC chapter seek requires 16- or 24-bit PCM",
+            ));
+        }
         if matroska {
             if let Some(format) = matroska_pcm::format(&params)? {
                 return Ok(Box::new(matroska_pcm::MatroskaPcm::open(
@@ -267,13 +275,18 @@ impl PcmFactory {
             .filter(|&n| n != 0)
             .map(|n| timestamp_to_frame(params.time_base, n, source_rate))
             .transpose()?;
-        if vorbis_end.is_some_and(|end| {
-            params.codec != CODEC_TYPE_VORBIS || params.start_ts != 0 || result.total != Some(end)
-        }) {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "Vorbis playback length does not match the verified chapter link",
-            ));
+        if let Some((kind, end)) = ogg_link {
+            let matching_codec = match kind {
+                ogg_chapters::Codec::Vorbis => params.codec == CODEC_TYPE_VORBIS,
+                ogg_chapters::Codec::Flac => params.codec == CODEC_TYPE_FLAC,
+                ogg_chapters::Codec::Opus => false,
+            };
+            if !matching_codec || params.start_ts != 0 || result.total != Some(end) {
+                return Err(err(
+                    ErrorKind::Unsupported,
+                    "Ogg playback timeline does not match the verified chapter link",
+                ));
+            }
         }
         if matches!(params.codec, CODEC_TYPE_AAC | CODEC_TYPE_ALAC) {
             if let Some(edit) = edits.get(track_id as usize).copied().flatten() {

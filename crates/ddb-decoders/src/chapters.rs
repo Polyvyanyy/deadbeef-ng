@@ -90,8 +90,8 @@ pub fn resolve_chapter_ranges(
 /// demuxer. The media cursor is restored. Movie-level MP4/M4B Nero chapters
 /// apply to every audio stream. QuickTime text chapters are available for
 /// a single associated, untrimmed native MP4 ALAC timeline; other chapter
-/// tracks return `Unsupported`. Ogg Vorbis and Opus use the comment
-/// header from the requested logical stream, or the default audio stream
+/// tracks return `Unsupported`. Ogg Vorbis, Opus and mapping 1.0 FLAC use
+/// comments from the requested logical stream, or the default audio stream
 /// in the first Ogg link. Matroska uses the default (or first) simple
 /// edition. Alternate timelines, nested, linked, and track-specific chapter
 /// atoms are not resolved. Other formats yield an empty list.

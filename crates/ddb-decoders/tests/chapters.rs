@@ -343,6 +343,53 @@ fn ogg_bad_chapter_headers_fail_without_reordering_or_merging() {
     );
 }
 
+#[test]
+fn ogg_flac_comment_is_a_bounded_native_metadata_block() {
+    let mut ident = b"\x7fFLAC\x01\0\0\x01fLaC\0\0\0\x22".to_vec();
+    ident.resize(51, 0);
+    let fields = ogg_comments(
+        true,
+        &[
+            "CHAPTER001NAME=Начало".as_bytes(),
+            b"CHAPTER001=00:00:00.042656250",
+            b"CHAPTER002=00:00:01.300",
+        ],
+        250,
+    );
+    let payload = &fields[8..]; // no Opus signature or Vorbis framing flag
+    let size = (payload.len() as u32).to_be_bytes();
+    let comment = [&[0x84], &size[1..], payload].concat();
+    let continued = [
+        ogg_page(14, 0, 2, &[51], &ident),
+        ogg_page(14, 1, 0, &[255], &comment[..255]),
+        ogg_page(14, 2, 1, &[(comment.len() - 255) as u8], &comment[255..]),
+    ]
+    .concat();
+    assert_eq!(
+        read(continued).unwrap(),
+        [
+            chapter("Начало", 42_656_250, None),
+            chapter("", 1_300_000_000, None),
+        ]
+    );
+
+    for index in [0, 3] {
+        let mut bad = comment.clone();
+        bad[index] ^= 1;
+        let data = [
+            ogg_page(14, 0, 2, &[51], &ident),
+            ogg_page(14, 1, 0, &[255, (bad.len() - 255) as u8], &bad),
+        ]
+        .concat();
+        assert_eq!(read(data).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+    ident[5] = 2;
+    assert_eq!(
+        read(ogg_page(14, 0, 2, &[51], &ident)).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
 fn ebml(id: &[u8], data: &[u8]) -> Vec<u8> {
     let bytes = data.len();
     let width = (1..=4).find(|&w| bytes < (1 << (7 * w)) - 1).unwrap();
