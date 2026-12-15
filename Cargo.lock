@@ -289,6 +289,12 @@ version = "0.1.0"
 [[package]]
 name = "ddb-integration"
 version = "0.1.0"
+dependencies = [
+ "ddb-audio",
+ "ddb-dsd",
+ "ddb-output-null",
+ "ddb-plugin-api",
+]
 
 [[package]]
 name = "ddb-medialib"

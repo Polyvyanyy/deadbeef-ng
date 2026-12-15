@@ -232,7 +232,7 @@ pub fn dff(rate: u32, channels: usize, dsd: &[u8]) -> Vec<u8> {
     let channel_names = match channels {
         1 => &b"C   "[..],
         2 => &b"SLFTSRGT"[..],
-        6 => &b"MLFTMRGTCLS LFE LS  RS  "[..],
+        6 => &b"MLFTMRGTC   LFE LS  RS  "[..],
         _ => panic!("unsupported fixture channel layout"),
     };
     assert_eq!(dsd.len() % channels, 0);
@@ -266,24 +266,21 @@ pub fn dop_reference(dsd: &[u8], channels: usize, wide: bool) -> Vec<u8> {
     output
 }
 
-/// First-order sigma–delta reference: one low-distortion test tone per channel.
+/// Second-order sigma–delta reference: one low-distortion test tone per channel.
 /// The reference PCM is evaluated separately from the converter.
 pub fn dsd_tone(rate: u32, channels: usize, bytes_per_channel: usize) -> Vec<u8> {
-    let mut remainder = vec![0.0; channels];
+    let mut state = vec![(0.0, 0.0, 0.0); channels];
     let mut bytes = Vec::with_capacity(channels * bytes_per_channel);
     for byte in 0..bytes_per_channel {
-        for (ch, error) in remainder.iter_mut().enumerate() {
+        for (ch, (first, second, previous)) in state.iter_mut().enumerate() {
             let mut packed = 0;
             for bit in 0..8 {
                 let time = (byte * 8 + bit) as f64 / f64::from(rate);
-                *error += reference_tone(time, ch);
-                packed <<= 1;
-                if *error >= 0.0 {
-                    packed |= 1;
-                    *error -= 1.0;
-                } else {
-                    *error += 1.0;
-                }
+                *first += reference_tone(time, ch) - *previous;
+                *second += *first - *previous;
+                let one = *second >= 0.0;
+                *previous = if one { 1.0 } else { -1.0 };
+                packed = (packed << 1) | u8::from(one);
             }
             bytes.push(packed);
         }

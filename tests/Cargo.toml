@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[dev-dependencies]
+ddb-audio = { path = "../crates/ddb-audio" }
+ddb-dsd = { path = "../crates/ddb-dsd" }
+ddb-output-null = { path = "../crates/ddb-output-null" }
+ddb-plugin-api.workspace = true
