@@ -162,12 +162,14 @@ impl AbxPlayback {
         Ok(playback)
     }
 
-    fn stop_if_cancelled(&mut self) -> Result<(), AbxPlaybackError> {
-        if self
-            .cancel
+    fn cancellation_requested(&self) -> bool {
+        self.cancel
             .as_ref()
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
-        {
+    }
+
+    fn stop_if_cancelled(&mut self) -> Result<(), AbxPlaybackError> {
+        if self.cancellation_requested() {
             self.set_inactive_state(AbxPlaybackState::Stopped)?;
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "ABX playback cancelled").into(),
@@ -246,6 +248,17 @@ impl AbxPlayback {
 
     pub fn wire_format(&self) -> WireFormat {
         self.session.wire_format()
+    }
+
+    /// Whether a guess is currently eligible. An already rendered X remains
+    /// eligible while paused or after EOF, until the trial advances. Nothing
+    /// about the identity of X is exposed.
+    pub fn can_answer(&self) -> bool {
+        matches!(
+            self.state,
+            AbxPlaybackState::Playing | AbxPlaybackState::Paused | AbxPlaybackState::Exhausted
+        ) && !self.cancellation_requested()
+            && self.session.can_answer()
     }
 
     fn ensure_comparing(&mut self) -> Result<(), AbxPlaybackError> {

@@ -337,6 +337,14 @@ impl AbxSession {
         self.control.pending_seek.store(0, Ordering::Release);
     }
 
+    /// Whether at least one X frame has been rendered for the current
+    /// unanswered trial. Does not reveal the reference behind X or certify
+    /// that the device has played the rendered frame.
+    pub fn can_answer(&self) -> bool {
+        self.answered < self.goal
+            && self.control.heard_trial.load(Ordering::Acquire) == usize::from(self.answered)
+    }
+
     /// Answer whether X was A or B after X has rendered. Listening only to Y
     /// does not qualify. Correctness is not returned here; both choices start
     /// the next trial in the public A mode.
@@ -345,7 +353,7 @@ impl AbxSession {
         if self.answered == self.goal {
             return Err(bad("ABX trials are complete"));
         }
-        if self.control.heard_trial.load(Ordering::Acquire) != trial {
+        if !self.can_answer() {
             return Err(bad("listen to X before answering this trial"));
         }
         if (answer == AbxAnswer::B) == self.is_b(trial) {
@@ -490,20 +498,27 @@ mod tests {
                 .unwrap();
         let mut render = session.renderer().unwrap();
         assert_eq!(session.wire_format(), render.format());
+        assert!(!session.can_answer());
         assert_eq!(read(&mut render, 2).1, a[..2]);
         session.select(AbxListen::B).unwrap();
         assert_eq!(read(&mut render, 1).1, b[2..3]);
+        assert!(!session.can_answer());
         session.select(AbxListen::X).unwrap();
+        assert!(!session.can_answer());
         assert!(session.answer(AbxAnswer::B).is_err());
         assert_eq!(read(&mut render, 1).1, b[3..4]);
+        assert!(session.can_answer());
         assert_eq!(session.progress().listening, AbxListen::X);
         session.answer(AbxAnswer::B).unwrap();
+        assert!(!session.can_answer());
         assert_eq!(session.progress().answered, 1);
         assert_eq!(session.progress().result, None);
         assert_eq!(session.progress().listening, AbxListen::A);
         session.select(AbxListen::X).unwrap();
         assert_eq!(read(&mut render, 1).1, a[4..5]);
+        assert!(session.can_answer());
         session.answer(AbxAnswer::A).unwrap();
+        assert!(!session.can_answer());
         assert_eq!(
             session.progress().result,
             Some(AbxResult {

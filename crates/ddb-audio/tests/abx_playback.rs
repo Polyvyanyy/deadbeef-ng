@@ -303,7 +303,9 @@ fn requested_cancel_can_be_fenced_before_poll_and_cleanup_failure_is_retryable()
         AbxPlayback::start_cancellable(session(2), sink(&probe), DEVICE, cancel.clone()).unwrap();
     output.select(AbxListen::X).unwrap();
     assert_eq!(probe.lock().unwrap().pump(1).0.media_frames, 1);
+    assert!(output.can_answer());
     cancel.store(true, Ordering::Release);
+    assert!(!output.can_answer());
     let (report, samples) = probe.lock().unwrap().pump(3);
     assert_eq!(
         report,
@@ -341,6 +343,7 @@ fn abxy_share_one_clock_and_cork_without_reopening_until_explicit_replay() {
     output.select(AbxListen::Y).unwrap();
     let y = probe.lock().unwrap().pump(1).1[0];
     assert_eq!(output.progress().listening, AbxListen::Y);
+    assert!(!output.can_answer());
     assert!(output.answer(AbxAnswer::A).is_err());
     assert_eq!(output.progress().answered, 0);
 
@@ -354,9 +357,11 @@ fn abxy_share_one_clock_and_cork_without_reopening_until_explicit_replay() {
     assert_eq!(output.progress().position_frames, 4);
     output.resume().unwrap();
     output.select(AbxListen::X).unwrap();
+    assert!(!output.can_answer());
     let x_is_a = y.is_sign_negative();
     let x = if x_is_a { &A } else { &B };
     assert_eq!(probe.lock().unwrap().pump(2).1, x[4..6]);
+    assert!(output.can_answer());
     assert_eq!(output.progress().position_frames, 6);
     assert_eq!(output.poll().unwrap(), AbxPlaybackState::Playing);
     assert_eq!(probe.lock().unwrap().drains, 0);
@@ -373,6 +378,7 @@ fn abxy_share_one_clock_and_cork_without_reopening_until_explicit_replay() {
     assert_eq!(audio, x[6..]);
     assert_eq!(output.poll().unwrap(), AbxPlaybackState::Exhausted);
     assert_eq!(output.progress().position_frames, 8);
+    assert!(output.can_answer());
     assert!(output.resume().is_err());
     assert_eq!(
         probe.lock().unwrap().requests,
@@ -387,6 +393,7 @@ fn abxy_share_one_clock_and_cork_without_reopening_until_explicit_replay() {
         .unwrap();
     assert_eq!(output.progress().answered, 1);
     assert_eq!(output.progress().result, None);
+    assert!(!output.can_answer());
     output.replay().unwrap();
     assert_eq!(output.progress().position_frames, 0);
     assert_eq!(output.progress().listening, AbxListen::A);
@@ -403,6 +410,7 @@ fn abxy_share_one_clock_and_cork_without_reopening_until_explicit_replay() {
         })
         .unwrap();
     assert_eq!(output.state(), AbxPlaybackState::Complete);
+    assert!(!output.can_answer());
     assert_eq!(
         output.progress().result,
         Some(AbxResult {
@@ -414,6 +422,27 @@ fn abxy_share_one_clock_and_cork_without_reopening_until_explicit_replay() {
     assert!(probe.lock().unwrap().source.is_none());
     assert!(output.replay().is_err());
     assert!(output.select(AbxListen::A).is_err());
+}
+
+#[test]
+fn reaching_eof_on_y_cannot_enable_a_guess_without_rendering_x() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let mut output = AbxPlayback::start(session(1), sink(&probe), DEVICE).unwrap();
+    output.select(AbxListen::Y).unwrap();
+    assert!(probe.lock().unwrap().pump(A.len()).0.eof);
+    assert_eq!(output.poll().unwrap(), AbxPlaybackState::Exhausted);
+    assert!(!output.can_answer());
+    output.select(AbxListen::X).unwrap();
+    assert!(!output.can_answer());
+    assert!(output.answer(AbxAnswer::A).is_err());
+    output.replay().unwrap();
+    assert!(!output.can_answer());
+    assert_eq!(probe.lock().unwrap().pump(1).0.media_frames, 1);
+    assert!(output.can_answer());
+    output.pause().unwrap();
+    assert!(output.can_answer());
+    output.stop().unwrap();
+    assert!(!output.can_answer());
 }
 
 #[test]
