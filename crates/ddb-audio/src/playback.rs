@@ -597,6 +597,13 @@ impl Session {
         })
     }
 
+    fn set_explicit_cursor(&mut self, segment: usize, absolute: u64) {
+        self.active_segment = segment;
+        self.gap_seen = Some(segment);
+        self.baseline = absolute;
+        self.next = absolute;
+    }
+
     fn float_processing(&self) -> bool {
         self.eq.is_some()
             || self.peq.is_some()
@@ -1356,8 +1363,31 @@ impl Playback {
     /// track selection can use play() with the source's INDEX 01 range.
     pub fn play_segments(
         &mut self,
+        decoder: Box<dyn Decoder>,
+        plan: &[PlaybackSegment],
+    ) -> Result<(), PlaybackError> {
+        self.play_segments_inner(decoder, plan, None)
+    }
+
+    /// Start a plan at an explicit seek coordinate in its first range.
+    ///
+    /// The range and its visible position origin stay unchanged. The seek
+    /// skips the first authored gap, even at the start of the range. Later
+    /// adjacent segments still play their gaps normally.
+    pub fn play_segments_from(
+        &mut self,
+        decoder: Box<dyn Decoder>,
+        plan: &[PlaybackSegment],
+        absolute: u64,
+    ) -> Result<(), PlaybackError> {
+        self.play_segments_inner(decoder, plan, Some(absolute))
+    }
+
+    fn play_segments_inner(
+        &mut self,
         mut decoder: Box<dyn Decoder>,
         plan: &[PlaybackSegment],
+        explicit_start: Option<u64>,
     ) -> Result<(), PlaybackError> {
         let segments: Vec<_> = plan.iter().map(|p| (p.entry, p.range)).collect();
         let pregaps: Vec<_> = plan.iter().map(|p| p.pregap_frames).collect();
@@ -1379,15 +1409,20 @@ impl Playback {
         if decoder.format().channels > 32 {
             return Err(invalid("too many playback channels"));
         }
-        if decoder.position() != first.start {
-            decoder.seek(first.start)?;
+        let absolute = explicit_start.unwrap_or(first.start);
+        if absolute < first.start || first.end.is_some_and(|end| absolute > end) {
+            return Err(invalid("start outside the first playback range"));
+        }
+        if explicit_start.is_some() || decoder.position() != absolute {
+            decoder.seek(absolute)?;
         }
         self.stop()?;
         let source = decoder.format();
         let wire = self.negotiate(source)?;
         let epoch = self.current.epoch;
         self.current.entry = Some(first_id);
-        self.current.absolute_frames = first.start;
+        self.current.absolute_frames = absolute;
+        self.current.position_frames = absolute - first.start;
         self.current.length_frames = first.len();
         self.current.rate_hz = source.rate;
         self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
@@ -1407,6 +1442,9 @@ impl Playback {
                 return Err(error);
             }
         };
+        if explicit_start.is_some() {
+            session.set_explicit_cursor(0, absolute);
+        }
         session
             .producer
             .set_visualization_enabled(self.visualization_enabled);
@@ -1699,10 +1737,7 @@ impl Playback {
                 return Err(error);
             }
         };
-        next.active_segment = at;
-        next.gap_seen = Some(at);
-        next.baseline = absolute;
-        next.next = absolute;
+        next.set_explicit_cursor(at, absolute);
         if let Some(gap) = resume_pregap {
             next.stage_pregap(gap.frames);
         }
@@ -2264,6 +2299,98 @@ mod tests {
         (start..end)
             .flat_map(|i| (i.wrapping_mul(31_744_017) | 1).to_le_bytes())
             .collect()
+    }
+
+    #[test]
+    fn explicit_plan_start_opens_once_and_plays_from_the_full_range() {
+        let first = EntryId(40);
+        let next = EntryId(41);
+        let plan = [
+            PlaybackSegment {
+                entry: first,
+                range: TrackRange::new(10, Some(100)).unwrap(),
+                pregap_frames: 5,
+            },
+            PlaybackSegment {
+                entry: next,
+                range: TrackRange::new(100, Some(150)).unwrap(),
+                pregap_frames: 7,
+            },
+        ];
+        for start in [None, Some(10), Some(61)] {
+            let sink = Harness::default();
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+            let decoder = || {
+                Box::new(Synthetic {
+                    pos: 0,
+                    trace: trace.clone(),
+                })
+            };
+            if let Some(start) = start {
+                playback
+                    .play_segments_from(decoder(), &plan, start)
+                    .unwrap();
+            } else {
+                playback.play_segments(decoder(), &plan).unwrap();
+            }
+            let absolute = start.unwrap_or(10);
+            let position = playback.poll().unwrap();
+            assert_eq!(position.entry, Some(first));
+            assert_eq!(position.absolute_frames, absolute);
+            assert_eq!(position.position_frames, absolute - 10);
+            assert_eq!(position.length_frames, Some(90));
+            assert_eq!(wait_eof(&mut playback), [first, next]);
+            let mut bytes = vec![0; if start.is_none() { 5 * 4 } else { 0 }];
+            bytes.extend(expected(absolute as i32, 100));
+            bytes.extend([0; 7 * 4]);
+            bytes.extend(expected(100, 150));
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.seeks, [absolute]);
+            assert_eq!(trace.wire, bytes);
+        }
+    }
+
+    #[test]
+    fn explicit_plan_start_validates_before_output_and_allows_seek_back() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let decoder = || {
+            Box::new(Synthetic {
+                pos: 0,
+                trace: trace.clone(),
+            })
+        };
+        let plan = [PlaybackSegment {
+            entry: EntryId(40),
+            range: TrackRange::new(10, Some(100)).unwrap(),
+            pregap_frames: 5,
+        }];
+        playback.play_segments_from(decoder(), &plan, 61).unwrap();
+        let epoch = playback.poll().unwrap().epoch;
+        for target in [9, 101] {
+            assert!(playback
+                .play_segments_from(decoder(), &plan, target)
+                .is_err());
+        }
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.seeks, [61]);
+        }
+        assert_eq!(playback.poll().unwrap().epoch, epoch);
+        playback.seek(17).unwrap();
+        let position = playback.poll().unwrap();
+        assert_eq!(position.absolute_frames, 17);
+        assert_eq!(position.position_frames, 7);
+        assert_eq!(position.length_frames, Some(90));
+        assert_eq!(wait_eof(&mut playback), [EntryId(40)]);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 2);
+        assert_eq!(trace.seeks, [61, 17]);
+        assert_eq!(trace.wire, expected(17, 100));
     }
 
     #[test]
