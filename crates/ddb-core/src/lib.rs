@@ -91,6 +91,16 @@ pub enum PlaylistSort {
     OriginalOrder,
 }
 
+/// Upper bound for explicit occurrence IDs in a playlist membership edit.
+pub const MAX_PLAYLIST_SELECTION_MARKS: usize = 1_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaylistSelectionDisposition {
+    RemoveMarked,
+    /// Crop the playlist to the marked occurrences.
+    KeepMarked,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Play,
@@ -140,6 +150,15 @@ pub enum Command {
     ClearPlaylist {
         tab: PlaylistId,
         revision: u64,
+    },
+    /// Edit the reviewed active playlist at its exact structural revision.
+    /// The distinct IDs are the caller's captured visual marks. They need
+    /// not match the Core selection; survivor order is not mark order.
+    EditPlaylistSelection {
+        tab: PlaylistId,
+        revision: u64,
+        marked: Vec<EntryId>,
+        disposition: PlaylistSelectionDisposition,
     },
     /// Activate the tab and replace its selection with the requested existing
     /// row occurrences. This does not move keyboard focus or start playback.

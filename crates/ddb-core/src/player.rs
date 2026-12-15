@@ -669,6 +669,67 @@ impl State {
         Ok(true)
     }
 
+    fn edit_playlist_selection(
+        &mut self,
+        tab: PlaylistId,
+        revision: u64,
+        marked: Vec<EntryId>,
+        disposition: PlaylistSelectionDisposition,
+    ) -> io::Result<bool> {
+        if self.active != tab {
+            return Err(bad("active playlist changed; review the marked rows again"));
+        }
+        let value = self.editable(tab)?;
+        if value.data.revision != revision {
+            return Err(bad("playlist changed; review the marked rows again"));
+        }
+        if marked.is_empty() {
+            return Err(bad("mark one or more playlist rows first"));
+        }
+        if marked.len() > MAX_PLAYLIST_SELECTION_MARKS {
+            return Err(bad("too many marked playlist rows"));
+        }
+        let size = value.data.entries.len();
+        if marked.len() > size {
+            return Err(bad("a marked row no longer belongs to this playlist"));
+        }
+        let count = marked.len();
+        let marked: HashSet<_> = marked.into_iter().collect();
+        if marked.len() != count {
+            return Err(bad("marked playlist rows must be distinct"));
+        }
+
+        let keep_marked = disposition == PlaylistSelectionDisposition::KeepMarked;
+        let capacity = if keep_marked { count } else { size - count };
+        let mut retained = Vec::with_capacity(capacity);
+        let mut found = 0;
+        for row in value.data.entries.iter() {
+            let is_marked = marked.contains(&row.id);
+            found += usize::from(is_marked);
+            if is_marked == keep_marked {
+                retained.push(row.clone());
+            }
+        }
+        if found != count {
+            return Err(bad("a marked row no longer belongs to this playlist"));
+        }
+        if retained.len() == size {
+            return Ok(false);
+        }
+
+        let before = value.clone();
+        let target = self
+            .tabs
+            .get_mut(&tab)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        target
+            .manual
+            .retain(|entry| marked.contains(entry) == keep_marked);
+        target.replace(retained);
+        self.remember([(tab, before)]);
+        Ok(true)
+    }
+
     fn sort_playlist(&mut self, id: PlaylistId, sort: &PlaylistSort) -> io::Result<bool> {
         let old = self.editable(id)?.clone();
         let rows: Vec<_> = match sort {
@@ -1287,6 +1348,14 @@ impl State {
             Command::Insert { tab, at, tracks } => self.insert(tab, at, tracks, false)?,
             Command::Replace { tab, tracks } => self.insert(tab, None, tracks, true)?,
             Command::ClearPlaylist { tab, revision } => return self.clear_playlist(tab, revision),
+            Command::EditPlaylistSelection {
+                tab,
+                revision,
+                marked,
+                disposition,
+            } => {
+                return self.edit_playlist_selection(tab, revision, marked, disposition);
+            }
             Command::Move {
                 src,
                 dst,
@@ -2750,6 +2819,223 @@ mod tests {
         assert_eq!(advanced.tabs[1], prior.tabs[1]);
         assert_eq!(advanced.stop_after, StopAfter::Queue);
         assert_eq!(std::fs::read(stored)?, file_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_and_crop_use_visual_occurrences_not_core_selection_or_duplicate_sources(
+    ) -> io::Result<()> {
+        use PlaylistSelectionDisposition::{KeepMarked, RemoveMarked};
+
+        let (player, tab, ids) = loaded();
+        let other = player.create_tab("Independent tab")?;
+        let queued = insert_named(&player, other, &["different.flac"])[0];
+        player.apply(Command::PlayEntry(ids[1]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48_000, Some(144_000), true));
+        assert!(player.report_position(epoch, 15_000));
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[2]],
+        })?;
+        player.apply(Command::SetStopAfter(StopAfter::Entry(ids[1])))?;
+        player.enqueue(&[ids[0], queued, ids[2]])?;
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("playlist.json");
+        player.save_playlist(tab, Some(&original), false, false)?;
+        let file_bytes = std::fs::read(&original)?;
+        let prior = player.snapshot();
+        let active = &prior.tabs[0];
+        assert_eq!(active.entries[0].track.key, active.entries[2].track.key);
+        assert_ne!(ids[0], ids[2]);
+
+        for (disposition, marked, expect) in [
+            (RemoveMarked, vec![ids[0]], vec![ids[1], ids[2]]),
+            (KeepMarked, vec![ids[2], ids[0]], vec![ids[0], ids[2]]),
+        ] {
+            let open = player.snapshot();
+            let histories = player.lock().undo.len();
+            let request = Command::EditPlaylistSelection {
+                tab,
+                revision: open.tabs[0].revision,
+                marked,
+                disposition,
+            };
+            let events = player.subscribe(2);
+            player.try_command(request).unwrap();
+            let edited = player.snapshot();
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::Changed {
+                    version: edited.version
+                }
+            );
+            assert!(events.try_recv().is_err());
+            assert_eq!(player.lock().undo.len(), histories + 1);
+            assert_eq!(
+                edited.tabs[0]
+                    .entries
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                expect
+            );
+            for survivor in edited.tabs[0].entries.iter() {
+                let old_row = active
+                    .entries
+                    .iter()
+                    .find(|row| row.id == survivor.id)
+                    .unwrap();
+                assert!(Arc::ptr_eq(&survivor.track, &old_row.track));
+            }
+            assert_eq!(edited.tabs[0].selected, active.selected);
+            assert_eq!(edited.tabs[1], prior.tabs[1]);
+            assert_eq!(edited.active, prior.active);
+            assert_eq!(edited.playhead, prior.playhead);
+            assert_eq!(edited.playing, prior.playing);
+            assert_eq!(edited.queue, prior.queue);
+            assert_eq!(edited.stop_after, prior.stop_after);
+            assert_eq!(player.playlist_path(tab), Some(original.clone()));
+            assert!(player.playlist_dirty(tab)?);
+
+            player.apply(Command::Undo)?;
+            assert_eq!(player.snapshot().tabs[0].entries, active.entries);
+            assert_eq!(player.snapshot().tabs[0].selected, active.selected);
+            assert!(!player.playlist_dirty(tab)?);
+        }
+
+        let before_noop = player.snapshot();
+        let events = player.subscribe(2);
+        player
+            .try_command(Command::EditPlaylistSelection {
+                tab,
+                revision: before_noop.tabs[0].revision,
+                marked: ids.to_vec(),
+                disposition: KeepMarked,
+            })
+            .unwrap();
+        assert_eq!(player.snapshot(), before_noop);
+        assert!(events.try_recv().is_err());
+        player.apply(Command::Redo)?;
+        assert_eq!(
+            player.snapshot().tabs[0]
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [ids[0], ids[2]]
+        );
+        assert_eq!(std::fs::read(&original)?, file_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn visual_membership_edit_refuses_bad_or_stale_marks_before_any_mutation() -> io::Result<()> {
+        let (player, tab, ids) = loaded();
+        let other = player.create_tab("Other rows")?;
+        let foreign = insert_named(&player, other, &["foreign.flac"])[0];
+        let revision = || player.snapshot().tabs[0].revision;
+        let reject = |expected_revision, marks: Vec<EntryId>, reason: &str| {
+            let before = player.snapshot();
+            let undo = player.lock().undo.len();
+            let events = player.subscribe(2);
+            let request_id = player
+                .try_command(Command::EditPlaylistSelection {
+                    tab,
+                    revision: expected_revision,
+                    marked: marks,
+                    disposition: PlaylistSelectionDisposition::KeepMarked,
+                })
+                .unwrap();
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::Failure {
+                    request_id,
+                    reason: reason.into()
+                }
+            );
+            assert!(events.try_recv().is_err());
+            assert_eq!(player.snapshot(), before);
+            assert_eq!(player.lock().undo.len(), undo);
+        };
+
+        reject(
+            revision(),
+            vec![ids[0]],
+            "active playlist changed; review the marked rows again",
+        );
+        player.apply(Command::Select {
+            tab,
+            entries: Vec::new(),
+        })?;
+        reject(
+            revision(),
+            Vec::new(),
+            "mark one or more playlist rows first",
+        );
+        reject(
+            revision(),
+            vec![ids[0], ids[0]],
+            "marked playlist rows must be distinct",
+        );
+        reject(
+            revision(),
+            vec![ids[0], foreign],
+            "a marked row no longer belongs to this playlist",
+        );
+        reject(
+            revision(),
+            vec![ids[0]; MAX_PLAYLIST_SELECTION_MARKS + 1],
+            "too many marked playlist rows",
+        );
+
+        let before_insert = revision();
+        insert_named(&player, tab, &["added.flac"]);
+        reject(
+            before_insert,
+            vec![ids[0]],
+            "playlist changed; review the marked rows again",
+        );
+        let before_sort = revision();
+        player.sort_playlist(tab, "%title%", true)?;
+        reject(
+            before_sort,
+            vec![ids[0]],
+            "playlist changed; review the marked rows again",
+        );
+        player.set_playlist_rules(tab, true, false)?;
+        reject(revision(), vec![ids[0]], "playlist missing or locked");
+        Ok(())
+    }
+
+    #[test]
+    fn visual_crop_retains_stable_order_for_large_reverse_order_marks() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("same.flac"); 100_000],
+        })?;
+        let before = player.snapshot();
+        let rows = &before.tabs[0].entries;
+        let expected: Vec<_> = rows.iter().step_by(2).map(|row| row.id).collect();
+        player.apply(Command::EditPlaylistSelection {
+            tab,
+            revision: before.tabs[0].revision,
+            marked: expected.iter().rev().copied().collect(),
+            disposition: PlaylistSelectionDisposition::KeepMarked,
+        })?;
+        assert_eq!(
+            player.snapshot().tabs[0]
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        player.apply(Command::Undo)?;
+        assert_eq!(player.snapshot().tabs[0].entries, *rows);
         Ok(())
     }
 

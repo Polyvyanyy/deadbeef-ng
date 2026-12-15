@@ -456,6 +456,12 @@ mod tests {
                 tab: smart,
                 revision: rows(&player, smart).revision,
             },
+            Command::EditPlaylistSelection {
+                tab: smart,
+                revision: rows(&player, smart).revision,
+                marked: vec![entry],
+                disposition: PlaylistSelectionDisposition::RemoveMarked,
+            },
             Command::Move {
                 src: smart,
                 dst: normal,
