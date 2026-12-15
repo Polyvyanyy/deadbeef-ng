@@ -7,6 +7,7 @@ use crate::{
         ReplayGainSourceSetting,
     },
 };
+use ddb_core::StopAfterPolicy;
 use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -192,6 +193,9 @@ struct PlaybackPage {
     processing: gtk::DropDown,
     preamp: gtk::Scale,
     missing_preamp: gtk::Scale,
+    track_once: gtk::CheckButton,
+    album_once: gtk::CheckButton,
+    queue_once: gtk::CheckButton,
 }
 
 impl PlaybackPage {
@@ -227,6 +231,18 @@ impl PlaybackPage {
         });
         playback.append(&resume);
         playback.append(&pause);
+        playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        playback.append(&heading("Stop After"));
+        let track_once = gtk::CheckButton::with_label("Reset after stopping at the current track");
+        let album_once = gtk::CheckButton::with_label("Reset after stopping at the current album");
+        let queue_once =
+            gtk::CheckButton::with_label("Reset after stopping at the end of the queue");
+        track_once.set_active(values.stop_after_policy.track_once);
+        album_once.set_active(values.stop_after_policy.album_once);
+        queue_once.set_active(values.stop_after_policy.queue_once);
+        playback.append(&track_once);
+        playback.append(&album_once);
+        playback.append(&queue_once);
         (
             playback,
             Self {
@@ -236,8 +252,19 @@ impl PlaybackPage {
                 processing,
                 preamp,
                 missing_preamp,
+                track_once,
+                album_once,
+                queue_once,
             },
         )
+    }
+
+    fn stop_after_policy(&self) -> StopAfterPolicy {
+        StopAfterPolicy {
+            track_once: self.track_once.is_active(),
+            album_once: self.album_once.is_active(),
+            queue_once: self.queue_once.is_active(),
+        }
     }
 }
 
@@ -447,6 +474,98 @@ impl LibraryPage {
     }
 }
 
+struct NetworkPage {
+    user_agent: gtk::Entry,
+    proxy_enabled: gtk::CheckButton,
+    proxy_endpoint: gtk::Entry,
+}
+
+fn valid_user_agent(value: &str) -> bool {
+    value.is_empty()
+        || (value.len() <= 256
+            && !value.trim().is_empty()
+            && value.bytes().all(|byte| (b' '..=b'~').contains(&byte)))
+}
+
+impl NetworkPage {
+    fn new(values: &PreferencesValues) -> (gtk::Box, Self) {
+        let network = page();
+        network.append(&heading("Network streams"));
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        let user_agent = gtk::Entry::builder()
+            .max_length(256)
+            .placeholder_text("Player default")
+            .build();
+        if let Some(text) = &values.network_user_agent {
+            user_agent.set_text(text);
+        }
+        row(&grid, 0, "User-Agent", &user_agent);
+        grid.attach(
+            &note("Sent with HTTP and HTTPS media requests. Leave blank to use the default."),
+            1,
+            1,
+            1,
+            1,
+        );
+        network.append(&grid);
+        network.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        network.append(&heading("HTTP proxy"));
+        let proxy_enabled =
+            gtk::CheckButton::with_label("Use an HTTP proxy for plain HTTP streams");
+        proxy_enabled.set_active(values.network_proxy_enabled);
+        network.append(&proxy_enabled);
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        let proxy_endpoint = gtk::Entry::builder()
+            .placeholder_text("http://host:port")
+            .build();
+        if let Some(endpoint) = &values.network_proxy_endpoint {
+            proxy_endpoint.set_text(endpoint);
+        }
+        proxy_endpoint.set_sensitive(proxy_enabled.is_active());
+        let target = proxy_endpoint.downgrade();
+        proxy_enabled.connect_toggled(move |button| {
+            if let Some(target) = target.upgrade() {
+                target.set_sensitive(button.is_active());
+            }
+        });
+        row(&grid, 0, "Proxy address", &proxy_endpoint);
+        grid.attach(
+            &note("Use http://host or http://host:port, without credentials or a path."),
+            1,
+            1,
+            1,
+            1,
+        );
+        network.append(&grid);
+        network.append(&note("While the proxy is enabled, HTTPS streams and redirects are refused rather than opened directly. System and environment proxy settings are not used."));
+        (
+            network,
+            Self {
+                user_agent,
+                proxy_enabled,
+                proxy_endpoint,
+            },
+        )
+    }
+
+    fn user_agent(&self) -> Option<String> {
+        let text = self.user_agent.text();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    fn proxy_endpoint(&self) -> Option<String> {
+        let text = self.proxy_endpoint.text();
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+}
+
 struct Form {
     service: Arc<dyn FileControl>,
     options: Vec<AudioBackend>,
@@ -459,6 +578,7 @@ struct Form {
     dsd_note: gtk::Label,
     dop_confirm: gtk::CheckButton,
     playback: PlaybackPage,
+    network: NetworkPage,
     library: Option<LibraryPage>,
     original: PreferencesValues,
     notifications: gtk::CheckButton,
@@ -527,10 +647,10 @@ impl Form {
                 && self.dop_confirm.is_active(),
             resume_previous: self.playback.resume.is_active(),
             resume_paused: self.playback.pause.is_active(),
-            stop_after_policy: self.original.stop_after_policy,
-            network_user_agent: self.original.network_user_agent.clone(),
-            network_proxy_enabled: self.original.network_proxy_enabled,
-            network_proxy_endpoint: self.original.network_proxy_endpoint.clone(),
+            stop_after_policy: self.playback.stop_after_policy(),
+            network_user_agent: self.network.user_agent(),
+            network_proxy_enabled: self.network.proxy_enabled.is_active(),
+            network_proxy_endpoint: self.network.proxy_endpoint(),
             rg_source: selected(&RG_SOURCES, &self.playback.source),
             rg_processing: selected(&RG_PROCESSING, &self.playback.processing),
             rg_preamp_db: self.playback.preamp.value(),
@@ -754,6 +874,12 @@ fn build(
         library
     });
 
+    let (network_page, network) = NetworkPage::new(&snapshot.values);
+    tabs.append_page(
+        &scroll_page(&network_page),
+        Some(&gtk::Label::new(Some("Network"))),
+    );
+
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
     let status = note("Changes take effect after restarting DeaDBeeF.");
@@ -780,6 +906,7 @@ fn build(
         dsd_note,
         dop_confirm,
         playback,
+        network,
         library,
         notifications,
         status,
@@ -874,6 +1001,14 @@ fn build(
         {
             form.status
                 .set_label("Confirm DoP support for the selected PipeWire endpoint before saving.");
+            return;
+        }
+        if !valid_user_agent(values.network_user_agent.as_deref().unwrap_or_default()) {
+            form.status.set_label("User-Agent must contain 1–256 printable ASCII bytes, or be empty to use the default.");
+            return;
+        }
+        if values.network_proxy_enabled && values.network_proxy_endpoint.is_none() {
+            form.status.set_label("Enter an HTTP proxy address before enabling the proxy.");
             return;
         }
         let form = form.clone();
@@ -999,6 +1134,16 @@ mod tests {
     }
 
     #[test]
+    fn network_user_agent_validation_matches_the_local_stream_parser() {
+        assert!(valid_user_agent(""));
+        assert!(valid_user_agent("Synthetic Player/1.0"));
+        assert!(valid_user_agent(&"A".repeat(256)));
+        for bad in [" ", "Synthetic\nPlayer", "Клиент", &"A".repeat(257)] {
+            assert!(!valid_user_agent(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn preference_size_reserves_footer_space_in_logical_pixels() {
         assert_eq!(fit_preference_size(800, 450), (690, 394));
         assert_eq!(fit_preference_size(1920, 1080), (690, 550));
@@ -1109,7 +1254,7 @@ mod tests {
             .collect();
         assert_eq!(
             tab_labels,
-            ["Sound", "Playback", "GUI/Misc", "Media Library"]
+            ["Sound", "Playback", "GUI/Misc", "Media Library", "Network"]
         );
 
         let sound = notebook.nth_page(Some(0)).unwrap();
@@ -1198,6 +1343,8 @@ mod tests {
         resume.set_active(true);
         assert!(pause.is_sensitive());
         pause.set_active(false);
+        check_button(&playback, "Reset after stopping at the current track").set_active(false);
+        check_button(&playback, "Reset after stopping at the end of the queue").set_active(false);
         let replaygain = descendants::<gtk::Grid>(&playback).remove(0);
         replaygain
             .child_at(1, 0)
@@ -1250,6 +1397,32 @@ mod tests {
         assert!(local.remove_selected());
         assert_eq!(local.labels.n_items(), 1);
 
+        let network = notebook.nth_page(Some(4)).unwrap();
+        let proxy = check_button(&network, "Use an HTTP proxy for plain HTTP streams");
+        let grids = descendants::<gtk::Grid>(&network);
+        let agent = grids[0]
+            .child_at(1, 0)
+            .and_downcast::<gtk::Entry>()
+            .unwrap();
+        let endpoint = grids[1]
+            .child_at(1, 0)
+            .and_downcast::<gtk::Entry>()
+            .unwrap();
+        assert!(!endpoint.is_sensitive());
+        agent.set_text("Синтетика");
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(descendants::<gtk::Label>(window.upcast_ref())
+            .iter()
+            .any(|label| { label.label().contains("printable ASCII") }));
+        agent.set_text("Synthetic Player/1.0");
+        proxy.set_active(true);
+        assert!(endpoint.is_sensitive());
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(descendants::<gtk::Label>(window.upcast_ref())
+            .iter()
+            .any(|label| { label.label().contains("Enter an HTTP proxy address") }));
+        endpoint.set_text("http://192.0.2.1:3128");
+
         assert!(service.saved.lock().unwrap().is_none());
         button(window.upcast_ref(), "Save").emit_clicked();
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -1261,6 +1434,14 @@ mod tests {
             pipewire_dop_confirmed: true,
             resume_previous: true,
             resume_paused: false,
+            stop_after_policy: StopAfterPolicy {
+                track_once: false,
+                album_once: true,
+                queue_once: false,
+            },
+            network_user_agent: Some("Synthetic Player/1.0".into()),
+            network_proxy_enabled: true,
+            network_proxy_endpoint: Some("http://192.0.2.1:3128".into()),
             rg_source: ReplayGainSourceSetting::Album,
             rg_processing: ReplayGainProcessingSetting::GainAndPreventClipping,
             rg_preamp_db: 12.0,
