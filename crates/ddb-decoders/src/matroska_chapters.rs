@@ -178,6 +178,33 @@ fn once<T>(slot: &mut Option<T>, value: T) -> io::Result<()> {
     Ok(())
 }
 
+/// A bounded census can publish an exact total only for a complete
+/// physical Segment. A parsed packet prefix from an open-ended or
+/// truncated Segment does not establish its end. The caller rewinds.
+pub(super) fn complete_segment(source: &mut dyn Media, length: u64) -> bool {
+    let mut check = || -> io::Result<bool> {
+        let mut p = Parser {
+            source,
+            elements_left: 16,
+        };
+        let header = p.element(0, length)?;
+        if header.id != EBML {
+            return Ok(false);
+        }
+        let mut at = header.extent()?.1;
+        while at < length {
+            let e = p.element(at, length)?;
+            match e.id {
+                SEGMENT => return Ok(e.end == Some(length)),
+                0xec | 0xbf => at = e.extent()?.1,
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    };
+    check().unwrap_or(false)
+}
+
 pub(super) fn read(source: &mut dyn Media, length: u64) -> io::Result<Vec<Chapter>> {
     let mut p = Parser {
         source,

@@ -144,12 +144,18 @@ impl PcmFactory {
             return Ok(aiff::decoder(source, parts));
         }
         let seekable = source.is_seekable();
+        let source_bytes = source.byte_len();
         let matroska = seekable
             && match mp4_trim::get::<4>(source.as_mut(), 0) {
                 Ok(magic) => magic == [0x1a, 0x45, 0xdf, 0xa3],
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
                 Err(e) => return Err(e),
             };
+        let complete_pcm_bytes = source_bytes.filter(|&bytes| {
+            matroska
+                && bytes <= matroska_pcm::MAX_CENSUS_FILE_BYTES
+                && matroska_chapters::complete_segment(source.as_mut(), bytes)
+        });
         let edits = if seekable {
             let edits = if matroska {
                 Vec::new()
@@ -190,7 +196,11 @@ impl PcmFactory {
         if matroska {
             if let Some(format) = matroska_pcm::format(&params)? {
                 return Ok(Box::new(matroska_pcm::MatroskaPcm::open(
-                    reader, track_id, format,
+                    reader,
+                    track_id,
+                    format,
+                    complete_pcm_bytes,
+                    seek_bytes.expect("Matroska input has a read budget"),
                 )?));
             }
         }

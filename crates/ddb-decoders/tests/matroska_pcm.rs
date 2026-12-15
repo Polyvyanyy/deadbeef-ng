@@ -29,6 +29,16 @@ fn put(id: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 fn mkv(bits: u8, rate: f64, codec: &[u8], packets: &[Vec<u8>]) -> Vec<u8> {
+    mkv_with_step(bits, rate, codec, packets, 30)
+}
+
+fn mkv_with_step(
+    bits: u8,
+    rate: f64,
+    codec: &[u8],
+    packets: &[Vec<u8>],
+    step_ms: usize,
+) -> Vec<u8> {
     let header = put(
         &[0x1a, 0x45, 0xdf, 0xa3],
         &[
@@ -76,7 +86,7 @@ fn mkv(bits: u8, rate: f64, codec: &[u8], packets: &[Vec<u8>]) -> Vec<u8> {
     );
     let mut cluster = put(&[0xe7], &[0]);
     for (i, data) in packets.iter().enumerate() {
-        let timestamp = (i * 30) as i16;
+        let timestamp = (i * step_ms) as i16;
         let contents = [&[0x81][..], &timestamp.to_be_bytes(), &[0x80], data].concat();
         cluster.extend(put(&[0xa3], &contents));
     }
@@ -129,7 +139,7 @@ fn signed_pcm_packet_lengths_and_bidirectional_seeks_are_sample_exact() {
         let mut d = open(mkv(bits, f64::from(rate), b"A_PCM/INT/LIT", &packets)).unwrap();
         assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: bits });
         assert_eq!(d.format().rate, rate);
-        assert_eq!(d.total_frames(), None);
+        assert_eq!(d.total_frames(), Some(3300));
 
         assert_eq!(read_frames(d.as_mut(), 3300), expected);
         assert_eq!(d.read(AudioMut::S32(&mut [0; 2])).unwrap(), 0);
@@ -190,7 +200,13 @@ fn malformed_packet_fails_without_publishing_or_skipping_pcm() {
 fn distant_seeks_refuse_the_linear_fallback_without_losing_position() {
     let (expected, raw) = signed_raw(16, 110_000);
     let packets = raw.chunks(1024 * 4).map(<[u8]>::to_vec).collect::<Vec<_>>();
-    let mut d = open(mkv(16, 48_000.0, b"A_PCM/INT/LIT", &packets)).unwrap();
+    let mut bytes = mkv(16, 48_000.0, b"A_PCM/INT/LIT", &packets);
+    // Sized padding pushes the source beyond the discovery cap without
+    // adding audio or asking the fixture to allocate more sample data.
+    let padding = put(&[0xec], &vec![0; 6 * 1024 * 1024]);
+    bytes.extend(padding);
+    let mut d = open(bytes).unwrap();
+    assert_eq!(d.total_frames(), None);
     let err = d.seek(100_000).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Unsupported);
     assert!(err.to_string().contains("frame budget"));
@@ -204,4 +220,67 @@ fn distant_seeks_refuse_the_linear_fallback_without_losing_position() {
     assert_eq!(d.total_frames(), Some(110_000));
     d.seek(2000).unwrap();
     assert_eq!(read_frames(d.as_mut(), 40), expected[4000..4080]);
+}
+
+#[test]
+fn census_gives_exact_duration_and_indexed_cold_and_backward_seeks() {
+    for bits in [16, 24, 32] {
+        let total = 384_317;
+        let (expected, raw) = signed_raw(bits, total);
+        let alignment = usize::from(bits) / 8 * 2;
+        let packets = raw
+            .chunks(alignment * 4096)
+            .map(<[u8]>::to_vec)
+            .collect::<Vec<_>>();
+        // Coarse timestamps are valid keys, but their implied PCM clock
+        // is intentionally inexact. The segment's Duration is also not
+        // the packet count and must never truncate the decoded tail.
+        let mut d = open(mkv_with_step(
+            bits,
+            48_000.0,
+            b"A_PCM/INT/LIT",
+            &packets,
+            85,
+        ))
+        .unwrap();
+        assert_eq!(d.total_frames(), Some(total as u64));
+        for target in [310_731, 17_103, 96_721, 383_993, 300_007, 17_377] {
+            d.seek(target as u64).unwrap();
+            assert_eq!(d.position(), target as u64);
+            let take = (total - target).min(4096);
+            assert_eq!(
+                read_frames(d.as_mut(), take),
+                expected[target * 2..(target + take) * 2]
+            );
+        }
+        d.seek(total as u64).unwrap();
+        assert_eq!(d.read(AudioMut::S32(&mut [0; 2])).unwrap(), 0);
+        assert_eq!(
+            d.seek(total as u64 + 1).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn repeated_packet_timestamps_get_a_total_but_no_guessed_anchor() {
+    let (expected, raw) = signed_raw(16, 110_000);
+    let packets = raw.chunks(1024 * 4).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let mut d = open(mkv_with_step(16, 48_000.0, b"A_PCM/INT/LIT", &packets, 0)).unwrap();
+    assert_eq!(d.total_frames(), Some(110_000));
+    assert_eq!(d.seek(100_000).unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(d.position(), 0);
+    d.seek(80_000).unwrap();
+    assert_eq!(read_frames(d.as_mut(), 20), expected[160_000..160_040]);
+}
+
+#[test]
+fn truncated_segment_cannot_publish_a_census_length() {
+    let (_, raw) = signed_raw(16, 4800);
+    let packets = raw.chunks(1024 * 4).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let mut bytes = mkv(16, 48_000.0, b"A_PCM/INT/LIT", &packets);
+    bytes.truncate(bytes.len() - 17);
+    if let Ok(decoder) = open(bytes) {
+        assert_eq!(decoder.total_frames(), None);
+    }
 }

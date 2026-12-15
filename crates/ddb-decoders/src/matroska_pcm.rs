@@ -1,9 +1,12 @@
 //! Signed little-endian PCM in Matroska. The packet length, not a decoder
 //! buffer guess or a millisecond timestamp, determines its frame count.
 
-use super::{audio_error, err, probe};
+use super::{audio_error, err, matroska_flac::SeekReadLimit, probe};
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
-use std::io::{self, ErrorKind, Seek, SeekFrom};
+use std::{
+    io::{self, ErrorKind, Seek, SeekFrom},
+    sync::{atomic::AtomicUsize, Arc},
+};
 use symphonia::core::{
     codecs::{
         CodecParameters, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_S16BE,
@@ -11,13 +14,15 @@ use symphonia::core::{
         CODEC_TYPE_PCM_S32LE,
     },
     errors::Error,
-    formats::{FormatReader, Packet},
+    formats::{FormatReader, Packet, SeekMode, SeekTo},
 };
 
 const MAX_PACKET_BYTES: usize = 1024 * 1024;
 const MAX_PACKET_FRAMES: usize = 65_536;
 const MAX_SEEK_PACKETS: usize = 4096;
 const MAX_SEEK_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+// Allow room in the shared hard I/O budget for reads of metadata and cues.
+pub(super) const MAX_CENSUS_FILE_BYTES: u64 = 6 * 1024 * 1024;
 
 pub(super) fn format(params: &CodecParameters) -> io::Result<Option<Format>> {
     let bits = match params.codec {
@@ -94,6 +99,13 @@ struct SeekWork {
     bytes: usize,
 }
 impl SeekWork {
+    fn new() -> Self {
+        Self {
+            packets: MAX_SEEK_PACKETS,
+            bytes: MAX_SEEK_PAYLOAD_BYTES,
+        }
+    }
+
     fn use_packet(&mut self, bytes: usize) -> io::Result<()> {
         self.packets = self
             .packets
@@ -107,6 +119,18 @@ impl SeekWork {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Anchor {
+    timestamp: u64,
+    first: u64,
+    frames: u64,
+}
+
+struct Census {
+    total: u64,
+    index: Option<Vec<Anchor>>,
+}
+
 pub(super) struct MatroskaPcm {
     reader: Option<Box<dyn FormatReader>>,
     track: u32,
@@ -118,6 +142,8 @@ pub(super) struct MatroskaPcm {
     next: u64,
     pos: u64,
     total: Option<u64>,
+    index: Option<Vec<Anchor>>,
+    seek_bytes: Arc<AtomicUsize>,
     positioned: bool,
 }
 
@@ -126,6 +152,8 @@ impl MatroskaPcm {
         reader: Box<dyn FormatReader>,
         track: u32,
         format: Format,
+        source_bytes: Option<u64>,
+        seek_bytes: Arc<AtomicUsize>,
     ) -> io::Result<Self> {
         let width = match format.encoding {
             Encoding::S32 {
@@ -153,8 +181,21 @@ impl MatroskaPcm {
             next: 0,
             pos: 0,
             total: None,
+            index: None,
+            seek_bytes,
             positioned: true,
         };
+        // For small seekable inputs, count actual packet frames before
+        // publishing the decoder's length. For anything that cannot be
+        // fully verified within the bounds, keep the streaming path.
+        if source_bytes.is_some_and(|n| n <= MAX_CENSUS_FILE_BYTES) {
+            let observed = stream.census();
+            stream.rewind()?;
+            if let Ok(census) = observed {
+                stream.total = Some(census.total);
+                stream.index = census.index;
+            }
+        }
         if !stream.load(None)? {
             return Err(err(
                 ErrorKind::UnexpectedEof,
@@ -164,8 +205,10 @@ impl MatroskaPcm {
         Ok(stream)
     }
 
-    fn load(&mut self, mut work: Option<&mut SeekWork>) -> io::Result<bool> {
-        self.packet = None;
+    fn next_packet(
+        &mut self,
+        mut work: Option<&mut SeekWork>,
+    ) -> io::Result<Option<(Packet, u64)>> {
         loop {
             let reader = self.reader.as_mut().ok_or_else(|| {
                 err(
@@ -175,14 +218,7 @@ impl MatroskaPcm {
             })?;
             let packet = match reader.next_packet() {
                 Ok(packet) => packet,
-                Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-                    if self.total.is_some_and(|n| n != self.next) {
-                        return Err(err(ErrorKind::UnexpectedEof, "Matroska PCM length changed"));
-                    }
-                    self.total = Some(self.next);
-                    self.first = self.next;
-                    return Ok(false);
-                }
+                Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
                 Err(e) => return Err(audio_error(e)),
             };
             if let Some(work) = work.as_deref_mut() {
@@ -197,17 +233,123 @@ impl MatroskaPcm {
                     "trimmed Matroska PCM packets are not supported",
                 ));
             }
-            let frames = packet_frames(packet.buf().len(), self.bytes_per_frame)?;
-            let end = self
-                .next
-                .checked_add(frames as u64)
-                .filter(|&end| self.total.is_none_or(|total| end <= total))
-                .ok_or_else(|| err(ErrorKind::InvalidData, "invalid Matroska PCM packet extent"))?;
-            self.first = self.next;
-            self.next = end;
-            self.packet = Some(packet);
-            return Ok(true);
+            let frames = packet_frames(packet.buf().len(), self.bytes_per_frame)? as u64;
+            return Ok(Some((packet, frames)));
         }
+    }
+
+    fn census(&mut self) -> io::Result<Census> {
+        let _read_limit = SeekReadLimit::new(self.seek_bytes.clone());
+        let mut work = SeekWork::new();
+        let mut total = 0u64;
+        let mut index = Some(Vec::<Anchor>::new());
+        while let Some((packet, frames)) = self.next_packet(Some(&mut work))? {
+            let timestamp = packet.ts();
+            if let Some(anchors) = &mut index {
+                if anchors
+                    .last()
+                    .is_some_and(|prev| prev.timestamp >= timestamp)
+                {
+                    // Non-unique timestamps cannot identify individual
+                    // anchors but don't prevent counting the PCM length.
+                    index = None;
+                } else {
+                    anchors.push(Anchor {
+                        timestamp,
+                        first: total,
+                        frames,
+                    });
+                }
+            }
+            total = total
+                .checked_add(frames)
+                .ok_or_else(|| err(ErrorKind::InvalidData, "Matroska PCM length overflow"))?;
+        }
+        Ok(Census { total, index })
+    }
+
+    fn anchor(&self, packet: &Packet) -> Option<Anchor> {
+        let index = self.index.as_ref()?;
+        index
+            .binary_search_by_key(&packet.ts(), |item| item.timestamp)
+            .ok()
+            .map(|i| index[i])
+    }
+
+    fn assign(&mut self, packet: Packet, first: u64, frames: u64) -> io::Result<()> {
+        let end = first
+            .checked_add(frames)
+            .filter(|&end| self.total.is_none_or(|total| end <= total))
+            .ok_or_else(|| err(ErrorKind::InvalidData, "invalid Matroska PCM packet extent"))?;
+        self.first = first;
+        self.next = end;
+        self.packet = Some(packet);
+        Ok(())
+    }
+
+    fn load(&mut self, work: Option<&mut SeekWork>) -> io::Result<bool> {
+        self.packet = None;
+        let Some((packet, frames)) = self.next_packet(work)? else {
+            if self.total.is_some_and(|n| n != self.next) {
+                return Err(err(ErrorKind::UnexpectedEof, "Matroska PCM length changed"));
+            }
+            self.total = Some(self.next);
+            self.first = self.next;
+            return Ok(false);
+        };
+        if self.index.is_some()
+            && self
+                .anchor(&packet)
+                .is_none_or(|item| item.first != self.next || item.frames != frames)
+        {
+            return Err(err(
+                ErrorKind::InvalidData,
+                "Matroska PCM packet differs from its index",
+            ));
+        }
+        self.assign(packet, self.next, frames)?;
+        Ok(true)
+    }
+
+    fn indexed_anchor(
+        &mut self,
+        target: u64,
+        max_frames: u64,
+        work: &mut SeekWork,
+    ) -> io::Result<bool> {
+        let Some(index) = &self.index else {
+            return Ok(false);
+        };
+        let point = index.partition_point(|a| a.first <= target);
+        let Some(hint) = index.get(point.saturating_sub(2)) else {
+            return Ok(false);
+        };
+        let (ts, track_id) = (hint.timestamp, self.track);
+        // The demuxer's timestamp result is not a sample coordinate. Use a
+        // fresh demuxer so queued packets can't leak across a seek, and
+        // independently look up the actual packet that it returns.
+        self.rewind()?;
+        let reader = self.reader.as_mut().unwrap();
+        match reader.seek(SeekMode::Accurate, SeekTo::TimeStamp { ts, track_id }) {
+            Ok(_) => {}
+            Err(Error::SeekError(_)) => return Ok(false),
+            Err(e) => return Err(audio_error(e)),
+        }
+        let Some((packet, frames)) = self.next_packet(Some(work))? else {
+            return Ok(false);
+        };
+        let Some(anchor) = self.anchor(&packet) else {
+            return Ok(false);
+        };
+        if anchor.frames != frames
+            || target
+                .checked_sub(anchor.first)
+                .is_none_or(|d| d > max_frames)
+        {
+            return Ok(false);
+        }
+        self.assign(packet, anchor.first, frames)?;
+        Ok(true)
     }
 
     fn rewind(&mut self) -> io::Result<()> {
@@ -240,8 +382,8 @@ impl Decoder for MatroskaPcm {
     }
 
     fn total_frames(&self) -> Option<u64> {
-        // Matroska Duration is in container ticks and can round away valid
-        // samples. Report a total only after counting the whole stream.
+        // Duration in Matroska ticks is only a hint; this value is known
+        // from a complete packet census or after bounded-memory playback.
         self.total
     }
 
@@ -260,23 +402,34 @@ impl Decoder for MatroskaPcm {
         if self.total.is_some_and(|n| target > n) {
             return Err(err(ErrorKind::InvalidInput, "seek beyond Matroska PCM end"));
         }
+        if self.total == Some(target) {
+            self.pos = target;
+            self.positioned = true;
+            return Ok(());
+        }
         let from_origin = !self.positioned || target < self.pos;
         let anchor = if from_origin { 0 } else { self.pos };
         let max_frames = (u64::from(self.format.rate) * 2).min(384_000);
-        if target - anchor > max_frames {
+        let local = target - anchor <= max_frames;
+        if !local && self.index.is_none() {
             return Err(err(
                 ErrorKind::Unsupported,
                 "no exact Matroska PCM seek within frame budget",
             ));
         }
-        let mut work = SeekWork {
-            packets: MAX_SEEK_PACKETS,
-            bytes: MAX_SEEK_PAYLOAD_BYTES,
-        };
+        let _read_limit = SeekReadLimit::new(self.seek_bytes.clone());
+        let mut work = SeekWork::new();
         self.positioned = false;
         let result = (|| {
-            if from_origin {
-                self.rewind()?;
+            if local {
+                if from_origin {
+                    self.rewind()?;
+                }
+            } else if !self.indexed_anchor(target, max_frames, &mut work)? {
+                return Err(err(
+                    ErrorKind::Unsupported,
+                    "no exact Matroska PCM indexed anchor within budget",
+                ));
             }
             while self.next < target || self.packet.is_none() && self.next == target && target == 0
             {

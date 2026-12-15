@@ -313,7 +313,7 @@ fn unindexed_long_seek_obeys_the_io_read_budget_and_allows_a_retry() {
     read.store(0, Ordering::Relaxed);
     let error = d.seek(2_500_000).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert_eq!(error.to_string(), "Matroska FLAC seek read budget");
+    assert_eq!(error.to_string(), "Matroska seek read budget");
     assert_eq!(read.load(Ordering::Relaxed), 8 * 1024 * 1024);
     assert_eq!(d.position(), 0);
     d.seek(17).unwrap();

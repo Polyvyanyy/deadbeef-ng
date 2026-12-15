@@ -38,10 +38,7 @@ impl Read for CappedSource {
             return self.media.read(b);
         }
         if available == 0 {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "Matroska FLAC seek read budget",
-            ));
+            return Err(err(ErrorKind::Unsupported, "Matroska seek read budget"));
         }
         let max = available.min(b.len());
         let read = self.media.read(&mut b[..max])?;
@@ -63,9 +60,9 @@ impl MediaSource for CappedSource {
     }
 }
 
-struct SeekReadLimit(Arc<AtomicUsize>);
+pub(super) struct SeekReadLimit(Arc<AtomicUsize>);
 impl SeekReadLimit {
-    fn new(budget: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(budget: Arc<AtomicUsize>) -> Self {
         budget.store(MATROSKA_SEEK_READ_BYTES, Ordering::Relaxed);
         Self(budget)
     }
