@@ -1181,8 +1181,12 @@ fn open_observed(track: &Track, local_identity: bool) -> io::Result<ObservedDeco
             decoder: opened.decoder,
             seekable,
             metadata,
-            codec: (opened.source_codec == Some(ddb_decoders::PcmSourceCodec::Tta))
-                .then_some(SourceCodec::Tta),
+            codec: opened.source_codec.and_then(|codec| match codec {
+                ddb_decoders::PcmSourceCodec::Tta => Some(SourceCodec::Tta),
+                ddb_decoders::PcmSourceCodec::Flac => Some(SourceCodec::Flac),
+                ddb_decoders::PcmSourceCodec::Vorbis => Some(SourceCodec::Vorbis),
+                _ => None,
+            }),
         });
     #[cfg(feature = "ffmpeg-extra")]
     let decoded = decoded.or_else(|error| {
@@ -1312,6 +1316,29 @@ mod playback_start_tests {
         wave.extend_from_slice(&size.to_le_bytes());
         wave.resize(44 + size as usize, 0);
         std::fs::write(path, wave)
+    }
+
+    #[test]
+    fn decoded_codec_comes_from_open_media_not_the_filename() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let flac = tmp.path().join("actually-flac.wav");
+        let wav = tmp.path().join("actually-wav.flac");
+        std::fs::write(&flac, include_bytes!("../../../tests/fixtures/fixed.flac"))?;
+        write_pcm(&wav, 48_000, 1)?;
+        let open = |path: &std::path::Path| -> io::Result<ObservedDecoder> {
+            open_observed(&ddb_playlist::uri_track(path.to_string_lossy()), true)
+        };
+        let observed = open(&flac)?;
+        assert_eq!(observed.codec, Some(SourceCodec::Flac));
+        assert_eq!(open(&wav)?.codec, None);
+        if let Some(file) = std::env::var_os("DDB_TEST_VORBIS_ORACLE") {
+            // Exercise a locally generated container without a checked-in
+            // external fixture or a runtime dependency on its encoder.
+            let vorbis = tmp.path().join("actually-vorbis.wav");
+            std::fs::copy(file, &vorbis)?;
+            assert_eq!(open(&vorbis)?.codec, Some(SourceCodec::Vorbis));
+        }
+        Ok(())
     }
 
     #[test]
