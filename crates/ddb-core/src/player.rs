@@ -1622,6 +1622,80 @@ mod tests {
     }
 
     #[test]
+    fn relative_playlist_survives_moving_the_media_tree() -> io::Result<()> {
+        use ddb_plugin_api::{CueRef, TrackRange};
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("first computer");
+        let moved = dir.path().join("second computer");
+        let image = "music/suite ♫.flac";
+        let sheet = "music/suite.cue";
+        let list = "lists/live.json";
+        let stream = "https://example.invalid/radio?quality=high";
+        fs::create_dir_all(original.join("music"))?;
+        fs::create_dir_all(original.join("lists"))?;
+        fs::File::create(original.join(image))?;
+        fs::File::create(original.join(sheet))?;
+
+        let mut track = ddb_playlist::uri_track(original.join(image).to_str().unwrap());
+        track.key.range = TrackRange::new(44_100, Some(88_200))?;
+        track.sample_rate = Some(44_100);
+        track.cue = Some(CueRef {
+            sheet_uri: original.join(sheet).to_str().unwrap().into(),
+            number: 2,
+            embedded: false,
+        });
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track.clone(), ddb_playlist::uri_track(stream)],
+        })?;
+        player.save_playlist(tab, Some(&original.join(list)), true, false)?;
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(original.join(list))?)?;
+        assert_eq!(stored["tracks"][0]["uri"], format!("../{image}"));
+        assert_eq!(
+            stored["tracks"][0]["cue"]["sheet_uri"],
+            format!("../{sheet}")
+        );
+        assert_eq!(stored["tracks"][1]["uri"], stream);
+
+        fs::rename(&original, &moved)?;
+        let player = Player::new();
+        let tab = player.open_playlist(&moved.join(list))?;
+        let snapshot = player.snapshot();
+        let entries = &snapshot
+            .tabs
+            .iter()
+            .find(|row| row.id == tab)
+            .unwrap()
+            .entries;
+        assert_eq!(entries.len(), 2);
+        let local = &entries[0].track;
+        assert_eq!(
+            fs::canonicalize(&local.key.uri)?,
+            fs::canonicalize(moved.join(image))?
+        );
+        let cue = local.cue.as_ref().unwrap();
+        assert_eq!(
+            fs::canonicalize(&cue.sheet_uri)?,
+            fs::canonicalize(moved.join(sheet))?
+        );
+        assert_eq!(local.key.range, track.key.range);
+        assert_eq!(local.sample_rate, track.sample_rate);
+        assert_eq!((cue.number, cue.embedded), (2, false));
+        assert_eq!(entries[1].track.key.uri, stream);
+        assert_eq!(
+            player.playlist_path(tab),
+            Some(fs::canonicalize(moved.join(list))?)
+        );
+        assert!(!player.playlist_dirty(tab)?);
+        Ok(())
+    }
+
+    #[test]
     fn save_as_origins_and_undo_clean_state() {
         let (player, tab, ids) = loaded();
         let folder = tempfile::tempdir().unwrap();
