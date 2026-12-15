@@ -488,11 +488,7 @@ fn row_context(
             .and_downcast::<gtk::ApplicationWindow>()
             .and_then(|window| window.lookup_action("track-spectrogram-entry"))
             .is_some();
-        if !supported
-            || cells
-                .last_child()
-                .is_some_and(|w| w.is::<gtk::PopoverMenu>())
-        {
+        if !supported || cells.last_child().is_some_and(|w| w.is::<gtk::Popover>()) {
             return;
         }
         let target = item.item().and_downcast::<glib::BoxedAnyObject>();
@@ -509,18 +505,33 @@ fn row_context(
         if let Some(selection) = selection.upgrade() {
             selection.set_selected(item.position());
         }
-        let menu = gio::Menu::new();
-        let item = gio::MenuItem::new(Some("Track Spectrogram…"), None);
-        item.set_action_and_target_value(
-            Some("win.track-spectrogram-entry"),
-            Some(&entry.0.to_variant()),
-        );
-        menu.append_item(&item);
-        let popup = gtk::PopoverMenu::from_model(Some(&menu));
+        let popup = gtk::Popover::new();
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let analyze = gtk::Button::with_label("Track Spectrogram…");
+        analyze.set_has_frame(false);
+        popup.set_child(Some(&analyze));
         popup.set_parent(&cells);
-        popup.connect_closed(|popup| popup.unparent());
+        let anchor = cells.downgrade();
+        let weak = popup.downgrade();
+        analyze.connect_clicked(move |_| {
+            // Activate from the attached row, before the popup becomes unparented.
+            if let Some(anchor) = anchor.upgrade() {
+                let _ = anchor
+                    .activate_action("win.track-spectrogram-entry", Some(&entry.0.to_variant()));
+            }
+            if let Some(popup) = weak.upgrade() {
+                popup.popdown();
+            }
+        });
+        popup.connect_closed(|popup| {
+            let popup = popup.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(popup) = popup.upgrade() {
+                    popup.unparent();
+                }
+            });
+        });
         popup.popup();
     });
     cells.add_controller(right);
@@ -652,7 +663,7 @@ fn make_columns(
             bound.borrow_mut().0.remove(&(stack.as_ptr() as usize));
             if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
                 BoundRows::paint(&cells, None);
-                if let Some(popup) = cells.last_child().and_downcast::<gtk::PopoverMenu>() {
+                if let Some(popup) = cells.last_child().and_downcast::<gtk::Popover>() {
                     popup.popdown();
                 }
             }
