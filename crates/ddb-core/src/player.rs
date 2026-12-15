@@ -8,7 +8,7 @@ use ddb_playlist::Format as PlaylistFormat;
 use ddb_plugin_api::{TagMap, TrackKey};
 use smart_tab::SmartTab;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -384,6 +384,50 @@ impl State {
                 .find(|entry| entry.id == id)
                 .map(|entry| (*tab, entry.clone()))
         })
+    }
+
+    fn recent_view(&self, limit: usize) -> Arc<[RecentTrack]> {
+        let recent: Vec<_> = self
+            .recent
+            .iter()
+            .rev()
+            .take(limit.min(LOG_LIMIT))
+            .collect();
+        if recent.is_empty() {
+            return Arc::from([]);
+        }
+        let wanted: BTreeSet<_> = recent.iter().map(|row| row.entry.id).collect();
+        let mut live = HashMap::with_capacity(wanted.len());
+        for (&tab, value) in &self.tabs {
+            for entry in value.data.entries.iter() {
+                if wanted.contains(&entry.id) {
+                    live.insert(entry.id, (tab, entry));
+                }
+            }
+            if live.len() == wanted.len() {
+                break;
+            }
+        }
+        recent
+            .into_iter()
+            .map(|row| {
+                let available = live.get(&row.entry.id).and_then(|(tab, entry)| {
+                    (entry.track.key == row.entry.track.key).then(|| HistoryTarget {
+                        tab: *tab,
+                        entry_id: entry.id,
+                        track: entry.track.clone(),
+                    })
+                });
+                RecentTrack {
+                    // Existing session files used the epoch as their unknown
+                    // timestamp sentinel, including an out-of-range duration.
+                    played_at: (row.timestamp != std::time::SystemTime::UNIX_EPOCH)
+                        .then_some(row.timestamp),
+                    available,
+                    recorded: row.entry.track.clone(),
+                }
+            })
+            .collect()
     }
 
     fn editable(&self, id: PlaylistId) -> io::Result<&Tab> {
@@ -1014,6 +1058,23 @@ impl State {
                 }
                 self.active = tab;
                 self.play(entry, true);
+            }
+            Command::PlayHistoryEntry { entry, key } => {
+                if !self
+                    .recent
+                    .iter()
+                    .any(|row| row.entry.id == entry && row.entry.track.key == key)
+                    || !self
+                        .entry(entry)
+                        .is_some_and(|(_, row)| row.track.key == key)
+                {
+                    return Err(bad("played track no longer has this playlist entry"));
+                }
+                return self.apply(Command::PlayEntry(entry));
+            }
+            Command::ClearHistory => {
+                self.recent.clear();
+                self.history_cursor = None;
             }
             Command::Pause => {
                 if matches!(
@@ -1707,6 +1768,10 @@ impl Player {
         self.lock().recent.iter().cloned().collect()
     }
 
+    pub fn recent_history(&self, limit: usize) -> Arc<[RecentTrack]> {
+        self.lock().recent_view(limit)
+    }
+
     pub fn update_playhead(&self, epoch: u64, update: impl FnOnce(&mut Playhead)) -> bool {
         let mut state = self.lock();
         if state.playhead.epoch != epoch {
@@ -2027,6 +2092,10 @@ impl Control for Player {
 
     fn snapshot(&self) -> Arc<Snapshot> {
         Arc::new(self.lock().snapshot())
+    }
+
+    fn recent_history(&self, limit: usize) -> Arc<[RecentTrack]> {
+        Player::recent_history(self, limit)
     }
 
     fn subscribe(&self, capacity: usize) -> Receiver<Event> {
@@ -2421,6 +2490,200 @@ mod tests {
                 assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
             }
         }
+        Ok(())
+    }
+
+    fn play_audibly(player: &Player, entry: EntryId) -> io::Result<u64> {
+        player.apply(Command::PlayEntry(entry))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 44_100, Some(10_000), true));
+        assert!(player.report_position(epoch, 77));
+        Ok(epoch)
+    }
+
+    #[test]
+    fn recent_view_keeps_recorded_metadata_but_replays_only_an_exact_live_target() -> io::Result<()>
+    {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = player.snapshot().active.unwrap();
+        let mut historical = ddb_playlist::uri_track("/synthetic/history.flac");
+        historical.key.range = ddb_plugin_api::TrackRange::new(88, Some(10_088))?;
+        historical
+            .tags
+            .insert("title".into(), vec!["Original title".into()]);
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![
+                historical.clone(),
+                ddb_playlist::uri_track("/synthetic/next.flac"),
+            ],
+        })?;
+        let original = player.snapshot().tabs[0].entries[0].id;
+        let next = player.snapshot().tabs[0].entries[1].id;
+        play_audibly(&player, original)?;
+        player.apply(Command::PlayEntry(next))?;
+        let before_report = player.snapshot();
+        assert!(player.report_ready(before_report.playhead.epoch, 44_100, Some(1_000), true));
+        assert!(player.report_position(before_report.playhead.epoch, 0));
+        let playing = player.snapshot();
+
+        assert!(control.recent_history(0).is_empty());
+        let view = control.recent_history(usize::MAX);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].track_key(), &historical.key);
+        assert_eq!(view[0].recorded_title(), Some("Original title"));
+        assert_eq!(view[0].played_at, Some(player.history()[0].timestamp));
+        assert_eq!(view[0].available.as_ref().unwrap().entry_id, original);
+        assert_eq!(view[0].available.as_ref().unwrap().tab, tab);
+        assert_eq!(player.snapshot(), playing);
+
+        let title = TagMap::from([("TITLE".into(), vec!["Renamed title".into()])]);
+        assert_eq!(player.refresh_tags_for_entries(&[(original, title)]), 1);
+        assert_eq!(
+            view[0].available.as_ref().unwrap().title(),
+            Some("Original title")
+        );
+        let view = control.recent_history(1);
+        assert_eq!(view[0].recorded_title(), Some("Original title"));
+        assert_eq!(
+            view[0].available.as_ref().unwrap().title(),
+            Some("Renamed title")
+        );
+        let replay = view[0].play_command().unwrap();
+        control.try_command(replay.clone()).unwrap();
+        assert_eq!(player.snapshot().playhead.entry, Some(original));
+        assert_eq!(control.recent_history(10).len(), 1);
+
+        player.apply(Command::PlayEntry(next))?;
+        // A range refresh can keep the occurrence ID while changing its source key.
+        {
+            let mut state = player.lock();
+            let mut replacement = state.entry(original).unwrap().1.track.as_ref().clone();
+            replacement.key.range.start += 1;
+            state
+                .tabs
+                .get_mut(&tab)
+                .unwrap()
+                .refresh_tracks(&BTreeMap::from([(original, Arc::new(replacement))]));
+            state.changed();
+        }
+        let after_refresh = player.snapshot();
+        let events = control.subscribe(4);
+        let request = control.try_command(replay).unwrap();
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Failure { request_id, .. }) if request_id == request)
+        );
+        assert_eq!(player.snapshot(), after_refresh);
+        let edited = control.recent_history(1);
+        assert!(edited[0].available.is_none());
+        assert!(edited[0].play_command().is_none());
+        player.remove_entries(tab, &[original])?;
+        let removed = control.recent_history(1);
+        assert!(removed[0].available.is_none());
+        assert_eq!(removed[0].recorded_title(), Some("Original title"));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_history_is_explicit_persistent_and_keeps_the_live_transport() -> io::Result<()> {
+        let (player, tab, ids) = loaded();
+        let other = player.create_tab("Other")?;
+        play_audibly(&player, ids[0])?;
+        let epoch = play_audibly(&player, ids[1])?;
+        player.enqueue(&[ids[2], ids[0]])?;
+        player.apply(Command::Select {
+            tab: other,
+            entries: Vec::new(),
+        })?;
+        let before = player.snapshot();
+        let recent = player.recent_history(1);
+        assert_eq!(recent[0].available.as_ref().unwrap().entry_id, ids[1]);
+        assert_eq!(recent[0].available.as_ref().unwrap().tab, tab);
+        let stale_replay = recent[0].play_command().unwrap();
+
+        let control: &dyn Control = &player;
+        control.try_command(Command::ClearHistory).unwrap();
+        let after = player.snapshot();
+        assert_eq!(after.tabs, before.tabs);
+        assert_eq!(after.active, before.active);
+        assert_eq!(after.queue, before.queue);
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.playing, before.playing);
+        assert!(control.recent_history(20).is_empty());
+        assert!(player.history().is_empty());
+        assert!(player.apply(stale_replay).is_err());
+        player.apply(Command::Prev)?;
+        assert_eq!(player.snapshot().playhead, before.playhead);
+        assert!(player.report_position(epoch, 100));
+        assert!(control.recent_history(20).is_empty());
+
+        let dir = tempfile::tempdir()?;
+        let session = dir.path().join("session.json");
+        player.save_session(&session)?;
+        let reopened = Player::load_session(&session)?;
+        assert!(reopened.recent_history(20).is_empty());
+        assert_eq!(reopened.snapshot().queue, before.queue);
+        assert_eq!(reopened.snapshot().active, before.active);
+        assert_eq!(reopened.snapshot().playhead.status, PlaybackStatus::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_history_keeps_known_times_and_deleted_entry_ids_are_not_reused() -> io::Result<()> {
+        use std::time::{Duration, SystemTime};
+
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let mut track = ddb_playlist::uri_track("/synthetic/no-title.flac");
+        track.tags.clear();
+        let insert = |player: &Player| {
+            player.apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: vec![track.clone()],
+            })
+        };
+        insert(&player)?;
+        let entry = player.snapshot().tabs[0].entries[0].id;
+        play_audibly(&player, entry)?;
+        let recorded = player.recent_history(1);
+        let seconds = recorded[0]
+            .played_at
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(recorded[0].recorded_title(), None);
+        player.apply(Command::Stop)?;
+        player.remove_entries(tab, &[entry])?;
+
+        let dir = tempfile::tempdir()?;
+        let session = dir.path().join("session.json");
+        player.save_session(&session)?;
+        let restored = Player::load_session(&session)?;
+        let view = restored.recent_history(1);
+        assert_eq!(view[0].track_key(), &track.key);
+        assert_eq!(
+            view[0].played_at,
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+        );
+        assert!(view[0].available.is_none());
+        insert(&restored)?;
+        assert_ne!(restored.snapshot().tabs[0].entries[0].id, entry);
+        assert!(restored.recent_history(1)[0].available.is_none());
+
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&session)?).map_err(io::Error::other)?;
+        saved["history"][0][1] = serde_json::Value::from(0);
+        std::fs::write(
+            &session,
+            serde_json::to_vec(&saved).map_err(io::Error::other)?,
+        )?;
+        let unknown = Player::load_session(&session)?.recent_history(1);
+        assert_eq!(unknown[0].played_at, None);
+        assert_eq!(unknown[0].recorded_title(), None);
         Ok(())
     }
 

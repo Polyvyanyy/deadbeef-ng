@@ -291,9 +291,6 @@ impl Player {
                 .next()
                 .ok_or_else(|| bad("session has no playlists"))?;
         }
-        state.next_id = highest
-            .checked_add(1)
-            .ok_or_else(|| bad("invalid session entry identifiers"))?;
         state.queue = session
             .queue
             .into_iter()
@@ -325,7 +322,13 @@ impl Player {
             });
         }
         for (id, at, record) in session.history.into_iter().rev().take(LOG_LIMIT).rev() {
+            if id == 0 || id == u64::MAX {
+                continue;
+            }
             if let Some(track) = unpack_tracks(&record)?.into_iter().next() {
+                // Archived occurrences may no longer be in any tab. Their
+                // IDs must not be recycled for newly inserted lookalikes.
+                highest = highest.max(id);
                 let timestamp = SystemTime::UNIX_EPOCH
                     .checked_add(Duration::from_secs(at))
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -338,6 +341,9 @@ impl Player {
                 });
             }
         }
+        state.next_id = highest
+            .checked_add(1)
+            .ok_or_else(|| bad("invalid session entry identifiers"))?;
         Ok(Self {
             state: Mutex::new(state),
         })

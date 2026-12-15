@@ -1,7 +1,9 @@
 //! Playback commands and immutable snapshots shared by player front ends.
 #![forbid(unsafe_code)]
 
-use ddb_plugin_api::{Entry, EntryId, Format, OutputDiagnostics, PlaylistId, Track, WireFormat};
+use ddb_plugin_api::{
+    Entry, EntryId, Format, OutputDiagnostics, PlaylistId, Track, TrackKey, WireFormat,
+};
 use std::sync::{mpsc::Receiver, Arc};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -76,6 +78,13 @@ pub enum PlaylistSort {
 pub enum Command {
     Play,
     PlayEntry(EntryId),
+    /// Replay only if the logged source is still bound to this exact entry.
+    PlayHistoryEntry {
+        entry: EntryId,
+        key: TrackKey,
+    },
+    /// Clear playback history and Previous navigation, not the current session.
+    ClearHistory,
     Pause,
     Toggle,
     Stop,
@@ -205,13 +214,19 @@ pub trait Control: Send + Sync {
     fn try_command(&self, cmd: Command) -> Result<RequestId, BusyOrClosed>;
     fn snapshot(&self) -> Arc<Snapshot>;
     fn subscribe(&self, capacity: usize) -> Receiver<Event>;
+    /// A bounded, newest-first log from existing in-memory state only.
+    fn recent_history(&self, _limit: usize) -> Arc<[RecentTrack]> {
+        Arc::from([])
+    }
 }
 
 pub mod bookmarks;
 mod player;
+mod recent_history;
 pub mod tf;
 
 pub use player::{HistoryEntry, Player, StopAfter, StopAfterPolicy};
+pub use recent_history::{HistoryTarget, RecentTrack};
 
 mod ingest;
 pub use ingest::*;
