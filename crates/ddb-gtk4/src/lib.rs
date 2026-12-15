@@ -7,6 +7,7 @@ mod device_profile;
 mod dsd_fir;
 pub mod files;
 mod flac_verification;
+mod history;
 pub mod layout;
 mod live_visual;
 mod library;

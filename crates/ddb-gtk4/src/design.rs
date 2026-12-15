@@ -1,6 +1,7 @@
 use crate::{
     chrome,
     files::{ask, FileReply, FileRequest},
+    history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
     model::PlaylistModel,
@@ -28,6 +29,7 @@ struct View {
     player: Arc<dyn Control>,
     files: Option<Arc<dyn crate::files::FileControl>>,
     live_visual: Option<Rc<Hub>>,
+    history: Rc<History>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
@@ -303,6 +305,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 Err(error) => gtk::Label::new(Some(error)).upcast(),
             }
         }
+        Kind::History => view.history.panel().upcast(),
         Kind::Controls => {
             let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             bar.set_valign(gtk::Align::Center);
@@ -462,11 +465,14 @@ pub fn surface(
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.set_vexpand(true);
     surface.append(&content);
+    let history = History::new(player.clone());
+    crate::history::install(window, history.clone());
     let view = Rc::new(View {
         editor: Rc::new(RefCell::new(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
         )),
         player,
+        history,
         live_visual: files
             .as_ref()
             .and_then(|service| service.live_visual())

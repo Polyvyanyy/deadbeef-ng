@@ -348,7 +348,7 @@ impl Kind {
             Self::Vectorscope => "Vectorscope",
             Self::Waveform => "Waveform",
             Self::LevelMeters => "Level meters",
-            Self::History => "History",
+            Self::History => "Last Played",
             Self::Log => "Log",
             Self::Controls => "Playback controls",
             Self::TrackProperties => "Track properties",

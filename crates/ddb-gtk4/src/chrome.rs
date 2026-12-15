@@ -227,6 +227,7 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
         &[
             ("Group playlist", "win.group-playlist"),
             ("Design Mode", "win.design-mode"),
+            ("Last Played…", "win.last-played"),
         ],
     );
     let layout = gio::Menu::new();
