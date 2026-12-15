@@ -667,6 +667,24 @@ mod tests {
         let owner = gtk::ApplicationWindow::new(&app);
         let (window, dialog) = Dialog::new(&owner);
         window.present();
+        if std::env::var("DDB_TEST_SIGNAL_DSP_HIDPI").as_deref() == Ok("1") {
+            // This case uses a 1600×900 Xvfb screen at GDK_SCALE=2.
+            assert_eq!(window.default_size(), (660, 394));
+            let footer = window.child().unwrap().last_child().unwrap();
+            let close = footer.first_child().unwrap();
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !close.is_mapped() || close.height() == 0 {
+                context.iteration(false);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Close was not allocated"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let bounds = close.compute_bounds(&window).unwrap();
+            assert!(bounds.y() + bounds.height() <= window.height() as f32);
+        }
 
         let submitted = SignalDspStages {
             bs2b: true,
