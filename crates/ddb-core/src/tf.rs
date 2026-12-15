@@ -1727,6 +1727,109 @@ mod tests {
     }
 
     #[test]
+    fn live_codec_display_refreshes_for_every_decoder_and_seek() -> io::Result<()> {
+        use crate::{Command, Control, PlaybackStatus, Player, SeekTarget};
+        use ddb_plugin_api::{Encoding, Format};
+
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let tracks = [
+            "/synthetic/first.flac",
+            "/synthetic/second.ogg",
+            "/synthetic/third.tta",
+            "/synthetic/unknown.flac",
+        ]
+        .map(|uri| {
+            let mut track = ddb_playlist::uri_track(uri);
+            track.tags.insert("codec".into(), vec!["Unverified".into()]);
+            track.tags.insert("format".into(), vec!["Container".into()]);
+            track.tags.insert("channels".into(), vec!["8".into()]);
+            track
+        });
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: tracks.into(),
+        })?;
+        let entries = player.snapshot().tabs[0].entries.clone();
+        let program = Program::compile("%codec%|%format%|%channels%")?;
+        let live = || -> io::Result<String> {
+            let snapshot = player.snapshot();
+            let head = snapshot.playhead;
+            let context = Context {
+                track: snapshot.playing.as_deref(),
+                channels: head.source_format.map(|format| format.channels),
+                ..Context::default()
+            };
+            Ok(program
+                .render_with_observed_media(&context, head.source_codec)?
+                .text)
+        };
+        let signed = Format {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 0,
+            encoding: Encoding::S32 { valid_bits: 24 },
+        };
+        let steps = [
+            (Some(SourceCodec::Tta), signed, "TTA||stereo"),
+            (
+                Some(SourceCodec::Flac),
+                Format {
+                    channels: 1,
+                    ..signed
+                },
+                "FLAC||mono",
+            ),
+            (
+                Some(SourceCodec::Vorbis),
+                Format {
+                    channels: 6,
+                    encoding: Encoding::F32,
+                    ..signed
+                },
+                "Vorbis||6",
+            ),
+            (None, signed, "||stereo"),
+        ];
+        let mut stale = None;
+        for (entry, (codec, format, expected)) in entries.iter().zip(steps) {
+            player.apply(Command::PlayEntry(entry.id))?;
+            let head = player.snapshot().playhead;
+            assert_eq!(head.status, PlaybackStatus::Buffering);
+            assert_eq!(live()?, "||");
+            if let Some((previous_epoch, previous_format, previous_codec)) = stale {
+                assert_ne!(head.epoch, previous_epoch);
+                assert!(!player.report_decoded_source(
+                    previous_epoch,
+                    previous_format,
+                    previous_codec
+                ));
+                assert_eq!(live()?, "||");
+            }
+            assert!(player.report_decoded_source(head.epoch, format, codec));
+            assert_eq!(live()?, expected);
+            if codec == Some(SourceCodec::Vorbis) {
+                assert!(player.report_ready(head.epoch, format.rate, Some(48_000), true));
+                player.apply(Command::Seek {
+                    epoch: head.epoch,
+                    target: SeekTarget::AbsoluteFrames(1000),
+                })?;
+                assert_eq!(live()?, "||6");
+                assert!(player.report_decoded_source(head.epoch, format, codec));
+                assert_eq!(live()?, expected);
+            }
+            stale = Some((head.epoch, format, codec));
+        }
+        player.apply(Command::Stop)?;
+        let stopped = player.snapshot().playhead;
+        assert_eq!(stopped.status, PlaybackStatus::Stopped);
+        assert!(!player.report_decoded_source(stopped.epoch, signed, Some(SourceCodec::Flac)));
+        assert_eq!(live()?, "||");
+        Ok(())
+    }
+
+    #[test]
     fn column_context_and_paused_metadata_use_the_selected_row() {
         let mut track = ddb_playlist::uri_track("row.flac");
         track.sample_rate = Some(48_000);

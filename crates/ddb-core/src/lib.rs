@@ -38,12 +38,16 @@ pub enum ShuffleMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceCodec {
     Tta,
+    Flac,
+    Vorbis,
 }
 
 impl SourceCodec {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Tta => "TTA",
+            Self::Flac => "FLAC",
+            Self::Vorbis => "Vorbis",
         }
     }
 }

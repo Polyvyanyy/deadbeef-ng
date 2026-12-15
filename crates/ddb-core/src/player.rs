@@ -13,7 +13,7 @@ mod smart_tab;
 
 use crate::*;
 use ddb_playlist::Format as PlaylistFormat;
-use ddb_plugin_api::{TagMap, TrackKey};
+use ddb_plugin_api::{Encoding, TagMap, TrackKey};
 use smart_tab::SmartTab;
 pub use smart_tab::{SmartTabSnapshot, SmartTabToken};
 use std::{
@@ -2429,12 +2429,18 @@ impl Player {
         format: Format,
         codec: Option<SourceCodec>,
     ) -> bool {
+        let encoding_matches = match codec {
+            None => true,
+            Some(SourceCodec::Tta) => matches!(format.encoding, Encoding::S32 { .. }),
+            Some(SourceCodec::Flac | SourceCodec::Vorbis) => {
+                matches!(format.encoding, Encoding::S32 { .. } | Encoding::F32)
+            }
+        };
         let mut state = self.lock();
         if state.playhead.epoch != epoch
             || state.playhead.entry.is_none()
             || format.validate().is_err()
-            || (codec == Some(SourceCodec::Tta)
-                && !matches!(format.encoding, ddb_plugin_api::Encoding::S32 { .. }))
+            || !encoding_matches
         {
             return false;
         }
@@ -4050,6 +4056,20 @@ mod tests {
         assert_eq!(player.snapshot(), observed);
         assert!(player.update_playhead(epoch, |head| head.source_codec = None));
         assert_eq!(player.snapshot().playhead.source_codec, tta);
+        let dsd = Format {
+            rate: 2_822_400,
+            encoding: Encoding::DsdMsb,
+            ..native
+        };
+        let before_invalid_pair = player.snapshot();
+        for codec in [SourceCodec::Tta, SourceCodec::Flac, SourceCodec::Vorbis] {
+            assert!(!player.report_decoded_source(epoch, dsd, Some(codec)));
+        }
+        assert_eq!(player.snapshot(), before_invalid_pair);
+        assert!(player.report_source_format(epoch, dsd));
+        let raw = player.snapshot().playhead;
+        assert_eq!((raw.source_format, raw.source_codec), (Some(dsd), None));
+        assert!(player.report_decoded_source(epoch, native, tta));
         assert!(player.report_ready(epoch, 48_000, Some(96_000), true));
 
         assert!(player
