@@ -1,7 +1,7 @@
 //! Read-only previews for an explicitly selected external CUE sheet.
 use super::*;
 use ddb_plugin_api::{CueRef, Entry, EntryId};
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 pub use ddb_cue::CueCharset;
 
@@ -13,7 +13,44 @@ pub struct CueReloadPreview {
     pub(crate) sheet_uri: String,
     charset: CueCharset,
     original: Vec<u8>,
+    sources: Vec<(PathBuf, SourceRevision)>,
     pub(crate) rows: Vec<CueReloadRow>,
+}
+
+// A cheap observation, not a content hash or a file lock: a CUE can describe
+// several large images, and a preview must not cache or reread their audio.
+#[derive(Clone, PartialEq, Eq)]
+struct SourceRevision {
+    uri: String,
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl SourceRevision {
+    fn read(candidate: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let path = fs::canonicalize(candidate)?;
+        let metadata = fs::metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(invalid("CUE FILE is not a regular local media file"));
+        }
+        Ok(Self {
+            uri: display_path(&path)?,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,10 +87,15 @@ impl CueReloadPreview {
         &self.rows
     }
 
-    pub(crate) fn verify_current_sheet(&self) -> io::Result<()> {
+    pub(crate) fn verify_current_inputs(&self) -> io::Result<()> {
         let path = Path::new(&self.sheet_uri);
         if fs::canonicalize(path)? != path || read_sheet(&self.sheet_uri)? != self.original {
             return Err(invalid("CUE changed after preview; reload it again"));
+        }
+        for (candidate, expected) in &self.sources {
+            if &SourceRevision::read(candidate)? != expected {
+                return Err(invalid("CUE source changed after preview; reload it again"));
+            }
         }
         Ok(())
     }
@@ -122,11 +164,9 @@ pub fn preview_cue_reload(
     let paths: BTreeMap<_, _> = files
         .into_iter()
         .map(|file| {
-            let candidate = fs::canonicalize(base.join(file.replace('\\', "/")))?;
-            if !fs::metadata(&candidate)?.is_file() {
-                return Err(invalid("CUE FILE is not a regular local media file"));
-            }
-            Ok((file.to_owned(), display_path(&candidate)?))
+            let candidate = base.join(file.replace('\\', "/"));
+            let observed = SourceRevision::read(&candidate)?;
+            Ok((file.to_owned(), (candidate, observed)))
         })
         .collect::<io::Result<_>>()?;
 
@@ -150,7 +190,7 @@ pub fn preview_cue_reload(
             .and_then(|index| paths.get(&index.file))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CUE track no longer exists"))?;
         // Check each selected row before probing any source or reading tags.
-        if entry.track.key.uri != *source || entry.track.key.stream.is_some() {
+        if entry.track.key.uri != source.1.uri || entry.track.key.stream.is_some() {
             return Err(invalid(
                 "CUE track refers to a different source; re-import the sheet",
             ));
@@ -160,7 +200,7 @@ pub fn preview_cue_reload(
 
     let sources = paths
         .iter()
-        .map(|(file, uri)| Ok((file.clone(), importer.source(uri)?)))
+        .map(|(file, (_, source))| Ok((file.clone(), importer.source(&source.uri)?)))
         .collect::<io::Result<_>>()?;
     let mut tracks: Vec<_> = sheet
         .resolve(&sheet_uri, &sources)?
@@ -199,12 +239,17 @@ pub fn preview_cue_reload(
             })
         })
         .collect::<io::Result<_>>()?;
-    Ok(CueReloadPreview {
+    let preview = CueReloadPreview {
         sheet_uri,
         charset,
         original,
+        sources: paths.into_values().collect(),
         rows,
-    })
+    };
+    // Probing and reading tags may open their own descriptors. Reject any
+    // input change observed across this operation or later at apply time.
+    preview.verify_current_inputs()?;
+    Ok(preview)
 }
 
 /// A write proposal, not a permission to write. Keep the exact original
@@ -528,6 +573,143 @@ mod tests {
         assert!(player.apply_cue_reload(&preview).is_err());
         assert_eq!(player.snapshot(), reloaded);
         assert_eq!(fs::read(&file)?, altered.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn reloads_exact_multifile_occurrences_and_rejects_changed_sheet_or_source() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let dir = fs::canonicalize(scratch.path())?;
+        let sidecar = dir.join("set.cue");
+        let first_file = dir.join("disc-a.flac");
+        let second_file = dir.join("disc-b.flac");
+        fs::write(&first_file, b"first synthetic source")?;
+        fs::write(&second_file, b"second synthetic source")?;
+        let probe = |uri: &str| {
+            let (sample_rate, total_frames) = if uri.ends_with("disc-b.flac") {
+                (48_000, 144_000)
+            } else {
+                (44_100, 88_200)
+            };
+            Ok(ProbedSource {
+                sample_rate,
+                total_frames: Some(total_frames),
+            })
+        };
+        let make_sheet = |title: &[u8], gap: &str, pregap: &str, start: &str| {
+            [
+                &b"FILE disc-a.flac WAVE\nTRACK 01 AUDIO\n TITLE \""[..],
+                title,
+                format!(
+                    "\"\n INDEX 01 00:00:00\nTRACK 02 AUDIO\n TITLE \"Second\"\n\
+                     PREGAP {pregap}\n INDEX 00 {gap}\nFILE disc-b.flac WAVE\n INDEX 01 {start}\n"
+                )
+                .as_bytes(),
+            ]
+            .concat()
+        };
+        fs::write(
+            &sidecar,
+            make_sheet(b"First", "00:00:74", "00:00:02", "00:00:01"),
+        )?;
+        let imported = import_media_paths(
+            std::slice::from_ref(&sidecar),
+            &ImportOptions::default(),
+            &probe,
+        )?;
+        let player = Player::new();
+        let first_tab = player.snapshot().active.unwrap();
+        let second_tab = player.create_tab("Other occurrences")?;
+        for tab in [first_tab, second_tab] {
+            player.apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: imported.tracks.clone(),
+            })?;
+        }
+        player.apply(Command::Insert {
+            tab: second_tab,
+            at: None,
+            tracks: vec![uri_track("unrelated.flac")],
+        })?;
+        let snapshot = player.snapshot();
+        let [one, two] = snapshot.tabs.as_ref() else {
+            panic!("expected two tabs");
+        };
+        let rows = [one.entries[0].clone(), two.entries[1].clone()];
+        let unrelated = two.entries[2].id;
+        for (tab, row) in [(first_tab, &rows[0]), (second_tab, &rows[1])] {
+            player.apply(Command::Select {
+                tab,
+                entries: vec![row.id],
+            })?;
+        }
+        player.enqueue(&[rows[1].id, one.entries[1].id])?;
+        player.apply(Command::PlayEntry(unrelated))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 44_100, Some(88_200), true));
+        assert!(player.report_position(epoch, 42_000));
+        let before = player.snapshot();
+
+        let updated = make_sheet(
+            &[0xd2, 0xe8, 0xf5, 0xee],
+            "00:00:73",
+            "00:00:03",
+            "00:00:02",
+        );
+        fs::write(&sidecar, &updated)?;
+        let codec = CueCharset::named("cp1251")?;
+        let mut prefs = crate::cue_preferences::CueImportPreferences::default();
+        prefs.set_charset(&sidecar, codec)?;
+        let preview = preview_cue_reload(&rows, prefs.charset_for(&sidecar), &probe)?;
+        assert_eq!(
+            preview.rows()[0].replacement().track.tags["title"],
+            ["Тихо"]
+        );
+        let a = preview.rows()[0].replacement();
+        let b = preview.rows()[1].replacement();
+        assert_eq!(a.track.key.range, TrackRange::new(0, Some(42_924))?);
+        assert_eq!(b.track.key.range, TrackRange::new(1_280, Some(144_000))?);
+        assert_eq!(b.track.sample_rate, Some(48_000));
+        assert_eq!(b.pregap_frames, 1_920);
+        assert_eq!(b.index00.as_ref().unwrap().uri, a.track.key.uri);
+        assert_eq!(
+            b.index00.as_ref().unwrap().range,
+            TrackRange::new(42_924, Some(88_200))?
+        );
+
+        fs::write(&sidecar, b"updated while preview was open")?;
+        assert!(player.apply_cue_reload(&preview).is_err());
+        assert_eq!(player.snapshot(), before);
+        fs::write(&sidecar, &updated)?;
+        let replacement = dir.join("replacement.flac");
+        fs::write(&replacement, b"second synthetic source")?;
+        fs::rename(replacement, &second_file)?;
+        assert!(player.apply_cue_reload(&preview).is_err());
+        assert_eq!(player.snapshot(), before);
+
+        let current = preview_cue_reload(&rows, codec, &probe)?;
+        assert_eq!(player.apply_cue_reload(&current)?, 2);
+        let after = player.snapshot();
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.playing, before.playing);
+        assert_eq!(after.active, before.active);
+        assert_eq!(after.queue, before.queue);
+        for (prior, refreshed) in before.tabs.iter().zip(after.tabs.iter()) {
+            assert_eq!(refreshed.selected, prior.selected);
+            for (old, now) in prior.entries.iter().zip(refreshed.entries.iter()) {
+                assert_eq!(old.id, now.id);
+                if let Some(exact) = current.rows().iter().find(|row| row.entry() == now.id) {
+                    assert_eq!(now.track.as_ref(), &exact.replacement().track);
+                    assert_eq!(old.track.cue, now.track.cue);
+                } else {
+                    assert!(Arc::ptr_eq(&old.track, &now.track));
+                }
+            }
+        }
+        assert_eq!(fs::read(&sidecar)?, updated);
+        assert_eq!(fs::read(&first_file)?, b"first synthetic source");
+        assert_eq!(fs::read(&second_file)?, b"second synthetic source");
         Ok(())
     }
 

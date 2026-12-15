@@ -1800,13 +1800,14 @@ impl Player {
     }
 
     /// Apply a read-only CUE preview atomically to the same existing rows.
-    /// Call off the UI and audio threads: the sidecar is checked again before
-    /// acquiring the player lock, so a changed or missing sheet is rejected.
+    /// Call off the UI and audio threads: the sidecar bytes and source file
+    /// revisions are checked again before acquiring the player lock. This
+    /// rejects observed changes, not concurrent changes after verification.
     /// Existing entry IDs, selection, order and queue are not replaced. A
     /// same-sheet or same-image play plan may already include authored gaps
     /// and upcoming rows, so leave the entire preview pending until it stops.
     pub fn apply_cue_reload(&self, preview: &CueReloadPreview) -> io::Result<usize> {
-        preview.verify_current_sheet()?;
+        preview.verify_current_inputs()?;
         let mut state = self.lock();
         if state.closed {
             return Err(io::Error::new(
