@@ -183,11 +183,20 @@ pub enum ReplayGainProcessingSetting {
     GainAndPreventClipping,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PcmFirSetting {
+    pub divisor: u32,
+    pub cutoff_hz: u32,
+    pub gain_db: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesValues {
     pub backend: AudioBackend,
     pub device: Option<String>,
     pub dsd: DsdSetting,
+    /// None selects the existing automatic DSD-to-PCM route.
+    pub dsd_pcm_fir: Option<PcmFirSetting>,
     /// The user vouched for DoP on the exact configured PipeWire device.
     pub pipewire_dop_confirmed: bool,
     pub resume_previous: bool,
@@ -213,6 +222,7 @@ pub struct PreferencesSnapshot {
     pub values: PreferencesValues,
     pub backends: Vec<AudioBackend>,
     pub current_backend: AudioBackend,
+    pub dsd_pcm_fir_available: bool,
     pub medialib_available: bool,
     pub notifications_available: bool,
     /// Whether the app was built with the inhibitor, not whether a provider was found.

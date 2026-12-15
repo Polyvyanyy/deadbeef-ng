@@ -724,6 +724,7 @@ impl Form {
                 Some(value.to_owned())
             },
             dsd,
+            dsd_pcm_fir: self.original.dsd_pcm_fir,
             pipewire_dop_confirmed: self.effective_backend() == AudioBackend::PipeWire
                 && dsd == DsdSetting::Dop
                 && explicit_dsd_device(AudioBackend::PipeWire, value)
@@ -1306,6 +1307,7 @@ mod tests {
             backend: AudioBackend::Null,
             device: None,
             dsd: DsdSetting::Auto,
+            dsd_pcm_fir: None,
             pipewire_dop_confirmed: false,
             resume_previous: false,
             resume_paused: true,
@@ -1337,6 +1339,7 @@ mod tests {
                     AudioBackend::Null,
                 ],
                 current_backend: AudioBackend::Null,
+                dsd_pcm_fir_available: false,
                 medialib_available: true,
                 notifications_available: true,
                 sleep_inhibition_available: true,
