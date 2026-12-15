@@ -452,6 +452,10 @@ mod tests {
                 tab: smart,
                 tracks: Vec::new(),
             },
+            Command::ClearPlaylist {
+                tab: smart,
+                revision: rows(&player, smart).revision,
+            },
             Command::Move {
                 src: smart,
                 dst: normal,

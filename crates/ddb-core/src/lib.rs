@@ -135,6 +135,12 @@ pub enum Command {
         tab: PlaylistId,
         tracks: Vec<Track>,
     },
+    /// Clear the currently active writable playlist only at the reviewed
+    /// structural revision. This is one undo edit, not media deletion.
+    ClearPlaylist {
+        tab: PlaylistId,
+        revision: u64,
+    },
     /// Activate the tab and replace its selection with the requested existing
     /// row occurrences. This does not move keyboard focus or start playback.
     Select {

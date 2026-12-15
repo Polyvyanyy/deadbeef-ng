@@ -652,6 +652,23 @@ impl State {
         Ok(())
     }
 
+    fn clear_playlist(&mut self, tab: PlaylistId, revision: u64) -> io::Result<bool> {
+        if self.active != tab {
+            return Err(bad("active playlist changed; review before clearing"));
+        }
+        let value = self.editable(tab)?;
+        if value.data.revision != revision {
+            return Err(bad("playlist changed; review before clearing"));
+        }
+        if value.data.entries.is_empty() {
+            return Ok(false);
+        }
+        // Keep Replace's queue and playback semantics: removed occurrences
+        // are skipped by navigation, not destroyed outside this undo edit.
+        self.insert(tab, None, Vec::new(), true)?;
+        Ok(true)
+    }
+
     fn sort_playlist(&mut self, id: PlaylistId, sort: &PlaylistSort) -> io::Result<bool> {
         let old = self.editable(id)?.clone();
         let rows: Vec<_> = match sort {
@@ -1127,7 +1144,7 @@ impl State {
         }
     }
 
-    fn apply(&mut self, command: Command) -> io::Result<()> {
+    fn apply(&mut self, command: Command) -> io::Result<bool> {
         if matches!(
             command,
             Command::Play | Command::Stop | Command::Next | Command::Prev
@@ -1269,6 +1286,7 @@ impl State {
             }
             Command::Insert { tab, at, tracks } => self.insert(tab, at, tracks, false)?,
             Command::Replace { tab, tracks } => self.insert(tab, None, tracks, true)?,
+            Command::ClearPlaylist { tab, revision } => return self.clear_playlist(tab, revision),
             Command::Move {
                 src,
                 dst,
@@ -1294,7 +1312,7 @@ impl State {
                 self.notify(Event::Shutdown);
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1333,8 +1351,9 @@ impl Player {
     pub fn apply(&self, command: Command) -> io::Result<()> {
         let mut state = self.lock();
         Self::ensure_open(&state)?;
-        state.apply(command)?;
-        state.changed();
+        if state.apply(command)? {
+            state.changed();
+        }
         Ok(())
     }
 
@@ -2397,7 +2416,8 @@ impl Control for Player {
         state.request_id = state.request_id.wrapping_add(1);
         let request_id = RequestId(state.request_id);
         match state.apply(cmd) {
-            Ok(()) => state.changed(),
+            Ok(true) => state.changed(),
+            Ok(false) => (),
             Err(error) => state.notify(Event::Failure {
                 request_id,
                 reason: error.to_string(),
@@ -2598,6 +2618,159 @@ mod tests {
         assert_eq!(after.tabs, before.tabs);
         assert_eq!(after.playhead, before.playhead);
         assert_eq!(after.playing, before.playing);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_playlist_confirmation_requires_the_same_active_tab_and_revision() -> io::Result<()> {
+        let (player, tab, _) = loaded();
+        let matching_revision = || player.snapshot().tabs[0].revision;
+        let reject = |revision, reason: &str| {
+            let prior = player.snapshot();
+            let events = player.subscribe(2);
+            let request_id = player
+                .try_command(Command::ClearPlaylist { tab, revision })
+                .unwrap();
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::Failure {
+                    request_id,
+                    reason: reason.into()
+                }
+            );
+            assert!(events.try_recv().is_err());
+            assert_eq!(player.snapshot(), prior);
+        };
+
+        let before_insert = matching_revision();
+        insert_named(&player, tab, &["new.flac"]);
+        reject(before_insert, "playlist changed; review before clearing");
+
+        let before_sort = matching_revision();
+        player.apply(Command::SortPlaylist {
+            tab,
+            sort: PlaylistSort::TitleFormat {
+                expression: "%title%".into(),
+                direction: SortDirection::Ascending,
+            },
+        })?;
+        reject(before_sort, "playlist changed; review before clearing");
+
+        player.create_tab("Other active tab")?;
+        reject(
+            matching_revision(),
+            "active playlist changed; review before clearing",
+        );
+
+        player.apply(Command::Select {
+            tab,
+            entries: Vec::new(),
+        })?;
+        player.set_playlist_rules(tab, true, false)?;
+        reject(matching_revision(), "playlist missing or locked");
+        Ok(())
+    }
+
+    #[test]
+    fn clear_playlist_is_one_undoable_edit_and_keeps_existing_transport_policy() -> io::Result<()> {
+        let (player, tab, ids) = loaded();
+        let other = player.create_tab("Other occurrences")?;
+        let queued = insert_named(&player, other, &["other.flac"])[0];
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 44_100, Some(88_200), true));
+        assert!(player.report_position(epoch, 12_345));
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[2], ids[0]],
+        })?;
+        player.apply(Command::SetLoop(LoopMode::Playlist))?;
+        player.apply(Command::SetStopAfter(StopAfter::Queue))?;
+        player.set_stop_after_policy(StopAfterPolicy {
+            queue_once: false,
+            ..StopAfterPolicy::default()
+        });
+        player.enqueue(&[ids[1], queued, queued])?;
+        let folder = tempfile::tempdir()?;
+        let stored = folder.path().join("original.json");
+        player.save_playlist(tab, Some(&stored), false, false)?;
+        let file_bytes = std::fs::read(&stored)?;
+
+        let prior = player.snapshot();
+        let undo_len = player.lock().undo.len();
+        let events = player.subscribe(2);
+        let active_tab = &prior.tabs[0];
+        player
+            .try_command(Command::ClearPlaylist {
+                tab,
+                revision: active_tab.revision,
+            })
+            .unwrap();
+        let cleared = player.snapshot();
+        assert_eq!(cleared.version, prior.version.wrapping_add(1));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::Changed {
+                version: cleared.version
+            }
+        );
+        assert!(events.try_recv().is_err());
+        assert_eq!(player.lock().undo.len(), undo_len + 1);
+        assert!(cleared.tabs[0].entries.is_empty() && cleared.tabs[0].selected.is_empty());
+        assert_eq!(
+            cleared.tabs[0].revision,
+            active_tab.revision.wrapping_add(1)
+        );
+        assert_eq!(cleared.tabs[1], prior.tabs[1]);
+        assert_eq!(cleared.active, prior.active);
+        assert_eq!(cleared.playing, prior.playing);
+        assert_eq!(cleared.playhead, prior.playhead);
+        assert_eq!(cleared.queue, prior.queue);
+        assert_eq!(cleared.loop_mode, prior.loop_mode);
+        assert_eq!(cleared.stop_after, prior.stop_after);
+        assert_eq!(cleared.stop_after_policy, prior.stop_after_policy);
+        assert_eq!(player.playlist_path(tab), Some(stored.clone()));
+        assert!(player.playlist_dirty(tab)?);
+
+        player.apply(Command::Undo)?;
+        let undone = player.snapshot();
+        assert_eq!(undone.tabs[0].entries, active_tab.entries);
+        assert_eq!(undone.tabs[0].selected, active_tab.selected);
+        assert_eq!(undone.tabs[1], prior.tabs[1]);
+        assert_eq!(undone.playhead, prior.playhead);
+        assert_eq!(undone.queue, prior.queue);
+        assert!(!player.playlist_dirty(tab)?);
+
+        player.apply(Command::Redo)?;
+        assert!(player.report_position(epoch, 20_000));
+        assert!(player.report_ended(epoch));
+        let advanced = player.snapshot();
+        assert_eq!(advanced.playhead.entry, Some(queued));
+        assert_eq!(advanced.queue.as_ref(), &[queued]);
+        assert_eq!(advanced.tabs[1], prior.tabs[1]);
+        assert_eq!(advanced.stop_after, StopAfter::Queue);
+        assert_eq!(std::fs::read(stored)?, file_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_an_empty_playlist_does_not_publish_changes_or_discard_redo() -> io::Result<()> {
+        let (player, tab, _) = loaded();
+        let initially = player.snapshot().tabs[0].entries.clone();
+        player.apply(Command::Undo)?;
+        let prior = player.snapshot();
+        assert!(prior.tabs[0].entries.is_empty());
+        let events = player.subscribe(2);
+        let command = Command::ClearPlaylist {
+            tab,
+            revision: prior.tabs[0].revision,
+        };
+        player.apply(command.clone())?;
+        player.try_command(command).unwrap();
+        assert!(events.try_recv().is_err());
+        assert_eq!(player.snapshot(), prior);
+        player.apply(Command::Redo)?;
+        assert_eq!(player.snapshot().tabs[0].entries, initially);
         Ok(())
     }
 
