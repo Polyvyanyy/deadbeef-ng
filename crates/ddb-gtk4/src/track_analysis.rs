@@ -1,4 +1,7 @@
-use crate::files::{ask, FileControl, FileReply, FileRequest, TrackActionTarget, TrackAnalysis};
+use crate::files::{
+    ask, FileControl, FileReply, FileRequest, ReplayGainDestination, TrackActionTarget,
+    TrackAnalysis,
+};
 use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -221,9 +224,13 @@ impl AnalysisPane {
                         pane.tag_preview.set_visible(false);
                         pane.tag_apply.set_visible(true);
                         pane.tag_apply.set_sensitive(true);
+                        let file = match revision.destination {
+                            ReplayGainDestination::Flac => "FLAC",
+                            ReplayGainDestination::CueSheet => "external CUE sheet only",
+                        };
                         pane.tag_details.set_label(&format!(
-                            "Preview for {}: track gain {:+.2} dB, peak {:.8}. Album tags are unchanged. Stop playback before writing.",
-                            revision.file_name, revision.gain_db, revision.peak,
+                            "Preview for {} ({}): track gain {:+.2} dB, peak {:.8}. Album values are unchanged. Stop playback before writing.",
+                            revision.file_name, file, revision.gain_db, revision.peak,
                         ));
                     }
                     Ok(FileReply::TrackReplayGainPreview(_)) => {
@@ -257,10 +264,12 @@ impl AnalysisPane {
                 };
                 pane.start.set_sensitive(true);
                 match result {
-                    Ok(FileReply::TrackReplayGainSaved { changed, refreshed }) => {
+                    Ok(FileReply::TrackReplayGainSaved { destination, changed, refreshed }) => {
                         pane.clear_edit();
                         pane.tag_details.set_label(if !changed {
                             "Track ReplayGain tags already matched."
+                        } else if destination == ReplayGainDestination::CueSheet {
+                            "Saved Track ReplayGain in the CUE sheet only. Reload the CUE track to refresh the playlist."
                         } else if refreshed {
                             "Saved Track ReplayGain tags. The selected playlist track was refreshed."
                         } else {

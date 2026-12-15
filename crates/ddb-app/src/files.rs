@@ -425,8 +425,13 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 FileRequest::ApplyTrackReplayGain { ticket } => {
-                    let (changed, refreshed) = self.replaygain_write.apply(p, ticket)?;
-                    return Ok(FileReply::TrackReplayGainSaved { changed, refreshed });
+                    let (destination, changed, refreshed) =
+                        self.replaygain_write.apply(p, ticket)?;
+                    return Ok(FileReply::TrackReplayGainSaved {
+                        destination,
+                        changed,
+                        refreshed,
+                    });
                 }
                 FileRequest::DiscardTrackReplayGain { ticket } => {
                     self.replaygain_write.discard(ticket)?

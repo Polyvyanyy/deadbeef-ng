@@ -209,6 +209,7 @@ pub enum FileReply {
     },
     TrackReplayGainPreview(TrackReplayGainPreview),
     TrackReplayGainSaved {
+        destination: ReplayGainDestination,
         changed: bool,
         refreshed: bool,
     },
@@ -596,9 +597,16 @@ pub struct CueReloadSummary {
     pub can_remember_encoding: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayGainDestination {
+    Flac,
+    CueSheet,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackReplayGainPreview {
     pub ticket: u64,
+    pub destination: ReplayGainDestination,
     pub file_name: String,
     pub gain_db: f64,
     pub peak: f64,

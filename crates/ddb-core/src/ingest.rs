@@ -17,6 +17,7 @@ pub use cue_reload::{
     CueReloadRow, CueReplayGainCommit, CueReplayGainPlan, CueSourceStamp, MeasuredCueAlbum,
     MeasuredCueReplayGain, MeasuredCueReplayGainProposal,
 };
+pub use ddb_cue::Gain as CueReplayGainValue;
 
 const CUE_LIMIT: u64 = 8 * 1024 * 1024;
 const IMPORT_LIMIT: usize = 1_000_000;

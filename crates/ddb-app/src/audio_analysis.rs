@@ -1,14 +1,17 @@
 //! Read-only analysis of an exact, local playlist occurrence.
+use crate::replaygain_write::Analysis;
 use ddb_core::{
+    preview_cue_reload,
     replaygain_write::{AnalyzedFlacReplayGain, FlacSourceStamp, ReplayGainValue},
-    Player,
+    Control, CueCharset, CueReloadPreview, CueReplayGainValue, CueSourceStamp,
+    MeasuredCueReplayGain, Player,
 };
 use ddb_gtk4::files::{TrackActionTarget, TrackAnalysis};
 use ddb_plugin_api::{Track, TrackKey};
 use ddb_rg::{preflight_scan, run_scan, ScanInput, ScanMode, ScanOutcome};
 use std::{
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
@@ -28,13 +31,46 @@ pub fn local_media(key: &TrackKey) -> io::Result<PathBuf> {
 
 pub struct MeasuredTrack {
     pub values: TrackAnalysis,
-    pub write_candidate: Option<(Arc<Track>, AnalyzedFlacReplayGain)>,
+    pub write_candidate: Option<Analysis>,
+}
+
+fn capture_cue(
+    player: &Player,
+    id: ddb_plugin_api::EntryId,
+    track: &Arc<Track>,
+    charset_for: impl FnOnce(&Path) -> io::Result<CueCharset>,
+) -> io::Result<CueReloadPreview> {
+    let path = crate::cue_reload::local_sidecar(track)
+        .ok_or_else(|| io::Error::other("This track has no external CUE sheet"))?;
+    let charset = charset_for(&path)?;
+    let snapshot = player.snapshot();
+    let row = snapshot
+        .tabs
+        .iter()
+        .flat_map(|tab| tab.entries.iter())
+        .find(|row| row.id == id && Arc::ptr_eq(track, &row.track))
+        .ok_or_else(|| io::Error::other("The selected CUE track changed"))?;
+    preview_cue_reload(std::slice::from_ref(row), charset, &crate::playback::probe)
 }
 
 pub fn analyze(
     player: &Player,
     target: TrackActionTarget,
     cancel: &AtomicBool,
+) -> io::Result<MeasuredTrack> {
+    analyze_with_charset(player, target, cancel, |path| {
+        crate::files::cue_options()?
+            .encodings
+            .get(path)
+            .map_or(Ok(CueCharset::AUTO), |label| CueCharset::named(label))
+    })
+}
+
+fn analyze_with_charset(
+    player: &Player,
+    target: TrackActionTarget,
+    cancel: &AtomicBool,
+    charset_for: impl FnOnce(&Path) -> io::Result<CueCharset>,
 ) -> io::Result<MeasuredTrack> {
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "Track analysis cancelled");
     if cancel.load(Ordering::Acquire) {
@@ -50,6 +86,9 @@ pub fn analyze(
         Ok(track)
     };
     let original = selected()?;
+    let cue = cfg!(target_os = "linux")
+        .then(|| capture_cue(player, target.entry, &original, charset_for).ok())
+        .flatten();
     let path = local_media(&target.key)?;
     let canonical = path.canonicalize()?;
     let stamp = FlacSourceStamp::from_open_metadata(&fs::metadata(&canonical)?)?;
@@ -75,7 +114,7 @@ pub fn analyze(
         if actual != stamp {
             return Err(changed());
         }
-        used_source.get_or_init(|| actual);
+        used_source.get_or_init(|| (actual, CueSourceStamp::from_open_metadata(&metadata).ok()));
         Ok(decoder)
     };
     let plan = preflight_scan(
@@ -124,30 +163,55 @@ pub fn analyze(
     };
     let write_candidate = used_source
         .get()
-        .copied()
         .zip(measurement.track.db)
         .filter(|(_, gain)| {
-            cfg!(target_os = "linux")
-                && gain.is_finite()
-                && measurement.track.peak.is_finite()
-                && canonical
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| value.eq_ignore_ascii_case("flac"))
-                && crate::track_properties::flac_capability(std::slice::from_ref(&original))
+            cfg!(target_os = "linux") && gain.is_finite() && measurement.track.peak.is_finite()
         })
-        .map(|(source, gain_db)| {
-            let analyzed = AnalyzedFlacReplayGain {
-                entry: target.entry,
-                key: target.key,
-                source,
-                track_gain: ReplayGainValue {
-                    gain_db,
-                    peak: measurement.track.peak,
-                },
-                album_gain: None,
-            };
-            (original, analyzed)
+        .and_then(|((flac_stamp, cue_stamp), gain_db)| {
+            if let (Some(preview), Some(source)) = (cue, cue_stamp) {
+                let gain = CueReplayGainValue {
+                    db: gain_db as f32,
+                    peak: measurement.track.peak as f32,
+                };
+                if !gain.db.is_finite() || !gain.peak.is_finite() {
+                    return None;
+                }
+                let measured = MeasuredCueReplayGain {
+                    entry: target.entry,
+                    key: target.key,
+                    end: row.planned.end,
+                    format: row.planned.format,
+                    source: source.clone(),
+                    gain,
+                    album: None,
+                };
+                return Some(Analysis::Cue {
+                    preview: Box::new(preview),
+                    measured,
+                });
+            }
+            if canonical
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("flac"))
+                && crate::track_properties::flac_capability(std::slice::from_ref(&original))
+            {
+                let analyzed = AnalyzedFlacReplayGain {
+                    entry: target.entry,
+                    key: target.key,
+                    source: *flac_stamp,
+                    track_gain: ReplayGainValue {
+                        gain_db,
+                        peak: measurement.track.peak,
+                    },
+                    album_gain: None,
+                };
+                return Some(Analysis::Flac {
+                    source: original,
+                    analyzed,
+                });
+            }
+            None
         });
     Ok(MeasuredTrack {
         values,
@@ -161,12 +225,12 @@ mod tests {
     use ddb_core::{Command, Control};
     use ddb_plugin_api::TrackRange;
 
-    #[test]
-    fn analyzes_the_exact_range_and_does_not_touch_audio_or_playlist() -> io::Result<()> {
-        let folder = tempfile::tempdir()?;
-        let audio = folder.path().join("selected.wav");
-        let rate = 48_000u32;
-        let length = 72_000u32;
+    const RATE: u32 = 48_000;
+    const LENGTH: u32 = 72_000;
+
+    fn wave_fixture() -> Vec<u8> {
+        let rate = RATE;
+        let length = LENGTH;
         let mut bytes = b"RIFF".to_vec();
         bytes.extend_from_slice(&(36 + length * 2).to_le_bytes());
         bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -184,6 +248,14 @@ mod tests {
             let pcm = (gain * phase.sin() * f64::from(i16::MAX)).round() as i16;
             bytes.extend_from_slice(&pcm.to_le_bytes());
         }
+        bytes
+    }
+
+    #[test]
+    fn analyzes_the_exact_range_and_does_not_touch_audio_or_playlist() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let audio = folder.path().join("selected.wav");
+        let bytes = wave_fixture();
         fs::write(&audio, &bytes)?;
         let player = Player::new();
         let tab = player.snapshot().active.unwrap();
@@ -205,7 +277,7 @@ mod tests {
         let result = measured.values;
         assert_eq!(
             (result.start, result.end, result.rate_hz),
-            (9600, 57_600, rate)
+            (9600, 57_600, RATE)
         );
         assert!((result.sample_peak - 0.25).abs() < 0.001);
         assert!((result.true_peak_dbtp.unwrap() + 12.04).abs() < 0.15);
@@ -223,6 +295,90 @@ mod tests {
         let mut stale = target;
         stale.key.range = TrackRange::default();
         assert!(analyze(&player, stale, &AtomicBool::new(false)).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_cue_gain_requires_the_exact_measured_row_and_explicit_apply() -> io::Result<()> {
+        use crate::replaygain_write::GainEditor;
+        use ddb_gtk4::files::ReplayGainDestination;
+
+        let dir = tempfile::tempdir()?;
+        let media = dir.path().join("selected.wav");
+        let wave = wave_fixture();
+        fs::write(&media, &wave)?;
+        let sheet = dir.path().join("image.cue");
+        let original = concat!(
+            "REM REPLAYGAIN_ALBUM_GAIN +2.75 dB\r\n",
+            "FILE \"selected.wav\" WAVE\r\n",
+            "  TRACK 01 AUDIO\r\n",
+            "    TITLE \"First\"\r\n",
+            "    REM REPLAYGAIN_TRACK_GAIN +1.25 dB\r\n",
+            "    INDEX 01 00:00:00\r\n",
+            "  TRACK 02 AUDIO\r\n",
+            "    TITLE \"Second\"\r\n",
+            "    INDEX 01 00:00:15\r\n",
+            "  TRACK 03 AUDIO\r\n",
+            "    TITLE \"Third\"\r\n",
+            "    INDEX 01 00:01:15\r\n",
+        );
+        fs::write(&sheet, original)?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let imported = ddb_core::import_media_paths(
+            std::slice::from_ref(&sheet),
+            &ddb_core::ImportOptions::default(),
+            &crate::playback::probe,
+        )?;
+        assert_eq!(imported.tracks.len(), 3);
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: imported.tracks,
+        })?;
+        let before = player.snapshot();
+        let track = &before.tabs[0].entries[1];
+        let target = TrackActionTarget {
+            entry: track.id,
+            key: track.track.key.clone(),
+        };
+        let scan = || {
+            analyze_with_charset(&player, target.clone(), &AtomicBool::new(false), |path| {
+                assert_eq!(path, sheet);
+                Ok(CueCharset::AUTO)
+            })
+        };
+        let editor = GainEditor::default();
+        let result = scan()?;
+        assert_eq!((result.values.start, result.values.end), (9600, 57_600));
+        let ticket = editor.keep(result.write_candidate)?.unwrap();
+        let preview = editor.preview(&player, ticket)?;
+        assert!(matches!(
+            preview.destination,
+            ReplayGainDestination::CueSheet
+        ));
+        assert!((preview.peak - 0.25).abs() < 0.001);
+        assert_eq!(preview.file_name, "image.cue");
+        assert!(preview.will_write);
+        assert_eq!(fs::read_to_string(&sheet)?, original);
+        let summary = editor.apply(&player, ticket)?;
+        assert!(matches!(
+            summary,
+            (ReplayGainDestination::CueSheet, true, false)
+        ));
+        assert!(editor.apply(&player, ticket).is_err());
+        let written = fs::read_to_string(sheet)?;
+        let without_new_gains = written
+            .split_inclusive("\r\n")
+            .filter(|line| {
+                !line.contains(&format!("{:+.2} dB", preview.gain_db))
+                    && !line.contains(&format!("{:.8}", preview.peak))
+            })
+            .collect::<String>();
+        assert_eq!(without_new_gains, original);
+        assert_eq!(fs::read(media)?, wave);
+        assert_eq!(player.snapshot().version, before.version);
         Ok(())
     }
 }
