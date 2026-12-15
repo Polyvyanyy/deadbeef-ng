@@ -1,4 +1,6 @@
-//! Bounded QuickTime text chapter tables on a verified native MP4 ALAC timeline.
+//! Bounded QuickTime text chapter tables on verified MP4 timelines.
+
+pub(super) mod aac;
 
 use crate::{
     chapters::{validate, Chapter},
@@ -299,11 +301,11 @@ fn table<const N: usize>(r: &mut dyn Media, a: Atom) -> io::Result<Vec<[u8; N]>>
     (0..n).map(|i| bytes(r, a, (8 + i * N) as u64)).collect()
 }
 
-fn sizes(r: &mut dyn Media, a: Atom) -> io::Result<Vec<u32>> {
+fn sizes(r: &mut dyn Media, a: Atom, max: usize) -> io::Result<Vec<u32>> {
     let header = bytes::<12>(r, a, 0)?;
     let common = u32::from_be_bytes(header[4..8].try_into().unwrap());
     let n = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
-    if header[..4] != [0; 4] || !(1..=MAX_ENTRIES).contains(&n) {
+    if header[..4] != [0; 4] || !(1..=max).contains(&n) {
         return Err(bad("invalid or oversized QuickTime chapter size table"));
     }
     let length = if common == 0 { 12 + n * 4 } else { 12 };
@@ -325,7 +327,7 @@ fn text_chapters(
     mdat: &[Atom],
 ) -> io::Result<Vec<Chapter>> {
     let atoms = &text.table;
-    let sizes = sizes(r, require(atoms, b"stsz")?)?;
+    let sizes = sizes(r, require(atoms, b"stsz")?, MAX_ENTRIES)?;
     let times = table::<8>(r, require(atoms, b"stts")?)?;
     let map = table::<12>(r, require(atoms, b"stsc")?)?
         .into_iter()

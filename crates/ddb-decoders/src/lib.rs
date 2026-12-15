@@ -17,6 +17,7 @@ mod musepack;
 mod musepack_sv7;
 mod ogg_chapters;
 mod quicktime_chapters;
+pub use quicktime_chapters::aac::{prepare_exact_aac_chapters, ExactAacChapters};
 mod rf64;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};

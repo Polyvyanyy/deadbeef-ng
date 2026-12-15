@@ -12,9 +12,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-const MAX_SECONDS: u64 = 30;
+pub(super) const MAX_SECONDS: u64 = 30;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-const PRIMING: u64 = 1024;
+pub(super) const PRIMING: u64 = 1024;
 
 /// A decoded clip with an exact half-open range in the audible source.
 /// The `Decoder` view uses clip-local PCM frames (zero through clip length).
@@ -203,7 +203,7 @@ pub fn prepare_exact_aac_range(
     })
 }
 
-fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
+pub(super) fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Acquire) {
         Err(err(
             ErrorKind::Interrupted,
