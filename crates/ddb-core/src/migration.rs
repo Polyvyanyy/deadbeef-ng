@@ -71,6 +71,14 @@ impl TitleFormat {
     pub fn compile(&self) -> io::Result<tf::Program> {
         tf::Program::compile(&self.source)
     }
+
+    /// Inspect the compiled expression for migration review, independent of
+    /// whether a particular sample would use these fields or branches.
+    /// Missing inputs must be facts about the destination, not one sample's
+    /// missing tags. A successful, warning-free review is not a parity promise.
+    pub fn diagnostics(&self, unavailable: &[tf::ContextInput]) -> io::Result<tf::Diagnostics> {
+        Ok(self.compile()?.diagnostics(unavailable))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

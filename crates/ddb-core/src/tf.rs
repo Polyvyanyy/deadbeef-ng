@@ -2,6 +2,9 @@ use ddb_plugin_api::Track;
 use std::{borrow::Cow, collections::BTreeMap, io};
 use unicode_width::UnicodeWidthStr;
 
+mod diagnostics;
+pub use diagnostics::{ContextInput, Diagnostic, Diagnostics};
+
 const LIMIT: usize = 65_536;
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
