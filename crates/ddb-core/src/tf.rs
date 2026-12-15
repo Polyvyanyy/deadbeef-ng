@@ -294,7 +294,7 @@ struct Eval<'a, 'b> {
     random: u64,
     style: Style,
     steps: usize,
-    value_index: Option<usize>,
+    value_index: Option<i128>,
     strict_calls: bool,
 }
 
@@ -539,14 +539,20 @@ impl Eval<'_, '_> {
             .map(Vec::as_slice)
     }
 
+    fn indexed_metadata(&self, values: &[String]) -> Option<String> {
+        match (self.value_index, values) {
+            (_, []) => None,
+            (_, [only]) => Some(only.clone()),
+            // -1 is the unindexed sentinel; other out-of-range indices are empty.
+            (None | Some(-1), _) => Some(values.join(", ")),
+            (Some(index), _) => values.get(usize::try_from(index).ok()?).cloned(),
+        }
+    }
+
     fn tag(&self, names: &[&str]) -> Option<String> {
         names.iter().find_map(|name| {
-            let values = self.exact_tag(name).filter(|v| !v.is_empty())?;
-            match self.value_index {
-                Some(index) if values.len() > 1 => values.get(index).cloned(),
-                _ => Some(values.join(", ")),
-            }
-            .filter(|s| !s.is_empty())
+            self.indexed_metadata(self.exact_tag(name)?)
+                .filter(|s| !s.is_empty())
         })
     }
 
@@ -820,10 +826,7 @@ impl Eval<'_, '_> {
             if optional && index.missing {
                 return Ok(Value::missing());
             }
-            let Ok(i) = usize::try_from(parse_int(&index.body.text)) else {
-                return Ok(Value::default());
-            };
-            let before = self.value_index.replace(i);
+            let before = self.value_index.replace(parse_int(&index.body.text));
             let value = self.nodes(&args[1], true);
             self.value_index = before;
             return value;
@@ -891,6 +894,19 @@ impl Eval<'_, '_> {
             }?;
             selected.found |= !selected.body.text.is_empty();
             return Ok(selected);
+        }
+        if matches!(name, "and" | "or") {
+            let decisive = name == "or";
+            for i in 0..args.len() {
+                let argument = eval(self, i)?;
+                if optional && argument.missing {
+                    return Ok(Value::missing());
+                }
+                if argument.found == decisive {
+                    return Ok(truth(decisive));
+                }
+            }
+            return Ok(truth(!decisive));
         }
         let values: Vec<_> = (0..args.len())
             .map(|i| eval(self, i))
@@ -960,8 +976,6 @@ impl Eval<'_, '_> {
                 self.random ^= self.random << 17;
                 (self.random & 0x7fffffff).to_string()
             }
-            "and" => return Ok(truth(!values.is_empty() && values.iter().all(|v| v.found))),
-            "or" => return Ok(truth(found)),
             "not" => return Ok(truth(!found)),
             "xor" => return Ok(truth(values.iter().filter(|v| v.found).count() % 2 == 1)),
             "greater" => return Ok(truth(n(0) > n(1))),
@@ -1219,9 +1233,10 @@ impl Eval<'_, '_> {
                     let s = if args.len() > 1 {
                         x.get(count(n(1))).cloned().unwrap_or_default()
                     } else {
-                        x.join(", ")
+                        self.indexed_metadata(x).unwrap_or_default()
                     };
-                    Value::text(s.clone(), !s.is_empty())
+                    let found = !s.is_empty();
+                    Value::text(s, found)
                 }));
             }
             "channels" if args.is_empty() => {
@@ -1293,6 +1308,58 @@ mod tests {
         assert_eq!(eval("$div(5,2)$progress2(3,5,5,★,☆)", &track), "3★★★☆☆");
         assert_eq!(eval("$strcmp(a,a)$if($strcmp(a,a),Y,N)", &track), "Y");
     }
+    #[test]
+    fn raw_meta_uses_the_same_index_scope_as_tag_fields() {
+        let mut track = ddb_playlist::uri_track("synthetic.flac");
+        track
+            .tags
+            .insert("conductor".into(), vec!["Nora".into(), "Eve".into()]);
+        track.tags.insert("genre".into(), vec!["Ambient".into()]);
+        assert_eq!(
+            eval(
+                "$itematindex(1,$meta(conductor))|$itematindex(-1,$meta(conductor))|$itematindex(7,$meta(genre))|$itematindex(7,$meta(conductor))|$meta(conductor)",
+                &track,
+            ),
+            "Eve|Nora, Eve|Ambient||Nora, Eve",
+        );
+        assert_eq!(
+            eval(
+                "$itematindex(1,$meta(conductor,0)/$meta(conductor))",
+                &track
+            ),
+            "Nora/Eve",
+        );
+        assert_eq!(
+            eval(
+                "$itematindex(1,$itematindex(0,$meta(conductor))/$meta(conductor))",
+                &track
+            ),
+            "Nora/Eve",
+        );
+    }
+
+    #[test]
+    fn boolean_short_circuit_does_not_evaluate_discarded_arguments() {
+        let mut track = ddb_playlist::uri_track("synthetic.flac");
+        track.tags.insert("title".into(), vec!["Arc".into()]);
+        for condition in [
+            "$or(%title%,$put(t,leak))",
+            "$and($strcmp(a,b),$put(t,leak))",
+        ] {
+            let format = format!("$puts(t,keep)$if({condition},$get(t),$get(t))");
+            assert_eq!(eval(&format, &track), "keep");
+        }
+        assert_eq!(eval("[$if($or(%title%,%unused%),%title%)]", &track), "Arc");
+        assert_eq!(
+            eval("[$if($or(%unused%,%title%),%title%)]tail", &track),
+            "tail"
+        );
+        assert_eq!(
+            eval("$if($and(),both,none)|$if($or(),some,neither)|$if($and(%title%,$put(t,wrote)),$get(t),none)", &track),
+            "both|neither|wrote",
+        );
+    }
+
     #[test]
     fn index_selects_one_field_value_without_leaking_into_other_fields() {
         let mut track = ddb_playlist::uri_track("/music/record.flac");
