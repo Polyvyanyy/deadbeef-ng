@@ -485,6 +485,30 @@ impl State {
         Ok(tab)
     }
 
+    fn measured_cue_rows(
+        &self,
+        mut wanted: HashMap<EntryId, (Option<PlaylistId>, &Arc<Track>)>,
+    ) -> io::Result<Vec<(PlaylistId, Entry)>> {
+        let mut selected = Vec::with_capacity(wanted.len());
+        for (&tab, data) in &self.tabs {
+            for row in data.data.entries.iter() {
+                if let Some((expected_tab, expected_track)) = wanted.remove(&row.id) {
+                    self.editable(tab)?;
+                    if expected_tab.is_some_and(|expected| expected != tab)
+                        || !Arc::ptr_eq(&row.track, expected_track)
+                    {
+                        return Err(bad("measured CUE row changed; preview and scan it again"));
+                    }
+                    selected.push((tab, row.clone()));
+                    if wanted.is_empty() {
+                        return Ok(selected);
+                    }
+                }
+            }
+        }
+        Err(bad("measured CUE row is no longer in the playlist"))
+    }
+
     fn new_entries(&mut self, tracks: Vec<Track>) -> io::Result<Vec<Entry>> {
         tracks
             .into_iter()
@@ -1831,41 +1855,75 @@ impl Player {
         refreshed.len()
     }
 
-    /// Review explicitly measured CUE gains against a read-only CUE preview
-    /// made before scanning. Call off UI/audio threads. Captured row identities,
-    /// original sheet bytes and sources must still match; the result cannot
-    /// commit a write or rediscover current UI highlights.
+    /// Review explicitly measured CUE gains against a CUE preview made before
+    /// scanning. Captures exact row identities and opens a guarded sidecar
+    /// without mutation. Off UI/audio threads.
     pub fn preview_measured_cue_replaygain(
         &self,
         preview: &CueReloadPreview,
         measured: &[MeasuredCueReplayGain],
         include_album: bool,
     ) -> io::Result<MeasuredCueReplayGainProposal> {
-        let proposal = preview.propose_measured_replaygain(measured, include_album)?;
-        preview.verify_measured_inputs()?;
+        let plan = preview.propose_measured_replaygain(measured, include_album)?;
         let measured: HashSet<_> = measured.iter().map(|row| row.entry).collect();
-        let mut wanted: HashMap<_, _> = preview
+        let wanted = preview
             .rows
             .iter()
             .filter(|row| measured.contains(&row.entry))
-            .map(|row| (row.entry, &row.before))
+            .map(|row| (row.entry, (None, &row.before)))
             .collect();
+        let selected = {
+            let state = self.lock();
+            Self::ensure_open(&state)?;
+            state.measured_cue_rows(wanted)?
+        };
+        preview.bind_measured_replaygain(plan, selected)
+    }
+
+    /// Commit the exact reviewed sidecar replacement only after explicit
+    /// approval. Call off UI/audio threads with playback stopped. Does not
+    /// update playlist metadata, read audio samples or modify any media file.
+    /// Changed highlights never retarget the review. Atomic rename is not a
+    /// filesystem compare-and-swap against external writers.
+    pub fn commit_measured_cue_replaygain(
+        &self,
+        proposal: MeasuredCueReplayGainProposal,
+    ) -> io::Result<CueReplayGainCommit> {
+        #[cfg(target_os = "linux")]
+        {
+            // Fail early, and again after the staged file has been synced.
+            drop(self.authorize_measured_cue_write(proposal.selected())?);
+            proposal.write_checked(|| self.authorize_measured_cue_write(proposal.selected()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = proposal;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "guarded CUE writes require Linux",
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn authorize_measured_cue_write(
+        &self,
+        selected: &[(PlaylistId, Entry)],
+    ) -> io::Result<MutexGuard<'_, State>> {
         let state = self.lock();
         Self::ensure_open(&state)?;
-        for (&tab, data) in &state.tabs {
-            for row in data.data.entries.iter() {
-                if let Some(expected) = wanted.remove(&row.id) {
-                    state.editable(tab)?;
-                    if !Arc::ptr_eq(&row.track, expected) {
-                        return Err(bad("measured CUE row changed; preview and scan it again"));
-                    }
-                }
-                if wanted.is_empty() {
-                    return Ok(proposal);
-                }
-            }
+        if state.playing.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stop playback before writing measured CUE gains",
+            ));
         }
-        Err(bad("measured CUE row is no longer in the playlist"))
+        let wanted = selected
+            .iter()
+            .map(|(tab, row)| (row.id, (Some(*tab), &row.track)))
+            .collect();
+        state.measured_cue_rows(wanted)?;
+        Ok(state)
     }
 
     /// Apply a read-only CUE preview atomically to the same existing rows.

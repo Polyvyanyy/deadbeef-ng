@@ -84,6 +84,11 @@ impl GuardedLocalFile {
         &self.bytes
     }
 
+    /// Observe metadata on the original held descriptor, not a fresh name lookup.
+    pub fn open_metadata(&self) -> io::Result<Metadata> {
+        self.source.metadata()
+    }
+
     /// Revalidate the original identity and exact bytes even on a no-op.
     /// Stage in the held directory, sync the staged file and rename over
     /// the observed basename after one final validation. A change in the
@@ -92,11 +97,31 @@ impl GuardedLocalFile {
     /// Preserve mode bits and owner/group, but not extended attributes or
     /// ACLs. The operation does not guarantee directory crash durability.
     pub fn replace_if_unchanged(&self, replacement: &[u8]) -> io::Result<bool> {
-        let Some(temp) = self.stage(replacement)? else {
-            return Ok(false);
-        };
-        self.finish(temp)?;
-        Ok(true)
+        self.replace_if_unchanged_checked(replacement, || Ok(()))
+    }
+
+    /// As above, with a caller check after staging and before replacing the
+    /// name. The returned guard is held through the final identity check and
+    /// rename. The check must not modify the guarded file. It runs even on a
+    /// no-op; an error drops any temporary file and leaves the target alone.
+    pub fn replace_if_unchanged_checked<T>(
+        &self,
+        replacement: &[u8],
+        authorize: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<bool> {
+        let temp = self.stage(replacement)?;
+        self.verify_contents()?;
+        let guard = authorize()?;
+        let result = self.verify_name().and_then(|()| {
+            if let Some(temp) = temp {
+                temp.persist(self.name_in_directory())?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        });
+        drop(guard);
+        result
     }
 
     fn name_in_directory(&self) -> PathBuf {
@@ -159,12 +184,6 @@ impl GuardedLocalFile {
         }
         temp.as_file().sync_all()?;
         Ok(Some(temp))
-    }
-
-    fn finish(&self, temp: tempfile::NamedTempFile) -> io::Result<()> {
-        self.verify_contents()?;
-        temp.persist(self.name_in_directory())?;
-        Ok(())
     }
 }
 
@@ -246,16 +265,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validation_after_staging_rejects_a_late_change_and_discards_temp_file() -> io::Result<()> {
+    fn late_authority_refusal_discards_stage_and_checks_noop() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("fixture.cue");
         fs::write(&path, b"original")?;
         assert!(GuardedLocalFile::read(&path, 7).is_err());
         let guarded = GuardedLocalFile::read(&path, 100)?;
-        let staged = guarded.stage(b"proposed")?.unwrap();
-        fs::write(&path, b"new content")?;
-        assert!(guarded.finish(staged).is_err());
-        assert_eq!(fs::read(&path)?, b"new content");
+        for (replacement, staged) in [(b"proposed", 2), (b"original", 1)] {
+            let result = guarded.replace_if_unchanged_checked(replacement, || {
+                assert_eq!(fs::read_dir(directory.path())?.count(), staged);
+                assert_eq!(fs::read(&path)?, b"original");
+                Err::<(), _>(io::Error::new(io::ErrorKind::WouldBlock, "caller refused"))
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(fs::read(&path)?, b"original");
+            assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        }
+        let result = guarded
+            .replace_if_unchanged_checked(b"proposed", || fs::write(&path, b"late external edit"));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, b"late external edit");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         Ok(())
     }

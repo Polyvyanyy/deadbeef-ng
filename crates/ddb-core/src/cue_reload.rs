@@ -1,6 +1,8 @@
 //! Read-only previews for an explicitly selected external CUE sheet.
 use super::*;
-use ddb_plugin_api::{CueRef, Encoding, Entry, EntryId, Format as StreamFormat, TrackKey};
+use ddb_plugin_api::{
+    CueRef, Encoding, Entry, EntryId, Format as StreamFormat, PlaylistId, TrackKey,
+};
 use std::{sync::Arc, time::SystemTime};
 
 pub use ddb_cue::CueCharset;
@@ -121,13 +123,17 @@ impl CueReloadPreview {
         if bytes != self.original || (require_sheet_stamp && stamp != self.sheet_stamp) {
             return Err(invalid("CUE changed after preview; reload it again"));
         }
-        for (candidate, expected) in &self.sources {
-            if &SourceRevision::read(candidate)? != expected {
-                return Err(invalid("CUE source changed after preview; reload it again"));
-            }
-        }
-        Ok(())
+        verify_sources(&self.sources)
     }
+}
+
+fn verify_sources(sources: &[(PathBuf, SourceRevision)]) -> io::Result<()> {
+    for (candidate, expected) in sources {
+        if &SourceRevision::read(candidate)? != expected {
+            return Err(invalid("CUE source changed after preview; reload it again"));
+        }
+    }
+    Ok(())
 }
 
 fn read_sheet(uri: &str) -> io::Result<(Vec<u8>, CueSourceStamp)> {
@@ -303,29 +309,101 @@ pub struct MeasuredCueReplayGain {
     pub album: Option<MeasuredCueAlbum>,
 }
 
-/// Read-only CUE proposal: this type cannot commit or retarget a write.
-pub struct MeasuredCueReplayGainProposal(CueReplayGainPlan);
+/// Review of exact measured values for one external CUE sheet. Drop to
+/// cancel; only the explicit, consuming Player commit can write these bytes.
+pub struct MeasuredCueReplayGainProposal {
+    plan: CueReplayGainPlan,
+    #[cfg(target_os = "linux")]
+    selected: Vec<(PlaylistId, Entry)>,
+    #[cfg(target_os = "linux")]
+    sources: Vec<(PathBuf, SourceRevision)>,
+    #[cfg(target_os = "linux")]
+    sidecar: ddb_vfs::GuardedLocalFile,
+}
 
 impl MeasuredCueReplayGainProposal {
     pub fn sheet_uri(&self) -> &str {
-        self.0.sheet_uri()
+        self.plan.sheet_uri()
     }
 
     pub fn original_bytes(&self) -> &[u8] {
-        self.0.original_bytes()
+        self.plan.original_bytes()
     }
 
     pub fn proposed_bytes(&self) -> &[u8] {
-        self.0.proposed_bytes()
+        self.plan.proposed_bytes()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn selected(&self) -> &[(PlaylistId, Entry)] {
+        &self.selected
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_checked<T>(
+        &self,
+        authorize_rows: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<CueReplayGainCommit> {
+        if self
+            .sidecar
+            .replace_if_unchanged_checked(self.proposed_bytes(), || {
+                verify_sources(&self.sources)?;
+                authorize_rows()
+            })?
+        {
+            Ok(CueReplayGainCommit::Written)
+        } else {
+            Ok(CueReplayGainCommit::Unchanged)
+        }
     }
 }
 
 impl CueReloadPreview {
+    pub(crate) fn bind_measured_replaygain(
+        &self,
+        plan: CueReplayGainPlan,
+        selected: Vec<(PlaylistId, Entry)>,
+    ) -> io::Result<MeasuredCueReplayGainProposal> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let sidecar = ddb_vfs::GuardedLocalFile::read(Path::new(&self.sheet_uri), CUE_LIMIT)?;
+            let opened = sidecar.open_metadata()?;
+            if sidecar.bytes() != self.original
+                || CueSourceStamp::from_open_metadata(&opened)? != self.sheet_stamp
+            {
+                return Err(invalid("CUE changed after preview; reload it again"));
+            }
+            if opened.nlink() != 1 {
+                return Err(invalid(
+                    "measured ReplayGain needs an unshared external CUE file",
+                ));
+            }
+            if plan.proposed.len() as u64 > CUE_LIMIT {
+                return Err(invalid("ReplayGain update exceeds the CUE size limit"));
+            }
+            verify_sources(&self.sources)?;
+            Ok(MeasuredCueReplayGainProposal {
+                plan,
+                selected,
+                sources: self.sources.clone(),
+                sidecar,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = selected;
+            self.verify_measured_inputs()?;
+            Ok(MeasuredCueReplayGainProposal { plan })
+        }
+    }
+
     pub(crate) fn propose_measured_replaygain(
         &self,
         measured: &[MeasuredCueReplayGain],
         include_album: bool,
-    ) -> io::Result<MeasuredCueReplayGainProposal> {
+    ) -> io::Result<CueReplayGainPlan> {
         if measured.is_empty() || measured.len() > self.rows.len() {
             return Err(invalid("choose measured tracks from this CUE preview"));
         }
@@ -337,6 +415,8 @@ impl CueReloadPreview {
             .collect();
         let mut selected = Vec::with_capacity(measured.len());
         let mut gains = BTreeMap::new();
+        #[cfg(unix)]
+        let mut programs = BTreeSet::new();
         for result in measured {
             let row = rows
                 .get(&result.entry)
@@ -363,6 +443,15 @@ impl CueReloadPreview {
                 return Err(invalid(
                     "select one occurrence per CUE track to propose gains",
                 ));
+            }
+            #[cfg(unix)]
+            {
+                let (dev, inode, _, _) = result.source.identity;
+                if !programs.insert((dev, inode, result.key.range.start, result.end)) {
+                    return Err(invalid(
+                        "multiple measured CUE tracks name the same source range",
+                    ));
+                }
             }
             selected.push(cue.clone());
         }
@@ -393,13 +482,7 @@ impl CueReloadPreview {
         } else {
             None
         };
-        Ok(MeasuredCueReplayGainProposal(plan_cue_replaygain(
-            &selected,
-            &self.original,
-            self.charset,
-            album,
-            &gains,
-        )?))
+        plan_cue_replaygain(&selected, &self.original, self.charset, album, &gains)
     }
 }
 
@@ -976,7 +1059,8 @@ mod tests {
 
         let proposal = propose(&[a.clone(), b.clone()], true)?;
         assert_eq!(proposal.original_bytes(), bytes);
-        assert!(proposal.0.commit().is_err()); // No executable write was prepared.
+        drop(proposal); // Dropping a review must not write the sidecar.
+        let proposal = propose(&[a.clone(), b.clone()], true)?;
         let result = ddb_cue::parse(proposal.proposed_bytes(), codec.label())?;
         assert_eq!(result.album["replaygain_album_gain"], ["-3.50 dB"]);
         assert_eq!(result.album["unknown"], ["keep"]);
@@ -1035,6 +1119,197 @@ mod tests {
         assert_eq!(fs::read(&sidecar)?, bytes);
         assert_eq!(fs::read(first)?, b"First synthetic source");
         assert_eq!(fs::read(second)?, b"Second synthetic source");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn measured_cue_commit_consumes_only_the_reviewed_local_sidecar() -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        let (sidecar, player, tab) = fixture(dir.path())?;
+        let codec = CueCharset::named("cp1251")?;
+        let original = [&b"REM OTHER untouched\r\n"[..], &sheet(b"\xd2\xe8\xf5\xee")].concat();
+        fs::write(&sidecar, &original)?;
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o640))?;
+        let rows = player.snapshot().tabs[0].entries.to_vec();
+        let first = &rows[0];
+        let media = &first.track.key.uri;
+        let source = fs::File::open(media)?;
+        let measured = MeasuredCueReplayGain {
+            entry: first.id,
+            key: first.track.key.clone(),
+            end: first.track.key.range.end.unwrap(),
+            format: StreamFormat {
+                rate: 44_100,
+                channels: 2,
+                channel_mask: 0,
+                encoding: Encoding::F32,
+            },
+            source: CueSourceStamp::from_open_metadata(&source.metadata()?)?,
+            gain: Gain {
+                db: -2.5,
+                peak: 0.8,
+            },
+            album: None,
+        };
+        let review = || {
+            let before = preview_cue_reload(&rows, codec, &probe)?;
+            player.preview_measured_cue_replaygain(&before, std::slice::from_ref(&measured), false)
+        };
+        let inode = || fs::metadata(&sidecar).map(|info| info.ino());
+
+        let old_inode = inode()?;
+        drop(review()?);
+        assert_eq!(inode()?, old_inode);
+        assert_eq!(fs::read(&sidecar)?, original);
+
+        let hard_link = dir.path().join("not-the-destination.cue");
+        fs::hard_link(&sidecar, &hard_link)?;
+        assert!(review().is_err());
+        assert_eq!(fs::read(&hard_link)?, original);
+        fs::remove_file(hard_link)?;
+
+        let receipt = review()?;
+        player.apply(Command::PlayEntry(first.id))?;
+        assert_eq!(
+            player
+                .commit_measured_cue_replaygain(receipt)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(inode()?, old_inode);
+        assert_eq!(fs::read(&sidecar)?, original);
+        player.apply(Command::Stop)?;
+
+        let receipt = review()?;
+        let changed = [original.as_slice(), b"REM EXTRA external-edit\r\n"].concat();
+        fs::write(&sidecar, &changed)?;
+        assert!(player.commit_measured_cue_replaygain(receipt).is_err());
+        assert_eq!(inode()?, old_inode);
+        assert_eq!(fs::read(&sidecar)?, changed);
+
+        fs::write(&sidecar, &original)?;
+        let receipt = review()?;
+        let replacement = dir.path().join("replacement.cue");
+        fs::copy(&sidecar, &replacement)?;
+        fs::rename(&replacement, &sidecar)?;
+        let replaced_inode = inode()?;
+        assert_ne!(replaced_inode, old_inode);
+        assert!(player.commit_measured_cue_replaygain(receipt).is_err());
+        assert_eq!(inode()?, replaced_inode);
+        assert_eq!(fs::read(&sidecar)?, original);
+
+        let receipt = review()?;
+        let dst = player.create_tab("Second tab")?;
+        player.apply(Command::Move {
+            src: tab,
+            dst,
+            entries: vec![first.id],
+            before: None,
+        })?;
+        assert!(player.commit_measured_cue_replaygain(receipt).is_err());
+        assert_eq!(inode()?, replaced_inode);
+        player.apply(Command::Undo)?;
+
+        let receipt = review()?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![rows[1].id],
+        })?;
+        let state = player.snapshot();
+        let expected = receipt.proposed_bytes().to_vec();
+        assert_ne!(expected, original);
+        assert_eq!(
+            player.commit_measured_cue_replaygain(receipt)?,
+            CueReplayGainCommit::Written
+        );
+        let new_inode = inode()?;
+        assert_ne!(new_inode, replaced_inode);
+        assert_eq!(fs::read(&sidecar)?, expected);
+        assert_eq!(player.snapshot(), state);
+        assert_eq!(fs::metadata(&sidecar)?.mode() & 0o777, 0o640);
+        let edited = ddb_cue::parse(&expected, codec.label())?;
+        assert_eq!(edited.entries[0].tags["title"], ["Тихо"]);
+        assert_eq!(
+            edited.entries[0].tags["replaygain_track_gain"],
+            ["-2.50 dB"]
+        );
+        assert!(!edited.entries[1].tags.contains_key("replaygain_track_gain"));
+        assert_eq!(edited.album["other"], ["untouched"]);
+
+        let same = review()?;
+        assert_eq!(same.original_bytes(), same.proposed_bytes());
+        assert_eq!(
+            player.commit_measured_cue_replaygain(same)?,
+            CueReplayGainCommit::Unchanged
+        );
+        assert_eq!(inode()?, new_inode);
+
+        let stale_noop = review()?;
+        let replacement = dir.path().join("audio-replacement.flac");
+        fs::copy(media, &replacement)?;
+        fs::rename(replacement, media)?;
+        assert!(player.commit_measured_cue_replaygain(stale_noop).is_err());
+        assert_eq!(inode()?, new_inode);
+        assert_eq!(fs::read(&sidecar)?, expected);
+        assert_eq!(fs::read(media)?, b"synthetic media for the probe");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn measured_cue_checks_duplicate_programs_even_through_source_aliases() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sheet = dir.path().join("alias.cue");
+        let original = dir.path().join("original.flac");
+        fs::write(&original, b"synthetic media")?;
+        fs::hard_link(&original, dir.path().join("alias.flac"))?;
+        fs::write(
+            &sheet,
+            b"FILE original.flac WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\n\
+              FILE alias.flac WAVE\nTRACK 02 AUDIO\n INDEX 01 00:00:00\n",
+        )?;
+        let imported = import_media_paths(&[sheet], &ImportOptions::default(), &probe)?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: imported.tracks,
+        })?;
+        let entries = player.snapshot().tabs[0].entries.clone();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].track.key.uri, entries[1].track.key.uri);
+        let preview = preview_cue_reload(&entries, CueCharset::AUTO, &probe)?;
+        let source = CueSourceStamp::from_open_metadata(&fs::File::open(&original)?.metadata()?)?;
+        let results: Vec<_> = entries
+            .iter()
+            .map(|row| MeasuredCueReplayGain {
+                entry: row.id,
+                key: row.track.key.clone(),
+                end: row.track.key.range.end.unwrap(),
+                format: StreamFormat {
+                    rate: 44_100,
+                    channels: 2,
+                    channel_mask: 0,
+                    encoding: Encoding::F32,
+                },
+                source: source.clone(),
+                gain: Gain {
+                    db: -2.5,
+                    peak: 0.8,
+                },
+                album: None,
+            })
+            .collect();
+        let err = player
+            .preview_measured_cue_replaygain(&preview, &results, false)
+            .err()
+            .expect("physical duplicate must be refused");
+        assert!(err.to_string().contains("same source range"), "{err}");
         Ok(())
     }
 
