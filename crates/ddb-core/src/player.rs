@@ -509,6 +509,25 @@ impl State {
         Err(bad("measured CUE row is no longer in the playlist"))
     }
 
+    fn continuous_next(&self, current: EntryId) -> Option<&Entry> {
+        if self.closed
+            || self.playhead.entry != Some(current)
+            || self.loop_mode != LoopMode::None
+            || self.shuffle != ShuffleMode::None
+            || self.stop_after != StopAfter::Off
+            || !self.queue.is_empty()
+            || self.from_queue
+            || self.all_tabs
+        {
+            return None;
+        }
+        self.tabs.values().find_map(|tab| {
+            let entries = &tab.data.entries;
+            let current_position = entries.iter().position(|e| e.id == current)?;
+            entries.get(current_position + 1)
+        })
+    }
+
     fn new_entries(&mut self, tracks: Vec<Track>) -> io::Result<Vec<Entry>> {
         tracks
             .into_iter()
@@ -2089,23 +2108,45 @@ impl Player {
 
     /// Preview an uninterrupted sequential continuation without consuming the queue.
     pub fn continuous_next(&self, current: EntryId) -> Option<Entry> {
-        let state = self.lock();
-        if state.closed
-            || state.playhead.entry != Some(current)
-            || state.loop_mode != LoopMode::None
-            || state.shuffle != ShuffleMode::None
-            || state.stop_after != StopAfter::Off
-            || !state.queue.is_empty()
-            || state.from_queue
-            || state.all_tabs
-        {
-            return None;
+        self.lock().continuous_next(current).cloned()
+    }
+
+    /// Preflight a cross-FILE CUE lead-in from one freshly resolved same-sheet
+    /// preview containing the exact outgoing and incoming playlist rows.
+    /// Call off the UI/audio threads. No playback or playlist state changes.
+    ///
+    /// A candidate belongs only to a natural completion of this epoch into
+    /// the same sequential successor. Never use it for direct selection,
+    /// manual Next, or after the playback/queue policy changes. Recheck the
+    /// epoch, successor and opened source geometry before using the plan.
+    pub fn preflight_cross_file_cue_prelude(
+        &self,
+        preview: &CueReloadPreview,
+        epoch: u64,
+        current: EntryId,
+        expected_next: EntryId,
+    ) -> io::Result<Option<CrossFileCuePrelude>> {
+        let Some((before, after, plan)) =
+            preview.cross_file_candidate(epoch, current, expected_next)
+        else {
+            return Ok(None);
+        };
+        let still_sequential = || {
+            let state = self.lock();
+            state.playhead.epoch == epoch
+                && state
+                    .playing
+                    .as_ref()
+                    .is_some_and(|row| row.id == current && Arc::ptr_eq(&row.track, before))
+                && state
+                    .continuous_next(current)
+                    .is_some_and(|row| row.id == expected_next && Arc::ptr_eq(&row.track, after))
+        };
+        if !still_sequential() {
+            return Ok(None);
         }
-        state.tabs.values().find_map(|tab| {
-            let entries = &tab.data.entries;
-            let current_position = entries.iter().position(|e| e.id == current)?;
-            entries.get(current_position + 1).cloned()
-        })
+        preview.verify_measured_inputs()?;
+        Ok(still_sequential().then_some(plan))
     }
 
     /// Prepare the saved session at its previous position without beginning playback.

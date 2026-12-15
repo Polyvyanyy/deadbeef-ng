@@ -18,7 +18,12 @@ pub struct CueReloadPreview {
     sheet_stamp: CueSourceStamp,
     sources: Vec<(PathBuf, SourceRevision)>,
     pub(crate) rows: Vec<CueReloadRow>,
+    cross_file_pairs: BTreeSet<(u32, u32)>,
 }
+
+#[path = "cross_file_cue.rs"]
+mod cross_file_cue;
+pub use cross_file_cue::CrossFileCuePrelude;
 
 // A cheap observation, not a content hash or a file lock: a CUE can describe
 // several large images, and a preview must not cache or reread their audio.
@@ -236,8 +241,9 @@ pub fn preview_cue_reload(
         .iter()
         .map(|(file, (_, source))| Ok((file.clone(), importer.source(&source.uri)?)))
         .collect::<io::Result<_>>()?;
-    let mut tracks: Vec<_> = sheet
-        .resolve(&sheet_uri, &sources)?
+    let all_tracks = sheet.resolve(&sheet_uri, &sources)?;
+    let cross_file_pairs = cross_file_cue::validated_pairs(&sheet, &paths, &all_tracks, &selected);
+    let mut tracks: Vec<_> = all_tracks
         .into_iter()
         .filter(|cue| {
             cue.track
@@ -280,6 +286,7 @@ pub fn preview_cue_reload(
         sheet_stamp,
         sources: paths.into_values().collect(),
         rows,
+        cross_file_pairs,
     };
     // Probing and reading tags may open their own descriptors. Reject any
     // input change observed across this operation or later at apply time.
