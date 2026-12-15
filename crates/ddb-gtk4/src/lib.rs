@@ -3,6 +3,7 @@
 
 mod bookmarks;
 mod chrome;
+mod converter;
 mod design;
 mod device_profile;
 mod dsd_fir;
@@ -11,8 +12,8 @@ pub mod files;
 mod flac_verification;
 mod history;
 pub mod layout;
-mod live_visual;
 mod library;
+mod live_visual;
 pub mod model;
 pub mod playlist;
 mod preferences;
@@ -93,7 +94,11 @@ pub fn run_with_files(
             files::install(&window, control.clone(), files.clone(), &notice);
             preferences::install(&window, files.clone(), &notice);
         }
-        panel.append(&chrome::menu(&window, &control));
+        panel.append(&chrome::menu(
+            &window,
+            &control,
+            files.as_ref().is_some_and(|files| files.can_convert()),
+        ));
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);
         let (tab_strip, tabs) = chrome::tabs();

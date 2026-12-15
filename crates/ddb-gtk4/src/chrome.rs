@@ -76,7 +76,11 @@ fn stop_after_key(mode: StopAfter) -> &'static str {
     }
 }
 
-pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk::PopoverMenuBar {
+pub fn menu(
+    window: &gtk::ApplicationWindow,
+    control: &Arc<dyn Control>,
+    can_convert: bool,
+) -> gtk::PopoverMenuBar {
     let weak = window.downgrade();
     action(window, "quit-player", move || {
         if let Some(window) = weak.upgrade() {
@@ -213,14 +217,15 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
             ("Find…", "win.find-playlist"),
         ],
     );
-    section(
-        &edit,
-        &[
-            ("Track Properties…", "win.track-properties"),
-            ("Track Spectrogram…", "win.track-spectrogram"),
-            ("Preferences…", "win.preferences"),
-        ],
-    );
+    let mut track_actions = vec![
+        ("Track Properties…", "win.track-properties"),
+        ("Track Spectrogram…", "win.track-spectrogram"),
+    ];
+    if can_convert {
+        track_actions.push(("Convert to WAV…", "win.convert-selection"));
+    }
+    track_actions.push(("Preferences…", "win.preferences"));
+    section(&edit, &track_actions);
     let view = gio::Menu::new();
     section(
         &view,

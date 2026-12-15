@@ -536,6 +536,14 @@ pub fn surface(
             notice,
             move || weak.upgrade().and_then(|view| view.selected_track()),
         );
+        let weak = Rc::downgrade(&view);
+        crate::converter::install(
+            window,
+            service.clone(),
+            view.player.clone(),
+            notice,
+            move || weak.upgrade().and_then(|view| view.selected_entry()),
+        );
     }
     if let Some(bookmarks) = &view.bookmarks {
         let weak = Rc::downgrade(&view);

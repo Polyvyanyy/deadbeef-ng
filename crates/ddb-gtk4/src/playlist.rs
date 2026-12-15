@@ -484,11 +484,22 @@ fn row_context(
         let (Some(cells), Some(item)) = (cells_ref.upgrade(), item.upgrade()) else {
             return;
         };
-        let spectrogram = cells
-            .root()
-            .and_downcast::<gtk::ApplicationWindow>()
-            .and_then(|window| window.lookup_action("track-spectrogram-entry"))
-            .is_some();
+        let window = cells.root().and_downcast::<gtk::ApplicationWindow>();
+        let actions = [
+            (
+                "Track Spectrogram…",
+                "track-spectrogram-entry",
+                "win.track-spectrogram-entry",
+            ),
+            ("Convert to WAV…", "convert-entry", "win.convert-entry"),
+        ]
+        .into_iter()
+        .filter(|(_, name, _)| {
+            window
+                .as_ref()
+                .is_some_and(|window| window.lookup_action(name).is_some())
+        })
+        .collect::<Vec<_>>();
         if cells.last_child().is_some_and(|w| w.is::<gtk::Popover>()) {
             return;
         }
@@ -503,7 +514,7 @@ fn row_context(
             return;
         };
         let bookmarks = bookmarks.as_ref().filter(|actions| actions.for_row(&entry));
-        if !spectrogram && bookmarks.is_none() {
+        if actions.is_empty() && bookmarks.is_none() {
             return;
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -514,26 +525,26 @@ fn row_context(
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        if spectrogram {
-            let analyze = gtk::Button::with_label("Track Spectrogram…");
-            analyze.set_has_frame(false);
+        let has_track_actions = !actions.is_empty();
+        for (title, _, action) in actions {
+            let item = gtk::Button::with_label(title);
+            item.set_has_frame(false);
             let anchor = cells.downgrade();
             let weak = popup.downgrade();
             let id = entry.id;
-            analyze.connect_clicked(move |_| {
+            item.connect_clicked(move |_| {
                 // Resolve the GTK action before its anchor becomes unparented.
                 if let Some(anchor) = anchor.upgrade() {
-                    let _ = anchor
-                        .activate_action("win.track-spectrogram-entry", Some(&id.0.to_variant()));
+                    let _ = anchor.activate_action(action, Some(&id.0.to_variant()));
                 }
                 if let Some(popup) = weak.upgrade() {
                     popup.popdown();
                 }
             });
-            menu.append(&analyze);
+            menu.append(&item);
         }
         if let Some(actions) = bookmarks {
-            if spectrogram {
+            if has_track_actions {
                 menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             }
             actions.append_rows(&menu, &popup, &entry);
