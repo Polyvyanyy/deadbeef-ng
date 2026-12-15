@@ -1,5 +1,6 @@
 use ddb_audio::{
-    OutgoingPcmTail, Playback, PlaybackError, PlaybackOptions, PlaybackPosition, PlaybackStatus,
+    FallbackOutput, OutgoingPcmTail, Playback, PlaybackError, PlaybackOptions, PlaybackPosition,
+    PlaybackSegment, PlaybackStatus,
 };
 use ddb_plugin_api::{
     AudioMut, AudioOutput, Decoder, Encoding, EntryId, Format, OutputDevice, OutputError, Render,
@@ -104,6 +105,7 @@ struct ManualState {
     wire: Option<WireFormat>,
     render: Option<Box<dyn Render>>,
     active: bool,
+    refuse_releases: usize,
 }
 
 impl ManualState {
@@ -173,6 +175,11 @@ impl AudioOutput for Manual {
     }
     fn stop(&mut self) -> Result<(), OutputError> {
         let mut out = self.0.lock().unwrap();
+        if out.wire.is_some() && out.refuse_releases > 0 {
+            out.refuse_releases -= 1;
+            out.trace.lock().unwrap().events.push("release-busy");
+            return Err(OutputError::Busy("test stream still owned".into()));
+        }
         if out.wire.take().is_some() {
             let mut trace = out.trace.lock().unwrap();
             trace.events.push("release");
@@ -571,5 +578,98 @@ fn short_source_or_missing_drain_receipt_cannot_complete_tail() {
             ]));
         }
         assert!(!case.playback.outgoing_pcm_tail_drained(epoch));
+    }
+}
+
+#[test]
+fn acknowledged_drain_without_release_never_authorizes_a_handoff() {
+    for refusals in [1, 4] {
+        let out = Arc::new(Mutex::new(ManualState {
+            refuse_releases: refusals,
+            ..ManualState::default()
+        }));
+        let trace = out.lock().unwrap().trace.clone();
+        let next = Arc::new(Mutex::new(ManualState::default()));
+        let next_trace = next.lock().unwrap().trace.clone();
+        let mut routes = FallbackOutput::default();
+        // Automatic routing would try the alternate first.
+        routes.register("new", Box::new(Manual(next))).unwrap();
+        routes
+            .register("old", Box::new(Manual(out.clone())))
+            .unwrap();
+        let playback = Playback::new(
+            Box::new(routes),
+            PlaybackOptions {
+                device: Some("old/manual-a".into()),
+                buffer_ms: 10,
+                ..PlaybackOptions::default()
+            },
+        );
+        let mut case = Case {
+            playback,
+            out,
+            trace,
+        };
+        let epoch = case.arm();
+        let busy = |err| assert!(matches!(err, PlaybackError::Output(OutputError::Busy(_))));
+        busy(case.finish(&mut |_, _| true).unwrap_err());
+        assert!(!case.playback.outgoing_pcm_tail_drained(epoch));
+        assert!(!case.playback.poll().unwrap().ended);
+        let released = case.out.lock().unwrap().wire.is_none();
+        {
+            let trace = case.trace.lock().unwrap();
+            assert_eq!(trace.captured, expected(0, SOURCE_END, true));
+            assert_eq!(
+                &trace.events[..5],
+                ["open", "start", "render-eof", "drain", "release-busy"]
+            );
+            // Error cleanup retries stop, but even success here cannot turn
+            // the failed completion into a receipt for the incoming program.
+            if refusals == 1 {
+                assert_eq!(&trace.events[5..], ["release"]);
+                assert!(released);
+                continue;
+            }
+            assert_eq!(&trace.events[5..], ["release-busy"]);
+        }
+
+        let plan = [PlaybackSegment {
+            entry: EntryId(18),
+            range: PROGRAM,
+            pregap_frames: 0,
+        }];
+        let decoder = || {
+            Box::new(FileA {
+                next: 0,
+                actual_end: PROGRAM_END,
+                advertised_end: Some(PROGRAM_END),
+                encoding: Encoding::S32 { valid_bits: 16 },
+                trace: next_trace.clone(),
+            })
+        };
+        for route in [None, Some("new/manual-a".into())] {
+            case.playback.change_device(route).unwrap();
+            busy(case.playback.play_segments(decoder(), &plan).unwrap_err());
+            assert!(!case.playback.outgoing_pcm_tail_drained(epoch));
+            let old = case.out.lock().unwrap();
+            assert!(old.wire.is_some() && old.render.is_some());
+            assert!(next_trace.lock().unwrap().events.is_empty());
+        }
+        case.playback.stop().unwrap();
+        assert!(case.out.lock().unwrap().wire.is_none());
+        assert_eq!(
+            &case.trace.lock().unwrap().events[4..],
+            [
+                "release-busy",
+                "release-busy",
+                "release-busy",
+                "release-busy",
+                "release"
+            ]
+        );
+        assert!(!case.playback.outgoing_pcm_tail_drained(epoch));
+        case.playback.play_segments(decoder(), &plan).unwrap();
+        assert_eq!(next_trace.lock().unwrap().events, ["open"]);
+        case.playback.stop().unwrap();
     }
 }
