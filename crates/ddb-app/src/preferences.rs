@@ -446,9 +446,32 @@ mod gtk_settings {
         DspSettings, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
+    use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
+
+    pub fn shortcut_settings(prefs: &Preferences) -> HotkeysSnapshot {
+        let value = prefs
+            .components
+            .get("hotkeys")
+            .and_then(|values| values.get("local_bindings"));
+        let mut snapshot = HotkeysSnapshot {
+            bindings: hotkeys::defaults(),
+            warning: None,
+        };
+        if let Some(value) = value {
+            match hotkeys::decode(value) {
+                Ok(bindings) => snapshot.bindings = bindings,
+                Err(reason) => {
+                    snapshot.warning = Some(format!(
+                    "Saved local shortcuts are invalid. Using defaults until you Apply: {reason}"
+                ))
+                }
+            }
+        }
+        snapshot
+    }
 
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
@@ -658,6 +681,17 @@ mod gtk_settings {
                 notifications_available: cfg!(feature = "notifications"),
                 sleep_inhibition_available: cfg!(feature = "sleep-inhibition"),
             })
+        }
+
+        pub fn load_hotkeys(&self) -> io::Result<HotkeysSnapshot> {
+            Preferences::load(&self.path).map(|prefs| shortcut_settings(&prefs))
+        }
+
+        pub fn apply_hotkeys(&self, bindings: &[HotkeyBinding]) -> io::Result<()> {
+            let value = hotkeys::encode(bindings).map_err(io::Error::other)?;
+            let mut prefs = Preferences::load(&self.path)?;
+            prefs.set(Some("hotkeys"), "local_bindings", value);
+            prefs.save(&self.path)
         }
 
         pub fn save(&self, values: PreferencesValues) -> io::Result<()> {
@@ -1067,6 +1101,30 @@ mod gtk_settings {
     mod profile_tests {
         use super::*;
 
+        #[test]
+        fn local_shortcuts_apply_durably_and_invalid_changes_leave_old_settings() -> io::Result<()>
+        {
+            let root = tempfile::tempdir()?;
+            let file = root.path().join("preferences.json");
+            let settings = Settings::new(file.clone(), Output::Null);
+            assert_eq!(settings.load_hotkeys()?.bindings, hotkeys::defaults());
+            assert!(!file.exists());
+
+            let changed = vec![hotkeys::defaults()[0]];
+            settings.apply_hotkeys(&changed)?;
+            assert_eq!(settings.load_hotkeys()?.bindings, changed);
+            assert_eq!(
+                shortcut_settings(&Preferences::load(&file)?).bindings,
+                changed
+            );
+            let written = std::fs::read(&file)?;
+            assert!(settings.apply_hotkeys(&[changed[0], changed[0]]).is_err());
+            assert_eq!(std::fs::read(&file)?, written);
+            settings.apply_hotkeys(&[])?;
+            assert!(settings.load_hotkeys()?.bindings.is_empty());
+            Ok(())
+        }
+
         #[cfg(feature = "null-output")]
         #[test]
         fn appearance_round_trips_only_supported_playlist_display_settings() -> io::Result<()> {
@@ -1412,4 +1470,4 @@ mod gtk_settings {
 }
 
 #[cfg(feature = "gtk4")]
-pub use gtk_settings::{appearance_settings, Settings};
+pub use gtk_settings::{appearance_settings, shortcut_settings, Settings};

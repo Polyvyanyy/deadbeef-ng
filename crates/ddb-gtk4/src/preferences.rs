@@ -922,6 +922,7 @@ fn build(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
     snapshot: PreferencesSnapshot,
+    hotkeys: crate::hotkeys::Runtime,
 ) -> gtk::Window {
     let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
@@ -1052,6 +1053,8 @@ fn build(
 
     let (network_page, network) = NetworkPage::new(&snapshot.values);
     module_settings.append(&tabs, PluginSettingsPage::Network, &network_page);
+    let local_keys =
+        crate::hotkey_preferences::append_page(&window, &tabs, service.clone(), hotkeys);
     plugins::append_page(&tabs, service.clone(), module_settings);
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1061,7 +1064,29 @@ fn build(
     let close = gtk::Button::with_label("Close");
     let save = gtk::Button::with_label("Save");
     save.add_css_class("suggested-action");
+    let weak_save = save.downgrade();
+    let weak_status = status.downgrade();
+    let weak_controls = local_keys.footer.downgrade();
+    let weak_hotkeys = local_keys.widget.downgrade();
+    local_keys.footer.set_visible(false);
+    tabs.connect_switch_page(move |_, page, _| {
+        let local = weak_hotkeys
+            .upgrade()
+            .as_ref()
+            .map(gtk::ScrolledWindow::upcast_ref)
+            == Some(page);
+        if let Some(save) = weak_save.upgrade() {
+            save.set_visible(!local);
+        }
+        if let Some(status) = weak_status.upgrade() {
+            status.set_visible(!local);
+        }
+        if let Some(controls) = weak_controls.upgrade() {
+            controls.set_visible(local);
+        }
+    });
     footer.append(&status);
+    footer.append(&local_keys.footer);
     footer.append(&close);
     footer.append(&save);
     root.append(&footer);
@@ -1229,6 +1254,7 @@ pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
     notice: &gtk::Label,
+    hotkeys: crate::hotkeys::Runtime,
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
@@ -1247,12 +1273,13 @@ pub(crate) fn install(
         let owner = owner.clone();
         let notice = notice.clone();
         let files = service.clone();
+        let hotkeys = hotkeys.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(files.clone(), FileRequest::PreferencesLoad).await;
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(&owner, files, snapshot);
+                    let dialog = build(&owner, files, snapshot, hotkeys);
                     current.replace(dialog.downgrade());
                     dialog.present();
                 }
@@ -1431,6 +1458,7 @@ mod tests {
                 notifications_available: true,
                 sleep_inhibition_available: true,
             },
+            crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
@@ -1458,7 +1486,12 @@ mod tests {
             }
             assert!(window.width() <= 618, "window width {}", window.width());
             assert!(window.height() <= 394, "window height {}", window.height());
-            for button in descendants::<gtk::Button>(&footer) {
+            let footer_buttons: Vec<_> = descendants::<gtk::Button>(&footer)
+                .into_iter()
+                .filter(gtk::prelude::WidgetExt::is_mapped)
+                .collect();
+            assert_eq!(footer_buttons.len(), 2);
+            for button in footer_buttons {
                 let bounds = button.compute_bounds(&window).unwrap();
                 assert!(bounds.x() + bounds.width() <= window.width() as f32);
                 assert!(bounds.y() + bounds.height() <= window.height() as f32);
@@ -1484,6 +1517,7 @@ mod tests {
                 "Appearance",
                 "Media Library",
                 "Network",
+                "Hotkeys",
                 "Plugins"
             ]
         );

@@ -13,6 +13,8 @@ mod dsp_preferences;
 pub mod files;
 mod flac_verification;
 mod history;
+mod hotkey_preferences;
+pub mod hotkeys;
 pub mod layout;
 mod library;
 mod live_visual;
@@ -73,6 +75,17 @@ pub fn run_with_files_and_appearance(
     files: Option<Arc<dyn files::FileControl>>,
     appearance: files::AppearanceSettings,
 ) -> glib::ExitCode {
+    run_with_desktop_settings(control, stop, raise, files, appearance, hotkeys::defaults())
+}
+
+pub fn run_with_desktop_settings(
+    control: Arc<dyn Control>,
+    stop: Arc<AtomicBool>,
+    raise: Arc<AtomicBool>,
+    files: Option<Arc<dyn files::FileControl>>,
+    appearance: files::AppearanceSettings,
+    shortcuts: Vec<hotkeys::HotkeyBinding>,
+) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
         eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
         return glib::ExitCode::FAILURE;
@@ -112,9 +125,10 @@ pub fn run_with_files_and_appearance(
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .hexpand(true)
             .build();
+        let hotkeys = hotkeys::Runtime::new(shortcuts.clone());
         if let Some(files) = &files {
             files::install(&window, control.clone(), files.clone(), &notice);
-            preferences::install(&window, files.clone(), &notice);
+            preferences::install(&window, files.clone(), &notice, hotkeys.clone());
         }
         panel.append(&chrome::menu(
             &window,
@@ -122,6 +136,7 @@ pub fn run_with_files_and_appearance(
             files.as_ref().is_some_and(|files| files.can_convert()),
             files.is_some(),
         ));
+        hotkeys.install(&window);
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);
         let (tab_strip, tabs) = chrome::tabs();

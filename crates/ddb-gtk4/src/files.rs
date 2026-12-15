@@ -1,3 +1,4 @@
+use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
 use ddb_core::{playlist_paste::PasteTarget, Control, StopAfterPolicy, TabSnapshot};
 use ddb_plugin_api::{EntryId, PlaylistId, TagMap, TrackKey, WireFormat};
@@ -25,6 +26,8 @@ pub enum FileRequest {
         backend: AudioBackend,
     },
     PreferencesSave(PreferencesValues),
+    HotkeysLoad,
+    HotkeysApply(Vec<HotkeyBinding>),
     /// Inspect compiled Rust modules and their project notices without opening services.
     PluginInventory,
     /// Apply explicitly read native playlist data to the captured destination.
@@ -141,6 +144,7 @@ pub enum FileReply {
     },
     Loss(usize),
     Preferences(PreferencesSnapshot),
+    Hotkeys(HotkeysSnapshot),
     PluginInventory(PluginInventory),
     ClipboardPasted {
         rows: usize,

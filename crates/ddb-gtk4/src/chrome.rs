@@ -96,6 +96,7 @@ pub fn menu(
     for (name, cmd) in [
         ("undo-playlist", Command::Undo),
         ("redo-playlist", Command::Redo),
+        ("play-pause", Command::Toggle),
         ("play", Command::Play),
         ("pause", Command::Pause),
         ("stop", Command::Stop),

@@ -362,12 +362,13 @@ fn run(
                 front
             };
             let front = Arc::new(front);
-            let code = ddb_gtk4::run_with_files_and_appearance(
+            let code = ddb_gtk4::run_with_desktop_settings(
                 player.clone(),
                 stop.clone(),
                 raise,
                 Some(front),
                 preferences::appearance_settings(&prefs),
+                preferences::shortcut_settings(&prefs).bindings,
             );
             if code.value() == 0 {
                 Ok(())

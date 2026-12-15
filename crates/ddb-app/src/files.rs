@@ -469,6 +469,20 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     return Ok(FileReply::Preferences(prefs.load()?));
                 }
+                FileRequest::HotkeysLoad => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return Ok(FileReply::Hotkeys(prefs.load_hotkeys()?));
+                }
+                FileRequest::HotkeysApply(bindings) => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    prefs.apply_hotkeys(&bindings)?;
+                }
                 FileRequest::PreferencesDevices { backend } => {
                     return Ok(FileReply::PreferencesDevices(
                         crate::preferences::Settings::devices(backend)?,
