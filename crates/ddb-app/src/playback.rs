@@ -3,15 +3,17 @@
 use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment};
 use ddb_cli::Output;
 use ddb_core::{
+    bookmarks::Observation as BookmarkEvent,
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
     Control, Event, PlaybackStatus, Player, SignalPath, SignalProcessing, Snapshot,
 };
 use ddb_plugin_api::{
-    AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, OutputDiagnostics, Track,
-    WireFormat,
+    AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, Media, OutputDiagnostics,
+    Track, WireFormat,
 };
 use std::{
     collections::HashSet,
+    fs::Metadata,
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,6 +27,7 @@ pub(crate) struct Startup {
     pub options: PlaybackOptions,
     pub profile: ResolvedProfile,
     pub dither: ddb_audio::DitherMode,
+    pub bookmarks: Option<crate::bookmarks::Config>,
     #[cfg(feature = "dsd")]
     pub dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
     pub headless: bool,
@@ -42,6 +45,7 @@ pub fn start(
         options,
         profile,
         dither,
+        bookmarks,
         #[cfg(feature = "dsd")]
         dsd_pcm_fir,
         headless,
@@ -61,6 +65,16 @@ pub fn start(
         .set_parametric_eq(profile.profile().peq.as_ref().map(peq_preset))
         .map_err(io::Error::other)?;
     audio.set_dither_mode(dither).map_err(io::Error::other)?;
+    let bookmarks =
+        bookmarks.and_then(
+            |config| match crate::bookmarks::Coordinator::start(config) {
+                Ok(coordinator) => Some(coordinator),
+                Err(err) => {
+                    eprintln!("deadbeef-rs: playback bookmarks disabled: {err}");
+                    None
+                }
+            },
+        );
     let events = player.subscribe(128);
     thread::Builder::new()
         .name("playback-control".into())
@@ -73,6 +87,7 @@ pub fn start(
                 signal,
                 LoopSettings {
                     profile,
+                    bookmarks,
                     #[cfg(feature = "dsd")]
                     dsd_pcm_fir,
                     headless,
@@ -269,6 +284,7 @@ impl SignalReporter {
 
 struct LoopSettings {
     profile: ResolvedProfile,
+    bookmarks: Option<crate::bookmarks::Coordinator>,
     #[cfg(feature = "dsd")]
     dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
     headless: bool,
@@ -286,6 +302,7 @@ fn drive(
 ) {
     let LoopSettings {
         profile,
+        mut bookmarks,
         #[cfg(feature = "dsd")]
         dsd_pcm_fir,
         headless,
@@ -300,6 +317,7 @@ fn drive(
     let mut natural_epoch = None;
     let mut divisor = 1u64;
     let mut source_format = None;
+    let mut bookmark_input = None;
     while !stop.load(Ordering::Acquire) {
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
@@ -317,6 +335,10 @@ fn drive(
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             if epoch != Some(head.epoch) {
                 let _ = audio.stop();
+                if let Some(bookmark) = &mut bookmarks {
+                    bookmark.event(BookmarkEvent::Stopped);
+                }
+                bookmark_input = None;
                 epoch = Some(head.epoch);
                 paused = false;
                 audio.set_gain(head.linear_gain)?;
@@ -324,8 +346,14 @@ fn drive(
                 position = None;
                 source_format = None;
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
-                    let (decoder, seekable) = open(track)?;
-                    source_format = Some(decoder.format());
+                    let (decoder, seekable, metadata) =
+                        open_with_metadata(track, bookmarks.is_some())?;
+                    let format = decoder.format();
+                    source_format = Some(format);
+                    if seekable {
+                        bookmark_input =
+                            metadata.map(|metadata| (metadata, decoder.total_frames()));
+                    }
                     if signal.mode != DsdMode::Auto
                         && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb)
                     {
@@ -421,6 +449,11 @@ fn drive(
                     }
                     if let Some(format) = source_format {
                         player.report_source_format(head.epoch, format);
+                        if let (Some(bookmark), Some((metadata, total))) =
+                            (&mut bookmarks, &bookmark_input)
+                        {
+                            bookmark.begin(head.epoch, track, format, *total, Some(metadata));
+                        }
                     }
                     if restored != head.position_frames {
                         player.report_position(head.epoch, restored);
@@ -434,6 +467,9 @@ fn drive(
                 if wants_pause != paused {
                     if wants_pause {
                         audio.pause()?;
+                        if let Some(bookmark) = &mut bookmarks {
+                            bookmark.event(BookmarkEvent::Paused);
+                        }
                     } else {
                         audio.resume()?;
                     }
@@ -468,6 +504,9 @@ fn drive(
                             .div_ceil(divisor)
                             .saturating_add(relative),
                     )?;
+                    if let Some(bookmark) = &mut bookmarks {
+                        bookmark.position(head.epoch, relative, divisor, true);
+                    }
                     position = None;
                 } else if current.entry != head.entry && current.entry.is_some() {
                     // The sink has crossed a boundary without reopening the decoder.
@@ -493,6 +532,17 @@ fn drive(
                                 );
                                 if let Some(format) = source_format {
                                     player.report_source_format(expected, format);
+                                    if let (Some(bookmark), Some((metadata, total))) =
+                                        (&mut bookmarks, &bookmark_input)
+                                    {
+                                        bookmark.begin(
+                                            expected,
+                                            track,
+                                            format,
+                                            *total,
+                                            Some(metadata),
+                                        );
+                                    }
                                 }
                                 signal.observe(
                                     player,
@@ -508,6 +558,12 @@ fn drive(
                                     .saturating_sub(track.key.range.start.div_ceil(divisor));
                                 player.report_position(expected, relative);
                                 position = Some(relative);
+                                if let Some(bookmark) = &mut bookmarks {
+                                    bookmark.position(expected, relative, divisor, false);
+                                    if current.ended {
+                                        bookmark.event(BookmarkEvent::Ended);
+                                    }
+                                }
                                 if current.ended && player.report_ended(expected) {
                                     natural_epoch = Some(player.snapshot().playhead.epoch);
                                 }
@@ -519,6 +575,9 @@ fn drive(
                             .entry
                             .and_then(|entry| player.continuous_next(entry))
                             .map(|row| row.id);
+                        if let Some(bookmark) = &mut bookmarks {
+                            bookmark.event(BookmarkEvent::Ended);
+                        }
                         if !player.report_ended(expected) {
                             audio.stop()?;
                             break;
@@ -535,6 +594,9 @@ fn drive(
                         expected = after.epoch;
                     }
                 } else if current.ended {
+                    if let Some(bookmark) = &mut bookmarks {
+                        bookmark.event(BookmarkEvent::Ended);
+                    }
                     if player.report_ended(head.epoch) {
                         natural_epoch = Some(player.snapshot().playhead.epoch);
                     }
@@ -545,12 +607,18 @@ fn drive(
                     if position != Some(relative) {
                         position = Some(relative);
                         player.report_position(head.epoch, relative);
+                        if let Some(bookmark) = &mut bookmarks {
+                            bookmark.position(head.epoch, relative, divisor, false);
+                        }
                     }
                 }
             }
             Ok(())
         })();
         if let Err(error) = result {
+            if let Some(bookmark) = &mut bookmarks {
+                bookmark.event(BookmarkEvent::Failed);
+            }
             let forced_dsd = signal.mode != DsdMode::Auto
                 && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb);
             if forced_dsd {
@@ -590,9 +658,15 @@ fn drive(
         if let Some(visual) = &mut visual {
             visual.pulse(&mut audio, head.status == PlaybackStatus::Playing);
         }
+        if let Some(bookmark) = &mut bookmarks {
+            bookmark.pulse();
+        }
         thread::sleep(Duration::from_millis(10));
     }
     let _ = audio.stop();
+    if let Some(bookmark) = bookmarks {
+        bookmark.shutdown();
+    }
 }
 
 fn resume_frame(position: u64, old_rate: u32, new_rate: u32, length: Option<u64>) -> u64 {
@@ -622,7 +696,19 @@ fn probe_track(track: &Track) -> io::Result<ddb_core::ProbedSource> {
 }
 
 pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
-    let source = crate::network::open(&track.key.uri)?;
+    open_with_metadata(track, false).map(|(decoder, seekable, _)| (decoder, seekable))
+}
+
+type OpenedDecoder = (Box<dyn Decoder>, bool, Option<Metadata>);
+
+fn open_with_metadata(track: &Track, bookmark: bool) -> io::Result<OpenedDecoder> {
+    let (source, metadata): (Box<dyn Media>, Option<Metadata>) =
+        if bookmark && ddb_vfs::local_path(&track.key.uri).is_ok() {
+            let (source, metadata) = ddb_vfs::open_local_with_metadata(&track.key.uri)?;
+            (source, Some(metadata))
+        } else {
+            (crate::network::open(&track.key.uri)?, None)
+        };
     let seekable = source.is_seekable();
     #[cfg(feature = "dsd")]
     if seekable
@@ -635,7 +721,7 @@ pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
     {
         return ddb_dsd::SacdFactory
             .open(source, track.key.stream)
-            .map(|decoder| (decoder, true));
+            .map(|decoder| (decoder, true, metadata));
     }
     #[cfg(feature = "dsd")]
     let source = {
@@ -647,12 +733,14 @@ pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
             if ddb_dsd::DsdFactory.probe(&prefix[..size], Some(&track.key.uri)) > 0 {
                 return ddb_dsd::DsdFactory
                     .open(source, track.key.stream)
-                    .map(|decoder| (decoder, true));
+                    .map(|decoder| (decoder, true, metadata));
             }
         }
         source
     };
-    let decoded = ddb_decoders::PcmFactory.open(source, track.key.stream);
+    let decoded = ddb_decoders::PcmFactory
+        .open(source, track.key.stream)
+        .map(|decoder| (decoder, seekable, metadata));
     #[cfg(feature = "ffmpeg-extra")]
     let decoded = decoded.or_else(|error| {
         if !seekable
@@ -667,9 +755,12 @@ pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
         let Ok(path) = ddb_vfs::local_path(&track.key.uri) else {
             return Err(error);
         };
+        // FFmpeg opens the path in another process, so our descriptor does
+        // not establish the identity of the bytes that it decoded.
         ddb_decoders::ffmpeg_extra::open_local(&path, track.key.stream)
+            .map(|decoder| (decoder, seekable, None))
     });
-    decoded.map(|decoder| (decoder, seekable))
+    decoded
 }
 
 #[cfg(test)]

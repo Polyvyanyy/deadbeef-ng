@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod audio_probe;
+mod bookmarks;
 mod chapters;
 mod files;
 #[cfg(feature = "medialib")]
@@ -275,6 +276,7 @@ fn run(
             options: audio_options,
             profile: device_profile,
             dither: preferences::dither_mode(&prefs),
+            bookmarks: bookmarks::Config::from_preferences(&prefs, paths.as_ref()),
             #[cfg(feature = "dsd")]
             dsd_pcm_fir: preferences::dsd_pcm_fir(&prefs),
             headless,
