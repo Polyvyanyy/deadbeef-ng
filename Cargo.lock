@@ -275,6 +275,7 @@ name = "ddb-dsd"
 version = "0.1.0"
 dependencies = [
  "ddb-plugin-api",
+ "encoding_rs",
 ]
 
 [[package]]

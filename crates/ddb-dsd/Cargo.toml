@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 ddb-plugin-api.workspace = true
+encoding_rs = "=0.8.35"

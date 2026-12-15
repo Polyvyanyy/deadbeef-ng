@@ -5,4 +5,6 @@ mod wire;
 pub use raw::DsdFactory;
 pub use wire::{pack, transport_format};
 mod fir;
+mod sacd;
 pub use fir::Fir;
+pub use sacd::{read_toc, SacdFactory, SacdTrack};
