@@ -53,11 +53,17 @@ fn audio_views(request: u64) -> LiveViews {
 impl LiveVisualControl for Lens {
     fn set_views(&self, views: LiveVisualViews) {
         let flags = view_bits(views);
-        let _ = self
-            .request
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                (old & 15 != flags).then(|| (old & !15).wrapping_add(16) | flags)
-            });
+        let mut old = self.request.load(Ordering::Acquire);
+        while old & 15 != flags {
+            let next = (old & !15).wrapping_add(16) | flags;
+            match self
+                .request
+                .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(new) => old = new,
+            }
+        }
     }
 
     fn latest(&self) -> Option<Arc<LiveVisualState>> {
@@ -110,6 +116,7 @@ pub struct Feed {
     spares: Receiver<Vec<f32>>,
     parked: Option<Vec<f32>>,
     last_request: u64,
+    tap_enabled: bool,
     last_presentation: Presentation,
     last_sent: Option<(u64, u64)>,
 }
@@ -117,19 +124,26 @@ pub struct Feed {
 impl Feed {
     /// Called from the non-RT playback controller. All copying and queueing
     /// here are bounded and nonblocking, including if analysis falls behind.
-    pub fn pulse(&mut self, audio: &mut Playback) {
+    pub fn pulse(&mut self, audio: &mut Playback, playing: bool) {
         let request = self.lens.request.load(Ordering::Acquire);
+        let enabled = request & 15 != 0 && playing;
+        let toggled = self.tap_enabled != enabled;
         let changed = self.last_request != request;
-        if changed {
-            self.last_request = request;
-            audio.set_visualization_enabled(request & 15 != 0);
+        self.last_request = request;
+        if toggled {
+            self.tap_enabled = enabled;
+            audio.set_visualization_enabled(enabled);
         }
-        if request & 15 == 0 && !changed {
+        if !enabled && !toggled && !changed {
             return;
         }
         for _ in 0..BLOCKS {
             let mut buffer = self.parked.take().or_else(|| self.spares.try_recv().ok());
-            let read = audio.read_visual(buffer.as_deref_mut().unwrap_or(&mut []));
+            let read = if enabled {
+                audio.read_visual(buffer.as_deref_mut().unwrap_or(&mut []))
+            } else {
+                VisualRead::NoStream
+            };
             let presentation = Presentation::from(read);
             let mut sequence = self.lens.sequence.load(Ordering::Relaxed);
             if presentation != self.last_presentation {
@@ -247,6 +261,7 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
         spares,
         parked: None,
         last_request: 0,
+        tap_enabled: false,
         last_presentation: Presentation::Idle,
         last_sent: None,
     };

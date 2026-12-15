@@ -572,7 +572,7 @@ fn drive(
         }
         #[cfg(feature = "gtk4")]
         if let Some(visual) = &mut visual {
-            visual.pulse(&mut audio);
+            visual.pulse(&mut audio, head.status == PlaybackStatus::Playing);
         }
         thread::sleep(Duration::from_millis(10));
     }
