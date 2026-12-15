@@ -17,6 +17,7 @@ pub(crate) struct GraphView {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Readout {
+    pub active: bool,
     pub source: Option<Format>,
     pub processing: Option<String>,
     pub accepted: Option<WireFormat>,
@@ -42,6 +43,7 @@ impl Readout {
             .and_then(|path| path.expected_dop_rate_hz)
             .or_else(|| failure.and_then(|failure| failure.attempted.expected_dop_rate_hz));
         Self {
+            active,
             source: path
                 .and_then(|path| path.source)
                 .or_else(|| active.then_some(head.source_format).flatten()),
@@ -130,8 +132,13 @@ fn failure_text(failure: &SignalPathFailure) -> String {
     if let Some(sink) = &attempt.actual_sink {
         lines.push(format!("Linked sink during the attempt: {sink}"));
     }
-    lines.extend(dop_warnings(attempt));
-    lines.join("\n\n")
+    let warnings = dop_warnings(attempt);
+    let mut text = lines.join("\n");
+    if !warnings.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&warnings.join("\n\n"));
+    }
+    text
 }
 
 fn channels(channels: u16) -> String {
@@ -253,6 +260,8 @@ fn section(body: &gtk::Box, title: &str) -> gtk::Label {
 
 struct Dialog {
     window: glib::WeakRef<gtk::Window>,
+    current: gtk::Box,
+    inactive: gtk::Label,
     source: gtk::Label,
     processing: gtk::Label,
     accepted: gtk::Label,
@@ -279,16 +288,22 @@ impl Dialog {
         body.set_margin_bottom(13);
         body.set_margin_start(15);
         body.set_margin_end(15);
-        let source = section(&body, "Source reported by decoder");
-        let processing = section(&body, "Processing");
-        let accepted = section(&body, "Accepted output transport");
-        let graph = section(&body, "Output route and PipeWire graph");
+        let current = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let inactive = value_label();
+        inactive.set_label("No active playback path.");
+        inactive.add_css_class("dim-label");
+        body.append(&inactive);
+        body.append(&current);
+        let source = section(&current, "Source reported by decoder");
+        let processing = section(&current, "Processing");
+        let accepted = section(&current, "Accepted output transport");
+        let graph = section(&current, "Output route and PipeWire graph");
         let warning_note = value_label();
         warning_note.set_label(
             "A matching stream format does not verify that a physical DAC received unaltered audio.",
         );
         warning_note.add_css_class("dim-label");
-        body.append(&warning_note);
+        current.append(&warning_note);
 
         let warnings = gtk::Box::new(gtk::Orientation::Vertical, 5);
         let warning_text = section(&warnings, "Check the current path");
@@ -361,6 +376,8 @@ impl Dialog {
             window.clone(),
             Self {
                 window: window.downgrade(),
+                current,
+                inactive,
                 source,
                 processing,
                 accepted,
@@ -376,6 +393,8 @@ impl Dialog {
     }
 
     fn show(&self, path: &Readout) {
+        self.current.set_visible(path.active);
+        self.inactive.set_visible(!path.active);
         self.source.set_label(
             &path
                 .source
@@ -544,6 +563,7 @@ mod tests {
             ..Default::default()
         };
         let observed = Readout::from_snapshot(&snapshot);
+        assert!(observed.active);
         assert_eq!(observed.source, Some(source));
         assert_eq!(observed.accepted, Some(wire));
         assert_eq!(observed.warnings.len(), 3);
@@ -557,6 +577,7 @@ mod tests {
             reason: "Synthetic rejected clock".into(),
         }));
         let rejected = Readout::from_snapshot(&snapshot);
+        assert!(!rejected.active);
         assert_eq!(rejected.source, None);
         assert_eq!(rejected.accepted, None);
         assert_eq!(rejected.graph, None);
