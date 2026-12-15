@@ -4,6 +4,7 @@ mod files;
 #[cfg(feature = "medialib")]
 mod library;
 mod playback;
+mod preferences;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
 
@@ -156,7 +157,6 @@ fn run(
     if !headless {
         ddb_gtk4::initialize().map_err(|err| error(format!("cannot initialize GTK: {err}")))?;
     }
-    let selected = output_kind(selection)?;
     let stop = Arc::new(AtomicBool::new(false));
     let raise = Arc::new(AtomicBool::new(false));
     let paths = ddb_core::config::Paths::resolve(None).ok();
@@ -166,26 +166,7 @@ fn run(
         .transpose()?
         .unwrap_or_default();
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
-    let mut audio_options = ddb_audio::PlaybackOptions::default();
-    if let Some(output) = prefs.components.get("output") {
-        audio_options.device = output
-            .get("device")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned);
-        audio_options.dsd_mode = match output.get("dsd_mode").and_then(|v| v.as_str()) {
-            Some("native") => ddb_audio::DsdMode::Native,
-            Some("dop") => ddb_audio::DsdMode::Dop,
-            _ => ddb_audio::DsdMode::Auto,
-        };
-        if !matches!(audio_options.dsd_mode, ddb_audio::DsdMode::Auto)
-            && audio_options.device.is_none()
-        {
-            return Err(error(
-                "Native DSD and DoP require an explicit output device",
-            ));
-        }
-    }
+    let (selected, audio_options) = preferences::audio_setup(selection, &prefs)?;
     let (player, state_path) = match state_path {
         Some(path) => match Player::load_session(&path) {
             Ok(player) => (player, Some(path)),
@@ -235,6 +216,14 @@ fn run(
         #[cfg(feature = "gtk4")]
         {
             let front = files::GtkFiles::new(player.clone());
+            let front = if let Some(paths) = &paths {
+                front.with_preferences(preferences::Settings::new(
+                    paths.preferences.clone(),
+                    selected,
+                ))
+            } else {
+                front
+            };
             #[cfg(feature = "medialib")]
             let front = if let Some(paths) = paths {
                 front.with_library(library::MediaLibrary::start(paths, &prefs, stop.clone()))

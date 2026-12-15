@@ -11,6 +11,11 @@ pub enum FileRequest {
     OpenPlaylist(PathBuf),
     Add(Vec<PathBuf>),
     NewTab,
+    PreferencesLoad,
+    PreferencesDevices {
+        backend: AudioBackend,
+    },
+    PreferencesSave(PreferencesValues),
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryGroups {
@@ -48,7 +53,50 @@ pub enum FileReply {
         dirty: bool,
     },
     Loss(usize),
+    Preferences(PreferencesSnapshot),
+    PreferencesDevices(Vec<DeviceChoice>),
     LibraryGroups(Vec<LibraryGroup>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioBackend {
+    Auto,
+    PipeWire,
+    Alsa,
+    Null,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DsdSetting {
+    Auto,
+    Native,
+    Dop,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreferencesValues {
+    pub backend: AudioBackend,
+    pub device: Option<String>,
+    pub dsd: DsdSetting,
+    pub resume_paused: bool,
+    pub scan_library_on_startup: bool,
+    pub follow_library_links: bool,
+    pub notifications: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreferencesSnapshot {
+    pub values: PreferencesValues,
+    pub backends: Vec<AudioBackend>,
+    pub current_backend: AudioBackend,
+    pub medialib_available: bool,
+    pub notifications_available: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceChoice {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Clone, Debug)]

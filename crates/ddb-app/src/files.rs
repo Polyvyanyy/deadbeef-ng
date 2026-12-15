@@ -92,6 +92,7 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 pub struct GtkFiles {
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
+    preferences: Option<crate::preferences::Settings>,
     #[cfg(feature = "medialib")]
     library: Option<std::sync::Arc<crate::library::MediaLibrary>>,
 }
@@ -102,9 +103,15 @@ impl GtkFiles {
         Self {
             player,
             files: std::sync::Mutex::new(()),
+            preferences: None,
             #[cfg(feature = "medialib")]
             library: None,
         }
+    }
+
+    pub fn with_preferences(mut self, settings: crate::preferences::Settings) -> Self {
+        self.preferences = Some(settings);
+        self
     }
     #[cfg(feature = "medialib")]
     pub fn with_library(mut self, library: std::sync::Arc<crate::library::MediaLibrary>) -> Self {
@@ -127,6 +134,25 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         let p = self.player.as_ref();
         let operation = || -> io::Result<FileReply> {
             match request {
+                FileRequest::PreferencesLoad => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return Ok(FileReply::Preferences(prefs.load()?));
+                }
+                FileRequest::PreferencesDevices { backend } => {
+                    return Ok(FileReply::PreferencesDevices(
+                        crate::preferences::Settings::devices(backend)?,
+                    ));
+                }
+                FileRequest::PreferencesSave(values) => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    prefs.save(values)?;
+                }
                 FileRequest::Inspect { tab } => {
                     return Ok(FileReply::Info {
                         source: p.playlist_path(tab),
