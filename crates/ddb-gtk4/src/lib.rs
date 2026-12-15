@@ -1,6 +1,7 @@
 //! GTK front end. Only commands and immutable state cross into the player.
 #![forbid(unsafe_code)]
 
+pub mod abx_control;
 mod appearance;
 mod artwork;
 mod bookmarks;

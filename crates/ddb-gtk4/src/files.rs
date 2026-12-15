@@ -823,6 +823,11 @@ pub struct MigrationPreview {
 }
 
 pub trait FileControl: Send + Sync {
+    /// Optional service for an explicitly started blind PCM comparison.
+    fn abx(&self) -> Option<Arc<dyn crate::abx_control::AbxControl>> {
+        None
+    }
+
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
 
