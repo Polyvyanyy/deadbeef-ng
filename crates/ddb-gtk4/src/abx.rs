@@ -155,7 +155,7 @@ impl Dialog {
             "The comparison uses the same excerpt length and a common listening position. It requires local, seekable mono or stereo PCM at matching native sample rates and channel layouts. No conversion or resampling is performed.",
         ));
         setup.append(&note(
-            "The excerpts are loudness-matched. Starting the test replaces ordinary playback; closing it does not restart playback.",
+            "The excerpts are loudness-matched. Stop ordinary playback before starting. Closing this comparison leaves playback stopped.",
         ));
         let output = note("Checking the configured output…");
         setup.append(&output);
@@ -348,15 +348,20 @@ impl Dialog {
             let response = gio::spawn_blocking(move || service.start(source, excerpt, running))
                 .await
                 .unwrap_or_else(|_| Err("Could not prepare the comparison.".into()));
-            let Some(this) = weak.upgrade().filter(|this| this.still_current(&cancel)) else {
+            // A backend refusal may mark the request cancelled before replying.
+            // Only losing ownership (for example, Close) discards its error.
+            let Some(this) = weak.upgrade().filter(|this| this.owns(&cancel)) else {
                 return;
             };
             this.busy.set(false);
             match response {
-                Ok(view) => this.listen(view),
-                Err(reason) => {
+                Ok(view) if !cancel.load(Ordering::Acquire) => this.listen(view),
+                response => {
                     cancel.store(true, Ordering::Release);
                     this.token.take();
+                    let reason = response
+                        .err()
+                        .unwrap_or_else(|| "The comparison was cancelled before starting.".into());
                     this.setup_status.set_label(&reason);
                     this.update_setup();
                 }
@@ -364,14 +369,28 @@ impl Dialog {
         });
     }
 
-    fn still_current(&self, token: &Arc<AtomicBool>) -> bool {
+    fn owns(&self, token: &Arc<AtomicBool>) -> bool {
         !self.closed.get()
-            && !token.load(Ordering::Acquire)
             && self
                 .token
                 .borrow()
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, token))
+    }
+
+    fn still_current(&self, token: &Arc<AtomicBool>) -> bool {
+        self.owns(token) && !token.load(Ordering::Acquire)
+    }
+
+    fn terminal(&self, token: &Arc<AtomicBool>) {
+        token.store(true, Ordering::Release);
+        self.pending_seek.set(None);
+        if let Some(panel) = self.listening.borrow().as_ref() {
+            panel
+                .status
+                .set_label("The comparison stopped. Close this window before starting another.");
+            panel.disable();
+        }
     }
 
     fn cancel(&self) {
@@ -396,7 +415,7 @@ impl Dialog {
             let Some(token) = this.token.borrow().clone() else {
                 return glib::ControlFlow::Break;
             };
-            if !this.still_current(&token)
+            if !this.owns(&token)
                 || this
                     .observed
                     .get()
@@ -404,17 +423,16 @@ impl Dialog {
             {
                 return glib::ControlFlow::Break;
             }
+            if token.load(Ordering::Acquire) {
+                this.terminal(&token);
+                return glib::ControlFlow::Break;
+            }
             if !this.busy.get() {
                 match this.service.latest(&token) {
                     Ok(Some(view)) => this.render(view),
                     Ok(None) => {}
                     Err(_) => {
-                        if let Some(panel) = this.listening.borrow().as_ref() {
-                            panel.status.set_label("The comparison stopped. Close this window before starting another.");
-                            panel.disable();
-                        }
-                        // Request output release even when observation fails.
-                        token.store(true, Ordering::Release);
+                        this.terminal(&token);
                         return glib::ControlFlow::Break;
                     }
                 }
@@ -451,10 +469,14 @@ impl Dialog {
         glib::MainContext::default().spawn_local(async move {
             let running = token.clone();
             let response = gio::spawn_blocking(move || service.act(running, action)).await;
-            let Some(this) = weak.upgrade().filter(|this| this.still_current(&token)) else {
+            let Some(this) = weak.upgrade().filter(|this| this.owns(&token)) else {
                 return;
             };
             this.busy.set(false);
+            if token.load(Ordering::Acquire) {
+                this.terminal(&token);
+                return;
+            }
             match response {
                 Ok(Ok(view)) => {
                     if let Some(panel) = this.listening.borrow().as_ref() {
@@ -774,6 +796,7 @@ mod tests {
 
     struct Fake {
         pending: bool,
+        reject: bool,
         started: Mutex<Option<(AbxSource, AbxExcerptRequest, Arc<AtomicBool>)>>,
         calls: Mutex<Vec<AbxAction>>,
         view: Mutex<AbxView>,
@@ -782,8 +805,13 @@ mod tests {
 
     impl Fake {
         fn new(pending: bool) -> Arc<Self> {
+            Self::with_rejection(pending, false)
+        }
+
+        fn with_rejection(pending: bool, reject: bool) -> Arc<Self> {
             Arc::new(Self {
                 pending,
+                reject,
                 started: Mutex::default(),
                 calls: Mutex::default(),
                 view: Mutex::new(report()),
@@ -811,6 +839,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .replace((source, request, cancel.clone()));
+            if self.reject {
+                cancel.store(true, Ordering::Release);
+                return Err("Selected tracks have different native PCM rates.".into());
+            }
             if self.pending {
                 let limit = Instant::now() + Duration::from_secs(4);
                 while Instant::now() < limit && !cancel.load(Ordering::Acquire) {
@@ -966,6 +998,58 @@ mod tests {
         );
         await_gtk(|| waiting.observed_cancel.load(Ordering::Acquire));
         assert!(dialog.listening.borrow().is_none());
+
+        let stopped = Fake::new(false);
+        let (window, active) = Dialog::build(
+            None,
+            stopped.clone(),
+            AbxSource::Tracks([target(1), target(2)]),
+        );
+        window.present();
+        active.check_capabilities();
+        await_gtk(|| active.start.is_sensitive());
+        active.start.emit_clicked();
+        await_gtk(|| active.listening.borrow().is_some());
+        let external = stopped.started.lock().unwrap().as_ref().unwrap().2.clone();
+        external.store(true, Ordering::Release);
+        await_gtk(|| {
+            active
+                .listening
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .status
+                .label()
+                .contains("comparison stopped")
+        });
+        assert!(!active
+            .listening
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .replay
+            .is_sensitive());
+        window.close();
+
+        let refused = Fake::with_rejection(false, true);
+        let (window, rejected) =
+            Dialog::build(None, refused, AbxSource::Tracks([target(1), target(2)]));
+        window.present();
+        rejected.check_capabilities();
+        await_gtk(|| rejected.start.is_sensitive());
+        rejected.start.emit_clicked();
+        await_gtk(|| {
+            rejected
+                .setup_status
+                .label()
+                .contains("different native PCM rates")
+        });
+        assert!(
+            rejected.start.is_sensitive()
+                && !rejected.busy.get()
+                && rejected.listening.borrow().is_none()
+        );
+        window.close();
 
         let (window, single) = Dialog::build(None, waiting, AbxSource::Peq(target(1)));
         window.present();
