@@ -306,8 +306,13 @@ impl Plot {
         cr.set_font_size(11.0);
         cr.rectangle(left, top, w, h);
         cr.stroke()?;
-        cr.move_to(11.0, top + 4.0);
-        cr.show_text("Hz")?;
+        cr.save()?;
+        cr.translate(11.0, top + h * 0.5);
+        cr.rotate(-std::f64::consts::FRAC_PI_2);
+        let title = "Frequency (Hz)";
+        cr.move_to(-cr.text_extents(title)?.width() * 0.5, 0.0);
+        cr.show_text(title)?;
+        cr.restore()?;
 
         let frequency_ticks = if h > 210.0 { 5 } else { 3 };
         for tick in 0..=frequency_ticks {
@@ -375,7 +380,7 @@ impl Plot {
             cr.move_to(legend_left + 17.0, bottom - fraction * h + 4.0);
             cr.show_text(&text)?;
         }
-        cr.move_to(legend_left - 2.0, bottom + 17.0);
+        cr.move_to(legend_left, bottom + 34.0);
         cr.show_text("dBFS")?;
         Ok(())
     }
@@ -454,6 +459,7 @@ fn dialog(
     footer.append(&close);
     root.append(&footer);
     window.set_child(Some(&root));
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&close));
 
     let cancel = Arc::new(AtomicBool::new(false));
     let requested = cancel.clone();
