@@ -1,0 +1,106 @@
+{
+  "cookie-factory-0.3.3": {
+    "files": {
+      "COPYRIGHT": {
+        "sha256": "fac95e33eb175ff151cde39e3f7ad52292e6acf83db22bef30d3bfad417a8846",
+        "url": "https://raw.githubusercontent.com/rust-bakery/cookie-factory/d36b805dbd7dd65f2df947235c5bcc573afe2c76/.reuse/dep5"
+      },
+      "MIT.txt": {
+        "sha256": "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de",
+        "url": "https://raw.githubusercontent.com/rust-bakery/cookie-factory/d36b805dbd7dd65f2df947235c5bcc573afe2c76/LICENSES/MIT.txt"
+      }
+    },
+    "revision": "d36b805dbd7dd65f2df947235c5bcc573afe2c76"
+  },
+  "dasp_frame-0.11.0": {
+    "files": {
+      "LICENSE-APACHE": {
+        "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
+        "url": "https://raw.githubusercontent.com/RustAudio/dasp/221b81038c528bf3fc364a8ab5cc4b2e52f7dbfc/LICENSE-APACHE"
+      },
+      "LICENSE-MIT": {
+        "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0",
+        "url": "https://raw.githubusercontent.com/RustAudio/dasp/221b81038c528bf3fc364a8ab5cc4b2e52f7dbfc/LICENSE-MIT"
+      }
+    },
+    "revision": "221b81038c528bf3fc364a8ab5cc4b2e52f7dbfc"
+  },
+  "dasp_sample-0.11.0": {
+    "files": {
+      "LICENSE-APACHE": {
+        "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
+        "url": "https://raw.githubusercontent.com/RustAudio/dasp/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE"
+      },
+      "LICENSE-MIT": {
+        "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0",
+        "url": "https://raw.githubusercontent.com/RustAudio/dasp/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-MIT"
+      }
+    },
+    "revision": "97c3bb9b2363c0b46ac1633858bf1054fd02a980"
+  },
+  "lofty-0.22.2": {
+    "files": {
+      "LICENSE-APACHE": {
+        "sha256": "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551",
+        "url": "https://raw.githubusercontent.com/Serial-ATA/lofty-rs/4c5f3e221ab98296801368601874cc4993c1f647/LICENSE-APACHE"
+      },
+      "LICENSE-MIT": {
+        "sha256": "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176",
+        "url": "https://raw.githubusercontent.com/Serial-ATA/lofty-rs/4c5f3e221ab98296801368601874cc4993c1f647/LICENSE-MIT"
+      }
+    },
+    "revision": "4c5f3e221ab98296801368601874cc4993c1f647"
+  },
+  "lofty_attr-0.11.1": {
+    "files": {
+      "LICENSE-APACHE": {
+        "sha256": "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551",
+        "url": "https://raw.githubusercontent.com/Serial-ATA/lofty-rs/0d42d626b8a1bf40cce0d47a49ce65076dcf9db1/LICENSE-APACHE"
+      },
+      "LICENSE-MIT": {
+        "sha256": "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176",
+        "url": "https://raw.githubusercontent.com/Serial-ATA/lofty-rs/0d42d626b8a1bf40cce0d47a49ce65076dcf9db1/LICENSE-MIT"
+      }
+    },
+    "revision": "0d42d626b8a1bf40cce0d47a49ce65076dcf9db1"
+  },
+  "ogg_pager-0.7.0": {
+    "files": {
+      "LICENSE-APACHE": {
+        "sha256": "33ee463a651c2dd0417e68e97d97c811c7bb19280c2116bff9906fe8d2718551",
+        "url": "https://raw.githubusercontent.com/Serial-ATA/lofty-rs/da78c442469bb892a95a0132f2f62a975b18506a/LICENSE-APACHE"
+      },
+      "LICENSE-MIT": {
+        "sha256": "0884e92e74c08412d08bb7cbd121e3c09cbf2ae357972440b06f81b3305b0176",
+        "url": "https://raw.githubusercontent.com/Serial-ATA/lofty-rs/da78c442469bb892a95a0132f2f62a975b18506a/LICENSE-MIT"
+      }
+    },
+    "revision": "da78c442469bb892a95a0132f2f62a975b18506a"
+  },
+  "symphonia-0.5.5": {
+    "files": {
+      "LICENSE": {
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE"
+      }
+    },
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "winapi-import-libraries-0.4.0": {
+    "archive_sha256": {
+      "winapi-i686-pc-windows-gnu-0.4.0": "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "winapi-x86_64-pc-windows-gnu-0.4.0": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+    },
+    "files": {
+      "LICENSE-APACHE": {
+        "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+        "url": "https://raw.githubusercontent.com/retep998/winapi-rs/30ed8e3b86f4a8a55e68865843c19800f57bcd7f/LICENSE-APACHE"
+      },
+      "LICENSE-MIT": {
+        "sha256": "5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219",
+        "url": "https://raw.githubusercontent.com/retep998/winapi-rs/30ed8e3b86f4a8a55e68865843c19800f57bcd7f/LICENSE-MIT"
+      }
+    },
+    "revision": "30ed8e3b86f4a8a55e68865843c19800f57bcd7f"
+  }
+}

@@ -1,0 +1,80 @@
+pkgname=deadbeef-rs
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Modular audio player for Linux'
+arch=('x86_64')
+license=('Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND CDLA-Permissive-2.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0 AND Unlicense')
+depends=('gtk4' 'libpipewire' 'alsa-lib' 'hicolor-icon-theme')
+makedepends=('rust' 'clang' 'pkgconf' 'python')
+checkdepends=('appstream-glib' 'desktop-file-utils')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP') # Replace with updpkgsums for the local archive before building.
+
+_ffmpeg="${DEADBEEF_RS_FFMPEG:-0}"
+if [[ $_ffmpeg == 1 ]]; then
+    depends+=('ffmpeg')
+fi
+
+prepare() {
+    cd "$srcdir/$pkgname-$pkgver"
+    if [[ ${sha256sums[0]} == SKIP ]]; then
+        printf '%s\n' 'Run updpkgsums for the local source archive before building.' >&2
+        return 1
+    fi
+    unset RUSTUP_TOOLCHAIN
+    local target
+    target=$(rustc -vV | sed -n 's/^host: //p')
+    [[ -n $target ]] || return 1
+    cargo fetch --locked --target "$target"
+    # The MSRV audit reads metadata for all locked targets, not just the host.
+    cargo fetch --locked
+}
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    unset RUSTUP_TOOLCHAIN
+    export CARGO_INCREMENTAL=0
+    local features=()
+    if [[ $_ffmpeg == 1 ]]; then
+        features=(--features ffmpeg-extra)
+    fi
+    cargo build --package ddb-app --frozen --release "${features[@]}"
+}
+
+check() {
+    cd "$srcdir/$pkgname-$pkgver"
+    unset RUSTUP_TOOLCHAIN
+    export CARGO_INCREMENTAL=0
+    "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --version
+    "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --help
+    python scripts/check-msrv.py --offline
+    env -u DISPLAY -u WAYLAND_DISPLAY cargo test --release --frozen --workspace -- --skip live_pipewire
+    if [[ $_ffmpeg == 1 ]]; then
+        cargo test --release --frozen -p ddb-app --features ffmpeg-extra -- --skip live_pipewire
+    fi
+    desktop-file-validate assets/deadbeef-rs.desktop assets/deadbeef-rs-enqueue.desktop
+    appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    unset RUSTUP_TOOLCHAIN
+    install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" "$pkgdir/usr/bin/deadbeef-rs"
+    local notices=()
+    if [[ $_ffmpeg == 1 ]]; then
+        notices=(--feature ffmpeg-extra)
+    fi
+    python packaging/collect-licenses.py --rust-notices arch "${notices[@]}" \
+        "$pkgdir/usr/share/licenses/$pkgname/third-party"
+    install -Dm0644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+    install -Dm0644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+    install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm0644 assets/deadbeef-rs.desktop "$pkgdir/usr/share/applications/deadbeef-rs.desktop"
+    install -Dm0644 assets/deadbeef-rs-enqueue.desktop "$pkgdir/usr/share/applications/deadbeef-rs-enqueue.desktop"
+    install -Dm0644 assets/io.github.deadbeef_rs.metainfo.xml "$pkgdir/usr/share/metainfo/io.github.deadbeef_rs.metainfo.xml"
+    install -Dm0644 assets/deadbeef-rs.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/deadbeef-rs.svg"
+    install -Dm0644 assets/deadbeef-rs.1 "$pkgdir/usr/share/man/man1/deadbeef-rs.1"
+    install -Dm0644 assets/completions/deadbeef-rs.bash "$pkgdir/usr/share/bash-completion/completions/deadbeef-rs"
+    install -Dm0644 assets/completions/_deadbeef-rs "$pkgdir/usr/share/zsh/site-functions/_deadbeef-rs"
+    install -Dm0644 assets/completions/deadbeef-rs.fish "$pkgdir/usr/share/fish/vendor_completions.d/deadbeef-rs.fish"
+}
