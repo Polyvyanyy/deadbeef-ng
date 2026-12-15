@@ -291,6 +291,7 @@ struct State {
     failed: BTreeSet<EntryId>,
     recent: VecDeque<HistoryEntry>,
     history_cursor: Option<usize>,
+    history_from: Option<u64>,
     undo: VecDeque<Edit>,
     redo: VecDeque<Edit>,
     closed: bool,
@@ -330,6 +331,7 @@ impl State {
             failed: BTreeSet::new(),
             recent: VecDeque::new(),
             history_cursor: None,
+            history_from: None,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             closed: false,
@@ -590,20 +592,32 @@ impl State {
         self.playhead.seekable = false;
         self.playhead.status = PlaybackStatus::Buffering;
         self.paused_pending = false;
-        self.playing = Some(entry.clone());
+        self.playing = Some(entry);
+        self.history_from = note.then_some(self.playhead.position_frames);
         if note {
             self.history_cursor = None;
-            self.recent.push_back(HistoryEntry {
-                entry,
-                timestamp: std::time::SystemTime::now(),
-            });
-            if self.recent.len() > LOG_LIMIT {
-                self.recent.pop_front();
-            }
         }
     }
 
+    fn note_playback(&mut self) {
+        if self.history_from.take().is_none() {
+            return;
+        }
+        let Some(entry) = self.playing.clone() else {
+            return;
+        };
+        self.recent.push_back(HistoryEntry {
+            entry,
+            timestamp: std::time::SystemTime::now(),
+        });
+        if self.recent.len() > LOG_LIMIT {
+            self.recent.pop_front();
+        }
+        self.history_cursor = Some(self.recent.len() - 1);
+    }
+
     fn stop(&mut self) {
+        self.history_from = None;
         self.terminal_retry = None;
         self.restoring_saved = false;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
@@ -916,9 +930,7 @@ impl State {
             }
             Command::Next => self.advance(false),
             Command::Prev => {
-                let position = self
-                    .history_cursor
-                    .unwrap_or_else(|| self.recent.len().saturating_sub(1));
+                let position = self.history_cursor.unwrap_or(self.recent.len());
                 if let Some(index) = position.checked_sub(1) {
                     if let Some(history) = self.recent.get(index) {
                         let entry = history.entry.clone();
@@ -942,6 +954,9 @@ impl State {
                     .length_frames
                     .map_or(target, |limit| target.min(limit));
                 self.playhead.position_frames = target;
+                if self.history_from.is_some() {
+                    self.history_from = Some(target);
+                }
                 self.notify(Event::Seeked {
                     epoch,
                     position_frames: target,
@@ -1580,7 +1595,7 @@ impl Player {
             state.resume = None;
             return Ok(false);
         };
-        state.play(entry, false);
+        state.play(entry, true);
         state.restoring_saved = true;
         if always_paused || saved.paused {
             state.playhead.status = PlaybackStatus::Paused;
@@ -1637,6 +1652,23 @@ impl Player {
         }
         state.failed.clear();
         state.restoring_saved = false;
+        if state.playhead.status == PlaybackStatus::Buffering || state.paused_pending {
+            let old_rate = state.playhead.rate_hz;
+            state.history_from = state.history_from.map(|from| {
+                if !seekable {
+                    return 0;
+                }
+                // The backend may rebase a saved seek into a different decoder clock.
+                // That position correction is not playback progress.
+                let mapped = if old_rate == 0 || old_rate == rate_hz {
+                    from
+                } else {
+                    u64::try_from(u128::from(from) * u128::from(rate_hz) / u128::from(old_rate))
+                        .unwrap_or(u64::MAX)
+                };
+                length_frames.map_or(mapped, |len| mapped.min(len.saturating_sub(1)))
+            });
+        }
         state.playhead.rate_hz = rate_hz;
         state.playhead.length_frames = length_frames;
         state.playhead.seekable = seekable;
@@ -1653,10 +1685,18 @@ impl Player {
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
             return false;
         }
-        state.playhead.position_frames = state
+        let position = state
             .playhead
             .length_frames
             .map_or(frames, |total| frames.min(total));
+        state.playhead.position_frames = position;
+        if let Some(from) = state.history_from {
+            if state.playhead.status != PlaybackStatus::Playing {
+                state.history_from = Some(position);
+            } else if position == frames && position > from {
+                state.note_playback();
+            }
+        }
         state.changed();
         true
     }
@@ -1665,6 +1705,20 @@ impl Player {
         let mut state = self.lock();
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
             return false;
+        }
+        // A short, bounded segment can finish between two position reports.
+        // Gapless CUE can report that completion before a separate ready event.
+        if !state.restoring_saved
+            && matches!(
+                state.playhead.status,
+                PlaybackStatus::Playing | PlaybackStatus::Buffering
+            )
+            && state
+                .history_from
+                .zip(state.playhead.length_frames)
+                .is_some_and(|(from, end)| end > from)
+        {
+            state.note_playback();
         }
         state.notify(Event::Ended { epoch });
         state.advance(true);
@@ -2031,6 +2085,92 @@ mod tests {
                 assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_skips_unplayed_rows_and_previous_replays_without_appending() -> io::Result<()> {
+        let player = Player::new();
+        let songs = player.snapshot().active.unwrap();
+        let ids = insert_named(&player, songs, &["A", "Bad", "B", "C"]);
+        let other = player.create_tab("Other")?;
+        insert_named(&player, other, &["D"]);
+        let history = || {
+            player
+                .history()
+                .iter()
+                .map(|played| played.entry.id)
+                .collect::<Vec<_>>()
+        };
+        let current = || player.snapshot().playhead;
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let first = current().epoch;
+        assert!(player.report_ready(first, 44_100, Some(1_000), true));
+        assert!(player.report_position(first, 0));
+        assert!(player.report_position(first, 1_001));
+        assert!(history().is_empty());
+        assert!(player.report_position(first, 1));
+        assert!(player.report_ready(first, 44_100, Some(1_000), true));
+        assert!(player.report_position(first, 2));
+        assert_eq!(history(), [ids[0]]);
+        assert!(player.report_ended(first));
+
+        let bad_media = current();
+        assert_eq!(bad_media.entry, Some(ids[1]));
+        assert!(player.report_ready(bad_media.epoch, 44_100, Some(1_000), true));
+        assert!(player.report_position(bad_media.epoch, 0));
+        assert!(player.report_error(bad_media.epoch, "decoder failed before playback"));
+        assert!(!player.report_position(bad_media.epoch, 20));
+        assert_eq!(current().entry, Some(ids[2]));
+        assert_eq!(history(), [ids[0]]);
+
+        player.apply(Command::Select {
+            tab: other,
+            entries: vec![],
+        })?;
+        player.apply(Command::SetShuffle(ShuffleMode::Tracks))?;
+        player.apply(Command::Prev)?;
+        assert_eq!(current().entry, Some(ids[0]));
+        let replay = current().epoch;
+        assert!(player.report_ready(replay, 44_100, Some(1_000), true));
+        assert!(player.report_position(replay, 1));
+        assert_eq!(history(), [ids[0]]);
+        player.apply(Command::PlayEntry(ids[2]))?;
+        let second = current().epoch;
+        assert!(player.report_ready(second, 44_100, Some(1_000), true));
+        assert!(player.report_position(second, 1));
+        assert_eq!(history(), [ids[0], ids[2]]);
+        player.apply(Command::Prev)?;
+        assert_eq!(current().entry, Some(ids[0]));
+        assert_eq!(history(), [ids[0], ids[2]]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_bounded_gapless_segment_counts_without_a_position_poll() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let mut first = ddb_playlist::uri_track("image.flac");
+        first.key.range = ddb_plugin_api::TrackRange::new(0, Some(2))?;
+        let mut second = first.clone();
+        second.key.range = ddb_plugin_api::TrackRange::new(2, Some(4))?;
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![first, second],
+        })?;
+        player.apply(Command::Play)?;
+        let a = player.snapshot().playhead;
+        assert!(player.report_ready(a.epoch, 44_100, Some(2), true));
+        assert!(player.report_ended(a.epoch));
+        let b = player.snapshot().playhead;
+        assert_eq!(b.status, PlaybackStatus::Buffering);
+        assert!(player.report_ended(b.epoch));
+        let history = player.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(Some(history[0].entry.id), a.entry);
+        assert_eq!(Some(history[1].entry.id), b.entry);
+        assert!(!player.report_ended(b.epoch));
         Ok(())
     }
 

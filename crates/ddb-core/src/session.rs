@@ -533,6 +533,49 @@ mod tests {
     }
 
     #[test]
+    fn paused_session_and_seek_offsets_do_not_count_as_playback() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session.json");
+        let source = Player::new();
+        source.apply(Command::Insert {
+            tab: PlaylistId(1),
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("track.wav")],
+        })?;
+        source.apply(Command::Play)?;
+        let before = source.snapshot().playhead;
+        assert!(source.report_ready(before.epoch, 48_000, Some(48_000), true));
+        assert!(source.report_position(before.epoch, 100));
+        assert_eq!(source.history().len(), 1);
+        source.save_session(&path)?;
+
+        for paused in [true, false] {
+            let restored = Player::load_session(&path)?;
+            assert!(restored.resume_saved(paused)?);
+            let epoch = restored.snapshot().playhead.epoch;
+            assert!(restored.report_ready(epoch, 96_000, Some(96_000), true));
+            assert!(restored.report_position(epoch, 200));
+            assert_eq!(restored.history().len(), 1);
+            if paused {
+                assert!(restored.report_position(epoch, 201));
+                assert_eq!(restored.history().len(), 1);
+                restored.apply(Command::Play)?;
+            }
+            restored.apply(Command::Seek {
+                epoch,
+                target: SeekTarget::AbsoluteFrames(400),
+            })?;
+            assert!(restored.report_position(epoch, 400));
+            assert_eq!(restored.history().len(), 1);
+            assert!(restored.report_position(epoch, 401));
+            assert_eq!(restored.history().len(), 2);
+            assert!(restored.report_position(epoch, 402));
+            assert_eq!(restored.history().len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn save_as_target_persists_per_tab() {
         let dir = tempfile::tempdir().unwrap();
         let player = Player::new();
