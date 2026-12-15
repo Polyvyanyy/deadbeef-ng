@@ -32,7 +32,7 @@ mod playback;
 pub use playback::EqOverrideRemoval;
 pub use playback::{
     DsdMode, PcmProcessingSnapshot, PcmStages, Playback, PlaybackError, PlaybackOptions,
-    PlaybackPosition, PlaybackSegment, PlaybackStatus,
+    PlaybackPosition, PlaybackSegment, PlaybackStatus, ReplayGainEvidence,
 };
 
 mod fallback;

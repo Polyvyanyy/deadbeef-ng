@@ -70,8 +70,8 @@ pub struct PlaybackPosition {
 }
 
 /// Observed PCM stages on the application's side of the selected output.
-/// This is not an exhaustive chain: segment-local SuperEQ, ReplayGain and
-/// software volume are not reported here.
+/// This is not an exhaustive chain: segment-local SuperEQ and software
+/// volume are not reported here. ReplayGain has a separate evidence field.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PcmStages {
     pub parametric_eq: bool,
@@ -82,6 +82,22 @@ pub struct PcmStages {
     pub resampler: bool,
     /// The integer quantizer's mode, never an inferred property of the sink.
     pub dither: Option<DitherMode>,
+}
+
+/// Evidence of a non-unity ReplayGain multiplier in submitted PCM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayGainEvidence {
+    /// No altered direct PCM sample confirmed in this epoch. This includes
+    /// bypass, silence, unity gain and a unity multiplier with a clip guard.
+    NotObserved,
+    /// This path has stateful PCM processing or an armed randomized
+    /// quantizer, so it is not tracked. This does not say whether ReplayGain
+    /// was enabled or used.
+    Untracked,
+    /// At least one submitted direct PCM frame differed from the same
+    /// frame without ReplayGain in the chosen wire format. This observation
+    /// remains true for the epoch, regardless of later entries or settings.
+    Applied,
 }
 
 /// Stage observations for one open transport epoch. This does not describe
@@ -98,6 +114,8 @@ pub struct PcmProcessingSnapshot {
     /// Format pre-roll and underrun fills alone do not qualify. In particular
     /// this is not a claim about heard sound or each individual queued frame.
     pub submitted: PcmStages,
+    /// Conservative proof for the direct non-unity ReplayGain multiplier.
+    pub replaygain: ReplayGainEvidence,
 }
 
 /// One track's physical frames with independent authored silence before them.
@@ -332,6 +350,26 @@ fn append_s32(dst: &mut Vec<u8>, value: i32, wire: WireEncoding) {
     }
 }
 
+// Compare the direct, deterministic wire sample at the same software volume.
+// The gain stage is not responsible for differences due to dither or latency.
+fn changed_by_replaygain(before: f64, after: f64, source: Encoding, wire: WireEncoding) -> bool {
+    if before == after || !before.is_finite() || !after.is_finite() {
+        return false;
+    }
+    if wire == WireEncoding::F32Le {
+        if source == Encoding::F32 {
+            (before as f32) != (after as f32)
+        } else {
+            sample_f32(scaled_int(before)) != sample_f32(scaled_int(after))
+        }
+    } else {
+        integer_wire_bits(wire).is_some_and(|bits| {
+            let shift = 32 - bits;
+            (scaled_int(before) >> shift) != (scaled_int(after) >> shift)
+        })
+    }
+}
+
 struct Session {
     decoder: Box<dyn Decoder>,
     source: Format,
@@ -356,6 +394,8 @@ struct Session {
     dither_mode: Option<DitherMode>,
     direct_output_dithered: bool,
     first_dithered_frame: Option<u64>,
+    output_replaygain_frame: Option<usize>,
+    first_replaygain_frame: Option<u64>,
     submitted_frames: u64,
     eq: Option<SuperEq>,
     peq: Option<ParametricEq>,
@@ -500,6 +540,8 @@ impl Session {
             dither,
             direct_output_dithered: false,
             first_dithered_frame: None,
+            output_replaygain_frame: None,
+            first_replaygain_frame: None,
             submitted_frames: 0,
             eq,
             peq,
@@ -547,11 +589,22 @@ impl Session {
             .first_dithered_frame
             .filter(|&frame| frame < self.submitted_frames)
             .and(self.dither_mode);
+        let replaygain = if self.float_processing() || self.dither.is_some() {
+            ReplayGainEvidence::Untracked
+        } else if self
+            .first_replaygain_frame
+            .is_some_and(|frame| frame < self.submitted_frames)
+        {
+            ReplayGainEvidence::Applied
+        } else {
+            ReplayGainEvidence::NotObserved
+        };
         PcmProcessingSnapshot {
             epoch,
             wire: self.wire,
             prepared,
             submitted,
+            replaygain,
         }
     }
 
@@ -638,6 +691,21 @@ impl Session {
         let volume_adjusted = !effects.bit_perfect && (*gain != 1.0 || requested_gain != 1.0);
         let modified = volume_adjusted || !replay.is_identity();
         let float_processing = self.float_processing();
+        let mut observe_replaygain = !float_processing
+            && self.dither.is_none()
+            && self.first_replaygain_frame.is_none()
+            && replay.has_nonunity_gain();
+        let (source_encoding, wire_encoding) = (self.source.encoding, self.wire.encoding);
+        let mut apply_gain = |original: f64, volume: f64, frame_index: usize| {
+            let scaled = replay.apply(original) * volume;
+            if observe_replaygain
+                && changed_by_replaygain(original * volume, scaled, source_encoding, wire_encoding)
+            {
+                self.output_replaygain_frame = Some(frame_index);
+                observe_replaygain = false;
+            }
+            scaled
+        };
         let mut volume = || {
             if volume_adjusted {
                 *gain += (requested_gain - *gain) * ramp;
@@ -657,11 +725,15 @@ impl Session {
                     .is_some_and(|q| valid_bits > q.target_bits());
                 self.direct_output_dithered =
                     !float_processing && self.dither.is_some() && (modified || narrowing);
-                for frame in self.decoded_i32[..count * channels].chunks_exact(channels) {
+                for (frame_index, frame) in self.decoded_i32[..count * channels]
+                    .chunks_exact(channels)
+                    .enumerate()
+                {
                     let volume = volume();
                     for (channel, &value) in frame.iter().enumerate() {
                         if float_processing || modified || narrowing {
-                            let scaled = replay.apply(f64::from(value) / 2_147_483_648.0) * volume;
+                            let scaled =
+                                apply_gain(f64::from(value) / 2_147_483_648.0, volume, frame_index);
                             if float_processing {
                                 self.pcm.push(scaled as f32);
                             } else {
@@ -680,7 +752,10 @@ impl Session {
             Encoding::F32 => {
                 // A quantizer only exists for an integer transport.
                 self.direct_output_dithered = !float_processing && self.dither.is_some();
-                for frame in self.decoded_f32[..count * channels].chunks_exact(channels) {
+                for (frame_index, frame) in self.decoded_f32[..count * channels]
+                    .chunks_exact(channels)
+                    .enumerate()
+                {
                     let volume = volume();
                     for (channel, &value) in frame.iter().enumerate() {
                         if !modified
@@ -690,7 +765,7 @@ impl Session {
                             self.output.extend_from_slice(&value.to_le_bytes());
                             continue;
                         }
-                        let scaled = replay.apply(f64::from(value)) * volume;
+                        let scaled = apply_gain(f64::from(value), volume, frame_index);
                         if float_processing {
                             self.pcm.push(scaled as f32);
                         } else if self.wire.encoding == WireEncoding::F32Le {
@@ -860,7 +935,17 @@ impl Session {
                 {
                     self.first_dithered_frame = Some(first);
                 }
-                self.output_sent += written * self.wire.frame_bytes();
+                let frame_bytes = self.wire.frame_bytes();
+                if self.first_replaygain_frame.is_none() {
+                    if let Some(offset) = self
+                        .output_replaygain_frame
+                        .and_then(|frame| frame.checked_sub(self.output_sent / frame_bytes))
+                        .filter(|&offset| offset < written)
+                    {
+                        self.first_replaygain_frame = Some(first.saturating_add(offset as u64));
+                    }
+                }
+                self.output_sent += written * frame_bytes;
                 if self.output_sent < self.output.len() {
                     break;
                 }
@@ -868,6 +953,7 @@ impl Session {
             self.output.clear();
             self.output_sent = 0;
             self.direct_output_dithered = false;
+            self.output_replaygain_frame = None;
             if self.finalized {
                 self.producer.finish();
                 break;
@@ -2392,6 +2478,7 @@ mod tests {
             );
             playback.set_visualization_enabled(true);
             playback.set_rate_override(Some(48_000)).unwrap();
+            playback.set_replaygain(EntryId(1), replaygain_preamp(6.0), &TagMap::new());
             playback
                 .set_equalizer(
                     Some(EntryId(1)),
@@ -2431,6 +2518,10 @@ mod tests {
             assert!(!playback.parametric_eq_active());
             assert!(!playback.convolver_active());
             let pos = playback.poll().unwrap();
+            assert_eq!(
+                playback.pcm_processing().unwrap().replaygain,
+                ReplayGainEvidence::NotObserved
+            );
             assert_eq!(
                 playback.pcm_processing().unwrap().submitted,
                 PcmStages::default()
@@ -3178,6 +3269,239 @@ mod tests {
                 );
             }
             assert_eq!(trace.wire.len(), 128 * usize::from(channels) * 4);
+        }
+    }
+
+    fn replaygain_preamp(gain: f64) -> ReplayGain {
+        ReplayGain {
+            mode: ReplayGainMode::Track,
+            processing: ReplayGainProcessing::Gain,
+            missing_preamp_db: gain,
+            ..ReplayGain::default()
+        }
+    }
+
+    #[test]
+    fn replaygain_evidence_waits_for_the_first_changed_frame_within_a_queued_block() {
+        let sink = Harness {
+            quantum_frames: Some(40),
+            ..Harness::default()
+        };
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                buffer_ms: 10,
+                pause_release: Duration::ZERO,
+                ..PlaybackOptions::default()
+            },
+        );
+        let mut samples = vec![0.25; 1600];
+        samples[480..1000].fill(0.0);
+        playback.set_replaygain(EntryId(2), replaygain_preamp(-6.0), &TagMap::new());
+        playback
+            .play_sequence(
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 1,
+                    samples,
+                    at: 0,
+                }),
+                &[
+                    (EntryId(1), TrackRange::new(0, Some(480)).unwrap()),
+                    (EntryId(2), TrackRange::new(480, Some(1600)).unwrap()),
+                ],
+            )
+            .unwrap();
+        for i in 0..=25 {
+            let position = playback.poll().unwrap();
+            assert_eq!(position.absolute_frames, i * 40);
+            assert_eq!(
+                playback.pcm_processing().unwrap().replaygain,
+                ReplayGainEvidence::NotObserved
+            );
+        }
+        assert_eq!(playback.poll().unwrap().absolute_frames, 1040);
+        let applied = playback.pcm_processing().unwrap();
+        assert_eq!(applied.replaygain, ReplayGainEvidence::Applied);
+        let bytes = trace.lock().unwrap().wire.clone();
+        let sample =
+            |frame: usize| f32::from_le_bytes(bytes[frame * 4..frame * 4 + 4].try_into().unwrap());
+        assert_eq!((sample(479), sample(480), sample(999)), (0.25, 0.0, 0.0));
+        assert_eq!(sample(1000), (0.25 * ddb_dsp::db_to_linear(-6.0)) as f32);
+        assert_eq!(trace.lock().unwrap().opens, 1);
+        playback.pause().unwrap();
+        assert_eq!(playback.pcm_processing().unwrap(), applied);
+        playback.poll().unwrap();
+        assert_eq!(playback.pcm_processing(), None);
+        playback.resume().unwrap();
+        assert_ne!(playback.pcm_processing().unwrap().epoch, applied.epoch);
+        assert_eq!(
+            playback.pcm_processing().unwrap().replaygain,
+            ReplayGainEvidence::NotObserved
+        );
+        playback.seek(560).unwrap();
+        assert_eq!(
+            playback.pcm_processing().unwrap().replaygain,
+            ReplayGainEvidence::NotObserved
+        );
+    }
+
+    #[test]
+    fn replaygain_evidence_does_not_light_during_format_preroll() {
+        let sink = Harness {
+            quantum_frames: Some(48),
+            ..Harness::default()
+        };
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        playback.set_format_preroll_ms(1).unwrap();
+        let constant = |rate| {
+            Box::new(FloatPcm {
+                rate,
+                channels: 1,
+                samples: vec![0.125; 240],
+                at: 0,
+            })
+        };
+        playback
+            .play(EntryId(1), constant(44_100), TrackRange::default())
+            .unwrap();
+        wait_eof(&mut playback);
+        playback.set_replaygain(EntryId(2), replaygain_preamp(6.0), &TagMap::new());
+        playback
+            .play(EntryId(2), constant(48_000), TrackRange::default())
+            .unwrap();
+        playback.poll().unwrap();
+        let prefix = playback.poll().unwrap();
+        assert_eq!((prefix.position_frames, prefix.underrun_frames), (0, 0));
+        assert_eq!(trace.lock().unwrap().wire, [0; 48 * 4]);
+        assert_eq!(
+            playback.pcm_processing().unwrap().replaygain,
+            ReplayGainEvidence::NotObserved
+        );
+        assert_eq!(playback.poll().unwrap().position_frames, 48);
+        assert_eq!(
+            playback.pcm_processing().unwrap().replaygain,
+            ReplayGainEvidence::Applied
+        );
+        wait_eof(&mut playback);
+        assert_eq!(playback.pcm_processing(), None);
+    }
+
+    #[test]
+    fn replaygain_evidence_excludes_unity_limit_only_silence_and_untracked_stages() {
+        assert!(!changed_by_replaygain(
+            1.0 / 32_768.0,
+            1.01 / 32_768.0,
+            Encoding::S32 { valid_bits: 16 },
+            WireEncoding::S16Le
+        )); // the direct result still truncates to the same integer code
+        for (signal, settings, mode, equivalent, expected, first_sample) in [
+            (
+                0.25,
+                replaygain_preamp(0.0),
+                0,
+                false,
+                ReplayGainEvidence::NotObserved,
+                0.25,
+            ),
+            (
+                0.0,
+                replaygain_preamp(6.0),
+                0,
+                false,
+                ReplayGainEvidence::NotObserved,
+                0.0,
+            ),
+            (
+                1.5,
+                ReplayGain {
+                    processing: ReplayGainProcessing::PreventClipping,
+                    ..replaygain_preamp(0.0)
+                },
+                0,
+                false,
+                ReplayGainEvidence::NotObserved,
+                1.0,
+            ),
+            (
+                0.25,
+                replaygain_preamp(-6.0),
+                0,
+                true,
+                ReplayGainEvidence::NotObserved,
+                0.25,
+            ),
+            (
+                0.25,
+                replaygain_preamp(-6.0),
+                1,
+                false,
+                ReplayGainEvidence::Untracked,
+                0.0,
+            ),
+            (
+                0.25,
+                replaygain_preamp(-6.0),
+                2,
+                false,
+                ReplayGainEvidence::Untracked,
+                0.0,
+            ),
+            (
+                0.25,
+                replaygain_preamp(-6.0),
+                3,
+                false,
+                ReplayGainEvidence::Applied,
+                0.0,
+            ),
+        ] {
+            let sink = Harness {
+                reject_encoding: (mode >= 2).then_some(WireEncoding::F32Le),
+                ..Harness::default()
+            };
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+            if mode == 1 {
+                playback
+                    .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -1 dB").unwrap()))
+                    .unwrap();
+            }
+            if mode == 2 {
+                playback.set_dither_mode(DitherMode::Tpdf).unwrap();
+            }
+            playback.set_bit_perfect(equivalent).unwrap();
+            playback.set_replaygain(EntryId(1), settings, &TagMap::new());
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(FloatPcm {
+                        rate: 48_000,
+                        channels: 1,
+                        samples: vec![signal; 64],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            playback.poll().unwrap();
+            assert_eq!(playback.poll().unwrap().position_frames, 7);
+            assert_eq!(playback.pcm_processing().unwrap().replaygain, expected);
+            if mode == 0 {
+                let wire = &trace.lock().unwrap().wire;
+                assert_eq!(
+                    f32::from_le_bytes(wire[..4].try_into().unwrap()),
+                    first_sample
+                );
+            } else if mode == 3 {
+                let wire = &trace.lock().unwrap().wire;
+                assert_eq!(
+                    i32::from_le_bytes(wire[..4].try_into().unwrap()),
+                    (0.25 * 10_f64.powf(-6.0 / 20.0) * 2_147_483_648.0).round() as i32
+                );
+            }
         }
     }
 

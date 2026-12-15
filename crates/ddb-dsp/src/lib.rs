@@ -77,6 +77,12 @@ impl ReplayGainAdjustment {
         self.factor == 1.0 && !self.prevent_clipping
     }
 
+    /// Whether the resolved multiplier itself is non-unity, independently
+    /// of any sample clipping guard.
+    pub fn has_nonunity_gain(self) -> bool {
+        self.factor != 1.0
+    }
+
     pub fn apply(self, sample: f64) -> f64 {
         let sample = sample * self.factor;
         if self.prevent_clipping {
