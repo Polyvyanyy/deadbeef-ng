@@ -4,6 +4,7 @@
 mod design;
 pub mod files;
 pub mod layout;
+mod library;
 pub mod model;
 
 use ddb_core::{Command, Control, PlaybackStatus, SeekTarget};
@@ -140,7 +141,12 @@ pub fn run_with_files(
             .child(&tabs)
             .build();
         panel.append(&tab_scroll);
-        panel.append(&design::surface(&window, &model, control.clone()));
+        panel.append(&design::surface(
+            &window,
+            &model,
+            control.clone(),
+            files.clone(),
+        ));
         panel.append(&seek);
         panel.append(&status);
         let updating = Rc::new(Cell::new(false));

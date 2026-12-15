@@ -92,6 +92,8 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 pub struct GtkFiles {
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
+    #[cfg(feature = "medialib")]
+    library: Option<std::sync::Arc<crate::library::MediaLibrary>>,
 }
 
 #[cfg(feature = "gtk4")]
@@ -100,7 +102,14 @@ impl GtkFiles {
         Self {
             player,
             files: std::sync::Mutex::new(()),
+            #[cfg(feature = "medialib")]
+            library: None,
         }
+    }
+    #[cfg(feature = "medialib")]
+    pub fn with_library(mut self, library: std::sync::Arc<crate::library::MediaLibrary>) -> Self {
+        self.library = Some(library);
+        self
     }
 }
 
@@ -128,6 +137,50 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     p.open_playlist(&path)?;
                 }
                 FileRequest::Add(paths) => add(p, paths, true)?,
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryAdd(path) => self
+                    .library
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("media library is unavailable"))?
+                    .add(&path)?,
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryRescan => self
+                    .library
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("media library is unavailable"))?
+                    .scan(),
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryGroups {
+                    albums,
+                    filter,
+                    offset,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return Ok(FileReply::LibraryGroups(
+                        library.groups(albums, &filter, offset),
+                    ));
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibrarySelect {
+                    albums,
+                    groups,
+                    play,
+                } => {
+                    self.library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?
+                        .select(p, albums, &groups, play)?;
+                }
+                #[cfg(not(feature = "medialib"))]
+                FileRequest::LibraryAdd(_)
+                | FileRequest::LibraryRescan
+                | FileRequest::LibraryGroups { .. }
+                | FileRequest::LibrarySelect { .. } => {
+                    return Err(io::Error::other("media library is unavailable"));
+                }
                 FileRequest::NewTab => {
                     p.create_tab("New playlist")?;
                 }

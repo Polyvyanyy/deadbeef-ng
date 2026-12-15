@@ -10,6 +10,8 @@ use std::{cell::RefCell, io::Read, rc::Rc, sync::Arc};
 struct View {
     editor: Rc<RefCell<Editor>>,
     player: Arc<dyn Control>,
+    files: Option<Arc<dyn crate::files::FileControl>>,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
     choices: glib::WeakRef<gtk::DropDown>,
@@ -158,6 +160,13 @@ fn render(node: &Node, view: &View) -> gtk::Widget {
             }
             bar.upcast()
         }
+        Kind::LibraryTree | Kind::CoverGrid => match (&view.files, view.window.upgrade()) {
+            (Some(files), Some(window)) => {
+                crate::library::panel(&window, files.clone(), matches!(node.kind, Kind::CoverGrid))
+                    .upcast()
+            }
+            _ => gtk::Label::new(Some("No media library service")).upcast(),
+        },
         Kind::TrackProperties | Kind::Lyrics | Kind::PlaylistBrowser => {
             let label = gtk::Label::builder()
                 .xalign(0.0)
@@ -241,6 +250,7 @@ pub fn surface(
     window: &gtk::ApplicationWindow,
     model: &PlaylistModel,
     player: Arc<dyn Control>,
+    files: Option<Arc<dyn crate::files::FileControl>>,
 ) -> gtk::Box {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
@@ -300,6 +310,8 @@ pub fn surface(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
         )),
         player,
+        files,
+        window: window.downgrade(),
         model: model.clone(),
         content: content.downgrade(),
         choices: choices.downgrade(),

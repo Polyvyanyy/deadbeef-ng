@@ -20,13 +20,13 @@ pub struct Root {
     pub follow_links: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Library {
     files: BTreeMap<PathBuf, Vec<File>>,
     pub offline: BTreeSet<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct File {
     path: PathBuf,
     uri: String,

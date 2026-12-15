@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod files;
+#[cfg(feature = "medialib")]
+mod library;
 mod playback;
 
 use ddb_cli::{
@@ -161,7 +163,7 @@ fn run(
         .map(|paths| ddb_core::config::Preferences::load(&paths.preferences))
         .transpose()?
         .unwrap_or_default();
-    let state_path = paths.map(|paths| paths.session);
+    let state_path = paths.as_ref().map(|paths| paths.session.clone());
     let mut audio_options = ddb_audio::PlaybackOptions::default();
     if let Some(output) = prefs.components.get("output") {
         audio_options.device = output
@@ -220,7 +222,14 @@ fn run(
     } else {
         #[cfg(feature = "gtk4")]
         {
-            let front = Arc::new(files::GtkFiles::new(player.clone()));
+            let front = files::GtkFiles::new(player.clone());
+            #[cfg(feature = "medialib")]
+            let front = if let Some(paths) = paths {
+                front.with_library(library::MediaLibrary::start(paths, &prefs, stop.clone()))
+            } else {
+                front
+            };
+            let front = Arc::new(front);
             let code = ddb_gtk4::run_with_files(player.clone(), stop.clone(), raise, Some(front));
             if code.value() == 0 {
                 Ok(())

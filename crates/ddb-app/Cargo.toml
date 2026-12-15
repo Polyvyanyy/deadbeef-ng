@@ -11,18 +11,21 @@ name = "deadbeef-rs"
 path = "src/main.rs"
 
 [features]
-default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray"]
+default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray", "medialib"]
 cli = []
 dsd = ["dep:ddb-dsd"]
 ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
 gtk4 = ["dep:ddb-gtk4"]
 mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
+medialib = ["gtk4", "dep:ddb-medialib", "dep:ddb-desktop", "dep:serde_json"]
 pipewire = ["dep:ddb-output-pipewire"]
 alsa = ["dep:ddb-output-alsa"]
 null-output = ["dep:ddb-output-null"]
 
 [dependencies]
+ddb-medialib = { path = "../ddb-medialib", optional = true }
+serde_json = { version = "1", optional = true }
 ddb-core = { path = "../ddb-core" }
 ddb-playlist = { path = "../ddb-playlist" }
 ddb-vfs = { path = "../ddb-vfs" }

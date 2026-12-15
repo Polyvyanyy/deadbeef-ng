@@ -11,6 +11,18 @@ pub enum FileRequest {
     OpenPlaylist(PathBuf),
     Add(Vec<PathBuf>),
     NewTab,
+    LibraryAdd(PathBuf),
+    LibraryRescan,
+    LibraryGroups {
+        albums: bool,
+        filter: String,
+        offset: usize,
+    },
+    LibrarySelect {
+        albums: bool,
+        groups: Vec<String>,
+        play: bool,
+    },
     Save(SaveRequest),
     Close {
         tab: PlaylistId,
@@ -36,6 +48,14 @@ pub enum FileReply {
         dirty: bool,
     },
     Loss(usize),
+    LibraryGroups(Vec<LibraryGroup>),
+}
+
+#[derive(Clone, Debug)]
+pub struct LibraryGroup {
+    pub key: String,
+    pub track_count: usize,
+    pub artwork: Option<PathBuf>,
 }
 
 pub trait FileControl: Send + Sync {
@@ -43,7 +63,10 @@ pub trait FileControl: Send + Sync {
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
 }
 
-async fn ask(service: Arc<dyn FileControl>, request: FileRequest) -> Result<FileReply, String> {
+pub(crate) async fn ask(
+    service: Arc<dyn FileControl>,
+    request: FileRequest,
+) -> Result<FileReply, String> {
     gio::spawn_blocking(move || service.execute(request))
         .await
         .map_err(|_| "file operation did not finish".to_owned())?
