@@ -25,6 +25,8 @@ pub enum FileRequest {
         backend: AudioBackend,
     },
     PreferencesSave(PreferencesValues),
+    /// Inspect compiled Rust modules and their project notices without opening services.
+    PluginInventory,
     /// Inspect a local WAV impulse response without saving or activating it.
     DspInspectFir(PathBuf),
     DeviceProfileLoad {
@@ -119,6 +121,7 @@ pub enum FileReply {
     },
     Loss(usize),
     Preferences(PreferencesSnapshot),
+    PluginInventory(PluginInventory),
     DspFir(DspFirInfo),
     PreferencesDevices(Vec<DeviceChoice>),
     DeviceProfile {
@@ -222,6 +225,36 @@ impl std::fmt::Debug for SpectrogramData {
 pub struct DsdSpectrogramInfo {
     pub source_bit_rate_hz: u32,
     pub cutoff_hz: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginInventory {
+    pub modules: Vec<PluginInfo>,
+    pub version: String,
+    pub license_expression: String,
+    pub mit_license: String,
+    pub apache_license: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub info: String,
+    pub settings: Option<PluginSettingsPage>,
+    /// The requested startup route is not evidence of a connected output.
+    pub startup_output: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginSettingsPage {
+    Sound,
+    Playback,
+    Dsp,
+    Interface,
+    Library,
+    Network,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
