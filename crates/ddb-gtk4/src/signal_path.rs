@@ -352,11 +352,12 @@ struct Dialog {
 
 impl Dialog {
     fn new(owner: &gtk::ApplicationWindow) -> (gtk::Window, Self) {
+        let (width, height) = crate::preferences::preference_size(owner);
         let window = gtk::Window::builder()
             .title("Signal Path")
             .transient_for(owner)
-            .default_width(660)
-            .default_height(470)
+            .default_width(width.min(660))
+            .default_height(height.min(470))
             .build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
