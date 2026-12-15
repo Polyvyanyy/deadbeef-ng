@@ -1,7 +1,10 @@
-//! Read-only preview of explicitly supplied DeaDBeeF migration inputs.
+//! Read-only preview and planning for explicitly supplied DeaDBeeF migration inputs.
 use crate::{tf, LoopMode, ShuffleMode};
 use ddb_plugin_api::{PlaylistFormat, Track};
 use std::{collections::BTreeMap, io, path::Path};
+
+mod plan;
+pub use plan::{plan, ApplyPlan, PlanError, PreferenceField, Selection};
 
 const CONFIG_LIMIT: usize = 512 * 1024;
 const PRESET_LIMIT: usize = 4096;
@@ -103,11 +106,25 @@ pub struct EqualizerPreset {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewOnly {
+    RepeatAndShuffle,
+    TitleFormatting,
+    Columns,
+    RawEqualizer,
+    EqualizerPreset,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Warning {
+    /// Available for comparison, but not eligible for this settings plan.
+    PreviewOnly(PreviewOnly),
     IgnoredConfigRows(usize),
     UnsupportedPreference(&'static str),
     InvalidColumns(&'static str),
-    InvalidColumn { group: &'static str, index: usize },
+    InvalidColumn {
+        group: &'static str,
+        index: usize,
+    },
     UnsupportedEqualizerValue,
     InvalidEqualizerPreset,
     InvalidPlaylist(usize),
@@ -156,6 +173,10 @@ pub fn preview(sources: Sources<'_>) -> io::Result<Preview> {
         staged.eq_preset = parse_preset(data);
         if staged.eq_preset.is_none() {
             staged.warnings.push(Warning::InvalidEqualizerPreset);
+        } else {
+            staged
+                .warnings
+                .push(Warning::PreviewOnly(PreviewOnly::EqualizerPreset));
         }
     }
     for (source_index, input) in sources.playlists.iter().enumerate() {
@@ -283,6 +304,20 @@ fn parse_config(text: &str, staged: &mut Preview) {
             preamp,
             bands,
         });
+        warnings.push(Warning::PreviewOnly(PreviewOnly::RawEqualizer));
+    }
+    let prefs = &staged.preferences;
+    if prefs.repeat.is_some() || prefs.shuffle.is_some() {
+        warnings.push(Warning::PreviewOnly(PreviewOnly::RepeatAndShuffle));
+    }
+    if prefs.titlebar_playing.is_some()
+        || prefs.titlebar_stopped.is_some()
+        || prefs.playlist_group_by.is_some()
+    {
+        warnings.push(Warning::PreviewOnly(PreviewOnly::TitleFormatting));
+    }
+    if !staged.playlist_columns.is_empty() || !staged.search_columns.is_empty() {
+        warnings.push(Warning::PreviewOnly(PreviewOnly::Columns));
     }
 }
 
@@ -428,7 +463,13 @@ mod tests {
         assert_eq!(format.compile()?.render(&context)?.text, " Snow ");
         let sort = column.sort_format.as_ref().unwrap();
         assert_eq!(sort.compile()?.render(&context)?.text, "snow");
-        assert!(staged.warnings.is_empty());
+        assert_eq!(
+            staged.warnings,
+            [
+                Warning::PreviewOnly(PreviewOnly::TitleFormatting),
+                Warning::PreviewOnly(PreviewOnly::Columns),
+            ]
+        );
         Ok(())
     }
 
@@ -509,9 +550,199 @@ mod tests {
                     group: "gtkui.columns.search",
                     index: 0
                 },
+                Warning::PreviewOnly(PreviewOnly::RawEqualizer),
+                Warning::PreviewOnly(PreviewOnly::RepeatAndShuffle),
+                Warning::PreviewOnly(PreviewOnly::TitleFormatting),
+                Warning::PreviewOnly(PreviewOnly::Columns),
+                Warning::PreviewOnly(PreviewOnly::EqualizerPreset),
             ]
         );
         assert!(!format!("{staged:?}").contains("synthetic-private-value"));
+        Ok(())
+    }
+
+    #[test]
+    fn migration_plan_merges_only_selected_settings_and_is_idempotent() -> io::Result<()> {
+        use crate::config::Preferences;
+        use PreferenceField::*;
+
+        let config = concat!(
+            "resume_last_session 1\n",
+            "resume_always_paused 1\n",
+            "playlist.stop_after_current_reset 0\n",
+            "playlist.stop_after_queue_reset 1\n",
+            "notify.enable 1\n",
+            "playback.loop 2\n",
+            "eq.preamp 2.1\n",
+            "gtkui.titlebar_playing_tf %title%\n",
+            "unrecognized.key missing\n",
+        );
+        let staged = preview(Sources {
+            config: Some(config.as_bytes()),
+            ..Sources::default()
+        })?;
+        let unchanged = staged.clone();
+        let mut current = Preferences::default();
+        current.set(None, "resume_previous_session", false.into());
+        current.set(None, "resume_paused", false.into());
+        current.set(None, "stop_after_track_once", false.into());
+        current.set(None, "stop_after_queue_once", false.into());
+        current.set(None, "other", serde_json::json!({"untouched": [1, null]}));
+        current.set(Some("desktop"), "other", "retain".into());
+        current.set(Some("another-component"), "enabled", true.into());
+        let original = current.clone();
+
+        let empty = plan(&staged, &Selection::default(), &current, &[]).unwrap();
+        assert_eq!(empty.preferences, current);
+        assert!(empty.changed_preferences.is_empty());
+        assert!(empty.new_playlists.is_empty());
+
+        let selection = Selection {
+            preferences: [
+                ResumePreviousSession,
+                StopAfterTrackOnce,
+                DesktopNotifications,
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let changes = plan(&staged, &selection, &current, &[]).unwrap();
+        assert_eq!(
+            changes.changed_preferences,
+            [ResumePreviousSession, DesktopNotifications]
+        );
+        let mut expected = original.clone();
+        expected.set(None, "resume_previous_session", true.into());
+        expected.set(Some("desktop"), "notifications", true.into());
+        assert_eq!(changes.preferences, expected);
+        assert_eq!(current, original);
+        assert_eq!(staged, unchanged);
+        let repeat = plan(&staged, &selection, &changes.preferences, &[]).unwrap();
+        assert_eq!(repeat.preferences, changes.preferences);
+        assert!(repeat.changed_preferences.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_plan_does_not_implicitly_change_resume() -> io::Result<()> {
+        use crate::config::Preferences;
+        use PreferenceField::*;
+
+        let staged = preview(Sources {
+            config: Some(b"resume_last_session 0\nresume_always_paused 1\n"),
+            ..Default::default()
+        })?;
+        let current = Preferences::default();
+        let paused_only = Selection {
+            preferences: [ResumeAlwaysPaused].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan(&staged, &paused_only, &current, &[]).err(),
+            Some(PlanError::SelectResumePreviousSession)
+        );
+        let paired = Selection {
+            preferences: [ResumePreviousSession, ResumeAlwaysPaused].into(),
+            ..Default::default()
+        };
+        let changes = plan(&staged, &paired, &current, &[]).unwrap();
+        assert_eq!(
+            changes.preferences.core["resume_previous_session"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            changes.preferences.core["resume_paused"].as_bool(),
+            Some(true)
+        );
+        let mut explicit = Preferences::default();
+        explicit.set(None, "resume_previous_session", false.into());
+        let changes = plan(&staged, &paused_only, &explicit, &[]).unwrap();
+        assert_eq!(changes.changed_preferences, [ResumeAlwaysPaused]);
+        assert_eq!(
+            changes.preferences.core["resume_previous_session"].as_bool(),
+            Some(false)
+        );
+        let absent = Selection {
+            preferences: [ResumePreviousSession, DesktopNotifications].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan(&staged, &absent, &current, &[]).err(),
+            Some(PlanError::UnavailablePreference(DesktopNotifications))
+        );
+        assert_eq!(current, Preferences::default());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_plan_adds_only_selected_non_duplicate_playlist_contents() -> io::Result<()> {
+        use crate::{config::Preferences, Command, Control, PlaybackStatus, Player};
+
+        let bytes = synthetic_dbpl();
+        let staged = preview(Sources {
+            playlists: &[
+                DbplInput {
+                    path: Path::new("/source/lists/Shared title.dbpl"),
+                    bytes: &bytes,
+                },
+                DbplInput {
+                    path: Path::new("/source/lists/Unselected.dbpl"),
+                    bytes: &bytes,
+                },
+                DbplInput {
+                    path: Path::new("/different/lists/Shared title.dbpl"),
+                    bytes: &bytes,
+                },
+                DbplInput {
+                    path: Path::new("/different/lists/Shared title.dbpl"),
+                    bytes: &bytes,
+                },
+                DbplInput {
+                    path: Path::new("/source/lists/Incomplete.dbpl"),
+                    bytes: b"DBPL",
+                },
+            ],
+            ..Sources::default()
+        })?;
+        let player = Player::new();
+        let add = |playlist: &ImportedPlaylist| -> io::Result<()> {
+            let tab = player.create_tab(&playlist.name)?;
+            player.apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: playlist.tracks.clone(),
+            })
+        };
+        add(&staged.playlists[0])?;
+        let current = player.snapshot();
+        let prefs = Preferences::default();
+        let selection = Selection {
+            playlists: [0, 2, 3].into(),
+            ..Default::default()
+        };
+        let changes = plan(&staged, &selection, &prefs, &current.tabs).unwrap();
+        assert_eq!(changes.preferences, prefs);
+        assert_eq!(changes.duplicate_playlists, [0, 3]);
+        assert_eq!(changes.new_playlists, [staged.playlists[2].clone()]);
+        assert_eq!(player.snapshot(), current);
+
+        let unavailable = Selection {
+            playlists: [2, 4].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan(&staged, &unavailable, &prefs, &current.tabs).err(),
+            Some(PlanError::UnavailablePlaylist(4))
+        );
+
+        // Simulate the caller creating the proposed new tab, without disk or playback.
+        add(&changes.new_playlists[0])?;
+        let applied = player.snapshot();
+        assert_eq!(applied.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(&applied.tabs[..current.tabs.len()], current.tabs.as_ref());
+        let repeat = plan(&staged, &selection, &changes.preferences, &applied.tabs).unwrap();
+        assert!(repeat.new_playlists.is_empty());
+        assert_eq!(repeat.duplicate_playlists, [0, 2, 3]);
         Ok(())
     }
 
