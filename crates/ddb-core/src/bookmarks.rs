@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -139,10 +140,12 @@ pub enum Observation {
     Failed,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     source: BookmarkSource,
     frames: u64,
+    #[serde(default)]
+    manual: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,11 +161,57 @@ struct Active {
 }
 
 pub struct Bookmarks {
-    records: VecDeque<Record>,
+    records: Arc<VecDeque<Record>>,
     policy: BookmarkPolicy,
     epoch: Option<u64>,
     active: Option<Active>,
+    store: Arc<()>,
+    revision: u64,
     dirty: bool,
+}
+
+/// Immutable, cheaply captured work for a separate serial persistence writer.
+#[derive(Clone)]
+pub struct BookmarkFlush {
+    records: Arc<VecDeque<Record>>,
+    store: Arc<()>,
+    revision: u64,
+}
+
+/// Confirmation that this particular store revision finished writing.
+pub struct BookmarkCommit {
+    store: Arc<()>,
+    revision: u64,
+}
+
+enum RecordChange {
+    Updated,
+    Unchanged,
+    Full,
+}
+
+impl BookmarkFlush {
+    /// Serialize and commit a snapshot on an I/O thread, in capture order.
+    /// Use one serial writer per file so a slow old write cannot replace a new one.
+    pub fn write_to(&self, path: &Path) -> io::Result<BookmarkCommit> {
+        let data = serde_json::to_vec(&Stored {
+            version: 1,
+            records: self.records.as_ref(),
+        })
+        .map_err(io::Error::other)?;
+        if data.len() as u64 >= MAX_FILE_BYTES {
+            return Err(invalid("bookmark file exceeds its size limit"));
+        }
+        let file = regular_if_present(path)?;
+        write_atomic(file.as_deref().unwrap_or(path), |out| {
+            out.write_all(&data)?;
+            out.write_all(b"\n")
+        })?;
+        Ok(BookmarkCommit {
+            store: self.store.clone(),
+            revision: self.revision,
+        })
+    }
 }
 
 impl Default for Bookmarks {
@@ -177,10 +226,12 @@ impl Bookmarks {
             return Err(invalid("bookmark autosave interval must be positive"));
         }
         Ok(Self {
-            records: VecDeque::new(),
+            records: Arc::new(VecDeque::new()),
             policy,
             epoch: None,
             active: None,
+            store: Arc::new(()),
+            revision: 0,
             dirty: false,
         })
     }
@@ -206,38 +257,46 @@ impl Bookmarks {
         let mut seen = HashSet::new();
         for record in &stored.records {
             record.source.validate()?;
-            if record.frames == 0
+            if (!record.manual && record.frames == 0)
                 || record.frames >= record.source.length_frames
                 || !seen.insert(&record.source.key)
             {
                 return Err(invalid("invalid or duplicate bookmark"));
             }
         }
-        result.records = stored.records;
+        result.records = Arc::new(stored.records);
         Ok(result)
     }
 
-    /// Write a changed snapshot atomically and retain it as dirty on failure.
-    /// Call off the playback / audio thread.
-    pub fn save_if_dirty(&mut self, path: &Path) -> io::Result<bool> {
-        if !self.dirty {
-            return Ok(false);
-        }
-        let data = serde_json::to_vec(&Stored {
-            version: 1,
-            records: &self.records,
+    /// Capture a pending snapshot without JSON encoding or file operations.
+    pub fn flush_snapshot(&self) -> Option<BookmarkFlush> {
+        self.dirty.then(|| BookmarkFlush {
+            records: self.records.clone(),
+            store: self.store.clone(),
+            revision: self.revision,
         })
-        .map_err(io::Error::other)?;
-        if data.len() as u64 >= MAX_FILE_BYTES {
-            return Err(invalid("bookmark file exceeds its size limit"));
+    }
+
+    /// A late commit for an older revision (or another store) cannot clear
+    /// newer work. Failed writes do not produce a commit.
+    pub fn acknowledge_flush(&mut self, commit: &BookmarkCommit) -> bool {
+        if !self.dirty
+            || self.revision != commit.revision
+            || !Arc::ptr_eq(&self.store, &commit.store)
+        {
+            return false;
         }
-        let file = regular_if_present(path)?;
-        write_atomic(file.as_deref().unwrap_or(path), |out| {
-            out.write_all(&data)?;
-            out.write_all(b"\n")
-        })?;
         self.dirty = false;
-        Ok(true)
+        true
+    }
+
+    /// Synchronous convenience for callers already on an I/O thread.
+    pub fn save_if_dirty(&mut self, path: &Path) -> io::Result<bool> {
+        let Some(snapshot) = self.flush_snapshot() else {
+            return Ok(false);
+        };
+        let written = snapshot.write_to(path)?;
+        Ok(self.acknowledge_flush(&written))
     }
 
     /// Offer a relative position for this confirmed source, not a seek request.
@@ -246,8 +305,26 @@ impl Bookmarks {
         self.records
             .iter()
             .find(|record| record.source == *source)
+            .filter(|record| {
+                record.manual
+                    || (self.eligible(source) && self.in_resume_window(source, record.frames))
+            })
             .map(|record| record.frames)
-            .filter(|position| self.eligible(source) && self.in_resume_window(source, *position))
+    }
+
+    /// Mark an explicitly chosen position, including in a short track and
+    /// near its beginning or end, without starting or seeking. Automatic
+    /// progress, seek reports, and EOF cannot overwrite or erase this point.
+    pub fn set_manual(&mut self, source: BookmarkSource, frames: u64) -> io::Result<bool> {
+        source.validate()?;
+        if frames >= source.length_frames {
+            return Err(invalid("manual bookmark must be inside the track range"));
+        }
+        match self.store_point(&source, frames, true) {
+            RecordChange::Updated => Ok(self.mark_changed(true)),
+            RecordChange::Unchanged => Ok(false),
+            RecordChange::Full => Err(invalid("too many manual bookmarks; clear one first")),
+        }
     }
 
     pub fn clear(&mut self, key: &TrackKey) -> bool {
@@ -258,11 +335,14 @@ impl Bookmarks {
         {
             active.position = None;
         }
-        let before = self.records.len();
-        self.records.retain(|record| record.source.key != *key);
-        let changed = self.records.len() != before;
-        self.dirty |= changed;
-        changed
+        let index = self
+            .records
+            .iter()
+            .position(|record| record.source.key == *key);
+        let changed = index
+            .and_then(|index| Arc::make_mut(&mut self.records).remove(index))
+            .is_some();
+        self.mark_changed(changed)
     }
 
     /// Bind a new epoch after confirming the source. Pass None for ineligible
@@ -334,7 +414,14 @@ impl Bookmarks {
         if keep_active {
             self.active = Some(active);
         }
-        self.dirty |= changed;
+        self.mark_changed(changed)
+    }
+
+    fn mark_changed(&mut self, changed: bool) -> bool {
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+            self.dirty = true;
+        }
         changed
     }
 
@@ -358,10 +445,12 @@ impl Bookmarks {
     }
 
     fn clear_source(&mut self, source: &BookmarkSource) -> bool {
-        self.records
+        let index = self
+            .records
             .iter()
-            .position(|record| record.source == *source)
-            .and_then(|i| self.records.remove(i))
+            .position(|record| !record.manual && record.source == *source);
+        index
+            .and_then(|index| Arc::make_mut(&mut self.records).remove(index))
             .is_some()
     }
 
@@ -382,25 +471,40 @@ impl Bookmarks {
                 ))
                 && self.clear_source(source);
         }
-        if let Some(index) = self
+        matches!(self.store_point(source, pos, false), RecordChange::Updated)
+    }
+
+    fn store_point(&mut self, source: &BookmarkSource, frames: u64, manual: bool) -> RecordChange {
+        let existing = self
             .records
             .iter()
-            .position(|record| record.source.key == source.key)
-        {
+            .position(|record| record.source.key == source.key);
+        let remove = if let Some(index) = existing {
             let old = &self.records[index];
-            if old.source == *source && old.frames == pos {
-                return false;
+            if (old.manual && !manual)
+                || (old.source == *source && old.frames == frames && old.manual == manual)
+            {
+                return RecordChange::Unchanged;
             }
-            self.records.remove(index);
+            Some(index)
+        } else if self.records.len() == MAX_RECORDS {
+            let Some(index) = self.records.iter().position(|record| !record.manual) else {
+                return RecordChange::Full;
+            };
+            Some(index)
+        } else {
+            None
+        };
+        let records = Arc::make_mut(&mut self.records);
+        if let Some(index) = remove {
+            records.remove(index);
         }
-        if self.records.len() == MAX_RECORDS {
-            self.records.pop_front();
-        }
-        self.records.push_back(Record {
+        records.push_back(Record {
             source: source.clone(),
-            frames: pos,
+            frames,
+            manual,
         });
-        true
+        RecordChange::Updated
     }
 }
 
@@ -571,15 +675,18 @@ mod tests {
         let media = dir.path().join("fixture.flac");
         fs::write(&media, b"synthetic")?;
         let first = source(&media, key(&media, Some(0), 0, None), RATE, LONG)?;
+        let oldest_auto = source(&media, key(&media, Some(1), 0, None), RATE, LONG)?;
         let mut book = Bookmarks::default();
+        assert!(book.set_manual(first.clone(), 3)?);
         let now = Instant::now();
-        for index in 0..=MAX_RECORDS {
+        for index in 1..=MAX_RECORDS {
             let row = source(&media, key(&media, Some(index as u32), 0, None), RATE, LONG)?;
             assert!(book.begin(index as u64, Some(row), now));
             assert!(book.observe(index as u64, Observation::Seeked(30 * ONE_SEC), now));
         }
         assert_eq!(book.records.len(), MAX_RECORDS);
-        assert_eq!(book.resume_point(&first), None);
+        assert_eq!(book.resume_point(&oldest_auto), None);
+        assert_eq!(book.resume_point(&first), Some(3));
         let recent = source(
             &media,
             key(&media, Some(MAX_RECORDS as u32), 0, None),
@@ -587,6 +694,85 @@ mod tests {
             LONG,
         )?;
         assert_eq!(book.resume_point(&recent), Some(30 * ONE_SEC));
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_worker_receipt_cannot_clear_a_newer_checkpoint() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let media = dir.path().join("fixture.flac");
+        let path = dir.path().join("bookmarks.json");
+        fs::write(&media, b"synthetic one")?;
+        let source = source(&media, key(&media, None, 0, None), RATE, LONG)?;
+        let now = Instant::now();
+        let mut book = Bookmarks::default();
+        assert!(book.begin(1, Some(source.clone()), now));
+        assert!(book.observe(1, Observation::Seeked(20 * ONE_SEC), now));
+        let snapshot = book.flush_snapshot().unwrap();
+        assert!(book.observe(1, Observation::Seeked(25 * ONE_SEC), now));
+        let destination = path.clone();
+        let old_receipt = std::thread::spawn(move || snapshot.write_to(&destination))
+            .join()
+            .unwrap()?;
+        assert!(!book.acknowledge_flush(&old_receipt));
+        assert_eq!(book.resume_point(&source), Some(25 * ONE_SEC));
+        let mut other = Bookmarks::load(&path, BookmarkPolicy::default())?;
+        assert_eq!(other.resume_point(&source), Some(20 * ONE_SEC));
+        assert!(other.set_manual(source.clone(), 24 * ONE_SEC)?);
+        assert!(!other.acknowledge_flush(&old_receipt));
+        assert!(other.flush_snapshot().is_some());
+
+        let new_receipt = book.flush_snapshot().unwrap().write_to(&path)?;
+        assert!(book.acknowledge_flush(&new_receipt));
+        assert!(!book.acknowledge_flush(&old_receipt));
+        assert!(book.flush_snapshot().is_none());
+        assert_eq!(
+            Bookmarks::load(&path, BookmarkPolicy::default())?.resume_point(&source),
+            Some(25 * ONE_SEC)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_manual_points_ignore_auto_thresholds_and_are_not_erased_by_eof() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let media = dir.path().join("fixture.flac");
+        let path = dir.path().join("bookmarks.json");
+        fs::write(&media, b"synthetic one")?;
+        let short = source(&media, key(&media, Some(1), 0, None), RATE, 30 * ONE_SEC)?;
+        let long = source(&media, key(&media, Some(2), 0, None), RATE, LONG)?;
+        let now = Instant::now();
+        let mut book = Bookmarks::default();
+        assert!(!book.begin(1, Some(short.clone()), now));
+        assert!(book.set_manual(short.clone(), 3)?);
+        assert!(!book.set_manual(short.clone(), 3)?);
+        assert!(book.set_manual(short.clone(), 0)?);
+        assert_eq!(book.resume_point(&short), Some(0));
+        assert!(book.set_manual(short.clone(), 3)?);
+        assert!(book.set_manual(short.clone(), 30 * ONE_SEC).is_err());
+
+        assert!(book.set_manual(long.clone(), LONG - 10)?);
+        assert!(book.begin(2, Some(long.clone()), now));
+        assert!(!book.observe(2, Observation::Seeked(20 * ONE_SEC), now));
+        assert!(!book.observe(2, Observation::Ended, now));
+        assert_eq!(book.resume_point(&long), Some(LONG - 10));
+        assert!(book.save_if_dirty(&path)?);
+        let mut imported = Bookmarks::load(&path, BookmarkPolicy::default())?;
+        assert_eq!(imported.resume_point(&short), Some(3));
+        assert!(imported.clear(&short.key));
+        assert_eq!(imported.resume_point(&short), None);
+
+        // Older v1 records lacking the optional manual flag remain automatic.
+        let mut older: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+        for row in older["records"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("manual");
+        }
+        fs::write(&path, serde_json::to_vec(&older).map_err(io::Error::other)?)?;
+        assert_eq!(
+            Bookmarks::load(&path, BookmarkPolicy::default())?.resume_point(&short),
+            None
+        );
         Ok(())
     }
 
