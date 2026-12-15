@@ -103,6 +103,19 @@ impl std::fmt::Display for OutputError {
 
 impl std::error::Error for OutputError {}
 
+/// Facts observed by the output backend. `None` means not known or not checked.
+///
+/// These observations do not establish the physical DAC's format or behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputDiagnostics {
+    /// Observed graph rate, not the transport format requested from the backend.
+    pub graph_rate_hz: Option<u32>,
+    /// Whether the observed sink volume is exactly unity.
+    pub sink_volume_unity: Option<bool>,
+    /// Whether the backend verified a raw link along the path it can observe.
+    pub raw_link_verified: Option<bool>,
+}
+
 /// Control-side operations: no method is called from a render callback.
 pub trait AudioOutput: Send {
     fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError>;
@@ -114,6 +127,10 @@ pub trait AudioOutput: Send {
     fn drain(&mut self) -> Result<(), OutputError>;
     fn stop(&mut self) -> Result<(), OutputError>;
     fn poll_error(&mut self) -> Option<OutputError>;
+    /// Latest control-side observations; backends may leave any field unknown.
+    fn diagnostics(&self) -> OutputDiagnostics {
+        OutputDiagnostics::default()
+    }
 }
 
 /// An in-place, length-preserving PCM stage. Resampling is a separate stage.
