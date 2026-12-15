@@ -758,6 +758,81 @@ fn quicktime_only_alac_chapters_match_probe_and_native_cold_seek() {
 }
 
 #[test]
+#[ignore = "independent Nero AAC and ALAC chapter fixtures require ffmpeg"]
+fn nero_metadata_does_not_authorize_an_ordinary_aac_chapter_seek() {
+    use ddb_decoders::{read_chapters, resolve_chapter_ranges};
+
+    let dir = Scratch::new("nero-aac");
+    let source = dir.0.join("source.wav");
+    let chapters = dir.0.join("chapters.ffmeta");
+    let frames = 96_000;
+    let pcm = waveform(48_000, frames, 2);
+    wav24(&source, &pcm, 48_000, 2);
+    fs::write(
+        &chapters,
+        concat!(
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/48000\nSTART=0\nEND=59311\ntitle=First\n",
+            "[CHAPTER]\nTIMEBASE=1/48000\nSTART=59311\nEND=96000\ntitle=Second\n",
+        ),
+    )
+    .unwrap();
+    for codec in ["alac", "aac"] {
+        let encoded = dir.0.join(format!("{codec}.m4b"));
+        ffi_oracle(
+            &source,
+            &[
+                "-i",
+                chapters.to_str().unwrap(),
+                "-map",
+                "0:a:0",
+                "-map_chapters",
+                "1",
+                "-c:a",
+                codec,
+                "-movie_timescale",
+                "48000",
+                "-f",
+                "mp4",
+            ],
+            &encoded,
+        );
+        let bytes = fs::read(encoded).unwrap();
+        assert!(bytes.windows(4).any(|tag| tag == b"chpl"));
+        let media = || memory_media(bytes.clone());
+        let definitions = read_chapters(media().as_mut(), None).unwrap();
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions[1].title, "Second");
+        let mut whole = PcmFactory.open(media(), Some(0)).unwrap();
+        assert_eq!(whole.total_frames(), Some(u64::from(frames)));
+        let ranges =
+            resolve_chapter_ranges(&definitions, whole.format().rate, whole.total_frames())
+                .unwrap();
+        assert_eq!(ranges[1].range.start, 59_311);
+
+        if codec == "aac" {
+            let mut buffer = [0.0; 2048];
+            assert_eq!(whole.read(AudioMut::F32(&mut buffer)).unwrap(), 1024);
+            assert!(buffer.iter().any(|v| v.abs() > 0.01));
+            for stream in [None, Some(0)] {
+                assert!(matches!(
+                    PcmFactory.open_for_chapters(media(), stream),
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported
+                ));
+            }
+        } else {
+            let mut exact = PcmFactory.open_for_chapters(media(), None).unwrap();
+            exact.seek(ranges[1].range.start).unwrap();
+            let mut buffer = [0; 128];
+            assert_eq!(exact.read(AudioMut::S32(&mut buffer)).unwrap(), 64);
+            assert!(buffer
+                .iter()
+                .copied()
+                .eq(pcm[2 * 59_311..].iter().take(buffer.len()).map(|v| v << 8)));
+        }
+    }
+}
+
+#[test]
 #[ignore = "independent AAC PNS and QuickTime-only chapter fixture requires ffmpeg"]
 fn explicit_aac_range_preserves_native_pns_and_refuses_a_rounded_presentation() {
     use ddb_decoders::{prepare_exact_aac_range, read_chapters};

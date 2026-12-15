@@ -166,7 +166,9 @@ impl PcmFactory {
 
     /// Require an exact chapter-capable timeline for supported Matroska
     /// and Ogg codecs. Matroska signed PCM needs verified physical layout,
-    /// length and sample clock. Whole-file opens keep their separate policy.
+    /// length and sample clock. Ordinary AAC packet seeks are not exact,
+    /// even with Nero chapter timestamps. Whole-file opens keep their
+    /// separate policy.
     pub fn open_for_chapters(
         &self,
         source: Box<dyn Media>,
@@ -277,6 +279,14 @@ impl PcmFactory {
         .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
         let params = track.codec_params.clone();
         let track_id = track.id;
+        // Metadata alone cannot restore the decoder's perceptual noise
+        // substitution state at a cold AAC packet boundary.
+        if require_verified_chapter_seek && params.codec == CODEC_TYPE_AAC {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "AAC chapters require a verified PCM timeline from the beginning",
+            ));
+        }
         if ogg_link.is_some_and(|(kind, _)| kind == ogg_chapters::Codec::Flac)
             && !matches!(params.bits_per_sample, Some(16 | 24))
         {
