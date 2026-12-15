@@ -343,3 +343,6 @@ pub use spectrogram::{analyze_spectrogram, Spectrogram, SpectrogramOptions};
 
 mod live_meter;
 pub use live_meter::{LiveChannelLevel, LiveLevels, LiveMeter};
+
+mod waveform;
+pub use waveform::{analyze_waveform, WaveformColumn, WaveformOptions, WaveformOverview};
