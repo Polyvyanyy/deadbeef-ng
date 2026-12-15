@@ -1,3 +1,4 @@
+use crate::notification_format::{BODY_CHARS, TITLE_CHARS};
 use std::{collections::HashMap, path::Path};
 use zbus::{
     blocking::{Connection, Proxy},
@@ -8,16 +9,18 @@ const DEST: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
 fn markup(text: &str) -> String {
-    text.chars().take(512).fold(String::new(), |mut out, ch| {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\0' => {}
-            ch => out.push(ch),
-        }
-        out
-    })
+    text.chars()
+        .take(BODY_CHARS)
+        .fold(String::new(), |mut out, ch| {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '\0' => {}
+                ch => out.push(ch),
+            }
+            out
+        })
 }
 
 pub struct Notifications {
@@ -47,7 +50,11 @@ impl Notifications {
         if let Some(image) = artwork.and_then(Path::to_str) {
             hints.insert("image-path", Value::from(image));
         }
-        let summary: String = title.chars().filter(|c| *c != '\0').take(160).collect();
+        let summary: String = title
+            .chars()
+            .filter(|c| *c != '\0')
+            .take(TITLE_CHARS)
+            .collect();
         self.replaces = proxy.call(
             "Notify",
             &(
@@ -79,7 +86,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use zbus::zvariant::OwnedValue;
         let log = Arc::new(Mutex::new(Vec::new()));
-        struct Observer(Arc<Mutex<Vec<(u32, String)>>>);
+        type Payload = (u32, String, String);
+        struct Observer(Arc<Mutex<Vec<Payload>>>);
         #[zbus::interface(name = "org.freedesktop.Notifications")]
         impl Observer {
             #[allow(clippy::too_many_arguments)]
@@ -94,8 +102,11 @@ mod tests {
                 hints: HashMap<String, OwnedValue>,
                 expire_timeout: i32,
             ) -> u32 {
-                let _ = (app_name, app_icon, summary, actions, hints, expire_timeout);
-                self.0.lock().unwrap().push((replaces_id, body.into()));
+                let _ = (app_name, app_icon, actions, hints, expire_timeout);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((replaces_id, summary.into(), body.into()));
                 42
             }
         }
@@ -110,10 +121,24 @@ mod tests {
             .unwrap();
         let mut client = Notifications::new().unwrap();
         client.now_playing("One", "A&B", None, 100).unwrap();
-        client.now_playing("Two", "Artist", None, 100).unwrap();
+        let draft = crate::notification_format::Templates {
+            title: "%title% • %artist%".into(),
+            body: "A&B: %album%$crlf()%artist%".into(),
+        };
+        let text = draft.preview().unwrap();
+        client
+            .now_playing(&text.title, &text.body, None, 100)
+            .unwrap();
         assert_eq!(
             *log.lock().unwrap(),
-            [(0, "A&amp;B".into()), (42, "Artist".into())]
+            [
+                (0, "One".into(), "A&amp;B".into()),
+                (
+                    42,
+                    "Sample Track • Sample Artist".into(),
+                    "A&amp;B: Sample Album\nSample Artist".into()
+                )
+            ]
         );
     }
 }

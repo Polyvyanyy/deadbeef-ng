@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 ddb-core = { path = "../ddb-core" }
+ddb-desktop = { path = "../ddb-desktop", default-features = false }
 ddb-plugin-api.workspace = true
 gtk = { package = "gtk4", version = "=0.9.7", features = ["v4_10"] }
 serde = { version = "1", features = ["derive"] }

@@ -632,6 +632,7 @@ name = "ddb-gtk4"
 version = "0.1.0"
 dependencies = [
  "ddb-core",
+ "ddb-desktop",
  "ddb-plugin-api",
  "gtk4",
  "serde",

@@ -494,6 +494,7 @@ pub struct PreferencesValues {
     pub scan_library_on_startup: bool,
     pub follow_library_links: bool,
     pub notifications: bool,
+    pub notification_templates: ddb_desktop::notification_format::Templates,
     pub prevent_sleep_while_playing: bool,
 }
 

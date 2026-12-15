@@ -677,6 +677,7 @@ struct Form {
     library: Option<LibraryPage>,
     original: PreferencesValues,
     notifications: gtk::CheckButton,
+    notification_templates: Option<crate::notification_preferences::Fields>,
     prevent_sleep: gtk::CheckButton,
     status: gtk::Label,
     listed: RefCell<Vec<DeviceChoice>>,
@@ -870,6 +871,10 @@ impl Form {
                     page.links.is_active()
                 }),
             notifications: self.notifications.is_active(),
+            notification_templates: self.notification_templates.as_ref().map_or_else(
+                || self.original.notification_templates.clone(),
+                crate::notification_preferences::Fields::values,
+            ),
             prevent_sleep_while_playing: self.prevent_sleep.is_active(),
         }
     }
@@ -1080,9 +1085,13 @@ fn build(
     prevent_sleep.set_active(snapshot.values.prevent_sleep_while_playing);
     let interface = page();
     interface.append(&heading("Interface"));
-    if snapshot.notifications_available {
+    let notification_templates = snapshot.notifications_available.then(|| {
         interface.append(&notifications);
-    }
+        crate::notification_preferences::Fields::add(
+            &interface,
+            &snapshot.values.notification_templates,
+        )
+    });
     if snapshot.sleep_inhibition_available {
         interface.append(&prevent_sleep);
         interface.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
@@ -1164,6 +1173,7 @@ fn build(
         network,
         library,
         notifications,
+        notification_templates,
         prevent_sleep,
         status,
         listed: RefCell::new(Vec::new()),
@@ -1248,6 +1258,13 @@ fn build(
             return;
         }
         let values = form.values();
+        if let Some(fields) = &form.notification_templates {
+            if let Err(message) = values.notification_templates.preview() {
+                fields.reveal();
+                form.status.set_label(&message);
+                return;
+            }
+        }
         if !form.available.contains(&values.backend) {
             form.status.set_label("Select an available output backend.");
             return;
@@ -1498,6 +1515,7 @@ mod tests {
             scan_library_on_startup: true,
             follow_library_links: false,
             notifications: false,
+            notification_templates: Default::default(),
             prevent_sleep_while_playing: false,
         };
         let service = Arc::new(PrefService::default());
@@ -1709,7 +1727,27 @@ mod tests {
         dsp_pickers[0].set_selected(3);
         dsp_pickers[1].set_selected(2);
         let gui = notebook.nth_page(Some(3)).unwrap();
-        check_button(&gui, "Show a desktop notification when the track changes").set_active(true);
+        let enable = check_button(&gui, "Show a desktop notification when the track changes");
+        let section = descendants::<gtk::Expander>(&gui)
+            .into_iter()
+            .find(|value| value.label().as_deref() == Some("Notification text"))
+            .unwrap();
+        section.set_expanded(true);
+        let grid = section.child().and_downcast::<gtk::Grid>().unwrap();
+        let field = |n| grid.child_at(1, n).and_downcast::<gtk::Entry>().unwrap();
+        let sample = grid.child_at(1, 2).and_downcast::<gtk::Label>().unwrap();
+        field(0).set_text("Listening to %title%");
+        field(1).set_text("%playback_time%");
+        assert!(sample.label().contains("unavailable at track start"));
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(service.saved.lock().unwrap().is_none());
+        field(1).set_text("By %artist%");
+        assert_eq!(
+            sample.label(),
+            "Listening to Sample Track\nBy Sample Artist"
+        );
+        assert!(!enable.is_active());
+        enable.set_active(true);
         let appearance = notebook.nth_page(Some(4)).unwrap();
         let appearance_spacing = descendants::<gtk::DropDown>(&appearance).pop().unwrap();
         assert_eq!(appearance_spacing.selected(), 1);
@@ -1815,6 +1853,10 @@ mod tests {
             scan_library_on_startup: false,
             follow_library_links: true,
             notifications: true,
+            notification_templates: ddb_desktop::notification_format::Templates {
+                title: "Listening to %title%".into(),
+                body: "By %artist%".into(),
+            },
             prevent_sleep_while_playing: true,
             ..seed
         };

@@ -707,6 +707,12 @@ mod gtk_settings {
                     scan_library_on_startup: enabled("medialib", "scan_on_startup", true),
                     follow_library_links: enabled("medialib", "follow_links", false),
                     notifications: enabled("desktop", "notifications", false),
+                    #[cfg(feature = "notifications")]
+                    notification_templates: ddb_desktop::notification_format::Templates::load(
+                        &prefs,
+                    ),
+                    #[cfg(not(feature = "notifications"))]
+                    notification_templates: Default::default(),
                     prevent_sleep_while_playing: prevent_sleep(&prefs),
                 },
                 backends,
@@ -1021,7 +1027,12 @@ mod gtk_settings {
                     values.follow_library_links.into(),
                 );
             }
-            if cfg!(feature = "notifications") {
+            #[cfg(feature = "notifications")]
+            {
+                values
+                    .notification_templates
+                    .save(&mut prefs)
+                    .map_err(error)?;
                 prefs.set(
                     Some("desktop"),
                     "notifications",
@@ -1378,6 +1389,34 @@ mod gtk_settings {
                 restarted.load_window_titles()?.playing,
                 "%artist% - %title%"
             );
+            Ok(())
+        }
+
+        #[cfg(feature = "notifications")]
+        #[test]
+        fn notification_templates_persist_without_opt_in_and_invalid_save_is_atomic(
+        ) -> io::Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("preferences.json");
+            let service = Settings::new(path.clone(), Output::Null);
+            let mut draft = service.load()?.values;
+            assert!(!draft.notifications);
+            draft.notification_templates.title = "Now: %title%".into();
+            draft.notification_templates.body = "%artist%$crlf()%album%".into();
+            service.save(draft.clone())?;
+            let loaded = Settings::new(path.clone(), Output::Null).load()?.values;
+            assert_eq!(loaded.notification_templates, draft.notification_templates);
+            assert!(!loaded.notifications);
+            let saved = std::fs::read(&path)?;
+            draft.notification_templates.title = "Do not persist".into();
+            draft.notification_templates.body = "%queue_index%".into();
+            draft.notifications = true;
+            assert!(service
+                .save(draft)
+                .unwrap_err()
+                .to_string()
+                .contains("queue_index"));
+            assert_eq!(std::fs::read(path)?, saved);
             Ok(())
         }
 

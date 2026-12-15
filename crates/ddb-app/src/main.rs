@@ -625,6 +625,9 @@ fn start_desktop(
             .and_then(|values| values.get("notifications"))
             .and_then(|value| value.as_bool())
             == Some(true);
+    #[cfg(feature = "notifications")]
+    let notification_format = notifications
+        .then(|| ddb_desktop::notification_format::Templates::load(_prefs).formatter());
     thread::Builder::new()
         .name("desktop-services".into())
         .spawn(move || {
@@ -688,23 +691,10 @@ fn start_desktop(
                 if next.playhead.status == PlaybackStatus::Playing
                     && notified != Some(next.playhead.epoch)
                 {
-                    if let (Some(notice), Some(track)) = (&mut notice, &next.playing) {
-                        let value = |name| {
-                            track
-                                .tags
-                                .iter()
-                                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                                .and_then(|(_, values)| values.first())
-                                .map(String::as_str)
-                        };
-                        let title = value("title").unwrap_or_else(|| {
-                            track.key.uri.rsplit('/').next().unwrap_or("DeaDBeeF")
-                        });
-                        let body = [value("artist"), value("album")]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
+                    if let (Some(notice), Some(track), Some(formatter)) =
+                        (&mut notice, &next.playing, &notification_format)
+                    {
+                        let text = formatter.render(track, next.playhead);
                         let cover = ddb_vfs::local_path(&track.key.uri).ok().and_then(|path| {
                             let directory = path.parent()?;
                             let allowed = directory.parent().unwrap_or(directory);
@@ -718,7 +708,7 @@ fn start_desktop(
                                 ddb_desktop::artwork::Artwork::Embedded(_) => None,
                             }
                         });
-                        let _ = notice.now_playing(title, &body, cover.as_deref(), -1);
+                        let _ = notice.now_playing(&text.title, &text.body, cover.as_deref(), -1);
                         notified = Some(next.playhead.epoch);
                     }
                 }

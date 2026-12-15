@@ -24,6 +24,7 @@ mod library;
 mod live_visual;
 mod migration;
 pub mod model;
+mod notification_preferences;
 pub mod playlist;
 mod playlist_clipboard;
 mod playlist_edit;

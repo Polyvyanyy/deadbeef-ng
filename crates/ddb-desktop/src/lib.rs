@@ -3,6 +3,7 @@
 
 pub mod artwork;
 pub mod lyrics;
+pub mod notification_format;
 pub mod shell;
 
 #[cfg(feature = "mpris")]
