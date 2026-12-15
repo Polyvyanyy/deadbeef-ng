@@ -1,6 +1,10 @@
-//! Track and album ReplayGain 2.0 measurements.
+//! Track and album ReplayGain 2.0 measurements and audio analysis.
 #![forbid(unsafe_code)]
+
+mod dynamic_range;
+
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, TagMap, TrackKey};
+use dynamic_range::DynamicRange;
 use ebur128::{Channel, EbuR128, Mode};
 use std::{
     collections::BTreeMap,
@@ -23,9 +27,31 @@ pub struct Gain {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioMetrics {
+    /// BS.1770/EBU R128 integrated loudness, before any ReplayGain gain.
+    /// Silence and signals below the loudness gate have no finite value.
+    pub integrated_lufs: Option<f64>,
+    /// Oversampled polyphase FIR peak in dBTP (4x below 96 kHz, 2x below
+    /// 192 kHz); absent for silence or when oversampling is not available.
+    /// At album level, the maximum across tracks with nonzero samples;
+    /// absent if any such track lacks an oversampled measurement.
+    pub true_peak_dbtp: Option<f64>,
+    /// TT-style estimate, not EBU LRA or a certified DR rating. Uses 3-second
+    /// windows (including a partial last window), the second-highest window
+    /// peak (highest if there is only one), and the sine-normalized RMS of the
+    /// loudest 20% of windows by mean-square power, rounded up. Measured
+    /// channels are averaged in dB. Absent when no channel has both a usable
+    /// peak and RMS, or for tracks longer than 24 hours. Album values average
+    /// the available track estimates, rather than analyzing joined audio.
+    pub dynamic_range_db: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Measurement {
     pub track: Gain,
     pub album: Option<Gain>,
+    pub track_metrics: AudioMetrics,
+    pub album_metrics: Option<AudioMetrics>,
 }
 
 impl Measurement {
@@ -108,6 +134,13 @@ fn scan_one(
             .collect::<Vec<_>>();
         meter.set_channel_map(&channels).map_err(io::Error::other)?;
     }
+    // The true-peak filter needs a zero-padded tail, which must not enter
+    // the integrated loudness histogram or affect the ReplayGain peaks.
+    let mut true_peak = (spec.rate < 192_000)
+        .then(|| EbuR128::new(u32::from(spec.channels), spec.rate, Mode::TRUE_PEAK))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let mut dr = DynamicRange::new(ch, spec.rate);
     let mut int = Vec::new();
     let mut float = Vec::new();
     match spec.encoding {
@@ -138,18 +171,24 @@ fn scan_one(
             if count > limit || float[..count * ch].iter().any(|v| !v.is_finite()) {
                 return Err(failure("invalid PCM from decoder"));
             }
-            meter
-                .add_frames_f32(&float[..count * ch])
-                .map_err(io::Error::other)?;
+            let samples = &float[..count * ch];
+            meter.add_frames_f32(samples).map_err(io::Error::other)?;
+            if let Some(tp) = &mut true_peak {
+                tp.add_frames_f32(samples).map_err(io::Error::other)?;
+            }
+            dr.add(samples, f64::from);
             count
         } else {
             let count = decoder.read(AudioMut::S32(&mut int[..limit * ch]))?;
             if count > limit {
                 return Err(failure("invalid PCM frame count"));
             }
-            meter
-                .add_frames_i32(&int[..count * ch])
-                .map_err(io::Error::other)?;
+            let samples = &int[..count * ch];
+            meter.add_frames_i32(samples).map_err(io::Error::other)?;
+            if let Some(tp) = &mut true_peak {
+                tp.add_frames_i32(samples).map_err(io::Error::other)?;
+            }
+            dr.add(samples, |x| f64::from(x) / 2_147_483_648.0);
             count
         };
         if count == 0 {
@@ -169,13 +208,40 @@ fn scan_one(
     for c in 0..u32::from(spec.channels) {
         peak = peak.max(meter.sample_peak(c).map_err(io::Error::other)?);
     }
-    let track = gain(meter.loudness_global().map_err(io::Error::other)?, peak);
-    Ok((meter, Measurement { track, album: None }))
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
+    let loudness = meter.loudness_global().map_err(io::Error::other)?;
+    let true_peak_dbtp = if let Some(tp) = &mut true_peak {
+        // 32 input frames cover the polyphase FIR's tail at both ratios.
+        tp.add_frames_f32(&[0.0; 32 * 32][..32 * ch])
+            .map_err(io::Error::other)?;
+        let mut value = peak;
+        for c in 0..u32::from(spec.channels) {
+            value = value.max(tp.true_peak(c).map_err(io::Error::other)?);
+        }
+        (value.is_finite() && value > 0.0).then(|| 20.0 * value.log10())
+    } else {
+        None
+    };
+    Ok((
+        meter,
+        Measurement {
+            track: gain(loudness, peak),
+            album: None,
+            track_metrics: AudioMetrics {
+                integrated_lufs: loudness.is_finite().then_some(loudness),
+                true_peak_dbtp,
+                dynamic_range_db: dr.finish(),
+            },
+            album_metrics: None,
+        },
+    ))
 }
 
 /// Scan jobs on a bounded pool; return per-item results in input order. Album
 /// loudness is integrated from the tracks' energy histories, not averaged dB.
-/// Incomplete albums have no album-level gain to write back.
+/// Incomplete albums have no album-level measurements to display or write back.
 pub fn scan(
     jobs: &[ScanJob],
     workers: Option<usize>,
@@ -229,13 +295,37 @@ pub fn scan(
                 .filter_map(|&i| measured[i].1.as_ref().ok().map(|(meter, _)| meter)),
         )
         .map_err(io::Error::other)?;
-        let peak = group
+        let mut peak = 0.0_f64;
+        let (mut dr_sum, mut dr_count) = (0.0, 0);
+        let mut true_peak_dbtp = None::<f64>;
+        let mut missing_true_peak = false;
+        for m in group
             .iter()
-            .filter_map(|&i| measured[i].1.as_ref().ok().map(|(_, m)| m.track.peak))
-            .fold(0.0, f64::max);
+            .filter_map(|&i| measured[i].1.as_ref().ok().map(|(_, m)| m))
+        {
+            peak = peak.max(m.track.peak);
+            if let Some(v) = m.track_metrics.true_peak_dbtp {
+                true_peak_dbtp = Some(true_peak_dbtp.map_or(v, |p| p.max(v)));
+            } else if m.track.peak > 0.0 {
+                missing_true_peak = true;
+            }
+            if let Some(v) = m.track_metrics.dynamic_range_db {
+                dr_sum += v;
+                dr_count += 1;
+            }
+        }
         for &i in group {
             if let Ok((_, m)) = &mut measured[i].1 {
                 m.album = Some(gain(integrated, peak));
+                m.album_metrics = Some(AudioMetrics {
+                    integrated_lufs: integrated.is_finite().then_some(integrated),
+                    true_peak_dbtp: if missing_true_peak {
+                        None
+                    } else {
+                        true_peak_dbtp
+                    },
+                    dynamic_range_db: (dr_count > 0).then(|| dr_sum / f64::from(dr_count)),
+                });
             }
         }
     }
