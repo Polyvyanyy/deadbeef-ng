@@ -447,6 +447,7 @@ mod gtk_settings {
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
+    use ddb_gtk4::window_title::TitleFormats;
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
@@ -540,6 +541,22 @@ mod gtk_settings {
         device_profiles::DeviceKey::new(backend, device)
     }
 
+    fn window_titles(prefs: &Preferences) -> TitleFormats {
+        let entry = |key| {
+            prefs
+                .components
+                .get("window_titles")
+                .and_then(|values| values.get(key))
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        TitleFormats {
+            playing: entry("playing"),
+            stopped: entry("stopped"),
+        }
+    }
+
     impl Settings {
         pub fn new(path: PathBuf, current: Output) -> Self {
             Self {
@@ -603,6 +620,7 @@ mod gtk_settings {
             );
             Ok(PreferencesSnapshot {
                 values: PreferencesValues {
+                    window_titles: window_titles(&prefs),
                     appearance: appearance_settings(&prefs),
                     backend: model(configured_output(&prefs)),
                     device: audio.device,
@@ -683,6 +701,10 @@ mod gtk_settings {
             })
         }
 
+        pub fn load_window_titles(&self) -> io::Result<TitleFormats> {
+            Preferences::load(&self.path).map(|prefs| window_titles(&prefs))
+        }
+
         pub fn load_hotkeys(&self) -> io::Result<HotkeysSnapshot> {
             Preferences::load(&self.path).map(|prefs| shortcut_settings(&prefs))
         }
@@ -734,6 +756,7 @@ mod gtk_settings {
         }
 
         pub fn save(&self, values: PreferencesValues) -> io::Result<()> {
+            values.window_titles.validate().map_err(error)?;
             let output = output_kind(requested(values.backend))?;
             let device = values.device.as_deref().filter(|name| !name.is_empty());
             if device.is_some_and(|name| {
@@ -825,6 +848,18 @@ mod gtk_settings {
                 PlaylistDensity::Normal => "normal",
                 PlaylistDensity::Relaxed => "relaxed",
             };
+            if window_titles(&prefs) != values.window_titles {
+                prefs.set(
+                    Some("window_titles"),
+                    "playing",
+                    values.window_titles.playing.into(),
+                );
+                prefs.set(
+                    Some("window_titles"),
+                    "stopped",
+                    values.window_titles.stopped.into(),
+                );
+            }
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),
@@ -1254,6 +1289,51 @@ mod gtk_settings {
         use super::*;
 
         #[cfg(feature = "alsa")]
+        #[test]
+        fn window_title_formats_save_as_one_validated_pair_without_changing_other_fields(
+        ) -> io::Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("preferences.json");
+            let mut baseline = Preferences::default();
+            baseline.set(Some("local_extra"), "keep", "sentinel".into());
+            baseline.save(&path)?;
+            let service = Settings::new(path.clone(), Output::Null);
+            let mut draft = service.load()?.values;
+            assert_eq!(draft.window_titles, TitleFormats::default());
+            draft.window_titles = TitleFormats {
+                playing: "%artist% - %title%".into(),
+                stopped: "Idle - %_playlist_name%".into(),
+            };
+            service.save(draft.clone())?;
+            assert_eq!(service.load_window_titles()?, draft.window_titles);
+            assert_eq!(
+                Preferences::load(&path)?.components["local_extra"]["keep"],
+                "sentinel"
+            );
+            let original = std::fs::read(&path)?;
+            draft.window_titles.playing = "$if(%artist%,".into();
+            assert!(service
+                .save(draft.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid expression"));
+            assert_eq!(std::fs::read(&path)?, original);
+            draft.window_titles.playing = "May not save independently".into();
+            draft.window_titles.stopped = "%title%".into();
+            assert!(service
+                .save(draft)
+                .unwrap_err()
+                .to_string()
+                .contains("Stopped window title"));
+            assert_eq!(std::fs::read(&path)?, original);
+            let restarted = Settings::new(path, Output::Null);
+            assert_eq!(
+                restarted.load_window_titles()?.playing,
+                "%artist% - %title%"
+            );
+            Ok(())
+        }
+
         #[test]
         fn lists_playback_alsa_devices_without_opening_them() -> io::Result<()> {
             let scratch = tempfile::tempdir()?;

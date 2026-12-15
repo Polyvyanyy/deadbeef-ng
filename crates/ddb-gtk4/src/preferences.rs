@@ -619,6 +619,42 @@ impl NetworkPage {
     }
 }
 
+struct TitleEntries {
+    playing: gtk::Entry,
+    stopped: gtk::Entry,
+}
+
+impl TitleEntries {
+    fn add(page: &gtk::Box, settings: &crate::window_title::TitleFormats) -> Self {
+        page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        page.append(&heading("Window titles"));
+        let entry = |label: &str, current: &str, example: &str| {
+            let field = gtk::Entry::builder()
+                .hexpand(true)
+                .max_length(crate::window_title::MAX_EXPRESSION_BYTES as i32)
+                .placeholder_text(example)
+                .text(current)
+                .build();
+            let label = note(label);
+            label.set_mnemonic_widget(Some(&field));
+            page.append(&label);
+            page.append(&field);
+            field
+        };
+        let playing = entry("Playing or paused", &settings.playing, "%artist% - %title%");
+        let stopped = entry("Stopped", &settings.stopped, "DeaDBeeF - %_playlist_name%");
+        page.append(&note("Use Title Formatting. Stopped titles can use the active playlist name and count, but not track tags or the playback clock. Leave either field empty to show DeaDBeeF. Changes apply when you save."));
+        Self { playing, stopped }
+    }
+
+    fn values(&self) -> crate::window_title::TitleFormats {
+        crate::window_title::TitleFormats {
+            playing: self.playing.text().into(),
+            stopped: self.stopped.text().into(),
+        }
+    }
+}
+
 struct Form {
     service: Arc<dyn FileControl>,
     options: Vec<AudioBackend>,
@@ -635,6 +671,7 @@ struct Form {
     dop_confirm: gtk::CheckButton,
     playback: PlaybackPage,
     appearance: AppearancePage,
+    window_titles: TitleEntries,
     dsp: Rc<DspPage>,
     network: NetworkPage,
     library: Option<LibraryPage>,
@@ -783,6 +820,7 @@ impl Form {
                 BookmarkPrefs::values,
             );
         PreferencesValues {
+            window_titles: self.window_titles.values(),
             appearance: self.appearance.values(),
             backend: self.backend(),
             device: if value.is_empty() {
@@ -923,6 +961,7 @@ fn build(
     service: Arc<dyn FileControl>,
     snapshot: PreferencesSnapshot,
     hotkeys: crate::hotkeys::Runtime,
+    title_runtime: crate::window_title::Runtime,
 ) -> gtk::Window {
     let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
@@ -1039,19 +1078,18 @@ fn build(
     notifications.set_active(snapshot.values.notifications);
     let prevent_sleep = gtk::CheckButton::with_label("Prevent sleep while playing");
     prevent_sleep.set_active(snapshot.values.prevent_sleep_while_playing);
-    if snapshot.notifications_available || snapshot.sleep_inhibition_available {
-        let interface = page();
-        interface.append(&heading("Interface"));
-        if snapshot.notifications_available {
-            interface.append(&notifications);
-        }
-        if snapshot.sleep_inhibition_available {
-            interface.append(&prevent_sleep);
-            interface.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
-        }
-        interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
-        module_settings.append(&tabs, PluginSettingsPage::Interface, &interface);
+    let interface = page();
+    interface.append(&heading("Interface"));
+    if snapshot.notifications_available {
+        interface.append(&notifications);
     }
+    if snapshot.sleep_inhibition_available {
+        interface.append(&prevent_sleep);
+        interface.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
+    }
+    interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
+    let window_titles = TitleEntries::add(&interface, &snapshot.values.window_titles);
+    module_settings.append(&tabs, PluginSettingsPage::Interface, &interface);
     let appearance = AppearancePage::new(snapshot.values.appearance);
     tabs.append_page(
         &scroll_page(&appearance.widget),
@@ -1121,6 +1159,7 @@ fn build(
         dop_confirm,
         playback,
         appearance,
+        window_titles,
         dsp,
         network,
         library,
@@ -1243,13 +1282,20 @@ fn build(
         let form = form.clone();
         let button = button.clone();
         let tabs = tabs.clone();
+        let title_runtime = title_runtime.clone();
+        let titles = values.window_titles.clone();
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
             match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
-                Ok(FileReply::Done) => form
-                    .status
-                    .set_label("Saved. Restart DeaDBeeF to apply changes."),
+                Ok(FileReply::Done) => {
+                    title_runtime.saved(&titles);
+                    form.status.set_label(if titles == form.original.window_titles {
+                        "Saved. Restart DeaDBeeF to apply changes."
+                    } else {
+                        "Saved. Window titles apply now. Other changes may require restarting DeaDBeeF."
+                    });
+                }
                 Ok(_) => form
                     .status
                     .set_label("The player did not confirm the save."),
@@ -1267,6 +1313,7 @@ pub(crate) fn install(
     service: Arc<dyn FileControl>,
     notice: &gtk::Label,
     hotkeys: crate::hotkeys::Runtime,
+    title_runtime: crate::window_title::Runtime,
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
@@ -1286,12 +1333,13 @@ pub(crate) fn install(
         let notice = notice.clone();
         let files = service.clone();
         let hotkeys = hotkeys.clone();
+        let title_runtime = title_runtime.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(files.clone(), FileRequest::PreferencesLoad).await;
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(&owner, files, snapshot, hotkeys);
+                    let dialog = build(&owner, files, snapshot, hotkeys, title_runtime);
                     current.replace(dialog.downgrade());
                     dialog.present();
                 }
@@ -1425,6 +1473,7 @@ mod tests {
         let first = PathBuf::from("/synthetic/First Tunes");
         let second = PathBuf::from("/synthetic/More Tunes");
         let seed = PreferencesValues {
+            window_titles: Default::default(),
             appearance: Default::default(),
             backend: AudioBackend::Null,
             device: None,
@@ -1471,6 +1520,7 @@ mod tests {
                 sleep_inhibition_available: true,
             },
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
+            crate::window_title::Runtime::default(),
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
@@ -1731,6 +1781,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(4);
         let context = glib::MainContext::default();
         let expected = PreferencesValues {
+            window_titles: Default::default(),
             appearance: crate::files::AppearanceSettings {
                 playlist_density: crate::files::PlaylistDensity::Relaxed,
                 alternating_rows: true,

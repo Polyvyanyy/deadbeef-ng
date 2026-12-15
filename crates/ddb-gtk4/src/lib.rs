@@ -34,6 +34,7 @@ mod smart_playlists;
 mod spectrogram;
 mod track_analysis;
 mod track_properties;
+pub mod window_title;
 
 use ddb_core::{Command, Control, Event};
 use gtk::{gio, glib, prelude::*};
@@ -112,7 +113,7 @@ pub fn run_with_desktop_settings(
         let model = PlaylistModel::default();
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title("DeaDBeeF")
+            .title(window_title::DEFAULT)
             .default_width(1142)
             .default_height(560)
             .child(&panel)
@@ -133,9 +134,17 @@ pub fn run_with_desktop_settings(
             .hexpand(true)
             .build();
         let hotkeys = hotkeys::Runtime::new(shortcuts.clone());
+        let window_titles = window_title::Runtime::default();
         if let Some(files) = &files {
+            window_titles.load(files.clone());
             files::install(&window, control.clone(), files.clone(), &notice);
-            preferences::install(&window, files.clone(), &notice, hotkeys.clone());
+            preferences::install(
+                &window,
+                files.clone(),
+                &notice,
+                hotkeys.clone(),
+                window_titles.clone(),
+            );
             if files.can_migrate_legacy() {
                 migration::install(&window, files.clone());
             }
@@ -205,6 +214,7 @@ pub fn run_with_desktop_settings(
                 }
             }
             let state = player.snapshot();
+            window_titles.refresh(&window, &state);
             if version == Some(state.version) {
                 return glib::ControlFlow::Continue;
             }

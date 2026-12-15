@@ -576,6 +576,13 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     prefs.save_cue_discovery(settings)?;
                 }
+                FileRequest::WindowTitlesLoad => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return prefs.load_window_titles().map(FileReply::WindowTitles);
+                }
                 FileRequest::PreferencesLoad => {
                     let prefs = self
                         .preferences

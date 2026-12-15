@@ -28,6 +28,7 @@ pub enum FileRequest {
     LoadActiveLayout,
     SaveActiveLayout(String),
     PreferencesLoad,
+    WindowTitlesLoad,
     CueDiscoveryLoad,
     CueDiscoverySave(CueDiscoverySettings),
     PreferencesDevices {
@@ -195,6 +196,7 @@ pub enum FileReply {
     },
     Loss(usize),
     Preferences(PreferencesSnapshot),
+    WindowTitles(crate::window_title::TitleFormats),
     CueDiscovery(CueDiscoverySettings),
     Hotkeys(HotkeysSnapshot),
     PluginInventory(PluginInventory),
@@ -454,6 +456,7 @@ pub struct AppearanceSettings {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesValues {
+    pub window_titles: crate::window_title::TitleFormats,
     pub appearance: AppearanceSettings,
     pub backend: AudioBackend,
     pub device: Option<String>,
