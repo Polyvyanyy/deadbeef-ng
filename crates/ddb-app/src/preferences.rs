@@ -694,6 +694,19 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub fn save_cue_sheet_encoding(
+            &self,
+            sheet: &std::path::Path,
+            charset: ddb_core::CueCharset,
+        ) -> io::Result<()> {
+            let mut prefs = Preferences::load(&self.path)?;
+            let mut cue =
+                ddb_core::cue_preferences::CueImportPreferences::from_preferences(&prefs)?;
+            cue.set_charset(sheet, charset)?;
+            cue.write_to(&mut prefs)?;
+            prefs.save(&self.path)
+        }
+
         pub fn load_cue_discovery(&self) -> io::Result<ddb_gtk4::files::CueDiscoverySettings> {
             let prefs = Preferences::load(&self.path)?;
             let cue = ddb_core::cue_preferences::CueImportPreferences::from_preferences(&prefs)?;

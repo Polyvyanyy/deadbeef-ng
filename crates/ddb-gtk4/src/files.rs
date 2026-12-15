@@ -93,6 +93,9 @@ pub enum FileRequest {
     ApplyCueReload {
         ticket: u64,
     },
+    SaveCueSheetEncoding {
+        ticket: u64,
+    },
     DiscardCueReload {
         ticket: u64,
     },
@@ -555,6 +558,7 @@ pub struct CueReloadSummary {
     pub after_range: (u64, Option<u64>),
     pub pregap_frames: u64,
     pub changed: bool,
+    pub can_remember_encoding: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

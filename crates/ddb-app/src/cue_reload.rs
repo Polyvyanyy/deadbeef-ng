@@ -2,12 +2,17 @@
 use ddb_core::{preview_cue_reload, Control, CueCharset, CueReloadPreview, Player, Snapshot};
 use ddb_gtk4::files::{CueReloadCharset, CueReloadSummary, TrackActionTarget};
 use ddb_plugin_api::{Entry, Track};
-use std::{io, path::PathBuf, sync::Mutex};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 #[derive(Default)]
 struct State {
     issued: u64,
-    pending: Option<(u64, CueReloadPreview)>,
+    pending: Option<(u64, Arc<CueReloadPreview>)>,
+    encoding: Option<(u64, Arc<CueReloadPreview>)>,
 }
 
 #[derive(Default)]
@@ -69,6 +74,7 @@ impl CueReloader {
             .lock()
             .map_err(|_| io::Error::other("CUE reload is unavailable"))?;
         state.pending = None;
+        state.encoding = None;
         let snapshot = player.snapshot();
         let entry = find(&snapshot, &target)?;
         let path = local_sidecar(&entry.track)
@@ -89,6 +95,7 @@ impl CueReloader {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("CUE preview tickets exhausted"))?;
         state.issued = ticket;
+        let can_remember_encoding = choice != CueReloadCharset::Saved;
         let summary = CueReloadSummary {
             ticket,
             sheet: path
@@ -103,8 +110,13 @@ impl CueReloader {
             after_range: (after.key.range.start, after.key.range.end),
             pregap_frames: row.replacement().pregap_frames,
             changed: before != after,
+            can_remember_encoding,
         };
-        state.pending = Some((ticket, preview));
+        let preview = Arc::new(preview);
+        state.pending = Some((ticket, preview.clone()));
+        if can_remember_encoding {
+            state.encoding = Some((ticket, preview));
+        }
         Ok(summary)
     }
 
@@ -128,6 +140,28 @@ impl CueReloader {
         result
     }
 
+    pub fn remember(
+        &self,
+        ticket: u64,
+        persist: impl FnOnce(&Path, CueCharset) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("CUE reload is unavailable"))?;
+        let (_, preview) = state
+            .encoding
+            .as_ref()
+            .filter(|(issued, _)| *issued == ticket)
+            .ok_or_else(|| {
+                io::Error::other("This encoding preview expired; preview the track again")
+            })?;
+        preview.verify_current_inputs()?;
+        persist(Path::new(preview.sheet_uri()), preview.charset())?;
+        state.encoding = None;
+        Ok(())
+    }
+
     pub fn discard(&self, ticket: u64) -> io::Result<()> {
         let mut state = self
             .0
@@ -139,6 +173,13 @@ impl CueReloader {
             .is_some_and(|(issued, _)| *issued == ticket)
         {
             state.pending = None;
+        }
+        if state
+            .encoding
+            .as_ref()
+            .is_some_and(|(issued, _)| *issued == ticket)
+        {
+            state.encoding = None;
         }
         Ok(())
     }
@@ -206,9 +247,15 @@ mod tests {
         assert_eq!(player.snapshot().version, before.version);
         device.discard(discarded.ticket)?;
         assert!(device.apply(&player, discarded.ticket).is_err());
+        assert!(device
+            .remember(discarded.ticket, |_, _| panic!("discarded encoding"))
+            .is_err());
 
         let stale = device.preview(&player, target.clone(), CueReloadCharset::Windows1251)?;
         cue(b"Temporarily Changed")?;
+        assert!(device
+            .remember(stale.ticket, |_, _| panic!("stale encoding"))
+            .is_err());
         assert!(device.apply(&player, stale.ticket).is_err());
         assert_eq!(player.snapshot().version, before.version);
 
@@ -216,6 +263,21 @@ mod tests {
         let preview = device.preview(&player, target, CueReloadCharset::Windows1251)?;
         let inspected_sheet = fs::read(&sheet)?;
         assert_eq!(device.apply(&player, preview.ticket)?, 1);
+        assert!(preview.can_remember_encoding);
+        let saved_settings = temp.path().join("settings.json");
+        let settings =
+            crate::preferences::Settings::new(saved_settings.clone(), ddb_cli::Output::Null);
+        device.remember(preview.ticket, |path, codec| {
+            settings.save_cue_sheet_encoding(path, codec)
+        })?;
+        assert!(device
+            .remember(preview.ticket, |_, _| panic!(
+                "the encoding receipt was used"
+            ))
+            .is_err());
+        let prefs = ddb_core::config::Preferences::load(&saved_settings)?;
+        let stored = ddb_core::cue_preferences::CueImportPreferences::from_preferences(&prefs)?;
+        assert_eq!(stored.charset_for(&sheet), CueCharset::named("cp1251")?);
         let after = player.snapshot();
         assert!(Arc::ptr_eq(
             &after.tabs[0].entries[0].track,

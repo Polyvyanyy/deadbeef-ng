@@ -18,9 +18,11 @@ pub struct ReloadPane {
     encoding: gtk::DropDown,
     preview: gtk::Button,
     apply: gtk::Button,
+    remember: gtk::Button,
     status: gtk::Label,
     details: gtk::Label,
     ticket: Cell<Option<u64>>,
+    encoding_ticket: Cell<Option<u64>>,
     closed: Cell<bool>,
     service: Arc<dyn FileControl>,
 }
@@ -64,7 +66,7 @@ impl ReloadPane {
         widget.set_margin_start(12);
         widget.set_margin_end(12);
         widget.append(&label(
-            "Preview changes from the external CUE sheet for this playlist track. Apply changes the playlist only, never the sheet or audio files.",
+            "Preview changes from the external CUE sheet. Apply Reload changes the playlist only. Save Encoding changes future imports without editing the sheet or audio.",
         ));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.append(&label("Encoding for this reload"));
@@ -86,8 +88,11 @@ impl ReloadPane {
         let preview = gtk::Button::with_label("Preview Reload");
         let apply = gtk::Button::with_label("Apply Reload");
         apply.set_sensitive(false);
+        let remember = gtk::Button::with_label("Save Encoding for This Sheet");
+        remember.set_sensitive(false);
         actions.append(&preview);
         actions.append(&apply);
+        actions.append(&remember);
         widget.append(&actions);
 
         let status = label("");
@@ -100,9 +105,11 @@ impl ReloadPane {
             encoding,
             preview,
             apply,
+            remember,
             status,
             details,
             ticket: Cell::new(None),
+            encoding_ticket: Cell::new(None),
             closed: Cell::new(false),
             service,
         });
@@ -139,18 +146,22 @@ impl ReloadPane {
                         discard(service, summary.ticket)
                     }
                     (Some(pane), Ok(FileReply::CueReloadPreview(summary))) => {
-                        pane.busy(false);
                         pane.details.set_label(&describe(&summary));
+                        if summary.can_remember_encoding {
+                            pane.encoding_ticket.set(Some(summary.ticket));
+                        }
                         if summary.changed {
                             pane.ticket.set(Some(summary.ticket));
-                            pane.apply.set_sensitive(true);
                             pane.status
                                 .set_label("Preview only. No playlist changes yet.");
                         } else {
-                            discard(service, summary.ticket);
+                            if !summary.can_remember_encoding {
+                                discard(service, summary.ticket);
+                            }
                             pane.status
                                 .set_label("This playlist track already matches the sheet.");
                         }
+                        pane.busy(false);
                     }
                     (Some(pane), result) => {
                         pane.busy(false);
@@ -186,6 +197,9 @@ impl ReloadPane {
                 let Some(pane) = weak.upgrade().filter(|pane| !pane.closed.get()) else {
                     return;
                 };
+                if result.is_err() {
+                    pane.clear();
+                }
                 pane.busy(false);
                 if let Ok(FileReply::CueReloaded { rows: 1 }) = result {
                     pane.status.set_label(
@@ -203,6 +217,39 @@ impl ReloadPane {
                 }
             });
         });
+        let weak = Rc::downgrade(&pane);
+        pane.remember.connect_clicked(move |_| {
+            let Some(pane) = weak.upgrade() else {
+                return;
+            };
+            let Some(ticket) = pane.encoding_ticket.take() else {
+                return;
+            };
+            let was_auto = ENCODINGS.get(pane.encoding.selected() as usize)
+                == Some(&CueReloadCharset::Auto);
+            pane.busy(true);
+            pane.status.set_label("Saving the encoding preference…");
+            let service = pane.service.clone();
+            let weak = Rc::downgrade(&pane);
+            glib::MainContext::default().spawn_local(async move {
+                let result = ask(service, FileRequest::SaveCueSheetEncoding { ticket }).await;
+                let Some(pane) = weak.upgrade().filter(|pane| !pane.closed.get()) else {
+                    return;
+                };
+                pane.busy(false);
+                match result {
+                    Ok(FileReply::Done) if was_auto => pane.status.set_label(
+                        "Cleared the saved override. Future imports will detect the encoding.",
+                    ),
+                    Ok(FileReply::Done) => pane.status.set_label(
+                        "Saved the encoding for this sheet. The audio and CUE files were not edited.",
+                    ),
+                    other => pane.status.set_label(
+                        other.err().as_deref().unwrap_or("No encoding result was returned."),
+                    ),
+                }
+            });
+        });
         pane
     }
 
@@ -211,13 +258,18 @@ impl ReloadPane {
         self.preview.set_sensitive(!active);
         self.apply
             .set_sensitive(!active && self.ticket.get().is_some());
+        self.remember
+            .set_sensitive(!active && self.encoding_ticket.get().is_some());
     }
 
     fn clear(&self) {
-        if let Some(ticket) = self.ticket.take() {
+        let playlist = self.ticket.take();
+        let encoding = self.encoding_ticket.take();
+        if let Some(ticket) = playlist.or(encoding) {
             discard(self.service.clone(), ticket);
         }
         self.apply.set_sensitive(false);
+        self.remember.set_sensitive(false);
         self.status.set_label("");
         self.details.set_label("");
     }

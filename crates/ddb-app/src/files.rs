@@ -449,6 +449,15 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         rows: self.cue_reload.apply(p, ticket)?,
                     });
                 }
+                FileRequest::SaveCueSheetEncoding { ticket } => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    self.cue_reload.remember(ticket, |sheet, charset| {
+                        prefs.save_cue_sheet_encoding(sheet, charset)
+                    })?;
+                }
                 FileRequest::DiscardCueReload { ticket } => self.cue_reload.discard(ticket)?,
                 FileRequest::TrackSpectrogram { entry, cancel } => {
                     let _scan = self.spectrogram_scan.try_lock().map_err(|_| {

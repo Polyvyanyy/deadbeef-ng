@@ -87,7 +87,9 @@ impl CueReloadPreview {
         &self.rows
     }
 
-    pub(crate) fn verify_current_inputs(&self) -> io::Result<()> {
+    /// Recheck the exact sheet and resolved source revisions without mutation.
+    /// This is an observation, not a file lock or a compare-and-swap.
+    pub fn verify_current_inputs(&self) -> io::Result<()> {
         let path = Path::new(&self.sheet_uri);
         if fs::canonicalize(path)? != path || read_sheet(&self.sheet_uri)? != self.original {
             return Err(invalid("CUE changed after preview; reload it again"));
