@@ -472,9 +472,11 @@ dependencies = [
  "ddb-output-alsa",
  "ddb-output-null",
  "ddb-output-pipewire",
+ "ddb-playlist",
  "ddb-plugin-api",
  "ddb-vfs",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

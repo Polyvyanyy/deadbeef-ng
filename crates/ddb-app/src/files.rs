@@ -1,0 +1,246 @@
+use crate::playback;
+use ddb_core::{Command, Control, ImportOptions, Player};
+use ddb_plugin_api::Track;
+use std::{io, path::PathBuf};
+
+pub fn add(player: &Player, paths: Vec<PathBuf>, append: bool) -> io::Result<()> {
+    let mut files = Vec::new();
+    let mut tracks = Vec::new();
+    for path in paths {
+        #[cfg(feature = "dsd")]
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+        {
+            tracks.extend(sacd(&path)?);
+            continue;
+        }
+        files.push(path);
+    }
+    if !files.is_empty() {
+        let result =
+            ddb_core::import_media_paths(&files, &ImportOptions::default(), &playback::probe)?;
+        for note in result.warnings.into_iter().take(12) {
+            eprintln!("deadbeef-rs: {note}");
+        }
+        tracks.extend(result.tracks);
+    }
+    add_tracks(player, tracks, append)
+}
+
+pub fn add_tracks(player: &Player, tracks: Vec<Track>, append: bool) -> io::Result<()> {
+    let tab = player
+        .snapshot()
+        .active
+        .ok_or_else(|| io::Error::other("no active playlist"))?;
+    if tracks.is_empty() {
+        return Err(io::Error::other("no playable input found"));
+    }
+    if append {
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks,
+        })
+    } else {
+        player.apply(Command::Replace { tab, tracks })?;
+        let state = player.snapshot();
+        if let Some(id) = state
+            .tabs
+            .iter()
+            .find(|row| row.id == tab)
+            .and_then(|row| row.entries.first())
+            .map(|row| row.id)
+        {
+            player.apply(Command::PlayEntry(id))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "dsd")]
+fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
+    let path = path.canonicalize()?;
+    let uri = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("media path is not valid UTF-8"))?;
+    let mut source = ddb_vfs::Vfs::default().open(uri)?;
+    let tracks = ddb_dsd::read_toc(source.as_mut())?;
+    Ok(tracks
+        .into_iter()
+        .map(|info| {
+            let mut track = ddb_playlist::uri_track(uri);
+            track.key.stream = Some(info.stream);
+            track.sample_rate = Some(2_822_400);
+            for (key, value) in [
+                ("title", info.title),
+                ("artist", info.performer),
+                ("album", info.album),
+            ] {
+                if !value.is_empty() {
+                    track.tags.insert(key.into(), vec![value]);
+                }
+            }
+            track
+        })
+        .collect())
+}
+
+#[cfg(feature = "gtk4")]
+pub struct GtkFiles {
+    player: std::sync::Arc<Player>,
+    files: std::sync::Mutex<()>,
+}
+
+#[cfg(feature = "gtk4")]
+impl GtkFiles {
+    pub fn new(player: std::sync::Arc<Player>) -> Self {
+        Self {
+            player,
+            files: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+#[cfg(feature = "gtk4")]
+impl ddb_gtk4::files::FileControl for GtkFiles {
+    fn execute(
+        &self,
+        request: ddb_gtk4::files::FileRequest,
+    ) -> Result<ddb_gtk4::files::FileReply, String> {
+        use ddb_gtk4::files::{FileReply, FileRequest};
+        let _guard = self
+            .files
+            .lock()
+            .map_err(|_| "file operation is unavailable")?;
+        let p = self.player.as_ref();
+        let operation = || -> io::Result<FileReply> {
+            match request {
+                FileRequest::Inspect { tab } => {
+                    return Ok(FileReply::Info {
+                        source: p.playlist_path(tab),
+                        dirty: p.playlist_dirty(tab)?,
+                    });
+                }
+                FileRequest::OpenPlaylist(path) => {
+                    p.open_playlist(&path)?;
+                }
+                FileRequest::Add(paths) => add(p, paths, true)?,
+                FileRequest::NewTab => {
+                    p.create_tab("New playlist")?;
+                }
+                FileRequest::Close {
+                    tab,
+                    revision,
+                    discard,
+                } => {
+                    if !p
+                        .snapshot()
+                        .tabs
+                        .iter()
+                        .any(|value| value.id == tab && value.revision == revision)
+                    {
+                        return Err(io::Error::other(
+                            "playlist changed; review and try closing again",
+                        ));
+                    }
+                    p.close_tab(tab, discard)?;
+                }
+                FileRequest::Save(request) => {
+                    let state = p.snapshot();
+                    let tab = state
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == request.tab)
+                        .ok_or_else(|| io::Error::other("playlist was closed"))?;
+                    if tab.revision != request.revision {
+                        return Err(io::Error::other(
+                            "playlist changed; review and try saving again",
+                        ));
+                    }
+                    let path = request
+                        .destination
+                        .or_else(|| p.playlist_path(request.tab))
+                        .ok_or_else(|| io::Error::other("choose a destination first"))?;
+                    let fname = path
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("destination is not valid UTF-8"))?;
+                    let format = ddb_playlist::Format::from_name(fname)?;
+                    if !request.allow_loss {
+                        let tracks: Vec<_> =
+                            tab.entries.iter().map(|row| (*row.track).clone()).collect();
+                        let count = ddb_playlist::losses(format, &tracks);
+                        if count != 0 {
+                            return Ok(FileReply::Loss(count));
+                        }
+                    }
+                    p.save_playlist(
+                        request.tab,
+                        Some(&path),
+                        request.relative,
+                        request.allow_loss,
+                    )?;
+                }
+            }
+            Ok(FileReply::Done)
+        };
+        operation().map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(all(test, feature = "gtk4"))]
+mod tests {
+    use super::*;
+    use ddb_gtk4::files::{FileControl, FileReply, FileRequest, SaveRequest};
+    use std::sync::Arc;
+
+    #[test]
+    fn gtk_save_actions_preserve_sources_and_never_silently_discard_subtracks() {
+        let folder = tempfile::tempdir().unwrap();
+        let original = folder.path().join("stored.json");
+        let lossy = folder.path().join("export.m3u8");
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        let mut ordinary = ddb_playlist::uri_track("/music/ordinary.flac");
+        ordinary
+            .tags
+            .insert("title".into(), vec!["Original".into()]);
+        let mut split = ddb_playlist::uri_track("/music/image.flac");
+        split.key.range.end = Some(44_100);
+        player
+            .apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: vec![ordinary, split],
+            })
+            .unwrap();
+        let service = GtkFiles::new(player.clone());
+        let rev = player.snapshot().tabs[0].revision;
+        let mut request = SaveRequest {
+            tab,
+            revision: rev,
+            destination: Some(lossy.clone()),
+            relative: false,
+            allow_loss: false,
+        };
+        assert!(matches!(
+            service.execute(FileRequest::Save(request.clone())).unwrap(),
+            FileReply::Loss(1)
+        ));
+        assert!(!lossy.exists());
+        request.destination = Some(original.clone());
+        service.execute(FileRequest::Save(request.clone())).unwrap();
+        assert!(original.is_file());
+        player.rename_tab(tab, "Renamed".into()).unwrap();
+        assert_eq!(player.playlist_path(tab), Some(original));
+        player
+            .apply(Command::Replace {
+                tab,
+                tracks: vec![ddb_playlist::uri_track("/music/new.flac")],
+            })
+            .unwrap();
+        assert!(service.execute(FileRequest::Save(request)).is_err());
+    }
+}

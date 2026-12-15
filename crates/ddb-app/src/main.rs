@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod files;
 mod playback;
 
 use ddb_cli::{
@@ -10,10 +11,9 @@ use ddb_core::{
     tf::{Context, Program},
     Command, Control, PlaybackStatus, Player, SeekTarget,
 };
-use ddb_plugin_api::{Track, TrackKey, TrackRange};
 use std::{
     env, io,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -155,16 +155,56 @@ fn run(
     let selected = output_kind(selection)?;
     let stop = Arc::new(AtomicBool::new(false));
     let raise = Arc::new(AtomicBool::new(false));
-    let player = Arc::new(Player::new());
+    let paths = ddb_core::config::Paths::resolve(None).ok();
+    let prefs = paths
+        .as_ref()
+        .map(|paths| ddb_core::config::Preferences::load(&paths.preferences))
+        .transpose()?
+        .unwrap_or_default();
+    let state_path = paths.map(|paths| paths.session);
+    let mut audio_options = ddb_audio::PlaybackOptions::default();
+    if let Some(output) = prefs.components.get("output") {
+        audio_options.device = output
+            .get("device")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        audio_options.dsd_mode = match output.get("dsd_mode").and_then(|v| v.as_str()) {
+            Some("native") => ddb_audio::DsdMode::Native,
+            Some("dop") => ddb_audio::DsdMode::Dop,
+            _ => ddb_audio::DsdMode::Auto,
+        };
+        if !matches!(audio_options.dsd_mode, ddb_audio::DsdMode::Auto)
+            && audio_options.device.is_none()
+        {
+            return Err(error(
+                "Native DSD and DoP require an explicit output device",
+            ));
+        }
+    }
+    let (player, state_path) = match state_path {
+        Some(path) => match Player::load_session(&path) {
+            Ok(player) => (player, Some(path)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Player::new(), Some(path)),
+            Err(err) => {
+                eprintln!("deadbeef-rs: session wasn't loaded: {err}");
+                (Player::new(), None)
+            }
+        },
+        None => (Player::new(), None),
+    };
+    let player = Arc::new(player);
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     if !inputs.is_empty() {
         open(&player, inputs, false)?;
+    } else if prefs.core.get("resume_paused").and_then(|v| v.as_bool()) == Some(true) {
+        player.resume_paused()?;
     }
 
     #[cfg(any(feature = "mpris", feature = "tray"))]
     let desktop = start_desktop(player.clone(), stop.clone(), raise.clone(), headless);
-    let audio = playback::start(player.clone(), stop.clone(), selected)?;
+    let audio = playback::start(player.clone(), stop.clone(), selected, audio_options)?;
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
     let ipc_player = player.clone();
@@ -180,7 +220,8 @@ fn run(
     } else {
         #[cfg(feature = "gtk4")]
         {
-            let code = ddb_gtk4::run(player.clone(), stop.clone(), raise);
+            let front = Arc::new(files::GtkFiles::new(player.clone()));
+            let code = ddb_gtk4::run_with_files(player.clone(), stop.clone(), raise, Some(front));
             if code.value() == 0 {
                 Ok(())
             } else {
@@ -204,6 +245,11 @@ fn run(
         }
         if desktop.is_finished() {
             let _ = desktop.join();
+        }
+    }
+    if let Some(path) = state_path {
+        if let Err(err) = player.save_session(&path) {
+            eprintln!("deadbeef-rs: could not save playback session: {err}");
         }
     }
     let _ = player.apply(Command::Shutdown);
@@ -338,37 +384,30 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
         player.apply(Command::Play)?;
         return Ok(());
     }
-    let tracks = paths
-        .into_iter()
-        .map(|uri| {
-            if uri.starts_with('/') && !Path::new(&uri).is_file() {
-                return Err(error(format!("cannot read {uri}")));
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+    for uri in paths {
+        if uri.starts_with("file:") {
+            local.push(ddb_vfs::local_path(&uri)?);
+        } else if uri.starts_with("http:") || uri.starts_with("https:") || uri.starts_with("zip:") {
+            remote.push(ddb_playlist::uri_track(uri));
+        } else {
+            let path = PathBuf::from(&uri);
+            if !path.is_absolute() {
+                return Err(error("expected an absolute media path"));
             }
-            Ok(Track {
-                key: TrackKey {
-                    uri,
-                    stream: None,
-                    range: TrackRange::default(),
-                },
-                sample_rate: None,
-                tags: Default::default(),
-                cue: None,
-            })
-        })
-        .collect::<io::Result<_>>()?;
-    let tab = player
-        .snapshot()
-        .active
-        .ok_or_else(|| error("no active playlist"))?;
-    if enqueue {
-        player.apply(Command::Insert {
-            tab,
-            at: None,
-            tracks,
-        })
+            local.push(path);
+        }
+    }
+    if remote.is_empty() {
+        files::add(player, local, enqueue)
+    } else if local.is_empty() {
+        files::add_tracks(player, remote, enqueue)
     } else {
-        player.apply(Command::Replace { tab, tracks })?;
-        player.apply(Command::Play)
+        let mut localized =
+            ddb_core::import_media_paths(&local, &Default::default(), &playback::probe)?.tracks;
+        localized.extend(remote);
+        files::add_tracks(player, localized, enqueue)
     }
 }
 

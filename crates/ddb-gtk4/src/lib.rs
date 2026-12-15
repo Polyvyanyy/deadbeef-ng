@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod design;
+pub mod files;
 pub mod layout;
 pub mod model;
 
@@ -92,6 +93,15 @@ pub fn run(
     stop: Arc<AtomicBool>,
     raise: Arc<AtomicBool>,
 ) -> glib::ExitCode {
+    run_with_files(control, stop, raise, None)
+}
+
+pub fn run_with_files(
+    control: Arc<dyn Control>,
+    stop: Arc<AtomicBool>,
+    raise: Arc<AtomicBool>,
+    files: Option<Arc<dyn files::FileControl>>,
+) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
         eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
         return glib::ExitCode::FAILURE;
@@ -119,6 +129,17 @@ pub fn run(
             .default_height(520)
             .child(&panel)
             .build();
+        if let Some(files) = &files {
+            panel.append(&files::toolbar(&window, control.clone(), files.clone()));
+        }
+        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        tabs.add_css_class("ddb-tabs");
+        let tab_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .child(&tabs)
+            .build();
+        panel.append(&tab_scroll);
         panel.append(&design::surface(&window, &model, control.clone()));
         panel.append(&seek);
         panel.append(&status);
@@ -144,6 +165,7 @@ pub fn run(
         let weak_window = window.downgrade();
         let events = player.subscribe(64);
         let mut version = None;
+        let mut previous_tabs = Vec::new();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let Some(window) = weak_window.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -163,6 +185,43 @@ pub fn run(
                 return glib::ControlFlow::Continue;
             }
             version = Some(state.version);
+            let descriptors: Vec<_> = state
+                .tabs
+                .iter()
+                .map(|tab| (tab.id, tab.title.as_str(), state.active == Some(tab.id)))
+                .collect();
+            let same = descriptors.len() == previous_tabs.len()
+                && descriptors.iter().zip(&previous_tabs).all(
+                    |(&(id, title, active), (old_id, old_title, old_active))| {
+                        id == *old_id && title == old_title && active == *old_active
+                    },
+                );
+            if !same {
+                while let Some(old) = tabs.first_child() {
+                    tabs.remove(&old);
+                }
+                for &(id, title, active) in &descriptors {
+                    let button = gtk::Button::with_label(title);
+                    if active {
+                        button.add_css_class("suggested-action");
+                    }
+                    let control = player.clone();
+                    button.connect_clicked(move |_| {
+                        let state = control.snapshot();
+                        if let Some(tab) = state.tabs.iter().find(|tab| tab.id == id) {
+                            let _ = control.try_command(Command::Select {
+                                tab: id,
+                                entries: tab.selected.to_vec(),
+                            });
+                        }
+                    });
+                    tabs.append(&button);
+                }
+                previous_tabs = descriptors
+                    .into_iter()
+                    .map(|(id, label, active)| (id, label.to_owned(), active))
+                    .collect();
+            }
             if let Some(tab) = state.tabs.iter().find(|t| Some(t.id) == state.active) {
                 model.replace(tab.entries.clone());
             }

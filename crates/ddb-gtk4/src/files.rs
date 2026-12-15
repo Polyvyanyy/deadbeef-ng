@@ -1,0 +1,434 @@
+use ddb_core::{Control, TabSnapshot};
+use ddb_plugin_api::PlaylistId;
+use gtk::{gio, glib, prelude::*};
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Clone, Debug)]
+pub enum FileRequest {
+    Inspect {
+        tab: PlaylistId,
+    },
+    OpenPlaylist(PathBuf),
+    Add(Vec<PathBuf>),
+    NewTab,
+    Save(SaveRequest),
+    Close {
+        tab: PlaylistId,
+        revision: u64,
+        discard: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveRequest {
+    pub tab: PlaylistId,
+    pub revision: u64,
+    pub destination: Option<PathBuf>,
+    pub relative: bool,
+    pub allow_loss: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum FileReply {
+    Done,
+    Info {
+        source: Option<PathBuf>,
+        dirty: bool,
+    },
+    Loss(usize),
+}
+
+pub trait FileControl: Send + Sync {
+    /// Called off the GTK main thread. Successful replies indicate completed work.
+    fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
+}
+
+async fn ask(service: Arc<dyn FileControl>, request: FileRequest) -> Result<FileReply, String> {
+    gio::spawn_blocking(move || service.execute(request))
+        .await
+        .map_err(|_| "file operation did not finish".to_owned())?
+}
+
+const FORMATS: [&str; 5] = ["json", "m3u8", "m3u", "pls", "xspf"];
+
+fn source_format(path: Option<&std::path::Path>) -> &'static str {
+    path.and_then(|path| path.extension())
+        .and_then(|ext| ext.to_str())
+        .and_then(|ext| {
+            FORMATS
+                .iter()
+                .copied()
+                .find(|format| ext.eq_ignore_ascii_case(format))
+        })
+        .unwrap_or("json")
+}
+
+fn default_name(title: &str, format: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .take(100)
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.');
+    format!(
+        "{}.{format}",
+        if cleaned.is_empty() {
+            "playlist"
+        } else {
+            cleaned
+        }
+    )
+}
+
+fn active(control: &dyn Control) -> Option<TabSnapshot> {
+    let snap = control.snapshot();
+    snap.tabs
+        .iter()
+        .find(|tab| Some(tab.id) == snap.active)
+        .cloned()
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    AddFiles,
+    AddFolder,
+    OpenPlaylist,
+    New,
+    Save,
+    SaveAs,
+    Close,
+}
+
+struct SaveOptions {
+    selection: u32,
+    relative: bool,
+}
+
+async fn operate(
+    operation: Operation,
+    window: gtk::ApplicationWindow,
+    control: Arc<dyn Control>,
+    service: Arc<dyn FileControl>,
+    options: SaveOptions,
+) -> Result<bool, String> {
+    match operation {
+        Operation::New => {
+            ask(service, FileRequest::NewTab).await?;
+        }
+        Operation::AddFiles => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Add music")
+                .modal(true)
+                .build();
+            let Ok(list) = dialog.open_multiple_future(Some(&window)).await else {
+                return Ok(false);
+            };
+            let paths: Vec<_> = (0..list.n_items())
+                .filter_map(|i| list.item(i))
+                .filter_map(|item| item.downcast::<gio::File>().ok())
+                .filter_map(|file| file.path())
+                .collect();
+            if paths.is_empty() {
+                return Err("Select local music files".into());
+            }
+            ask(service, FileRequest::Add(paths)).await?;
+        }
+        Operation::AddFolder => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Add music folder")
+                .modal(true)
+                .build();
+            let Ok(file) = dialog.select_folder_future(Some(&window)).await else {
+                return Ok(false);
+            };
+            let path = file.path().ok_or("Select a local folder")?;
+            ask(service, FileRequest::Add(vec![path])).await?;
+        }
+        Operation::OpenPlaylist => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Open playlist")
+                .modal(true)
+                .build();
+            let Ok(file) = dialog.open_future(Some(&window)).await else {
+                return Ok(false);
+            };
+            let path = file.path().ok_or("Select a local playlist")?;
+            ask(service, FileRequest::OpenPlaylist(path)).await?;
+        }
+        Operation::Save | Operation::SaveAs | Operation::Close => {
+            let tab = active(control.as_ref()).ok_or("No active playlist")?;
+            let FileReply::Info { source, dirty } =
+                ask(service.clone(), FileRequest::Inspect { tab: tab.id }).await?
+            else {
+                return Err("Player did not return playlist information".into());
+            };
+            let closing = matches!(operation, Operation::Close);
+            if closing {
+                if !dirty {
+                    ask(
+                        service,
+                        FileRequest::Close {
+                            tab: tab.id,
+                            revision: tab.revision,
+                            discard: false,
+                        },
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                let warning = gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message(format!("Save changes to {}?", tab.title))
+                    .detail(
+                        "Closing without saving will discard the current version of this playlist.",
+                    )
+                    .buttons(["Cancel", "Close without saving", "Save"])
+                    .cancel_button(0)
+                    .default_button(2)
+                    .build();
+                match warning.choose_future(Some(&window)).await {
+                    Ok(1) => {
+                        ask(
+                            service,
+                            FileRequest::Close {
+                                tab: tab.id,
+                                revision: tab.revision,
+                                discard: true,
+                            },
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                    Ok(2) => {}
+                    _ => return Ok(false),
+                }
+            }
+            let format = options
+                .selection
+                .checked_sub(1)
+                .and_then(|i| FORMATS.get(i as usize).copied())
+                .unwrap_or_else(|| source_format(source.as_deref()));
+            let writable_source = source
+                .as_deref()
+                .and_then(std::path::Path::extension)
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    FORMATS
+                        .iter()
+                        .any(|format| ext.eq_ignore_ascii_case(format))
+                });
+            let must_choose = matches!(operation, Operation::SaveAs) || !writable_source;
+            let destination = if must_choose {
+                let dialog = gtk::FileDialog::builder()
+                    .title("Save playlist as")
+                    .modal(true)
+                    .build();
+                if let Some(folder) = source.as_ref().and_then(|path| path.parent()) {
+                    dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+                }
+                let suggestion = source
+                    .as_ref()
+                    .and_then(|path| path.file_stem())
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(&tab.title);
+                dialog.set_initial_name(Some(&default_name(suggestion, format)));
+                let Ok(file) = dialog.save_future(Some(&window)).await else {
+                    return Ok(false);
+                };
+                let path = file.path().ok_or("Select a local destination")?;
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(format))
+                {
+                    return Err(format!(
+                        "Use the .{format} extension for the selected format"
+                    ));
+                }
+                Some(path)
+            } else {
+                None
+            };
+            let mut request = SaveRequest {
+                tab: tab.id,
+                revision: tab.revision,
+                destination,
+                relative: options.relative,
+                allow_loss: false,
+            };
+            if let FileReply::Loss(count) =
+                ask(service.clone(), FileRequest::Save(request.clone())).await?
+            {
+                let warning = gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message(format!("{count} track(s) cannot be stored in this format"))
+                    .detail("Use JSON to keep CUE and other subtracks. Exporting without them does not mark this tab as saved.")
+                    .buttons(["Cancel", "Export without them"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build();
+                if warning.choose_future(Some(&window)).await != Ok(1) {
+                    return Ok(false);
+                }
+                request.allow_loss = true;
+                ask(service.clone(), FileRequest::Save(request)).await?;
+                return Ok(true);
+            }
+            if closing {
+                ask(
+                    service,
+                    FileRequest::Close {
+                        tab: tab.id,
+                        revision: tab.revision,
+                        discard: false,
+                    },
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub fn toolbar(
+    window: &gtk::ApplicationWindow,
+    control: Arc<dyn Control>,
+    service: Arc<dyn FileControl>,
+) -> gtk::Box {
+    let toolbar = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    toolbar.append(&row);
+    let format = gtk::DropDown::from_strings(&[
+        "Source format / JSON",
+        "JSON",
+        "M3U8",
+        "M3U",
+        "PLS",
+        "XSPF",
+    ]);
+    let relative = gtk::CheckButton::with_label("Relative paths");
+    let notice = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    notice.add_css_class("ddb-notice");
+    for (label, action, operation, accelerator) in [
+        ("Add files…", "add-files", Operation::AddFiles, "<Control>o"),
+        (
+            "Add folder…",
+            "add-folder",
+            Operation::AddFolder,
+            "<Control><Shift>o",
+        ),
+        (
+            "Open playlist…",
+            "open-playlist",
+            Operation::OpenPlaylist,
+            "",
+        ),
+        ("New playlist", "new-playlist", Operation::New, "<Control>t"),
+        ("Save", "save-playlist", Operation::Save, "<Control>s"),
+        (
+            "Save as…",
+            "save-playlist-as",
+            Operation::SaveAs,
+            "<Control><Shift>s",
+        ),
+        (
+            "Close playlist",
+            "close-playlist",
+            Operation::Close,
+            "<Control>w",
+        ),
+    ] {
+        let command = gio::SimpleAction::new(action, None);
+        let service = service.clone();
+        let control = control.clone();
+        let weak_window = window.downgrade();
+        let weak_notice = notice.downgrade();
+        let weak_format = format.downgrade();
+        let weak_relative = relative.downgrade();
+        command.connect_activate(move |_, _| {
+            let (Some(window), Some(notice), Some(format), Some(relative)) = (
+                weak_window.upgrade(),
+                weak_notice.upgrade(),
+                weak_format.upgrade(),
+                weak_relative.upgrade(),
+            ) else {
+                return;
+            };
+            let options = SaveOptions {
+                selection: format.selected(),
+                relative: relative.is_active(),
+            };
+            let control = control.clone();
+            let service = service.clone();
+            glib::MainContext::default().spawn_local(async move {
+                match operate(operation, window, control, service, options).await {
+                    Ok(true) => notice.set_label(""),
+                    Ok(false) => {}
+                    Err(message) => notice.set_label(&message),
+                }
+            });
+        });
+        window.add_action(&command);
+        let detailed = format!("win.{action}");
+        let button = gtk::Button::with_label(label);
+        button.set_action_name(Some(&detailed));
+        row.append(&button);
+        if let (false, Some(app)) = (accelerator.is_empty(), window.application()) {
+            app.set_accels_for_action(&detailed, &[accelerator]);
+        }
+    }
+    row.append(&format);
+    row.append(&relative);
+    toolbar.append(&notice);
+    let drop_target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::COPY,
+    );
+    let weak_notice = notice.downgrade();
+    drop_target.connect_drop(move |_, value, _, _| {
+        let Ok(files) = value.get::<gtk::gdk::FileList>() else {
+            return false;
+        };
+        let paths: Vec<_> = files.files().iter().filter_map(gio::File::path).collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let service = service.clone();
+        let weak_notice = weak_notice.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Err(message) = ask(service, FileRequest::Add(paths)).await {
+                if let Some(notice) = weak_notice.upgrade() {
+                    notice.set_label(&message);
+                }
+            }
+        });
+        true
+    });
+    window.add_controller(drop_target);
+    toolbar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filename_never_carries_directories_or_wrong_format() {
+        assert_eq!(
+            default_name("../First/Second", "m3u8"),
+            "_First_Second.m3u8"
+        );
+        assert_eq!(default_name("...", "xspf"), "playlist.xspf");
+        assert_eq!(source_format(Some(std::path::Path::new("mix.PLS"))), "pls");
+        assert_eq!(
+            source_format(Some(std::path::Path::new("old.dbpl"))),
+            "json"
+        );
+    }
+}

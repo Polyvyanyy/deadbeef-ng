@@ -1,9 +1,9 @@
 //! Bridge from player intent to the non-real-time audio controller.
 
-use ddb_audio::{Playback, PlaybackOptions};
+use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment};
 use ddb_cli::Output;
-use ddb_core::{Control, Event, PlaybackStatus, Player};
-use ddb_plugin_api::{AudioOutput, Decoder, DecoderFactory, Track};
+use ddb_core::{Control, Event, PlaybackStatus, Player, Snapshot};
+use ddb_plugin_api::{AudioOutput, Decoder, DecoderFactory, EntryId, Track};
 use std::{
     io,
     sync::{
@@ -18,8 +18,10 @@ pub fn start(
     player: Arc<Player>,
     stop: Arc<AtomicBool>,
     kind: Output,
+    options: PlaybackOptions,
 ) -> io::Result<JoinHandle<()>> {
     let output = output(kind)?;
+    let pcm_dsd = matches!(options.dsd_mode, DsdMode::Auto);
     let events = player.subscribe(128);
     thread::Builder::new()
         .name("playback-control".into())
@@ -28,7 +30,8 @@ pub fn start(
                 &player,
                 stop,
                 events,
-                Playback::new(output, PlaybackOptions::default()),
+                Playback::new(output, options),
+                pcm_dsd,
             );
         })
 }
@@ -46,16 +49,83 @@ fn output(kind: Output) -> io::Result<Box<dyn AudioOutput>> {
     })
 }
 
+fn plan(
+    player: &Player,
+    snapshot: &Snapshot,
+    id: EntryId,
+    first: &Track,
+    natural: bool,
+) -> Vec<PlaybackSegment> {
+    let mut segments = vec![PlaybackSegment {
+        entry: id,
+        range: first.key.range,
+        pregap_frames: 0,
+    }];
+    if natural && first.cue.is_some() {
+        if let Ok(cue) = ddb_core::reload_cue_track(first, &Default::default(), &probe) {
+            segments[0].pregap_frames = cue.pregap_frames;
+            if let Some(index00) = cue.index00 {
+                segments[0].range.start = index00.range.start;
+            }
+        }
+    }
+    if first.cue.is_none() || first.key.range.end.is_none() {
+        return segments;
+    }
+    let Some(next) = player.continuous_next(id) else {
+        return segments;
+    };
+    let Some(rows) = snapshot.tabs.iter().find_map(|tab| {
+        let i = tab.entries.iter().position(|entry| entry.id == next.id)?;
+        tab.entries.get(i..)
+    }) else {
+        return segments;
+    };
+    for row in rows.iter().take(128) {
+        let track = &row.track;
+        if track.key.uri != first.key.uri || track.key.stream != first.key.stream {
+            break;
+        }
+        let previous_end = segments.last().and_then(|segment| segment.range.end);
+        let mut range = track.key.range;
+        let mut pregap_frames = 0;
+        if track.cue.is_some() {
+            if let Ok(cue) = ddb_core::reload_cue_track(track, &Default::default(), &probe) {
+                pregap_frames = cue.pregap_frames;
+                if let Some(index00) = cue.index00 {
+                    if previous_end == Some(index00.range.start) {
+                        range.start = index00.range.start;
+                    }
+                }
+            }
+        }
+        if previous_end != Some(range.start) {
+            break;
+        }
+        segments.push(PlaybackSegment {
+            entry: row.id,
+            range,
+            pregap_frames,
+        });
+    }
+    segments
+}
+
 fn drive(
     player: &Player,
     stop: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     mut audio: Playback,
+    pcm_dsd: bool,
 ) {
     let mut epoch = None;
     let mut paused = false;
     let mut gain = None;
     let mut position = None;
+    let mut natural_epoch = None;
+    let mut divisor = 1u64;
+    #[cfg(not(feature = "dsd"))]
+    let _ = pcm_dsd;
     while !stop.load(Ordering::Acquire) {
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
@@ -75,17 +145,51 @@ fn drive(
                 let _ = audio.stop();
                 epoch = Some(head.epoch);
                 paused = false;
-                gain = None;
+                audio.set_gain(head.linear_gain)?;
+                gain = Some(head.linear_gain.to_bits());
                 position = None;
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
                     let (decoder, seekable) = open(track)?;
+                    let segments = plan(
+                        player,
+                        &snapshot,
+                        id,
+                        track,
+                        natural_epoch == Some(head.epoch),
+                    );
+                    divisor = 1;
+                    #[cfg(feature = "dsd")]
+                    let (decoder, segments) = if pcm_dsd
+                        && decoder.format().encoding == ddb_plugin_api::Encoding::DsdMsb
+                    {
+                        let rate = decoder.format().rate;
+                        let pcm = ddb_dsd::PcmDecoder::for_playback(decoder)?;
+                        divisor = u64::from(rate / pcm.format().rate);
+                        let mut mapped = segments;
+                        for segment in &mut mapped {
+                            segment.range = pcm.map_range(segment.range)?;
+                            segment.pregap_frames = segment.pregap_frames.div_ceil(divisor);
+                        }
+                        (Box::new(pcm) as Box<dyn Decoder>, mapped)
+                    } else {
+                        (decoder, segments)
+                    };
+                    let origin = track.key.range.start.div_ceil(divisor);
                     let rate = decoder.format().rate;
-                    let len = track.key.range.len().or_else(|| {
-                        decoder
-                            .total_frames()
-                            .and_then(|end| end.checked_sub(track.key.range.start))
-                    });
-                    audio.play(id, decoder, track.key.range)?;
+                    let len = track
+                        .key
+                        .range
+                        .end
+                        .map(|end| end.div_ceil(divisor).saturating_sub(origin))
+                        .or_else(|| {
+                            decoder
+                                .total_frames()
+                                .and_then(|end| end.checked_sub(origin))
+                        });
+                    audio.play_segments(decoder, &segments)?;
+                    if seekable && head.position_frames != 0 {
+                        audio.seek(origin.saturating_add(head.position_frames))?;
+                    }
                     if !player.report_ready(head.epoch, rate, len, seekable) {
                         audio.stop()?;
                         return Ok(());
@@ -114,13 +218,80 @@ fn drive(
                     });
                 }
                 if let Some(relative) = seek {
-                    audio.seek(track.key.range.start.saturating_add(relative))?;
+                    audio.seek(
+                        track
+                            .key
+                            .range
+                            .start
+                            .div_ceil(divisor)
+                            .saturating_add(relative),
+                    )?;
                     position = None;
+                } else if current.entry != head.entry && current.entry.is_some() {
+                    // The sink has crossed a boundary without reopening the decoder.
+                    // Keep its queued PCM only while core still chooses that same row.
+                    let mut expected = head.epoch;
+                    for _ in 0..128 {
+                        let before = player.snapshot();
+                        if before.playhead.epoch != expected {
+                            audio.stop()?;
+                            break;
+                        }
+                        if before.playhead.entry == current.entry {
+                            if let Some(track) = &before.playing {
+                                epoch = Some(expected);
+                                player.report_ready(
+                                    expected,
+                                    current.rate_hz,
+                                    track.key.range.end.map(|n| {
+                                        n.div_ceil(divisor)
+                                            - track.key.range.start.div_ceil(divisor)
+                                    }),
+                                    head.seekable,
+                                );
+                                let relative = current
+                                    .absolute_frames
+                                    .saturating_sub(track.key.range.start.div_ceil(divisor));
+                                player.report_position(expected, relative);
+                                position = Some(relative);
+                                if current.ended && player.report_ended(expected) {
+                                    natural_epoch = Some(player.snapshot().playhead.epoch);
+                                }
+                            }
+                            break;
+                        }
+                        let planned = before
+                            .playhead
+                            .entry
+                            .and_then(|entry| player.continuous_next(entry))
+                            .map(|row| row.id);
+                        if !player.report_ended(expected) {
+                            audio.stop()?;
+                            break;
+                        }
+                        let after = player.snapshot().playhead;
+                        if after.entry != planned
+                            || planned.is_none()
+                            || after.epoch != expected.wrapping_add(1)
+                        {
+                            audio.stop()?;
+                            natural_epoch = Some(after.epoch);
+                            break;
+                        }
+                        expected = after.epoch;
+                    }
                 } else if current.ended {
-                    player.report_ended(head.epoch);
-                } else if position != Some(current.position_frames) {
-                    position = Some(current.position_frames);
-                    player.report_position(head.epoch, current.position_frames);
+                    if player.report_ended(head.epoch) {
+                        natural_epoch = Some(player.snapshot().playhead.epoch);
+                    }
+                } else {
+                    let relative = current
+                        .absolute_frames
+                        .saturating_sub(track.key.range.start.div_ceil(divisor));
+                    if position != Some(relative) {
+                        position = Some(relative);
+                        player.report_position(head.epoch, relative);
+                    }
                 }
             }
             Ok(())
@@ -134,9 +305,30 @@ fn drive(
     let _ = audio.stop();
 }
 
+pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {
+    let (decoder, _) = open(&ddb_playlist::uri_track(uri))?;
+    Ok(ddb_core::ProbedSource {
+        sample_rate: decoder.format().rate,
+        total_frames: decoder.total_frames(),
+    })
+}
+
 fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
     let source = ddb_vfs::Vfs::new(Duration::from_secs(3)).open(&track.key.uri)?;
     let seekable = source.is_seekable();
+    #[cfg(feature = "dsd")]
+    if seekable
+        && track
+            .key
+            .uri
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+    {
+        return ddb_dsd::SacdFactory
+            .open(source, track.key.stream)
+            .map(|decoder| (decoder, true));
+    }
     #[cfg(feature = "dsd")]
     let source = {
         let mut source = source;
@@ -152,7 +344,22 @@ fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
         }
         source
     };
-    ddb_decoders::PcmFactory
-        .open(source, track.key.stream)
-        .map(|decoder| (decoder, seekable))
+    let decoded = ddb_decoders::PcmFactory.open(source, track.key.stream);
+    #[cfg(feature = "ffmpeg-extra")]
+    let decoded = decoded.or_else(|error| {
+        if !seekable
+            || track.cue.is_some()
+            || track.key.range != ddb_plugin_api::TrackRange::default()
+            || track.key.uri.starts_with("zip:")
+            || track.key.uri.starts_with("http:")
+            || track.key.uri.starts_with("https:")
+        {
+            return Err(error);
+        }
+        let Ok(path) = ddb_vfs::local_path(&track.key.uri) else {
+            return Err(error);
+        };
+        ddb_decoders::ffmpeg_extra::open_local(&path, track.key.stream)
+    });
+    decoded.map(|decoder| (decoder, seekable))
 }

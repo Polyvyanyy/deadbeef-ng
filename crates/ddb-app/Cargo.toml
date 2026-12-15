@@ -14,6 +14,7 @@ path = "src/main.rs"
 default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray"]
 cli = []
 dsd = ["dep:ddb-dsd"]
+ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
 gtk4 = ["dep:ddb-gtk4"]
 mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
@@ -23,6 +24,7 @@ null-output = ["dep:ddb-output-null"]
 
 [dependencies]
 ddb-core = { path = "../ddb-core" }
+ddb-playlist = { path = "../ddb-playlist" }
 ddb-vfs = { path = "../ddb-vfs" }
 ddb-plugin-api.workspace = true
 ddb-audio = { path = "../ddb-audio" }
@@ -35,3 +37,6 @@ ddb-output-pipewire = { path = "../ddb-output-pipewire", optional = true }
 ddb-output-alsa = { path = "../ddb-output-alsa", optional = true }
 ddb-output-null = { path = "../ddb-output-null", optional = true }
 signal-hook = "=0.3.18"
+
+[dev-dependencies]
+tempfile = "=3.14.0"
