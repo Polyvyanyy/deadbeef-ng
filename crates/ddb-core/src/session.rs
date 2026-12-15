@@ -248,12 +248,7 @@ impl Player {
                 tab.manual = entries.iter().map(|e| e.id).collect();
             }
             tab.replace(entries);
-            tab.data.selected = row
-                .selected
-                .into_iter()
-                .map(EntryId)
-                .filter(|id| tab_ids.contains(id))
-                .collect();
+            tab.select(row.selected.into_iter().map(EntryId));
             tab.origin = row
                 .origin
                 .map(|origin| -> io::Result<_> {

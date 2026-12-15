@@ -77,14 +77,26 @@ impl Tab {
     fn replace(&mut self, entries: Vec<Entry>) {
         self.data.entries = entries.into();
         self.data.revision = self.data.revision.wrapping_add(1);
-        let ids: BTreeSet<_> = self.data.entries.iter().map(|e| e.id).collect();
-        self.data.selected = self
-            .data
-            .selected
-            .iter()
-            .copied()
-            .filter(|id| ids.contains(id))
-            .collect();
+        if !self.data.selected.is_empty() {
+            let before = self.data.selected.clone();
+            self.select(before.iter().copied());
+        }
+    }
+
+    fn select(&mut self, entries: impl IntoIterator<Item = EntryId>) {
+        let mut wanted: HashSet<_> = entries.into_iter().collect();
+        let mut selected = Vec::with_capacity(wanted.len().min(self.data.entries.len()));
+        for row in self.data.entries.iter() {
+            if wanted.is_empty() {
+                break;
+            }
+            if wanted.remove(&row.id) {
+                selected.push(row.id);
+            }
+        }
+        if self.data.selected.as_ref() != selected.as_slice() {
+            self.data.selected = selected.into();
+        }
     }
 
     fn signature(&self) -> Vec<TrackKey> {
@@ -1199,14 +1211,7 @@ impl State {
                     .tabs
                     .get_mut(&tab)
                     .ok_or_else(|| bad("unknown playlist"))?;
-                let selected: BTreeSet<_> = entries.into_iter().collect();
-                value.data.selected = value
-                    .data
-                    .entries
-                    .iter()
-                    .filter(|e| selected.contains(&e.id))
-                    .map(|e| e.id)
-                    .collect();
+                value.select(entries);
                 if self.active != tab && self.playing.is_none() {
                     self.order.clear();
                 }
@@ -2250,6 +2255,79 @@ mod tests {
             .map(|x| x.id)
             .collect();
         (player, tab, ids)
+    }
+
+    #[test]
+    fn multi_selection_order_follows_rows_through_edits_undo_and_session() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let ids = insert_named(
+            &player,
+            tab,
+            &["zebra.flac", "alpha.flac", "middle.flac", "alpha.flac"],
+        );
+        let [zebra, alpha, middle, duplicate] = ids.as_slice() else {
+            panic!("expected four entries");
+        };
+        let (zebra, alpha, middle, duplicate) = (*zebra, *alpha, *middle, *duplicate);
+        let background = player.create_tab("Other")?;
+        let other = insert_named(&player, background, &["other.flac"])[0];
+        player.apply(Command::PlayEntry(middle))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 44_100, Some(88_200), true));
+        assert!(player.report_position(epoch, 6_123));
+        player.enqueue(&[duplicate, zebra, zebra])?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![duplicate, other, zebra, alpha, duplicate, EntryId(u64::MAX)],
+        })?;
+        let initial = player.snapshot();
+        assert_eq!(
+            initial.tabs[0].selected.as_ref(),
+            &[zebra, alpha, duplicate]
+        );
+        assert!(initial.tabs[1].selected.is_empty());
+
+        player.sort_playlist(tab, "%filename%", true)?;
+        let sorted = player.snapshot();
+        assert_eq!(
+            sorted.tabs[0]
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [alpha, duplicate, middle, zebra],
+        );
+        assert_eq!(sorted.tabs[0].selected.as_ref(), &[alpha, duplicate, zebra]);
+        player.remove_entries(tab, &[duplicate])?;
+        assert_eq!(player.snapshot().tabs[0].selected.as_ref(), &[alpha, zebra]);
+        player.apply(Command::Undo)?;
+        assert_eq!(player.snapshot().tabs[0].selected, sorted.tabs[0].selected);
+        player.apply(Command::Undo)?;
+        assert_eq!(player.snapshot().tabs[0].selected, initial.tabs[0].selected);
+        player.apply(Command::Redo)?;
+        let edited = player.snapshot();
+        assert_eq!(edited.tabs[0].selected, sorted.tabs[0].selected);
+        assert_eq!(edited.tabs[1], initial.tabs[1]);
+        assert_eq!(edited.playhead, initial.playhead);
+        assert_eq!(edited.playing, initial.playing);
+        assert_eq!(edited.queue, initial.queue);
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        player.save_session(&file)?;
+        let mut session: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        // Older saved sessions didn't normalize this field on load.
+        session["tabs"][0]["selected"] =
+            serde_json::json!([zebra.0, other.0, zebra.0, u64::MAX, duplicate.0, alpha.0]);
+        std::fs::write(&file, serde_json::to_vec(&session)?)?;
+        let loaded = Player::load_session(&file)?.snapshot();
+        assert_eq!(loaded.tabs[0].entries, edited.tabs[0].entries);
+        assert_eq!(loaded.tabs[0].selected, sorted.tabs[0].selected);
+        assert_eq!(loaded.tabs[1].selected, edited.tabs[1].selected);
+        assert_eq!(loaded.queue, initial.queue);
+        assert_eq!(loaded.playhead.status, PlaybackStatus::Stopped);
+        Ok(())
     }
 
     #[test]
@@ -3671,10 +3749,7 @@ mod tests {
         let original = [d, c, inserted, b, x, a];
         assert_eq!(view(&restored, tab), original);
         assert_eq!(view(&restored, other), [y]);
-        assert_eq!(
-            restored.snapshot().tabs[0].selected,
-            before.tabs[0].selected
-        );
+        assert_eq!(restored.snapshot().tabs[0].selected.as_ref(), &[d, b]);
         restored.apply(Command::Undo)?;
         assert_eq!(view(&restored, tab), sorted);
         restored.apply(Command::Redo)?;

@@ -118,6 +118,8 @@ pub enum Command {
         tab: PlaylistId,
         tracks: Vec<Track>,
     },
+    /// Activate the tab and replace its selection with the requested existing
+    /// row occurrences. This does not move keyboard focus or start playback.
     Select {
         tab: PlaylistId,
         entries: Vec<EntryId>,
@@ -133,6 +135,8 @@ pub struct TabSnapshot {
     pub revision: u64,
     pub title: String,
     pub entries: Arc<[Entry]>,
+    /// Distinct selected occurrences in current row order. Keyboard focus and
+    /// playback identity are not inferred from the first selected entry.
     pub selected: Arc<[EntryId]>,
 }
 

@@ -407,7 +407,7 @@ mod tests {
             [d_id, b_id, a_id]
         );
         assert_eq!(projected.entries[2].track, renamed);
-        assert_eq!(projected.selected.as_ref(), &[a_id, b_id]);
+        assert_eq!(projected.selected.as_ref(), &[b_id, a_id]);
         assert_eq!(player.snapshot().queue.as_ref(), &[b_id, a_id]);
         assert_eq!(player.snapshot().playhead, playing.playhead);
         assert_eq!(player.snapshot().playing, playing.playing);
