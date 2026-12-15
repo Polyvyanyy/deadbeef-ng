@@ -442,8 +442,9 @@ pub fn audio_setup(
 mod gtk_settings {
     use super::*;
     use ddb_gtk4::files::{
-        AudioBackend, DeviceChoice, DsdSetting, PreferencesSnapshot, PreferencesValues,
-        ReplayGainProcessingSetting, ReplayGainSourceSetting,
+        AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting, DspSettings,
+        PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
+        ReplayGainSourceSetting,
     };
     #[cfg(feature = "alsa")]
     use std::path::Path;
@@ -517,6 +518,21 @@ mod gtk_settings {
             let pipewire_dop_confirmed =
                 confirmed_dop_sink(&prefs).is_some_and(|id| audio.device.as_deref() == Some(id));
             let replay = ReplayPreferences::load(&prefs);
+            let dsp = crate::dsp_settings::Settings::load(&prefs);
+            let dsp = DspSettings {
+                bs2b: match dsp.bs2b {
+                    None => Bs2bSetting::Off,
+                    Some(ddb_audio::Bs2bPreset::Default) => Bs2bSetting::Default,
+                    Some(ddb_audio::Bs2bPreset::ChuMoy) => Bs2bSetting::ChuMoy,
+                    Some(ddb_audio::Bs2bPreset::JanMeier) => Bs2bSetting::JanMeier,
+                },
+                fir_wav: dsp.fir_wav,
+                dither: match dither_mode(&prefs) {
+                    ddb_audio::DitherMode::Off => DitherSetting::Off,
+                    ddb_audio::DitherMode::Tpdf => DitherSetting::Tpdf,
+                    ddb_audio::DitherMode::NoiseShaped => DitherSetting::NoiseShaped,
+                },
+            };
             let (bookmark_autosave, bookmark_min_duration_seconds) =
                 crate::bookmarks::settings(&prefs);
             let enabled = |component: &str, name: &str, default: bool| {
@@ -574,6 +590,7 @@ mod gtk_settings {
                     stop_after_policy: stop_after_policy(&prefs),
                     bookmark_autosave,
                     bookmark_min_duration_seconds,
+                    dsp,
                     network_user_agent: network_string("user_agent"),
                     network_proxy_enabled: enabled("network", "proxy_enabled", false),
                     network_proxy_endpoint: network_string("proxy_endpoint"),
@@ -683,6 +700,36 @@ mod gtk_settings {
                     values.bookmark_min_duration_seconds.into(),
                 );
             }
+            let current_dsp = crate::dsp_settings::Settings::load(&prefs);
+            if values.dsp.fir_wav != current_dsp.fir_wav {
+                if let Some(path) = &values.dsp.fir_wav {
+                    crate::dsp_settings::parse_impulse(path)?;
+                }
+            }
+            let wav = values
+                .dsp
+                .fir_wav
+                .as_deref()
+                .map(|path| {
+                    path.to_str()
+                        .ok_or_else(|| error("FIR impulse path must be valid UTF-8"))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let bs2b = match values.dsp.bs2b {
+                Bs2bSetting::Off => "off",
+                Bs2bSetting::Default => "default",
+                Bs2bSetting::ChuMoy => "chumoy",
+                Bs2bSetting::JanMeier => "janmeier",
+            };
+            let dither = match values.dsp.dither {
+                DitherSetting::Off => "off",
+                DitherSetting::Tpdf => "tpdf",
+                DitherSetting::NoiseShaped => "noise_shaped",
+            };
+            prefs.set(Some("dsp"), "bs2b", bs2b.into());
+            prefs.set(Some("dsp"), "fir_wav", wav.into());
+            prefs.set(Some("output"), "dither", dither.into());
             let backend = requested(values.backend).map_or("auto", key);
             prefs.set(Some("output"), "backend", backend.into());
             prefs.set(Some("output"), "device_backend", key(output).into());
@@ -1060,6 +1107,42 @@ mod gtk_settings {
         }
 
         #[cfg(feature = "null-output")]
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn dsp_gui_save_roundtrips_and_rejects_an_unrelated_non_wave_file() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("preferences.json");
+            let bad = temp.path().join("not-an-impulse.wav");
+            let wav = temp.path().join("one-tap.wav");
+            std::fs::write(&bad, b"not audio")?;
+            // RIFF PCM16, 48000 Hz mono, one positive coefficient.
+            let sample: &[u8] = &[
+                82, 73, 70, 70, 38, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0,
+                1, 0, 128, 187, 0, 0, 0, 119, 1, 0, 2, 0, 16, 0, 100, 97, 116, 97, 2, 0, 0, 0, 0,
+                64,
+            ];
+            std::fs::write(&wav, sample)?;
+            let settings = Settings::new(path.clone(), Output::Null);
+            let mut values = settings.load()?.values;
+            values.backend = AudioBackend::Null;
+            values.dsp = DspSettings {
+                bs2b: Bs2bSetting::ChuMoy,
+                fir_wav: Some(wav.clone()),
+                dither: DitherSetting::NoiseShaped,
+            };
+            settings.save(values.clone())?;
+            assert_eq!(settings.load()?.values.dsp, values.dsp);
+            values.dsp.fir_wav = Some(bad);
+            assert!(settings
+                .save(values)
+                .unwrap_err()
+                .to_string()
+                .contains("FIR impulse"));
+            assert_eq!(settings.load()?.values.dsp.fir_wav.as_ref(), Some(&wav));
+            assert_eq!(std::fs::read(wav)?, sample);
+            Ok(())
+        }
+
         #[test]
         fn network_and_stop_after_preferences_roundtrip_without_connecting() -> io::Result<()> {
             let scratch = tempfile::tempdir()?;

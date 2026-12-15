@@ -206,6 +206,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .map_err(io::Error::other)?;
                     ddb_core::config::save_active_layout(path, &layout)?;
                 }
+                FileRequest::DspInspectFir(path) => {
+                    let wav = crate::dsp_settings::parse_impulse(&path)?;
+                    return Ok(FileReply::DspFir(ddb_gtk4::files::DspFirInfo {
+                        rate_hz: wav.sample_rate(),
+                        channels: wav.channels(),
+                        frames: wav.frames(),
+                    }));
+                }
                 FileRequest::Bookmark { action, entry, key } => {
                     use crate::bookmarks::Request;
                     use ddb_gtk4::files::BookmarkAction;
