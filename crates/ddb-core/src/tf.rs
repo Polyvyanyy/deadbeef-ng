@@ -38,12 +38,16 @@ pub struct Context<'a> {
     /// One-based positions of this row in the queue, in playback order.
     pub queue_indices: &'a [usize],
     pub queue_total: usize,
+    /// Relative position for this exact current row. Only rendered when this
+    /// row is playing or paused, never from an inactive or buffering playhead.
     pub position_frames: Option<u64>,
     pub rate: u32,
     pub channels: Option<u16>,
     pub selected_seconds: Option<u64>,
     pub playback_bitrate: Option<u32>,
+    /// State of the evaluated row, not global transport state.
     pub playing: bool,
+    /// Whether the evaluated row is the current paused row.
     pub paused: bool,
     pub random_seed: u64,
     /// Omit fields that advance while playback is running.
@@ -612,8 +616,9 @@ impl Eval<'_, '_> {
                 })
         };
         let rounded_seconds = || length_ms().map(|ms| ms.saturating_add(500) / 1000);
+        let active_row = self.ctx.track.is_some() && (self.ctx.playing || self.ctx.paused);
         let position_ms = || {
-            (!self.ctx.suppress_dynamic)
+            (active_row && !self.ctx.suppress_dynamic)
                 .then_some(self.ctx.position_frames)
                 .flatten()
                 .and_then(|n| frame_millis(n, rate(), false))
@@ -753,8 +758,7 @@ impl Eval<'_, '_> {
             "queue_index" => self.ctx.queue_indices.first().map(|n| n.to_string()),
             "queue_indexes" => queue_positions(self.ctx.queue_indices),
             "queue_total" => Some(self.ctx.queue_total.to_string()),
-            "isplaying" => (self.ctx.track.is_some() && (self.ctx.playing || self.ctx.paused))
-                .then_some("1".into()),
+            "isplaying" => active_row.then_some("1".into()),
             "ispaused" => (self.ctx.track.is_some() && self.ctx.paused).then_some("1".into()),
             name => tag(&[name]),
         }
@@ -1556,6 +1560,44 @@ mod tests {
         assert_eq!(pattern.render(&context).unwrap().text, "(2,5)");
         context.column = Some(Column::FileNumber);
         assert_eq!(pattern.render(&context).unwrap().text, "3");
+    }
+
+    #[test]
+    fn playback_clock_requires_an_active_row() -> io::Result<()> {
+        let mut track = ddb_playlist::uri_track("/synth/image.wav");
+        // A virtual row's display uses relative playback, not the image offset.
+        track.sample_rate = Some(48_000);
+        track.key.range = ddb_plugin_api::TrackRange::new(48_000, Some(201_600))?;
+        let mut context = Context {
+            track: Some(&track),
+            position_frames: Some(57_600),
+            ..Default::default()
+        };
+        let pattern = Program::compile(
+            "%filename_ext%|%isplaying%|%ispaused%|%playback_time%|%playback_time_ms%|\
+             %playback_time_seconds%|%playback_time_remaining%|%playback_time_remaining_seconds%",
+        )?;
+        // A retained or seeked position is not an active clock on a buffering
+        // row, or on another occurrence of the same image in a playlist.
+        assert_eq!(pattern.render(&context)?.text, "image.wav|||||||");
+        context.playing = true;
+        assert_eq!(
+            pattern.render(&context)?.text,
+            "image.wav|1||0:01|0:01.200|1.20|0:02|2.00"
+        );
+        context.playing = false;
+        context.paused = true;
+        assert_eq!(
+            pattern.render(&context)?.text,
+            "image.wav|1|1|0:01|0:01.200|1.20|0:02|2.00"
+        );
+        context.suppress_dynamic = true;
+        assert_eq!(pattern.render(&context)?.text, "image.wav|1|1|||||");
+        context.suppress_dynamic = false;
+        context.track = None;
+        context.rate = 48_000;
+        assert_eq!(pattern.render(&context)?.text, "|||||||");
+        Ok(())
     }
 
     #[test]
