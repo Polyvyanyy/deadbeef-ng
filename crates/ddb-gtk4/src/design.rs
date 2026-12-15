@@ -1,0 +1,443 @@
+use crate::{
+    layout::{Editor, Kind, Layout, Node, Preset},
+    model::PlaylistModel,
+    playlist_view, transport,
+};
+use ddb_core::{Command, Control};
+use gtk::{gio, glib, prelude::*};
+use std::{cell::RefCell, io::Read, rc::Rc, sync::Arc};
+
+struct View {
+    editor: Rc<RefCell<Editor>>,
+    player: Arc<dyn Control>,
+    model: PlaylistModel,
+    content: glib::WeakRef<gtk::Box>,
+    choices: glib::WeakRef<gtk::DropDown>,
+    panel_ids: RefCell<Vec<u32>>,
+    notice: glib::WeakRef<gtk::Label>,
+}
+
+impl View {
+    fn notice(&self, message: &str) {
+        if let Some(label) = self.notice.upgrade() {
+            label.set_label(message);
+        }
+    }
+
+    fn rebuild(&self) {
+        let (Some(content), Some(choices)) = (self.content.upgrade(), self.choices.upgrade())
+        else {
+            return;
+        };
+        let old_id = self
+            .panel_ids
+            .borrow()
+            .get(choices.selected() as usize)
+            .copied();
+        let layout = self.editor.borrow().layout().clone();
+        let mut ids = Vec::new();
+        let names = gtk::StringList::new(&[]);
+        add_choices(&names, &mut ids, &layout.root, 0);
+        let selected = old_id
+            .and_then(|id| ids.iter().position(|&candidate| candidate == id))
+            .unwrap_or(0);
+        choices.set_model(Some(&names));
+        choices.set_selected(selected as u32);
+        *self.panel_ids.borrow_mut() = ids;
+        while let Some(old) = content.first_child() {
+            content.remove(&old);
+        }
+        content.append(&render(&layout.root, self));
+    }
+
+    fn edit(&self, action: impl FnOnce(&mut Editor, u32) -> Result<(), &'static str>) {
+        let picked = self
+            .choices
+            .upgrade()
+            .and_then(|choice| {
+                self.panel_ids
+                    .borrow()
+                    .get(choice.selected() as usize)
+                    .copied()
+            })
+            .unwrap_or_else(|| self.editor.borrow().layout().root.id);
+        let result = action(&mut self.editor.borrow_mut(), picked);
+        match result {
+            Ok(()) => {
+                self.notice("");
+                self.rebuild();
+            }
+            Err(message) => self.notice(message),
+        }
+    }
+}
+
+fn add_choices(choice: &gtk::StringList, ids: &mut Vec<u32>, node: &Node, depth: usize) {
+    let label = format!("{}{}", "  ".repeat(depth), node.kind.label());
+    choice.append(&label);
+    ids.push(node.id);
+    for child in node.children() {
+        add_choices(choice, ids, child, depth + 1);
+    }
+}
+
+fn render(node: &Node, view: &View) -> gtk::Widget {
+    match &node.kind {
+        Kind::Split {
+            vertical,
+            ratio,
+            children,
+        } => {
+            let orientation = if *vertical {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            };
+            let pane = gtk::Paned::new(orientation);
+            pane.set_wide_handle(true);
+            pane.set_vexpand(true);
+            pane.set_hexpand(true);
+            pane.set_start_child(Some(&render(&children[0], view)));
+            pane.set_end_child(Some(&render(&children[1], view)));
+            let ratio = f64::from(*ratio);
+            let id = node.id;
+            let weak_editor = Rc::downgrade(&view.editor);
+            pane.add_tick_callback(move |pane, _| {
+                let size = pane.max_position();
+                if size <= 0 {
+                    return glib::ControlFlow::Continue;
+                }
+                pane.set_position((f64::from(size) * ratio).round() as i32);
+                let weak_editor = weak_editor.clone();
+                pane.connect_position_notify(move |pane| {
+                    let size = pane.max_position();
+                    if let (true, Some(editor)) = (size > 0, weak_editor.upgrade()) {
+                        editor
+                            .borrow_mut()
+                            .adjust_ratio(id, pane.position() as f32 / size as f32);
+                    }
+                });
+                glib::ControlFlow::Break
+            });
+            pane.upcast()
+        }
+        Kind::Tabs { children } => {
+            let tabs = gtk::Notebook::builder().hexpand(true).vexpand(true).build();
+            for child in children {
+                tabs.append_page(
+                    &render(child, view),
+                    Some(&gtk::Label::new(Some(child.kind.label()))),
+                );
+            }
+            tabs.upcast()
+        }
+        Kind::Playlist => {
+            let player = view.player.clone();
+            let list = playlist_view(&view.model, move |entry| {
+                let _ = player.try_command(Command::PlayEntry(entry.id));
+            });
+            list.add_css_class("ddb-playlist");
+            gtk::ScrolledWindow::builder()
+                .hexpand(true)
+                .vexpand(true)
+                .child(&list)
+                .build()
+                .upcast()
+        }
+        Kind::Controls => {
+            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            bar.set_valign(gtk::Align::Center);
+            bar.add_css_class("ddb-transport");
+            for (label, action) in [
+                ("Previous", Command::Prev),
+                ("Play / pause", Command::Toggle),
+                ("Stop", Command::Stop),
+                ("Next", Command::Next),
+            ] {
+                transport(label, &view.player, action, &bar);
+            }
+            bar.upcast()
+        }
+        Kind::TrackProperties | Kind::Lyrics | Kind::PlaylistBrowser => {
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .yalign(0.0)
+                .selectable(true)
+                .wrap(true)
+                .build();
+            let weak = label.downgrade();
+            let kind = node.kind.clone();
+            let player = view.player.clone();
+            let mut version = None;
+            glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                let Some(label) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let state = player.snapshot();
+                if version == Some(state.version) {
+                    return glib::ControlFlow::Continue;
+                }
+                version = Some(state.version);
+                let text = match kind {
+                    Kind::PlaylistBrowser => state
+                        .tabs
+                        .iter()
+                        .map(|tab| format!("{} ({})", tab.title, tab.entries.len()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    Kind::TrackProperties => state
+                        .playing
+                        .as_ref()
+                        .map(|track| {
+                            track
+                                .tags
+                                .iter()
+                                .map(|(key, value)| format!("{key}: {}", value.join("\n")))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default(),
+                    Kind::Lyrics => state
+                        .playing
+                        .as_ref()
+                        .and_then(|track| {
+                            ["lyrics", "unsynced lyrics"].iter().find_map(|name| {
+                                track
+                                    .tags
+                                    .iter()
+                                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                                    .map(|(_, values)| values.join("\n"))
+                            })
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                label.set_label(&text);
+                glib::ControlFlow::Continue
+            });
+            gtk::ScrolledWindow::builder()
+                .hexpand(true)
+                .vexpand(true)
+                .child(&label)
+                .build()
+                .upcast()
+        }
+        _ => gtk::Label::builder()
+            .label(node.kind.label())
+            .hexpand(true)
+            .vexpand(true)
+            .build()
+            .upcast(),
+    }
+}
+
+fn button(row: &gtk::Box, title: &str, f: impl Fn() + 'static) {
+    let button = gtk::Button::with_label(title);
+    button.connect_clicked(move |_| f());
+    row.append(&button);
+}
+
+pub fn surface(
+    window: &gtk::ApplicationWindow,
+    model: &PlaylistModel,
+    player: Arc<dyn Control>,
+) -> gtk::Box {
+    let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    surface.set_vexpand(true);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let design = gtk::ToggleButton::with_label("Design Mode");
+    let presets =
+        gtk::DropDown::from_strings(&["Classic", "Compact", "Media Library", "Audiophile"]);
+    header.append(&design);
+    header.append(&presets);
+    surface.append(&header);
+    let editor_row = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let options = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    editor_row.append(&options);
+    editor_row.append(&actions);
+    editor_row.set_visible(false);
+    surface.append(&editor_row);
+    let editor_row_ref = editor_row.downgrade();
+    design.connect_toggled(move |toggle| {
+        if let Some(row) = editor_row_ref.upgrade() {
+            row.set_visible(toggle.is_active());
+        }
+    });
+    let choices = gtk::DropDown::from_strings(&[]);
+    let panels = [
+        Kind::Playlist,
+        Kind::PlaylistBrowser,
+        Kind::Controls,
+        Kind::TrackProperties,
+        Kind::Lyrics,
+        Kind::LibraryTree,
+        Kind::CoverGrid,
+        Kind::Cover,
+        Kind::History,
+        Kind::Log,
+        Kind::Waveform,
+        Kind::Spectrum,
+        Kind::Oscilloscope,
+        Kind::Spectrogram,
+        Kind::Vectorscope,
+    ];
+    let leaf = gtk::DropDown::from_strings(&panels.iter().map(Kind::label).collect::<Vec<_>>());
+    options.append(&gtk::Label::new(Some("Panel")));
+    options.append(&choices);
+    options.append(&gtk::Label::new(Some("New panel")));
+    options.append(&leaf);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.set_vexpand(true);
+    let notice = gtk::Label::new(None);
+    notice.add_css_class("ddb-notice");
+    notice.set_xalign(0.0);
+    surface.append(&notice);
+    surface.append(&content);
+    let view = Rc::new(View {
+        editor: Rc::new(RefCell::new(
+            Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
+        )),
+        player,
+        model: model.clone(),
+        content: content.downgrade(),
+        choices: choices.downgrade(),
+        panel_ids: RefCell::new(Vec::new()),
+        notice: notice.downgrade(),
+    });
+    view.rebuild();
+
+    let choice_view = view.clone();
+    presets.connect_selected_notify(move |picker| {
+        if let Some(&preset) = [
+            Preset::Classic,
+            Preset::Compact,
+            Preset::Library,
+            Preset::Audiophile,
+        ]
+        .get(picker.selected() as usize)
+        {
+            choice_view.edit(|editor, _| editor.apply(Layout::preset(preset)));
+        }
+    });
+
+    for (title, operation) in [
+        ("Replace", 0),
+        ("Split ↔", 1),
+        ("Split ↕", 2),
+        ("Add tab", 3),
+    ] {
+        let editing = view.clone();
+        let leaf = leaf.downgrade();
+        let panels = panels.clone();
+        button(&actions, title, move || {
+            let Some(index) = leaf.upgrade().map(|choice| choice.selected()) else {
+                return;
+            };
+            let Some(panel) = panels.get(index as usize).cloned() else {
+                return;
+            };
+            editing.edit(|editor, id| match operation {
+                0 => editor.replace(id, panel),
+                1 => editor.split(id, false, panel),
+                2 => editor.split(id, true, panel),
+                _ => editor.tabify(id, panel),
+            });
+        });
+    }
+    for (title, operation) in [
+        ("Move earlier", 0),
+        ("Move later", 1),
+        ("Remove", 2),
+        ("Undo", 3),
+        ("Redo", 4),
+    ] {
+        let editing = view.clone();
+        button(&actions, title, move || {
+            editing.edit(|editor, id| match operation {
+                0 => editor.move_sibling(id, false),
+                1 => editor.move_sibling(id, true),
+                2 => editor.remove(id),
+                3 => {
+                    editor.undo();
+                    Ok(())
+                }
+                _ => {
+                    editor.redo();
+                    Ok(())
+                }
+            });
+        });
+    }
+
+    let window_ref = window.downgrade();
+    let load = view.clone();
+    button(&header, "Open layout…", move || {
+        let Some(window) = window_ref.upgrade() else {
+            return;
+        };
+        let load = load.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let dialog = gtk::FileDialog::builder()
+                .title("Open layout")
+                .modal(true)
+                .build();
+            let Ok(file) = dialog.open_future(Some(&window)).await else {
+                return;
+            };
+            let Some(path) = file.path() else {
+                load.notice("Select a local layout file");
+                return;
+            };
+            let loaded = gio::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let file = std::fs::File::open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(std::io::Error::other("not a layout file"));
+                }
+                let mut data = Vec::new();
+                file.take(256 * 1024 + 1).read_to_end(&mut data)?;
+                Ok(data)
+            })
+            .await;
+            match loaded {
+                Ok(Ok(data)) => match Layout::from_json(&data) {
+                    Ok(layout) => load.edit(|editor, _| editor.apply(layout)),
+                    Err(message) => load.notice(message),
+                },
+                Ok(Err(err)) => load.notice(&err.to_string()),
+                Err(_) => load.notice("Cannot read layout"),
+            }
+        });
+    });
+    let window_ref = window.downgrade();
+    button(&header, "Export layout…", move || {
+        let Some(window) = window_ref.upgrade() else {
+            return;
+        };
+        let data = view.editor.borrow().layout().to_json();
+        let Ok(data) = data else {
+            view.notice("Cannot encode layout");
+            return;
+        };
+        let view = view.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let dialog = gtk::FileDialog::builder()
+                .title("Export layout")
+                .initial_name("layout.json")
+                .modal(true)
+                .build();
+            let Ok(file) = dialog.save_future(Some(&window)).await else {
+                return;
+            };
+            match file
+                .replace_contents_future(data, None, false, gio::FileCreateFlags::PRIVATE)
+                .await
+            {
+                Ok(_) => view.notice("Layout saved"),
+                Err((_, err)) => view.notice(&err.to_string()),
+            }
+        });
+    });
+    surface
+}

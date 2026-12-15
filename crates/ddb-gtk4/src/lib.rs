@@ -1,6 +1,7 @@
 //! GTK front end. Only commands and immutable state cross into the player.
 #![forbid(unsafe_code)]
 
+mod design;
 pub mod layout;
 pub mod model;
 
@@ -82,11 +83,19 @@ fn transport(label: &str, control: &Arc<dyn Control>, cmd: Command, bar: &gtk::B
     bar.append(&button);
 }
 
+pub fn initialize() -> Result<(), glib::BoolError> {
+    gtk::init()
+}
+
 pub fn run(
     control: Arc<dyn Control>,
     stop: Arc<AtomicBool>,
     raise: Arc<AtomicBool>,
 ) -> glib::ExitCode {
+    if let Err(error) = gtk::init() {
+        eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
+        return glib::ExitCode::FAILURE;
+    }
     let app = gtk::Application::builder()
         .application_id(APPLICATION_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -98,33 +107,11 @@ pub fn run(
         }
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
         panel.add_css_class("ddb-window");
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-        bar.add_css_class("ddb-transport");
-        for (label, cmd) in [
-            ("Previous", Command::Prev),
-            ("Play / pause", Command::Toggle),
-            ("Stop", Command::Stop),
-            ("Next", Command::Next),
-        ] {
-            transport(label, &control, cmd, &bar);
-        }
-        let status = gtk::Label::new(Some("Stopped"));
-        bar.append(&status);
-        panel.append(&bar);
+        let status = gtk::Label::builder().label("Stopped").xalign(0.0).build();
         let model = PlaylistModel::default();
-        let player = control.clone();
-        let list = playlist_view(&model, move |row| {
-            let _ = player.try_command(Command::PlayEntry(row.id));
-        });
-        let scroll = gtk::ScrolledWindow::builder()
-            .vexpand(true)
-            .child(&list)
-            .build();
-        panel.append(&scroll);
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
         seek.set_draw_value(false);
         seek.add_css_class("ddb-seek");
-        panel.append(&seek);
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("DeaDBeeF")
@@ -132,6 +119,9 @@ pub fn run(
             .default_height(520)
             .child(&panel)
             .build();
+        panel.append(&design::surface(&window, &model, control.clone()));
+        panel.append(&seek);
+        panel.append(&status);
         let updating = Rc::new(Cell::new(false));
         let player = control.clone();
         let in_update = updating.clone();

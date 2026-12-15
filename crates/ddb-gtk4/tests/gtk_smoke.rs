@@ -8,10 +8,10 @@ use std::{
 
 #[test]
 fn large_playlist_does_not_create_a_widget_for_each_track() {
-    if gtk::init().is_err() {
-        eprintln!("skipped: no display (run under xvfb-run)");
+    if std::env::var_os("DDB_TEST_GTK").is_none() {
         return;
     }
+    gtk::init().expect("run the graphical smoke test under Xvfb");
     let track = Arc::new(Track {
         key: TrackKey {
             uri: "fixture.flac".into(),

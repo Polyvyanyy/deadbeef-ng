@@ -148,6 +148,260 @@ impl Layout {
     }
 }
 
+const HISTORY_LIMIT: usize = 64;
+
+pub struct Editor {
+    layout: Layout,
+    undo: Vec<Layout>,
+    redo: Vec<Layout>,
+}
+
+impl Editor {
+    pub fn new(layout: Layout) -> Result<Self, &'static str> {
+        layout.validate()?;
+        Ok(Self {
+            layout,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn apply(&mut self, next: Layout) -> Result<(), &'static str> {
+        next.validate()?;
+        if next == self.layout {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.layout, next);
+        push_history(&mut self.undo, previous);
+        self.redo.clear();
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        push_history(
+            &mut self.redo,
+            std::mem::replace(&mut self.layout, previous),
+        );
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        push_history(&mut self.undo, std::mem::replace(&mut self.layout, next));
+        true
+    }
+
+    pub fn replace(&mut self, id: u32, kind: Kind) -> Result<(), &'static str> {
+        let mut next = self.layout.clone();
+        let node = next.root.find_mut(id).ok_or("unknown panel")?;
+        node.kind = kind;
+        self.apply(next)
+    }
+
+    pub fn split(&mut self, id: u32, vertical: bool, panel: Kind) -> Result<(), &'static str> {
+        let mut next = self.layout.clone();
+        let [container, child] = fresh_ids(&next.root)?;
+        let node = next.root.find_mut(id).ok_or("unknown panel")?;
+        *node = Node {
+            id: container,
+            kind: Kind::Split {
+                vertical,
+                ratio: 0.5,
+                children: Box::new([
+                    node.clone(),
+                    Node {
+                        id: child,
+                        kind: panel,
+                    },
+                ]),
+            },
+        };
+        self.apply(next)
+    }
+
+    pub fn tabify(&mut self, id: u32, panel: Kind) -> Result<(), &'static str> {
+        let mut next = self.layout.clone();
+        let [container, child] = fresh_ids(&next.root)?;
+        let node = next.root.find_mut(id).ok_or("unknown panel")?;
+        let page = Node {
+            id: child,
+            kind: panel,
+        };
+        match &mut node.kind {
+            Kind::Tabs { children } => children.push(page),
+            _ => {
+                *node = Node {
+                    id: container,
+                    kind: Kind::Tabs {
+                        children: vec![node.clone(), page],
+                    },
+                }
+            }
+        }
+        self.apply(next)
+    }
+
+    pub fn remove(&mut self, id: u32) -> Result<(), &'static str> {
+        let mut next = self.layout.clone();
+        if next.root.id == id {
+            return Err("replace or split the root instead of removing it");
+        }
+        if !remove_child(&mut next.root, id) {
+            return Err("unknown panel");
+        }
+        self.apply(next)
+    }
+
+    pub fn adjust_ratio(&mut self, id: u32, ratio: f32) {
+        if !ratio.is_finite() {
+            return;
+        }
+        if let Some(Node {
+            kind: Kind::Split { ratio: current, .. },
+            ..
+        }) = self.layout.root.find_mut(id)
+        {
+            *current = ratio.clamp(0.05, 0.95);
+        }
+    }
+
+    pub fn move_sibling(&mut self, id: u32, later: bool) -> Result<(), &'static str> {
+        let mut next = self.layout.clone();
+        if !move_child(&mut next.root, id, later) {
+            return Err("no sibling in that direction");
+        }
+        self.apply(next)
+    }
+}
+
+impl Node {
+    pub fn children(&self) -> &[Node] {
+        match &self.kind {
+            Kind::Split { children, .. } => children.as_slice(),
+            Kind::Tabs { children } => children,
+            _ => &[],
+        }
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        match &mut self.kind {
+            Kind::Split { children, .. } => children.as_mut_slice(),
+            Kind::Tabs { children } => children,
+            _ => &mut [],
+        }
+    }
+
+    fn find_mut(&mut self, id: u32) -> Option<&mut Node> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children_mut()
+            .iter_mut()
+            .find_map(|child| child.find_mut(id))
+    }
+}
+
+impl Kind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Split { vertical: true, .. } => "Top / bottom split",
+            Self::Split { .. } => "Left / right split",
+            Self::Tabs { .. } => "Tabs",
+            Self::Playlist => "Playlist",
+            Self::PlaylistBrowser => "Playlist browser",
+            Self::LibraryTree => "Library tree",
+            Self::CoverGrid => "Album grid",
+            Self::Cover => "Cover art",
+            Self::Lyrics => "Lyrics",
+            Self::Spectrum => "Spectrum",
+            Self::Oscilloscope => "Oscilloscope",
+            Self::Spectrogram => "Spectrogram",
+            Self::Vectorscope => "Vectorscope",
+            Self::Waveform => "Waveform",
+            Self::History => "History",
+            Self::Log => "Log",
+            Self::Controls => "Playback controls",
+            Self::TrackProperties => "Track properties",
+        }
+    }
+}
+
+fn push_history(history: &mut Vec<Layout>, value: Layout) {
+    if history.len() >= HISTORY_LIMIT {
+        history.remove(0);
+    }
+    history.push(value);
+}
+
+fn fresh_ids(root: &Node) -> Result<[u32; 2], &'static str> {
+    fn max_id(node: &Node) -> u32 {
+        node.children()
+            .iter()
+            .map(max_id)
+            .max()
+            .unwrap_or(0)
+            .max(node.id)
+    }
+    let maximum = max_id(root);
+    let second = maximum.checked_add(2).ok_or("panel id limit reached")?;
+    Ok([second - 1, second])
+}
+
+fn remove_child(parent: &mut Node, id: u32) -> bool {
+    match &mut parent.kind {
+        Kind::Split { children, .. } => {
+            if let Some(pos) = children.iter().position(|child| child.id == id) {
+                *parent = children[1 - pos].clone();
+                return true;
+            }
+        }
+        Kind::Tabs { children } => {
+            if let Some(pos) = children.iter().position(|child| child.id == id) {
+                children.remove(pos);
+                if children.len() == 1 {
+                    *parent = children.remove(0);
+                } else if children.is_empty() {
+                    parent.kind = Kind::Playlist;
+                }
+                return true;
+            }
+        }
+        _ => {}
+    }
+    parent
+        .children_mut()
+        .iter_mut()
+        .any(|child| remove_child(child, id))
+}
+
+fn move_child(parent: &mut Node, id: u32, later: bool) -> bool {
+    let children = parent.children_mut();
+    if let Some(i) = children.iter().position(|child| child.id == id) {
+        let next = if later {
+            i.checked_add(1)
+        } else {
+            i.checked_sub(1)
+        };
+        if let Some(j) = next.filter(|&j| j < children.len()) {
+            children.swap(i, j);
+            return true;
+        }
+        return false;
+    }
+    children
+        .iter_mut()
+        .any(|child| move_child(child, id, later))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +427,31 @@ mod tests {
             children[0].id = layout.root.id;
         }
         assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn design_edits_are_transactional_and_reversible() {
+        let original = Layout::preset(Preset::Classic);
+        let mut editor = Editor::new(original.clone()).unwrap();
+        editor.split(3, false, Kind::LibraryTree).unwrap();
+        editor.tabify(3, Kind::Lyrics).unwrap();
+        let complex = editor.layout().clone();
+        let [first, second] = complex.root.children() else {
+            panic!("expected splitter");
+        };
+        assert_eq!(first.id, 2);
+        let inner = &second.children()[0];
+        let removed = inner.children()[1].id;
+        editor.move_sibling(removed, false).unwrap();
+        editor.remove(removed).unwrap();
+        assert!(editor.remove(999).is_err());
+        assert!(editor.undo());
+        assert!(editor.undo());
+        assert_eq!(editor.layout(), &complex);
+        assert!(editor.redo());
+        assert!(editor.undo());
+        assert!(editor.undo());
+        assert!(editor.undo());
+        assert_eq!(editor.layout(), &original);
     }
 }

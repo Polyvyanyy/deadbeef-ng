@@ -158,6 +158,18 @@ pub struct Service {
     has_watcher: Arc<AtomicBool>,
 }
 
+pub fn watcher_present() -> bool {
+    let Ok(connection) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(&connection) else {
+        return false;
+    };
+    let watcher =
+        zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher").expect("constant bus name");
+    proxy.name_has_owner(watcher).unwrap_or(false)
+}
+
 impl Service {
     pub fn start(
         control: Arc<dyn Control>,
@@ -194,7 +206,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.handle.shutdown().wait();
+        let _ = self.handle.shutdown();
     }
 }
 
