@@ -95,6 +95,7 @@ pub struct GtkFiles {
     flac_scan: std::sync::Mutex<()>,
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
+    bookmarks: Option<crate::bookmarks::Requester>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     #[cfg(feature = "sleep-inhibition")]
@@ -112,6 +113,7 @@ impl GtkFiles {
             flac_scan: std::sync::Mutex::new(()),
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
+            bookmarks: None,
             preferences: None,
             active_layout: None,
             #[cfg(feature = "sleep-inhibition")]
@@ -126,6 +128,11 @@ impl GtkFiles {
         lens: Option<std::sync::Arc<crate::visualization::Lens>>,
     ) -> Self {
         self.live_visual = lens;
+        self
+    }
+
+    pub fn with_bookmarks(mut self, bookmarks: Option<crate::bookmarks::Requester>) -> Self {
+        self.bookmarks = bookmarks;
         self
     }
 
@@ -198,6 +205,38 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ddb_gtk4::layout::Layout::from_json(layout.as_bytes())
                         .map_err(io::Error::other)?;
                     ddb_core::config::save_active_layout(path, &layout)?;
+                }
+                FileRequest::Bookmark { action, entry, key } => {
+                    use crate::bookmarks::Request;
+                    use ddb_gtk4::files::BookmarkAction;
+                    let control = self
+                        .bookmarks
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Bookmark storage is unavailable"))?;
+                    let snapshot = p.snapshot();
+                    let track = snapshot
+                        .tabs
+                        .iter()
+                        .flat_map(|tab| tab.entries.iter())
+                        .find(|row| row.id == entry && row.track.key == key)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotFound, "The playlist entry changed")
+                        })?;
+                    let request = match action {
+                        BookmarkAction::SetCurrent => Request::Set {
+                            entry,
+                            key,
+                            epoch: snapshot.playhead.epoch,
+                        },
+                        BookmarkAction::Resume => Request::Resume {
+                            entry,
+                            key,
+                            source: crate::playback::open_bookmark_source(&track.track)?,
+                        },
+                        BookmarkAction::Clear => Request::Clear { entry, key },
+                    };
+                    control.submit(request)?;
+                    return Ok(FileReply::Done);
                 }
                 FileRequest::TrackPropertiesLoad { entries } => {
                     return Ok(FileReply::TrackProperties(crate::track_properties::load(

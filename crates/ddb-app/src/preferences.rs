@@ -452,6 +452,7 @@ mod gtk_settings {
     pub struct Settings {
         path: PathBuf,
         current: Output,
+        bookmarks_available: bool,
     }
 
     fn model(backend: Option<Output>) -> AudioBackend {
@@ -498,7 +499,16 @@ mod gtk_settings {
 
     impl Settings {
         pub fn new(path: PathBuf, current: Output) -> Self {
-            Self { path, current }
+            Self {
+                path,
+                current,
+                bookmarks_available: false,
+            }
+        }
+
+        pub fn with_bookmarks_available(mut self, available: bool) -> Self {
+            self.bookmarks_available = available;
+            self
         }
 
         pub fn load(&self) -> io::Result<PreferencesSnapshot> {
@@ -507,6 +517,8 @@ mod gtk_settings {
             let pipewire_dop_confirmed =
                 confirmed_dop_sink(&prefs).is_some_and(|id| audio.device.as_deref() == Some(id));
             let replay = ReplayPreferences::load(&prefs);
+            let (bookmark_autosave, bookmark_min_duration_seconds) =
+                crate::bookmarks::settings(&prefs);
             let enabled = |component: &str, name: &str, default: bool| {
                 prefs
                     .components
@@ -560,6 +572,8 @@ mod gtk_settings {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                     stop_after_policy: stop_after_policy(&prefs),
+                    bookmark_autosave,
+                    bookmark_min_duration_seconds,
                     network_user_agent: network_string("user_agent"),
                     network_proxy_enabled: enabled("network", "proxy_enabled", false),
                     network_proxy_endpoint: network_string("proxy_endpoint"),
@@ -602,6 +616,7 @@ mod gtk_settings {
                 backends,
                 current_backend: model(Some(self.current)),
                 dsd_pcm_fir_available: cfg!(feature = "dsd"),
+                bookmarks_available: self.bookmarks_available,
                 medialib_available: cfg!(feature = "medialib"),
                 notifications_available: cfg!(feature = "notifications"),
                 sleep_inhibition_available: cfg!(feature = "sleep-inhibition"),
@@ -650,6 +665,23 @@ mod gtk_settings {
             #[cfg(feature = "dsd")]
             if values.dsd == DsdSetting::Auto {
                 save_dsd_pcm_fir(&mut prefs, values.dsd_pcm_fir)?;
+            }
+            if self.bookmarks_available {
+                if !(60..=86_400).contains(&values.bookmark_min_duration_seconds) {
+                    return Err(error(
+                        "Bookmark threshold must be between 60 and 86400 seconds",
+                    ));
+                }
+                prefs.set(
+                    Some("bookmarks"),
+                    "autosave",
+                    values.bookmark_autosave.into(),
+                );
+                prefs.set(
+                    Some("bookmarks"),
+                    "min_duration_seconds",
+                    values.bookmark_min_duration_seconds.into(),
+                );
             }
             let backend = requested(values.backend).map_or("auto", key);
             prefs.set(Some("output"), "backend", backend.into());

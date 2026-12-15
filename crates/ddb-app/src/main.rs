@@ -268,7 +268,7 @@ fn run(
             }
         }
     };
-    let audio = playback::start(
+    let playback = playback::start(
         player.clone(),
         stop.clone(),
         selected,
@@ -276,7 +276,11 @@ fn run(
             options: audio_options,
             profile: device_profile,
             dither: preferences::dither_mode(&prefs),
-            bookmarks: bookmarks::Config::from_preferences(&prefs, paths.as_ref()),
+            bookmarks: bookmarks::Config::from_preferences(
+                &prefs,
+                paths.as_ref(),
+                cfg!(feature = "gtk4") && !headless,
+            ),
             #[cfg(feature = "dsd")]
             dsd_pcm_fir: preferences::dsd_pcm_fir(&prefs),
             headless,
@@ -320,17 +324,20 @@ fn run(
     } else {
         #[cfg(feature = "gtk4")]
         {
+            let bookmark_available = playback.bookmarks.is_some();
             let front = files::GtkFiles::new(player.clone());
-            let front = front.with_live_visual(visual);
+            let front = front
+                .with_live_visual(visual)
+                .with_bookmarks(playback.bookmarks);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
             let front = if let Some(paths) = &paths {
                 front
                     .with_active_layout(paths.active_layout())
-                    .with_preferences(preferences::Settings::new(
-                        paths.preferences.clone(),
-                        selected,
-                    ))
+                    .with_preferences(
+                        preferences::Settings::new(paths.preferences.clone(), selected)
+                            .with_bookmarks_available(bookmark_available),
+                    )
             } else {
                 front
             };
@@ -357,7 +364,7 @@ fn run(
 
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
-    let _ = audio.join();
+    let _ = playback.audio.join();
     #[cfg(feature = "gtk4")]
     if let Some(worker) = visual_worker {
         let _ = worker.join();

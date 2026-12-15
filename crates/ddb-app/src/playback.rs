@@ -23,6 +23,26 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "gtk4")]
+use crate::bookmarks::{
+    LoadedSource as BookmarkSource, Reply as BookmarkReply, Request as BookmarkRequest,
+    Requester as BookmarkRequester, Requests as BookmarkRequests,
+};
+
+#[cfg(feature = "gtk4")]
+struct BookmarkResume {
+    epoch: u64,
+    source: BookmarkSource,
+    native_position: u64,
+    reply: BookmarkReply,
+}
+
+pub(crate) struct Started {
+    pub audio: JoinHandle<()>,
+    #[cfg(feature = "gtk4")]
+    pub bookmarks: Option<BookmarkRequester>,
+}
+
 pub(crate) struct Startup {
     pub options: PlaybackOptions,
     pub profile: ResolvedProfile,
@@ -40,7 +60,7 @@ pub fn start(
     stop: Arc<AtomicBool>,
     kind: Output,
     startup: Startup,
-) -> io::Result<JoinHandle<()>> {
+) -> io::Result<Started> {
     let Startup {
         options,
         profile,
@@ -75,8 +95,15 @@ pub fn start(
                 }
             },
         );
+    #[cfg(feature = "gtk4")]
+    let (bookmark_control, bookmark_requests) = if !headless && bookmarks.is_some() {
+        let (control, requests) = crate::bookmarks::channel();
+        (Some(control), Some(requests))
+    } else {
+        (None, None)
+    };
     let events = player.subscribe(128);
-    thread::Builder::new()
+    let audio = thread::Builder::new()
         .name("playback-control".into())
         .spawn(move || {
             drive(
@@ -88,6 +115,8 @@ pub fn start(
                 LoopSettings {
                     profile,
                     bookmarks,
+                    #[cfg(feature = "gtk4")]
+                    bookmark_requests,
                     #[cfg(feature = "dsd")]
                     dsd_pcm_fir,
                     headless,
@@ -95,7 +124,12 @@ pub fn start(
                     visual,
                 },
             );
-        })
+        })?;
+    Ok(Started {
+        audio,
+        #[cfg(feature = "gtk4")]
+        bookmarks: bookmark_control,
+    })
 }
 
 fn output(
@@ -285,6 +319,8 @@ impl SignalReporter {
 struct LoopSettings {
     profile: ResolvedProfile,
     bookmarks: Option<crate::bookmarks::Coordinator>,
+    #[cfg(feature = "gtk4")]
+    bookmark_requests: Option<BookmarkRequests>,
     #[cfg(feature = "dsd")]
     dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
     headless: bool,
@@ -303,6 +339,8 @@ fn drive(
     let LoopSettings {
         profile,
         mut bookmarks,
+        #[cfg(feature = "gtk4")]
+        bookmark_requests,
         #[cfg(feature = "dsd")]
         dsd_pcm_fir,
         headless,
@@ -318,9 +356,24 @@ fn drive(
     let mut divisor = 1u64;
     let mut source_format = None;
     let mut bookmark_input = None;
+    #[cfg(feature = "gtk4")]
+    let mut requested_resume: Option<BookmarkResume> = None;
     while !stop.load(Ordering::Acquire) {
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
+        #[cfg(feature = "gtk4")]
+        if requested_resume
+            .as_ref()
+            .is_some_and(|resume| resume.epoch != head.epoch)
+        {
+            if let Some(resume) = requested_resume.take() {
+                let _ = resume.reply.send(Err(
+                    "Playback changed before the bookmark could resume".into()
+                ));
+            }
+        }
+        #[cfg(feature = "gtk4")]
+        let mut resume_reply: Option<BookmarkReply> = None;
         let seek = events
             .try_iter()
             .take(128)
@@ -346,8 +399,27 @@ fn drive(
                 position = None;
                 source_format = None;
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
-                    let (decoder, seekable, metadata) =
-                        open_with_metadata(track, bookmarks.is_some())?;
+                    #[cfg(feature = "gtk4")]
+                    let prepared = requested_resume.take().map(|resume| {
+                        resume_reply = Some(resume.reply);
+                        (
+                            resume.source.decoder,
+                            Some(resume.source.metadata),
+                            resume.native_position,
+                        )
+                    });
+                    #[cfg(not(feature = "gtk4"))]
+                    let prepared = None;
+                    let (decoder, seekable, metadata, bookmark_target) = match prepared {
+                        Some((decoder, metadata, native)) => {
+                            (decoder, true, metadata, Some(native))
+                        }
+                        None => {
+                            let (decoder, seekable, metadata) =
+                                open_with_metadata(track, bookmarks.is_some())?;
+                            (decoder, seekable, metadata, None)
+                        }
+                    };
                     let format = decoder.format();
                     source_format = Some(format);
                     if seekable {
@@ -431,7 +503,9 @@ fn drive(
                             }
                         }
                     }
-                    let restored = if seekable {
+                    let restored = if let Some(native) = bookmark_target {
+                        presentation_bookmark(native, track.key.range.start, divisor, len)
+                    } else if seekable {
                         resume_frame(head.position_frames, head.rate_hz, rate, len)
                     } else {
                         0
@@ -445,6 +519,12 @@ fn drive(
                     }
                     if !player.report_ready(head.epoch, rate, len, seekable) {
                         audio.stop()?;
+                        #[cfg(feature = "gtk4")]
+                        if let Some(reply) = resume_reply.take() {
+                            let _ = reply.send(Err(
+                                "Playback changed before the bookmark could resume".into(),
+                            ));
+                        }
                         return Ok(());
                     }
                     if let Some(format) = source_format {
@@ -457,6 +537,10 @@ fn drive(
                     }
                     if restored != head.position_frames {
                         player.report_position(head.epoch, restored);
+                    }
+                    #[cfg(feature = "gtk4")]
+                    if let Some(reply) = resume_reply.take() {
+                        let _ = reply.send(Ok(()));
                     }
                 } else {
                     return Ok(());
@@ -616,6 +700,10 @@ fn drive(
             Ok(())
         })();
         if let Err(error) = result {
+            #[cfg(feature = "gtk4")]
+            if let Some(reply) = resume_reply.take() {
+                let _ = reply.send(Err(error.to_string()));
+            }
             if let Some(bookmark) = &mut bookmarks {
                 bookmark.event(BookmarkEvent::Failed);
             }
@@ -659,6 +747,88 @@ fn drive(
             visual.pulse(&mut audio, head.status == PlaybackStatus::Playing);
         }
         if let Some(bookmark) = &mut bookmarks {
+            #[cfg(feature = "gtk4")]
+            if let Some((request, reply)) =
+                bookmark_requests.as_ref().and_then(|rx| rx.try_recv().ok())
+            {
+                match request {
+                    BookmarkRequest::Set {
+                        entry,
+                        epoch: requested_epoch,
+                        key,
+                    } => {
+                        let now = player.snapshot();
+                        let valid = now.playhead.entry == Some(entry)
+                            && now.playhead.epoch == requested_epoch
+                            && Some(requested_epoch) == epoch
+                            && position.is_some()
+                            && now.playing.as_ref().is_some_and(|track| track.key == key);
+                        let change = if valid {
+                            bookmark.set_manual(
+                                requested_epoch,
+                                &key,
+                                position.unwrap_or_default(),
+                                divisor,
+                            )
+                        } else {
+                            Err(io::Error::other(
+                                "Play or pause the exact selected track before bookmarking",
+                            ))
+                        };
+                        bookmark.reply_after_mutation(reply, change);
+                    }
+                    BookmarkRequest::Clear { entry, key } => {
+                        let now = player.snapshot();
+                        let found = now
+                            .tabs
+                            .iter()
+                            .flat_map(|tab| tab.entries.iter())
+                            .any(|row| row.id == entry && row.track.key == key);
+                        let change = if found {
+                            bookmark.clear(&key)
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "The playlist entry changed",
+                            ))
+                        };
+                        bookmark.reply_after_mutation(reply, change);
+                    }
+                    BookmarkRequest::Resume { entry, key, source } => {
+                        let now = player.snapshot();
+                        let result = now
+                            .tabs
+                            .iter()
+                            .flat_map(|tab| tab.entries.iter())
+                            .find(|row| row.id == entry && row.track.key == key)
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    "The playlist entry changed",
+                                )
+                            })
+                            .and_then(|row| bookmark.resume_point(&row.track, &source))
+                            .and_then(|native| {
+                                player
+                                    .play_entry_matching(entry, &key)
+                                    .map(|epoch| (epoch, native))
+                            });
+                        match result {
+                            Ok((epoch, native_position)) => {
+                                requested_resume = Some(BookmarkResume {
+                                    epoch,
+                                    native_position,
+                                    source,
+                                    reply,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
             bookmark.pulse();
         }
         thread::sleep(Duration::from_millis(10));
@@ -667,6 +837,31 @@ fn drive(
     if let Some(bookmark) = bookmarks {
         bookmark.shutdown();
     }
+}
+
+fn presentation_bookmark(native: u64, start: u64, divisor: u64, len: Option<u64>) -> u64 {
+    let mapped = start
+        .saturating_add(native)
+        .div_ceil(divisor)
+        .saturating_sub(start.div_ceil(divisor));
+    len.map_or(mapped, |len| mapped.min(len.saturating_sub(1)))
+}
+
+#[cfg(feature = "gtk4")]
+pub(crate) fn open_bookmark_source(track: &Track) -> io::Result<BookmarkSource> {
+    // A bookmark must never open HTTP, archive members, or a synthetic
+    // path. The same regular descriptor is handed to playback on Resume.
+    let path = ddb_vfs::local_path(&track.key.uri)?;
+    if !path.is_absolute() {
+        return Err(io::Error::other(
+            "Bookmarks require a local absolute media path",
+        ));
+    }
+    let (decoder, seekable, metadata) = open_with_metadata(track, true)?;
+    let metadata = metadata.filter(|_| seekable).ok_or_else(|| {
+        io::Error::other("This decoder cannot verify an exact local bookmark source")
+    })?;
+    Ok(BookmarkSource { decoder, metadata })
 }
 
 fn resume_frame(position: u64, old_rate: u32, new_rate: u32, length: Option<u64>) -> u64 {
