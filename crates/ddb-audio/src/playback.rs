@@ -15,6 +15,9 @@ use std::{
 };
 
 const BLOCK: usize = 4096;
+// DSD positions are bit frames, but its decoder fills bytes. A PCM-sized
+// bit block starves high-rate DoP/native within the bounded producer pump.
+const DSD_BLOCK_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DsdMode {
@@ -443,7 +446,11 @@ impl Session {
             output_sent: 0,
             decoded_i32: vec![0; samples],
             decoded_f32: vec![0.0; samples],
-            decoded_dsd: vec![0; samples / 8],
+            decoded_dsd: if source.encoding == Encoding::DsdMsb {
+                vec![0; DSD_BLOCK_BYTES * usize::from(source.channels)]
+            } else {
+                Vec::new()
+            },
             dsd: DsdPacking::new(source.channels),
             dither,
             eq,
@@ -511,10 +518,14 @@ impl Session {
             }
             self.active_segment += 1;
         }
-        let units = self
-            .range()
-            .end
-            .map_or(BLOCK, |end| (end - self.next).min(BLOCK as u64) as usize);
+        let block_units = if self.source.encoding == Encoding::DsdMsb {
+            DSD_BLOCK_BYTES * 8
+        } else {
+            BLOCK
+        };
+        let units = self.range().end.map_or(block_units, |end| {
+            (end - self.next).min(block_units as u64) as usize
+        });
         let channels = usize::from(self.source.channels);
         let samples = units * channels;
         let count = match self.source.encoding {
@@ -1615,6 +1626,8 @@ mod tests {
         observed: OutputDiagnostics,
         source: Option<Box<dyn Render>>,
         active: bool,
+        quantum_frames: Option<usize>,
+        buffer: Vec<u8>,
     }
 
     impl AudioOutput for Harness {
@@ -1628,6 +1641,7 @@ mod tests {
                     | WireEncoding::S16Le
                     | WireEncoding::F32Le
                     | WireEncoding::DopS32Le
+                    | WireEncoding::Dop24PackedLe
                     | WireEncoding::NativeDsd {
                         word: DsdWord::U32Le,
                         order: BitOrder::MsbFirst,
@@ -1642,6 +1656,10 @@ mod tests {
             }
             trace.opens += 1;
             trace.wire.clear();
+            self.buffer.resize(
+                self.quantum_frames.unwrap_or(7) * requested.frame_bytes(),
+                0,
+            );
             Ok(())
         }
         fn start(&mut self, source: Box<dyn Render>) -> Result<(), OutputError> {
@@ -1678,12 +1696,11 @@ mod tests {
                 }
                 if let Some(source) = &mut self.source {
                     let frame_bytes = source.format().frame_bytes();
-                    let mut out = [0_u8; 56];
-                    let report = source.render(&mut out[..7 * frame_bytes]);
+                    let report = source.render(&mut self.buffer);
                     let mut trace = self.trace.lock().unwrap();
                     trace
                         .wire
-                        .extend_from_slice(&out[..report.output_frames * frame_bytes]);
+                        .extend_from_slice(&self.buffer[..report.output_frames * frame_bytes]);
                     if report.eof {
                         self.active = false;
                     }
@@ -2209,6 +2226,140 @@ mod tests {
             assert!(trace.requests[0].is_passthrough());
             assert_eq!(trace.wire, expected);
         }
+    }
+
+    struct DsdStream {
+        rate: u32,
+        octets: usize,
+        at: usize,
+    }
+
+    impl DsdStream {
+        fn octet(offset: usize, channel: usize) -> u8 {
+            (offset.wrapping_mul(67) ^ (offset >> 8) ^ (channel * 173)) as u8
+        }
+    }
+
+    impl Decoder for DsdStream {
+        fn format(&self) -> Format {
+            Format {
+                rate: self.rate,
+                channels: 2,
+                channel_mask: 3,
+                encoding: Encoding::DsdMsb,
+            }
+        }
+
+        fn total_frames(&self) -> Option<u64> {
+            Some(self.octets as u64 * 8)
+        }
+
+        fn position(&self) -> u64 {
+            self.at as u64 * 8
+        }
+
+        fn seek(&mut self, at: u64) -> io::Result<()> {
+            if at % 8 != 0 || at / 8 > self.octets as u64 {
+                return Err(io::Error::other("test DSD seek outside complete octets"));
+            }
+            self.at = (at / 8) as usize;
+            Ok(())
+        }
+
+        fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+            let AudioMut::Dsd(dst) = dst else {
+                return Err(io::Error::other("expected an interleaved DSD byte buffer"));
+            };
+            let n = (dst.len() / 2).min(self.octets - self.at);
+            for (i, pair) in dst[..n * 2].chunks_exact_mut(2).enumerate() {
+                pair[0] = Self::octet(self.at + i, 0);
+                pair[1] = Self::octet(self.at + i, 1);
+            }
+            self.at += n;
+            Ok(n * 8)
+        }
+    }
+
+    fn sustained_hires_dsd(encoding: WireEncoding, mode: DsdMode, octets_per_frame: usize) {
+        const WIRE_RATE: u32 = 705_600;
+        const QUANTUM: usize = WIRE_RATE as usize / 100; // One 10 ms device interval.
+        const FRAMES: usize = 90 * QUANTUM + 17; // Include a short final quantum.
+        let sink = Harness {
+            quantum_frames: Some(QUANTUM),
+            reject_encoding: (encoding == WireEncoding::Dop24PackedLe)
+                .then_some(WireEncoding::DopS32Le),
+            ..Default::default()
+        };
+        let trace = sink.trace.clone();
+        let mut play = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                dsd_mode: mode,
+                ..PlaybackOptions::default()
+            },
+        );
+        play.play(
+            EntryId(1),
+            Box::new(DsdStream {
+                rate: WIRE_RATE * (octets_per_frame * 8) as u32,
+                octets: FRAMES * octets_per_frame,
+                at: 0,
+            }),
+            TrackRange::default(),
+        )
+        .unwrap();
+        let format = play.negotiated_format().unwrap();
+        assert_eq!(format.rate, WIRE_RATE);
+        assert_eq!(format.encoding, encoding);
+        let mut ended = false;
+        for tick in 0..200 {
+            let position = play.poll().unwrap();
+            assert_eq!(
+                position.underrun_frames, 0,
+                "DSD producer starved at service tick {tick}"
+            );
+            if position.ended {
+                assert_eq!(
+                    position.absolute_frames,
+                    (FRAMES * octets_per_frame * 8) as u64
+                );
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        let wire = &trace.lock().unwrap().wire;
+        assert_eq!(wire.len(), FRAMES * format.frame_bytes());
+        for (index, frame) in wire.chunks_exact(format.frame_bytes()).enumerate() {
+            let offset = index * octets_per_frame;
+            let marker = if index % 2 == 0 { 0x05 } else { 0xfa };
+            for (ch, value) in frame.chunks_exact(format.frame_bytes() / 2).enumerate() {
+                let byte = |n: usize| DsdStream::octet(offset + n, ch);
+                match encoding {
+                    WireEncoding::DopS32Le => assert_eq!(value, [0, byte(1), byte(0), marker]),
+                    WireEncoding::Dop24PackedLe => assert_eq!(value, [byte(1), byte(0), marker]),
+                    _ => assert_eq!(value, [byte(3), byte(2), byte(1), byte(0)]),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_up_with_dsd256_dop_at_the_player_service_cadence() {
+        sustained_hires_dsd(WireEncoding::DopS32Le, DsdMode::Dop, 2);
+        sustained_hires_dsd(WireEncoding::Dop24PackedLe, DsdMode::Dop, 2);
+    }
+
+    #[test]
+    fn keeps_up_with_dsd512_native_at_the_player_service_cadence() {
+        sustained_hires_dsd(
+            WireEncoding::NativeDsd {
+                word: DsdWord::U32Le,
+                order: BitOrder::MsbFirst,
+            },
+            DsdMode::Native,
+            4,
+        );
     }
 
     #[test]
