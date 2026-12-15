@@ -163,3 +163,4 @@ pub use ingest::*;
 
 pub mod config;
 pub mod search;
+pub mod smart_playlist;
