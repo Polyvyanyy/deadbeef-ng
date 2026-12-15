@@ -10,28 +10,38 @@ const PAGE: usize = 512;
 struct Folder {
     name: String,
     scope: PathBuf,
-    children: BTreeMap<String, Folder>,
+    root: PathBuf,
+    children: BTreeMap<PathBuf, Folder>,
 }
 
 impl Folder {
     fn insert(&mut self, group: LibraryGroup) {
-        let LibraryGroupKey::Folder(path) = group.key else {
+        let LibraryGroupKey::Folder { root, path } = group.key else {
             return;
         };
-        let mut parent = self;
-        let mut scope = PathBuf::from("/");
-        for piece in path.components() {
-            let name = piece.as_os_str().to_string_lossy();
-            if name == "/" {
-                continue;
-            }
+        let Ok(relative) = path.strip_prefix(&root) else {
+            return;
+        };
+        let mut parent = self.children.entry(root.clone()).or_insert_with(|| Folder {
+            name: root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            scope: root.clone(),
+            root: root.clone(),
+            ..Folder::default()
+        });
+        let mut scope = root.clone();
+        for piece in relative.components() {
             scope.push(piece.as_os_str());
             parent = parent
                 .children
-                .entry(name.to_string())
+                .entry(scope.clone())
                 .or_insert_with(|| Folder {
-                    name: name.into_owned(),
+                    name: piece.as_os_str().to_string_lossy().into_owned(),
                     scope: scope.clone(),
+                    root: root.clone(),
                     ..Folder::default()
                 });
         }
@@ -44,7 +54,13 @@ fn group_at(model: &gio::ListModel, position: u32) -> Option<LibraryGroupKey> {
         return row
             .item()
             .and_downcast::<glib::BoxedAnyObject>()
-            .map(|item| LibraryGroupKey::Folder(item.borrow::<Folder>().scope.clone()));
+            .map(|item| {
+                let folder = item.borrow::<Folder>();
+                LibraryGroupKey::Folder {
+                    root: folder.root.clone(),
+                    path: folder.scope.clone(),
+                }
+            });
     }
     item.downcast_ref::<glib::BoxedAnyObject>()
         .map(|item| item.borrow::<LibraryGroup>().key.clone())
@@ -58,7 +74,9 @@ fn group_label(group: &LibraryGroup) -> String {
             title.as_deref().unwrap_or("Unknown Album"),
             group.track_count
         ),
-        LibraryGroupKey::Folder(path) => format!("{} ({})", path.display(), group.track_count),
+        LibraryGroupKey::Folder { path, .. } => {
+            format!("{} ({})", path.display(), group.track_count)
+        }
     }
 }
 
@@ -195,6 +213,8 @@ struct Panel {
     albums: bool,
     offset: Cell<usize>,
     generation: Cell<u64>,
+    rendered_revision: Cell<Option<u64>>,
+    checking_revision: Cell<bool>,
     content: glib::WeakRef<gtk::ScrolledWindow>,
     notice: glib::WeakRef<gtk::Label>,
     search: glib::WeakRef<gtk::SearchEntry>,
@@ -241,6 +261,35 @@ impl Panel {
         });
     }
 
+    fn update_when_index_changes(self: &Rc<Self>) {
+        if self
+            .content
+            .upgrade()
+            .is_none_or(|content| !content.is_mapped())
+            || self.rendered_revision.get().is_none()
+            || self.checking_revision.replace(true)
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let service = self.service.clone();
+        let generation = self.generation.get();
+        glib::MainContext::default().spawn_local(async move {
+            let reply = ask(service, FileRequest::LibraryRevision).await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.checking_revision.set(false);
+            if let Ok(FileReply::LibraryRevision(revision)) = reply {
+                if this.generation.get() == generation
+                    && this.rendered_revision.get() != Some(revision)
+                {
+                    this.refresh();
+                }
+            }
+        });
+    }
+
     fn refresh(self: &Rc<Self>) {
         let this = self.clone();
         let generation = self.generation.get().wrapping_add(1);
@@ -281,6 +330,7 @@ impl Panel {
                     };
                     // Selection and activation are bound to the same displayed query.
                     let revision = page.revision;
+                    this.rendered_revision.set(Some(revision));
                     let weak = Rc::downgrade(&this);
                     let selected_filter = filter.clone();
                     selection.connect_selected_notify(move |selection| {
@@ -330,7 +380,9 @@ pub fn panel(
     search.set_hexpand(true);
     panel.append(&search);
     let add = gtk::Button::with_label("Add folder…");
-    let refresh = gtk::Button::with_label("Refresh");
+    let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh.set_tooltip_text(Some("Refresh"));
+    refresh.update_property(&[gtk::accessible::Property::Label("Refresh")]);
     let prev = gtk::Button::from_icon_name("go-previous-symbolic");
     prev.set_tooltip_text(Some("Previous page"));
     prev.update_property(&[gtk::accessible::Property::Label("Previous page")]);
@@ -353,11 +405,21 @@ pub fn panel(
         albums,
         offset: Cell::new(0),
         generation: Cell::new(0),
+        rendered_revision: Cell::new(None),
+        checking_revision: Cell::new(false),
         content: view.downgrade(),
         notice: notice.downgrade(),
         search: search.downgrade(),
     });
     state.refresh();
+    let visible = Rc::downgrade(&state);
+    glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+        let Some(state) = visible.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        state.update_when_index_changes();
+        glib::ControlFlow::Continue
+    });
     let update = state.clone();
     search.connect_search_changed(move |_| {
         update.offset.set(0);
@@ -420,13 +482,20 @@ mod tests {
     #[test]
     fn folder_selection_matches_all_grouped_descendants() {
         let mut root = Folder::default();
-        for path in ["/albums", "/albums/artist/a", "/albums/artist/b"] {
+        let root_path = PathBuf::from("/some/parent/albums");
+        for child in ["", "artist/a", "artist/b"] {
             root.insert(LibraryGroup {
-                key: LibraryGroupKey::Folder(path.into()),
+                key: LibraryGroupKey::Folder {
+                    root: root_path.clone(),
+                    path: root_path.join(child),
+                },
                 track_count: 1,
                 artwork: None,
             });
         }
-        assert_eq!(root.children["albums"].scope, PathBuf::from("/albums"));
+        let music = &root.children[&root_path];
+        assert_eq!(music.name, "albums");
+        assert_eq!(music.scope, root_path);
+        assert_eq!(music.children[&root_path.join("artist")].children.len(), 2);
     }
 }

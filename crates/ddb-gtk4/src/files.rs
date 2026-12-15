@@ -82,6 +82,7 @@ pub enum FileRequest {
     },
     LibraryAdd(PathBuf),
     LibraryRescan,
+    LibraryRevision,
     LibraryGroups {
         albums: bool,
         filter: String,
@@ -155,6 +156,7 @@ pub enum FileReply {
         cancelled: bool,
     },
     LibraryGroups(LibraryPage),
+    LibraryRevision(u64),
 }
 
 /// One exact playlist row, including stream/range identity for local CUE tracks.
@@ -416,7 +418,10 @@ pub enum FlacVerification {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LibraryGroupKey {
-    Folder(PathBuf),
+    Folder {
+        root: PathBuf,
+        path: PathBuf,
+    },
     Album {
         artist: Option<String>,
         title: Option<String>,

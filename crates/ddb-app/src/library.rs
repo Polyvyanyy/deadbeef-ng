@@ -108,6 +108,10 @@ impl MediaLibrary {
         Ok(())
     }
 
+    pub fn revision(&self) -> u64 {
+        lock(&self.index).revision()
+    }
+
     pub fn groups(&self, albums: bool, filter: &str, offset: usize) -> LibraryPage {
         let roots = lock(&self.roots).clone();
         let index = lock(&self.index).clone();
@@ -140,7 +144,19 @@ impl MediaLibrary {
                             artwork,
                         )
                     }
-                    GroupKey::Folder(path) => (LibraryGroupKey::Folder(path.clone()), None),
+                    GroupKey::Folder(path) => {
+                        let root = roots
+                            .iter()
+                            .filter(|root| path.starts_with(&root.path))
+                            .max_by_key(|root| root.path.components().count())?;
+                        (
+                            LibraryGroupKey::Folder {
+                                root: root.path.clone(),
+                                path: path.clone(),
+                            },
+                            None,
+                        )
+                    }
                     GroupKey::Name(_) => return None,
                 };
                 Some(LibraryGroup {
@@ -172,7 +188,14 @@ impl MediaLibrary {
             LibraryGroupKey::Album { artist, title } => index
                 .query(Group::Album, &selection.filter)
                 .selection([&GroupKey::Album(AlbumKey { artist, title })]),
-            LibraryGroupKey::Folder(parent) => {
+            LibraryGroupKey::Folder { root, path: parent } => {
+                if !parent.starts_with(&root)
+                    || !lock(&self.roots).iter().any(|item| item.path == root)
+                {
+                    return Err(io::Error::other(
+                        "This library folder is no longer configured.",
+                    ));
+                }
                 let query = index.query(Group::Folder, &selection.filter);
                 query.selection(query.groups(0, usize::MAX).filter_map(|(key, _)| {
                     matches!(key, GroupKey::Folder(path) if path.starts_with(&parent))

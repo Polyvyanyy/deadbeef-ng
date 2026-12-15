@@ -211,7 +211,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         use ddb_gtk4::files::{FileReply, FileRequest};
         let _guard = if matches!(
             &request,
-            FileRequest::TrackVerifyFlac { .. } | FileRequest::TrackSpectrogram { .. }
+            FileRequest::TrackVerifyFlac { .. }
+                | FileRequest::TrackSpectrogram { .. }
+                | FileRequest::LibraryRevision
         ) {
             None
         } else {
@@ -483,6 +485,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
                     .scan(),
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryRevision => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return Ok(FileReply::LibraryRevision(library.revision()));
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryGroups {
                     albums,
                     filter,
@@ -506,6 +516,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 #[cfg(not(feature = "medialib"))]
                 FileRequest::LibraryAdd(_)
                 | FileRequest::LibraryRescan
+                | FileRequest::LibraryRevision
                 | FileRequest::LibraryGroups { .. }
                 | FileRequest::LibrarySelect { .. } => {
                     return Err(io::Error::other("media library is unavailable"));
