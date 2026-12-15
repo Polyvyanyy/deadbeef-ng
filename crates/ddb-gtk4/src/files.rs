@@ -5,7 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{atomic::AtomicBool, Arc},
     task::{Poll, Waker},
 };
 
@@ -30,6 +30,10 @@ pub enum FileRequest {
     TrackPropertiesSave {
         entries: Vec<EntryId>,
         changes: TagMap,
+    },
+    TrackVerifyFlac {
+        entry: EntryId,
+        cancel: Arc<AtomicBool>,
     },
     LibraryAdd(PathBuf),
     LibraryRescan,
@@ -76,6 +80,7 @@ pub enum FileReply {
         updated: usize,
         failures: Vec<String>,
     },
+    FlacVerification(FlacVerification),
     LibraryGroups(Vec<LibraryGroup>),
 }
 
@@ -162,6 +167,22 @@ pub struct TrackPropertiesSnapshot {
     pub technical: Vec<(String, String)>,
     pub editable: bool,
     pub read_only_reason: Option<String>,
+    /// A single whole local source was identified as FLAC by the file service.
+    pub can_verify_flac: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlacVerification {
+    NotAvailable,
+    Match {
+        digest: [u8; 16],
+        frames: u64,
+    },
+    Mismatch {
+        expected: [u8; 16],
+        actual: [u8; 16],
+        frames: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
