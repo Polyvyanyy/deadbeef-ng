@@ -64,6 +64,42 @@ fn page() -> gtk::Box {
     content
 }
 
+fn scroll_page(content: &gtk::Box) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_height(0)
+        .propagate_natural_height(false)
+        .child(content)
+        .build()
+}
+
+fn fit_preference_size(width: i32, height: i32) -> (i32, i32) {
+    // GDK monitor geometry is already in application (logical) pixels.
+    (
+        width.saturating_sub(32).clamp(1, 690),
+        height.saturating_sub(56).clamp(1, 550),
+    )
+}
+
+fn preference_size(parent: &gtk::ApplicationWindow) -> (i32, i32) {
+    let display = gtk::prelude::WidgetExt::display(parent);
+    parent
+        .surface()
+        .and_then(|surface| display.monitor_at_surface(&surface))
+        .or_else(|| {
+            display
+                .monitors()
+                .item(0)
+                .and_downcast::<gtk::gdk::Monitor>()
+        })
+        .map(|monitor| {
+            let bounds = monitor.geometry();
+            fit_preference_size(bounds.width(), bounds.height())
+        })
+        .unwrap_or((690, 550))
+}
+
 fn heading(title: &str) -> gtk::Label {
     let heading = gtk::Label::builder().label(title).xalign(0.0).build();
     heading.add_css_class("title-4");
@@ -577,12 +613,13 @@ fn build(
     service: Arc<dyn FileControl>,
     snapshot: PreferencesSnapshot,
 ) -> gtk::Window {
+    let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
         .title("DeaDBeeF Preferences")
         .transient_for(parent)
         .modal(true)
-        .default_width(690)
-        .default_height(550)
+        .default_width(width)
+        .default_height(height)
         .build();
     let tabs = gtk::Notebook::new();
     tabs.set_vexpand(true);
@@ -652,10 +689,13 @@ fn build(
     grid.attach(&dsd_note, 1, 5, 1, 1);
     grid.attach(&dop_confirm, 1, 6, 1, 1);
     audio.append(&grid);
-    tabs.append_page(&audio, Some(&gtk::Label::new(Some("Sound"))));
+    tabs.append_page(&scroll_page(&audio), Some(&gtk::Label::new(Some("Sound"))));
 
     let (playback_page, playback) = PlaybackPage::new(&snapshot.values);
-    tabs.append_page(&playback_page, Some(&gtk::Label::new(Some("Playback"))));
+    tabs.append_page(
+        &scroll_page(&playback_page),
+        Some(&gtk::Label::new(Some("Playback"))),
+    );
 
     let notifications =
         gtk::CheckButton::with_label("Show a desktop notification when the track changes");
@@ -665,11 +705,17 @@ fn build(
         interface.append(&heading("Interface"));
         interface.append(&notifications);
         interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
-        tabs.append_page(&interface, Some(&gtk::Label::new(Some("GUI/Misc"))));
+        tabs.append_page(
+            &scroll_page(&interface),
+            Some(&gtk::Label::new(Some("GUI/Misc"))),
+        );
     }
     let library = snapshot.medialib_available.then(|| {
         let (library_page, library) = LibraryPage::new(&window, &snapshot.values);
-        tabs.append_page(&library_page, Some(&gtk::Label::new(Some("Media Library"))));
+        tabs.append_page(
+            &scroll_page(&library_page),
+            Some(&gtk::Label::new(Some("Media Library"))),
+        );
         library
     });
 
@@ -752,6 +798,18 @@ fn build(
             window.close();
         }
     });
+    let escape = gtk::EventControllerKey::new();
+    let owner = window.downgrade();
+    escape.connect_key_pressed(move |_, key, _, _| {
+        if key != gtk::gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(window) = owner.upgrade() {
+            window.close();
+        }
+        glib::Propagation::Stop
+    });
+    window.add_controller(escape);
     form.sync_dsd(false);
     form.devices();
     save.connect_clicked(move |button| {
@@ -902,6 +960,13 @@ mod tests {
     }
 
     #[test]
+    fn preference_size_reserves_footer_space_in_logical_pixels() {
+        assert_eq!(fit_preference_size(800, 450), (690, 394));
+        assert_eq!(fit_preference_size(1920, 1080), (690, 550));
+        assert_eq!(fit_preference_size(650, 480), (618, 424));
+    }
+
+    #[test]
     fn forced_dsd_requires_an_exact_named_pipewire_or_direct_alsa_target() {
         use AudioBackend::*;
         assert_eq!(
@@ -982,6 +1047,16 @@ mod tests {
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
             .pop()
             .unwrap();
+        assert!((0..notebook.n_pages()).all(|index| {
+            notebook
+                .nth_page(Some(index))
+                .and_downcast::<gtk::ScrolledWindow>()
+                .is_some()
+        }));
+        let footer = window.child().unwrap().last_child().unwrap();
+        assert!(descendants::<gtk::Button>(&footer)
+            .iter()
+            .any(|button| button.label().as_deref() == Some("Save")));
         let tab_labels: Vec<_> = (0..notebook.n_pages())
             .map(|index| {
                 notebook
