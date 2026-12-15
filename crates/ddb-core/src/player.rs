@@ -1385,6 +1385,71 @@ impl Player {
         Ok(())
     }
 
+    /// Sort the playlist once without changing its manual baseline or enabling autosort.
+    ///
+    /// Equal keys keep their existing order. A syntax or evaluation error leaves
+    /// the playlist intact. Disable an existing autosort rule before sorting once.
+    pub fn sort_playlist(&self, id: PlaylistId, pattern: &str, ascending: bool) -> io::Result<()> {
+        if pattern.trim().is_empty() {
+            return Err(bad("empty playlist sort expression"));
+        }
+        let expression = crate::tf::Program::compile(pattern)?;
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "player has shut down",
+            ));
+        }
+        let old = state.editable(id)?.clone();
+        if old.sort.is_some() {
+            return Err(bad("disable automatic sorting before sorting once"));
+        }
+
+        let mut rows: Vec<_> = old
+            .data
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let text = expression.render_sort_key(&crate::tf::Context {
+                    track: Some(&row.track),
+                    playlist: Some(&old.data.title),
+                    list_index: Some(index + 1),
+                    list_total: Some(old.data.entries.len()),
+                    suppress_dynamic: true,
+                    ..Default::default()
+                })?;
+                Ok((
+                    SortKey {
+                        parts: sort_parts(&text),
+                        ascending,
+                    },
+                    row.clone(),
+                ))
+            })
+            .collect::<io::Result<_>>()?;
+        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+        if old
+            .data
+            .entries
+            .iter()
+            .zip(&rows)
+            .all(|(old, (_, new))| old.id == new.id)
+        {
+            return Ok(());
+        }
+
+        let tab = state
+            .tabs
+            .get_mut(&id)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        tab.replace(rows.into_iter().map(|(_, row)| row).collect());
+        state.remember([(id, old)]);
+        state.changed();
+        Ok(())
+    }
+
     pub fn set_autosort(
         &self,
         id: PlaylistId,
@@ -2633,6 +2698,104 @@ mod tests {
             assert!(player.report_error(head.epoch, "unavailable"));
         }
         assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn one_shot_title_format_sort_is_stable_and_undoable() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let make_track = |name: &str, title: &str| {
+            let mut row = ddb_playlist::uri_track(name);
+            row.tags.insert("title".into(), vec![title.into()]);
+            row
+        };
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: [
+                ("a.flac", "Set 10"),
+                ("b.flac", "Set 2"),
+                ("c.flac", "set 2"),
+                ("d.flac", "Intro"),
+            ]
+            .into_iter()
+            .map(|(name, title)| make_track(name, title))
+            .collect(),
+        })?;
+        let other = player.create_tab("Unrelated")?;
+        let other_ids = insert_named(&player, other, &["unchanged.flac"]);
+        let order = |tab| {
+            player
+                .snapshot()
+                .tabs
+                .iter()
+                .find(|row| row.id == tab)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let ids = order(tab);
+        player.apply(Command::PlayEntry(ids[2]))?;
+        let started = player.snapshot().playhead;
+        assert!(player.report_ready(started.epoch, 44_100, Some(44_100), true));
+        assert!(player.report_position(started.epoch, 12_345));
+        player.enqueue(&[ids[1], ids[0]])?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[2], ids[0]],
+        })?;
+        let initial = player.snapshot();
+
+        player.sort_playlist(tab, "%title%", true)?;
+        assert_eq!(order(tab), [ids[3], ids[1], ids[2], ids[0]]);
+        player.sort_playlist(tab, "$lower(%title%)", false)?;
+        assert_eq!(order(tab), [ids[0], ids[1], ids[2], ids[3]]);
+        let sorted = player.snapshot();
+        assert_eq!(sorted.playhead, initial.playhead);
+        assert_eq!(sorted.playing, initial.playing);
+        assert_eq!(sorted.active, initial.active);
+        assert_eq!(sorted.queue, initial.queue);
+        assert_eq!(sorted.tabs[0].selected, initial.tabs[0].selected);
+        assert_eq!(order(other), other_ids);
+
+        for invalid in [
+            "%title",
+            "$no_such_sort_function()%title%",
+            "$repeat(ab,65536)",
+        ] {
+            assert!(player.sort_playlist(tab, invalid, true).is_err());
+            assert_eq!(player.snapshot(), sorted);
+        }
+        player.sort_playlist(tab, "%title%", false)?;
+        assert_eq!(player.snapshot(), sorted);
+
+        player.apply(Command::Undo)?;
+        assert_eq!(order(tab), [ids[3], ids[1], ids[2], ids[0]]);
+        player.apply(Command::Undo)?;
+        assert_eq!(order(tab), ids);
+        assert_eq!(player.snapshot().playhead, initial.playhead);
+        player.apply(Command::Redo)?;
+        assert_eq!(order(tab), [ids[3], ids[1], ids[2], ids[0]]);
+
+        // Later insertion is not automatically sorted, and the previous manual
+        // baseline remains available independently of the one-off order.
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![make_track("new.flac", "Aardvark")],
+        })?;
+        let with_new = order(tab);
+        assert_eq!(with_new[..4], [ids[3], ids[1], ids[2], ids[0]]);
+        player.restore_manual_order(tab)?;
+        assert_eq!(order(tab), [ids[0], ids[1], ids[2], ids[3], with_new[4]]);
+
+        player.set_autosort(tab, Some("%title%"), true)?;
+        let auto = player.snapshot();
+        assert!(player.sort_playlist(tab, "%title%", false).is_err());
+        assert_eq!(player.snapshot(), auto);
+        Ok(())
     }
 
     #[test]

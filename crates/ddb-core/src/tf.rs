@@ -295,6 +295,7 @@ struct Eval<'a, 'b> {
     style: Style,
     steps: usize,
     value_index: Option<usize>,
+    strict_calls: bool,
 }
 
 impl Program {
@@ -312,6 +313,14 @@ impl Program {
     }
 
     pub fn render(&self, context: &Context<'_>) -> io::Result<Rendered> {
+        self.render_with_calls(context, false)
+    }
+
+    pub(crate) fn render_sort_key(&self, context: &Context<'_>) -> io::Result<String> {
+        Ok(self.render_with_calls(context, true)?.text)
+    }
+
+    fn render_with_calls(&self, context: &Context<'_>, strict_calls: bool) -> io::Result<Rendered> {
         if let Some(column) = context.column {
             let text = match column {
                 Column::FileNumber => context
@@ -335,6 +344,7 @@ impl Program {
             style: Style::default(),
             steps: 0,
             value_index: None,
+            strict_calls,
         };
         let mut body = eval.nodes(&self.0, false)?.body;
         if !context.multiline {
@@ -788,6 +798,14 @@ impl Eval<'_, '_> {
         }
     }
 
+    fn invalid_call_arguments(&self) -> io::Result<Value> {
+        if self.strict_calls {
+            Err(invalid("invalid title format arguments"))
+        } else {
+            Ok(Value::default())
+        }
+    }
+
     fn call(&mut self, name: &str, args: &[Vec<Node>], optional: bool) -> io::Result<Value> {
         let eval = |this: &mut Self, i: usize| {
             args.get(i)
@@ -796,7 +814,7 @@ impl Eval<'_, '_> {
         let truth = |x| Value::text("", x);
         if name == "itematindex" {
             if args.len() != 2 {
-                return Ok(Value::default());
+                return self.invalid_call_arguments();
             }
             let index = eval(self, 0)?;
             if optional && index.missing {
@@ -821,7 +839,7 @@ impl Eval<'_, '_> {
                 _ => args.len() == 4,
             };
             if !valid {
-                return Ok(Value::default());
+                return self.invalid_call_arguments();
             }
             let mut selected = match name {
                 "if" => {
@@ -1213,7 +1231,7 @@ impl Eval<'_, '_> {
             }
             "rgb" => {
                 if args.len() != 3 && !args.is_empty() {
-                    return Ok(Value::default());
+                    return self.invalid_call_arguments();
                 }
                 self.style.rgb =
                     if args.len() == 3 && [n(0), n(1), n(2)].into_iter().all(|v| v >= 0) {
@@ -1241,6 +1259,7 @@ impl Eval<'_, '_> {
                     name == "put",
                 ));
             }
+            _ if self.strict_calls => return Err(invalid("unsupported title format call")),
             _ => String::new(),
         };
         Ok(styled(text))
