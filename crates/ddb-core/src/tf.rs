@@ -1,5 +1,5 @@
 use ddb_plugin_api::Track;
-use std::{collections::BTreeMap, io};
+use std::{borrow::Cow, collections::BTreeMap, io};
 use unicode_width::UnicodeWidthStr;
 
 const LIMIT: usize = 65_536;
@@ -13,7 +13,7 @@ enum Node {
     Field(String),
     Optional(Vec<Node>),
     Call(String, Vec<Vec<Node>>),
-    Tone(i8),
+    Tone(i8, Vec<Node>),
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +36,9 @@ pub struct Context<'a> {
     pub playing: bool,
     pub paused: bool,
     pub random_seed: u64,
+    /// Preserve control characters for multiline consumers. Playlist labels
+    /// normalize line breaks and tabs to underscores by default.
+    pub multiline: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub struct Rendered {
 
 struct Parser<'a> {
     rest: &'a str,
+    line_start: bool,
 }
 
 impl Parser<'_> {
@@ -77,33 +81,34 @@ impl Parser<'_> {
         let mut text = String::new();
         while let Some(ch) = self.peek().filter(|ch| !stops.contains(ch)) {
             self.pop();
+            let line_start = self.line_start;
+            self.line_start = false;
             match ch {
-                '\r' | '\n' => (),
-                '/' if self.peek() == Some('/') => {
-                    // Comments are recognized at the beginning of an expression line.
-                    if text.trim().is_empty() && nodes.is_empty() {
-                        self.rest = self.rest.split_once('\n').map_or("", |(_, tail)| tail);
-                    } else {
-                        text.push('/');
+                '\n' | '\r' => self.line_start = true,
+                '/' if line_start && self.peek() == Some('/') => {
+                    self.rest = self.rest.split_once('\n').map_or("", |(_, tail)| tail);
+                    self.line_start = true;
+                }
+                '\\' => {
+                    if let Some(literal) = self.pop() {
+                        text.push(literal);
                     }
                 }
                 '\'' => {
                     if self.peek() == Some('\'') {
                         self.pop();
                         text.push('\'');
-                        continue;
-                    }
-                    loop {
-                        let c = self
-                            .pop()
-                            .ok_or_else(|| invalid("unterminated title format literal"))?;
-                        if c == '\'' {
-                            if self.peek() != Some('\'') {
+                    } else {
+                        // The following adjacent quoted literal starts a new segment.
+                        loop {
+                            let c = self
+                                .pop()
+                                .ok_or_else(|| invalid("unterminated title format literal"))?;
+                            if c == '\'' {
                                 break;
                             }
-                            self.pop();
+                            text.push(c);
                         }
-                        text.push(c);
                     }
                 }
                 '%' | '$' | '[' | '<' | '>' => {
@@ -120,7 +125,7 @@ impl Parser<'_> {
                             if name.is_empty() {
                                 text.push('%');
                             } else {
-                                nodes.push(Node::Field(name.to_lowercase()));
+                                nodes.push(Node::Field(case_key(name)));
                             }
                         }
                         '[' => {
@@ -130,8 +135,29 @@ impl Parser<'_> {
                             }
                             nodes.push(Node::Optional(optional));
                         }
-                        '<' => nodes.push(Node::Tone(-1)),
-                        '>' => nodes.push(Node::Tone(1)),
+                        '<' | '>' => {
+                            let mut count = 1_i8;
+                            while self.peek() == Some(ch) {
+                                self.pop();
+                                count = count.checked_add(1).ok_or_else(|| {
+                                    invalid("title format tint depth exceeds limit")
+                                })?;
+                            }
+                            let close = if ch == '<' { '>' } else { '<' };
+                            let mut delimiters = stops.to_vec();
+                            delimiters.push(close);
+                            let body = self.nodes(depth + 1, &delimiters)?;
+                            if self.peek().is_some() {
+                                for _ in 0..count {
+                                    if self.pop() != Some(close) {
+                                        return Err(invalid(
+                                            "mismatched title format tint markers",
+                                        ));
+                                    }
+                                }
+                            }
+                            nodes.push(Node::Tone(if ch == '<' { -count } else { count }, body));
+                        }
                         '$' => {
                             if self.peek() == Some('$') {
                                 self.pop();
@@ -155,8 +181,11 @@ impl Parser<'_> {
                                 loop {
                                     args.push(self.nodes(depth + 1, &[',', ')'])?);
                                     match self.pop() {
-                                        Some(',') => (),
-                                        Some(')') => break,
+                                        Some(',') => self.line_start = false,
+                                        Some(')') => {
+                                            self.line_start = false;
+                                            break;
+                                        }
                                         _ => return Err(invalid("unclosed title format call")),
                                     }
                                 }
@@ -180,6 +209,7 @@ impl Parser<'_> {
 struct Value {
     body: Rendered,
     found: bool,
+    missing: bool,
 }
 impl Value {
     fn text(text: impl Into<String>, found: bool) -> Self {
@@ -189,8 +219,42 @@ impl Value {
                 styles: Vec::new(),
             },
             found,
+            missing: false,
         }
     }
+
+    fn missing() -> Self {
+        Self {
+            missing: true,
+            ..Self::default()
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Self {
+        let body = Rendered {
+            text: self.body.text[start..end].to_owned(),
+            styles: self
+                .body
+                .styles
+                .iter()
+                .filter_map(|span| {
+                    let left = span.start.max(start);
+                    let right = span.end.min(end);
+                    (left < right).then(|| StyleSpan {
+                        start: left - start,
+                        end: right - start,
+                        style: span.style,
+                    })
+                })
+                .collect(),
+        };
+        Self {
+            found: !body.text.is_empty(),
+            body,
+            missing: self.missing,
+        }
+    }
+
     fn append(&mut self, mut next: Value) -> io::Result<()> {
         let at = self.body.text.len();
         if next.body.text.len() > LIMIT - at {
@@ -205,6 +269,7 @@ impl Value {
                 style: s.style,
             }));
         self.found |= next.found;
+        self.missing |= next.missing;
         Ok(())
     }
 }
@@ -223,17 +288,13 @@ impl Program {
         if source.len() > LIMIT {
             return Err(invalid("title format expression exceeds limit"));
         }
-        let source = source
-            .lines()
-            .map(|line| {
-                if line.trim_start().starts_with("//") {
-                    ""
-                } else {
-                    line
-                }
-            })
-            .collect::<String>();
-        Ok(Self(Parser { rest: &source }.nodes(0, &[])?))
+        Ok(Self(
+            Parser {
+                rest: source,
+                line_start: true,
+            }
+            .nodes(0, &[])?,
+        ))
     }
 
     pub fn render(&self, context: &Context<'_>) -> io::Result<Rendered> {
@@ -245,7 +306,12 @@ impl Program {
             steps: 0,
             value_index: None,
         };
-        Ok(eval.nodes(&self.0, false)?.body)
+        let mut body = eval.nodes(&self.0, false)?.body;
+        if !context.multiline {
+            // All replacements are one byte wide, so existing span indices remain valid.
+            body.text = body.text.replace(['\r', '\n', '\t'], "_");
+        }
+        Ok(body)
     }
 }
 
@@ -265,9 +331,6 @@ fn count(n: i128) -> usize {
 fn take_chars(s: &str, n: usize) -> &str {
     &s[..s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)]
 }
-fn skip_chars(s: &str, n: usize) -> &str {
-    &s[take_chars(s, n).len()..]
-}
 fn repeated(s: &str, n: usize) -> io::Result<String> {
     if s.len().saturating_mul(n) > LIMIT {
         return Err(invalid("title format repetition exceeds limit"));
@@ -275,7 +338,14 @@ fn repeated(s: &str, n: usize) -> io::Result<String> {
     Ok(s.repeat(n))
 }
 fn path_text(s: &str) -> &str {
-    s.split_once('?').map_or(s, |(path, _)| path)
+    if ["http://", "https://", "ftp://"]
+        .iter()
+        .any(|prefix| s.starts_with(prefix))
+    {
+        s.split(['?', '#']).next().unwrap_or(s)
+    } else {
+        s
+    }
 }
 fn basename(s: &str) -> &str {
     path_text(s).rsplit(['/', '\\']).next().unwrap_or("")
@@ -283,6 +353,47 @@ fn basename(s: &str) -> &str {
 fn file_stem(s: &str) -> &str {
     let b = basename(s);
     b.rsplit_once('.').map_or(b, |(head, _)| head)
+}
+fn media_path(uri: &str) -> Cow<'_, str> {
+    if uri.starts_with("zip:") {
+        if let Ok((_, name)) = ddb_vfs::zip_parts(uri) {
+            return Cow::Owned(name);
+        }
+    }
+    if uri.starts_with("file:") {
+        if let Ok(path) = ddb_vfs::local_path(uri) {
+            if let Ok(text) = path.into_os_string().into_string() {
+                return Cow::Owned(text);
+            }
+        }
+    }
+    // Also accept the archive path spelling found in old title scripts.
+    uri.split_once(".zip:")
+        .map_or(Cow::Borrowed(uri), |(_, entry)| Cow::Borrowed(entry))
+}
+
+fn simple_lower(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+fn simple_upper(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    let first = upper.next().unwrap_or(ch);
+    if upper.next().is_some() {
+        ch
+    } else {
+        first
+    }
+}
+fn case_key(text: &str) -> String {
+    text.chars().map(simple_lower).collect()
+}
+fn word_break(ch: char) -> bool {
+    matches!(ch, ' ' | '(' | ')' | ',' | '/' | '\\' | '|')
+}
+
+fn year(text: &str) -> Option<&str> {
+    text.get(..4)
+        .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_digit()))
 }
 fn frame_millis(frames: u64, rate: u32, round: bool) -> Option<u64> {
     let rate = u128::from(rate);
@@ -358,7 +469,9 @@ impl Eval<'_, '_> {
                     track
                         .tags
                         .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .find(|(k, _)| {
+                            k.eq_ignore_ascii_case(name) || (!k.is_ascii() && case_key(k) == name)
+                        })
                         .map(|(_, v)| v)
                 })
             })
@@ -367,6 +480,7 @@ impl Eval<'_, '_> {
 
     fn field(&self, name: &str) -> Option<String> {
         let uri = self.ctx.track.map(|t| t.key.uri.as_str());
+        let display = || uri.map(media_path);
         let tag = |names: &[&str]| {
             names.iter().find_map(|name| {
                 let values = self.exact_tag(name).filter(|v| !v.is_empty())?;
@@ -374,6 +488,7 @@ impl Eval<'_, '_> {
                     Some(index) if values.len() > 1 => values.get(index).cloned(),
                     _ => Some(values.join(", ")),
                 }
+                .filter(|s| !s.is_empty())
             })
         };
         let rate = if self.ctx.rate != 0 {
@@ -399,7 +514,9 @@ impl Eval<'_, '_> {
             .zip(length_ms)
             .map(|(pos, total)| total.saturating_sub(pos));
         match name {
-            "title" => tag(&["title"]).or_else(|| uri.map(|u| file_stem(u).to_owned())),
+            "title" => {
+                tag(&["title"]).or_else(|| display().map(|path| file_stem(&path).to_owned()))
+            }
             "artist" => tag(&[
                 "artist",
                 "album artist",
@@ -412,8 +529,14 @@ impl Eval<'_, '_> {
                 let artist = tag(&["artist"])?;
                 (artist != self.field("album artist").unwrap_or_default()).then_some(artist)
             }
-            "tracknumber" => tag(&["track", "tracknumber", "track number"])
-                .map(|s| format!("{:0>2}", s.split('/').next().unwrap_or(""))),
+            "tracknumber" => tag(&["track", "tracknumber", "track number"]).map(|s| {
+                let raw = s.split('/').next().unwrap_or("");
+                if raw.len() == 1 && raw.as_bytes()[0].is_ascii_digit() {
+                    format!("0{raw}")
+                } else {
+                    raw.to_owned()
+                }
+            }),
             "track number" | "track" => tag(&["track", "tracknumber", "track number"])
                 .map(|s| s.split('/').next().unwrap_or("").to_owned()),
             "totaltracks" | "total tracks" => tag(&["numtracks", "totaltracks", "tracktotal"])
@@ -425,12 +548,14 @@ impl Eval<'_, '_> {
             "totaldiscs" | "total discs" => tag(&["numdiscs", "totaldiscs", "disctotal"])
                 .or_else(|| tag(&["disc"]).and_then(|s| s.split_once('/').map(|x| x.1.to_owned()))),
             "date" => tag(&["date", "year"]),
-            "year" => tag(&["year", "date"]).map(|x| take_chars(&x, 4).to_owned()),
-            "filename" => uri.map(|u| file_stem(u).to_owned()),
-            "filename_ext" => uri.map(|u| basename(u).to_owned()),
-            "directoryname" => uri
-                .and_then(|u| path_text(u).rsplit_once('/'))
-                .map(|(head, _)| basename(head).to_owned()),
+            "year" => tag(&["year", "date"]).and_then(|x| year(&x).map(str::to_owned)),
+            "filename" => display().map(|path| file_stem(&path).to_owned()),
+            "filename_ext" => display().map(|path| basename(&path).to_owned()),
+            "directoryname" => display().and_then(|path| {
+                path_text(&path)
+                    .rsplit_once(['/', '\\'])
+                    .map(|(head, _)| basename(head).to_owned())
+            }),
             "path" => uri.map(|u| u.strip_prefix("file://").unwrap_or(u).to_owned()),
             "_path_raw" | "path_raw" => uri.and_then(|u| {
                 if u.starts_with('/') {
@@ -478,8 +603,8 @@ impl Eval<'_, '_> {
                     .join(",")
             }),
             "queue_total" => Some(self.ctx.queue_total.to_string()),
-            "isplaying" => self.ctx.playing.then_some("1".into()),
-            "ispaused" => self.ctx.paused.then_some("1".into()),
+            "isplaying" => (self.ctx.track.is_some() && self.ctx.playing).then_some("1".into()),
+            "ispaused" => (self.ctx.track.is_some() && self.ctx.paused).then_some("1".into()),
             name => tag(&[name]),
         }
         .filter(|s| !s.is_empty())
@@ -487,33 +612,41 @@ impl Eval<'_, '_> {
 
     fn nodes(&mut self, nodes: &[Node], optional: bool) -> io::Result<Value> {
         let mut result = Value::default();
+        let mut skipped = false;
+        let mut emitted = false;
         for node in nodes {
             self.steps += 1;
             if self.steps > LIMIT {
                 return Err(invalid("title format evaluation exceeds limit"));
             }
             let mut value = match node {
-                Node::Field(name) => self.field(name).map_or_else(
-                    || Value::text(if optional { "" } else { "?" }, false),
-                    |s| Value::text(s, true),
-                ),
+                Node::Field(name) => self
+                    .field(name)
+                    .map_or_else(Value::missing, |s| Value::text(s, true)),
                 Node::Text(text) => Value::text(text, false),
                 Node::Optional(nodes) => {
                     let old = self.style;
                     let value = self.nodes(nodes, true)?;
-                    self.style = old;
-                    if value.found {
-                        value
-                    } else {
-                        Value::default()
+                    if value.missing {
+                        self.style = old;
+                        skipped = true;
+                        continue;
                     }
+                    emitted = true;
+                    value
                 }
                 Node::Call(name, args) => self.call(name, args, optional)?,
-                Node::Tone(delta) => {
-                    self.style.tint = self.style.tint.saturating_add(*delta);
-                    Value::default()
+                Node::Tone(delta, body) => {
+                    let tint = self.style.tint;
+                    self.style.tint = tint.saturating_add(*delta);
+                    let value = self.nodes(body, optional)?;
+                    self.style.tint = tint;
+                    value
                 }
             };
+            if optional && value.missing {
+                return Ok(Value::missing());
+            }
             if self.style != Style::default()
                 && value.body.styles.is_empty()
                 && !value.body.text.is_empty()
@@ -526,7 +659,11 @@ impl Eval<'_, '_> {
             }
             result.append(value)?;
         }
-        Ok(result)
+        if optional && skipped && !emitted && !result.found {
+            Ok(Value::missing())
+        } else {
+            Ok(result)
+        }
     }
 
     fn call(&mut self, name: &str, args: &[Vec<Node>], optional: bool) -> io::Result<Value> {
@@ -539,8 +676,11 @@ impl Eval<'_, '_> {
             if args.len() != 2 {
                 return Ok(Value::default());
             }
-            let i = parse_int(&eval(self, 0)?.body.text);
-            let Ok(i) = usize::try_from(i) else {
+            let index = eval(self, 0)?;
+            if optional && index.missing {
+                return Ok(Value::missing());
+            }
+            let Ok(i) = usize::try_from(parse_int(&index.body.text)) else {
                 return Ok(Value::default());
             };
             let before = self.value_index.replace(i);
@@ -552,15 +692,30 @@ impl Eval<'_, '_> {
             name,
             "if" | "if2" | "if3" | "ifequal" | "ifgreater" | "iflonger" | "select"
         ) {
-            return match name {
+            let valid = match name {
+                "if" => (2..=3).contains(&args.len()),
+                "if2" => args.len() == 2,
+                "if3" | "select" => args.len() >= 2,
+                _ => args.len() == 4,
+            };
+            if !valid {
+                return Ok(Value::default());
+            }
+            let mut selected = match name {
                 "if" => {
-                    let yes = eval(self, 0)?.found;
-                    eval(self, if yes { 1 } else { 2 })
+                    let condition = eval(self, 0)?;
+                    if optional && condition.missing {
+                        return Ok(Value::missing());
+                    }
+                    eval(self, if condition.found { 1 } else { 2 })
                 }
                 "if2" | "if3" => {
                     let mut result = Value::default();
                     for i in 0..args.len() {
                         result = eval(self, i)?;
+                        if optional && result.missing {
+                            return Ok(Value::missing());
+                        }
                         if result.found {
                             break;
                         }
@@ -568,7 +723,11 @@ impl Eval<'_, '_> {
                     Ok(result)
                 }
                 "select" => {
-                    let i = count(parse_int(&eval(self, 0)?.body.text));
+                    let number = eval(self, 0)?;
+                    if optional && number.missing {
+                        return Ok(Value::missing());
+                    }
+                    let i = count(parse_int(&number.body.text));
                     if i == 0 {
                         Ok(Value::default())
                     } else {
@@ -576,8 +735,12 @@ impl Eval<'_, '_> {
                     }
                 }
                 _ => {
-                    let a = eval(self, 0)?.body.text;
-                    let b = eval(self, 1)?.body.text;
+                    let left = eval(self, 0)?;
+                    let right = eval(self, 1)?;
+                    if optional && (left.missing || right.missing) {
+                        return Ok(Value::missing());
+                    }
+                    let (a, b) = (left.body.text, right.body.text);
                     let yes = match name {
                         "ifequal" => parse_int(&a) == parse_int(&b),
                         "ifgreater" => parse_int(&a) > parse_int(&b),
@@ -585,11 +748,16 @@ impl Eval<'_, '_> {
                     };
                     eval(self, if yes { 2 } else { 3 })
                 }
-            };
+            }?;
+            selected.found |= !selected.body.text.is_empty();
+            return Ok(selected);
         }
         let values: Vec<_> = (0..args.len())
             .map(|i| eval(self, i))
             .collect::<io::Result<_>>()?;
+        if optional && values.iter().any(|v| v.missing) {
+            return Ok(Value::missing());
+        }
         let s = |i: usize| values.get(i).map_or("", |v| v.body.text.as_str());
         let n = |i| parse_int(s(i));
         let nums = || (0..values.len()).map(n);
@@ -597,34 +765,42 @@ impl Eval<'_, '_> {
         let b = s(1);
         let c = s(2);
         let found = values.iter().any(|v| v.found);
-        let styled = |s: String| Value::text(s, found);
-        let rep = |s: &str, i| repeated(s, count(n(i)));
+        let styled = |s: String| {
+            let found = !s.is_empty();
+            Value::text(s, found)
+        };
         let text = match name {
             "add" => nums().fold(0, i128::saturating_add).to_string(),
             "sub" if values.len() >= 2 => {
                 nums().skip(1).fold(n(0), i128::saturating_sub).to_string()
             }
             "mul" => nums().fold(1, i128::saturating_mul).to_string(),
-            "muldiv" | "div" if values.len() >= 2 => {
-                let start = if name == "muldiv" {
-                    n(0).saturating_mul(n(1))
+            "muldiv" | "div"
+                if (name == "muldiv" && values.len() == 3)
+                    || (name == "div" && values.len() >= 2) =>
+            {
+                let (numerator, start) = if name == "muldiv" {
+                    (n(0).saturating_mul(n(1)), 2)
                 } else {
-                    n(0)
+                    (n(0), 1)
                 };
-                let mut x = start;
-                for y in nums().skip(if name == "muldiv" { 2 } else { 1 }) {
-                    if y == 0 {
+                let mut negative = numerator < 0;
+                let mut denominator = 1_u128;
+                for divisor in nums().skip(start) {
+                    if divisor == 0 {
                         return Ok(Value::default());
                     }
-                    let q = x.checked_div(y).unwrap_or(i128::MAX);
-                    let r = x.checked_rem(y).unwrap_or(0).unsigned_abs();
-                    x = if r.saturating_mul(2) >= y.unsigned_abs() {
-                        q.saturating_add(if x.signum() == y.signum() { 1 } else { -1 })
-                    } else {
-                        q
-                    };
+                    negative ^= divisor < 0;
+                    denominator = denominator.saturating_mul(divisor.unsigned_abs());
                 }
-                x.to_string()
+                let amount = numerator.unsigned_abs();
+                let rounded = amount / denominator
+                    + u128::from(amount % denominator >= denominator / 2 + denominator % 2);
+                if negative && rounded != 0 {
+                    format!("-{rounded}")
+                } else {
+                    rounded.to_string()
+                }
             }
             "mod" if values.len() >= 2 => {
                 let mut x = n(0);
@@ -651,40 +827,58 @@ impl Eval<'_, '_> {
             "greater" => return Ok(truth(n(0) > n(1))),
             "longer" => return Ok(truth(a.chars().count() > b.chars().count())),
             "strcmp" => return Ok(truth(a == b)),
-            "stricmp" => return Ok(truth(a.to_lowercase() == b.to_lowercase())),
+            "stricmp" => return Ok(truth(case_key(a) == case_key(b))),
             "abbr" => {
                 if values.len() > 1 && a.chars().count() <= count(n(1)) {
                     a.to_owned()
                 } else {
-                    a.split_whitespace()
-                        .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
+                    a.split(word_break)
+                        .filter(|part| !part.is_empty())
+                        .map(|part| {
+                            if part.starts_with(['[', ']']) {
+                                part
+                            } else {
+                                take_chars(part, 1)
+                            }
+                        })
                         .collect()
                 }
             }
             "ansi" => a.to_owned(),
             "ascii" => a.chars().filter(char::is_ascii).collect(),
             "caps" | "caps2" => {
-                let mut start = true;
-                let mut out = String::new();
-                for ch in a.chars() {
-                    if start {
-                        out.extend(ch.to_uppercase());
-                    } else if name == "caps" {
-                        out.extend(ch.to_lowercase());
-                    } else {
-                        out.push(ch);
-                    }
-                    start = !ch.is_alphanumeric();
-                }
-                out
+                let mut first = true;
+                let mut bracket = false;
+                a.chars()
+                    .map(|ch| {
+                        if word_break(ch) {
+                            first = true;
+                            return ch;
+                        }
+                        if first {
+                            first = false;
+                            bracket = matches!(ch, '[' | ']');
+                            simple_upper(ch)
+                        } else if name == "caps" && !bracket {
+                            simple_lower(ch)
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect()
             }
             "char" => char::from_u32(u32::try_from(n(0)).unwrap_or(0))
                 .filter(|c| *c != '\0')
                 .map_or(String::new(), |c| c.to_string()),
             "crc32" => crc32(a).to_string(),
-            "crlf" => "\r\n".into(),
-            "cut" | "left" => take_chars(a, count(n(1))).into(),
-            "right" => skip_chars(a, a.chars().count().saturating_sub(count(n(1)))).into(),
+            "crlf" => "\n".into(),
+            "cut" | "left" if values.len() == 2 => {
+                return Ok(values[0].slice(0, take_chars(a, count(n(1))).len()));
+            }
+            "right" if values.len() == 2 => {
+                let start = take_chars(a, a.chars().count().saturating_sub(count(n(1)))).len();
+                return Ok(values[0].slice(start, a.len()));
+            }
             "directory_path" => path_text(a)
                 .rsplit_once(['/', '\\'])
                 .map_or("", |(head, _)| head)
@@ -703,16 +897,19 @@ impl Eval<'_, '_> {
                 }
             }
             "ext" => basename(a).rsplit_once('.').map_or("", |(_, s)| s).into(),
-            "filename" => file_stem(a).into(),
+            "filename" => basename(a).into(),
             "fix_eol" => a.find(['\r', '\n']).map_or_else(
                 || a.to_owned(),
                 |i| format!("{}{}", &a[..i], if args.len() > 1 { b } else { " (...)" }),
             ),
             "hex" => format!("{:0>width$}", format!("{:x}", n(0)), width = count(n(1))),
             "num" => format!("{:0width$}", n(0), width = count(n(1))),
-            "insert" => {
+            "insert" if values.len() == 3 => {
                 let at = take_chars(a, count(n(2))).len();
-                format!("{}{}{}", &a[..at], b, &a[at..])
+                let mut output = values[0].slice(0, at);
+                output.append(values[1].slice(0, b.len()))?;
+                output.append(values[0].slice(at, a.len()))?;
+                return Ok(output);
             }
             "len" => a.chars().count().to_string(),
             "len2" => UnicodeWidthStr::width(a).to_string(),
@@ -728,8 +925,8 @@ impl Eval<'_, '_> {
                 }
                 best.into()
             }
-            "lower" => a.to_lowercase(),
-            "upper" => a.to_uppercase(),
+            "lower" => case_key(a),
+            "upper" => a.chars().map(simple_upper).collect(),
             "pad" | "pad_right" | "padcut" | "padcut_right" => {
                 let width = count(n(1));
                 let original = if name.starts_with("padcut") {
@@ -770,9 +967,23 @@ impl Eval<'_, '_> {
                     }
                 }
             }
-            "repeat" => rep(a, 1)?,
+            "repeat" if values.len() == 2 => {
+                let times = count(n(1));
+                if values[0].body.styles.is_empty() {
+                    repeated(a, times)?
+                } else {
+                    if a.len().saturating_mul(times) > LIMIT {
+                        return Err(invalid("title format repetition exceeds limit"));
+                    }
+                    let mut output = Value::default();
+                    for _ in 0..times {
+                        output.append(values[0].slice(0, a.len()))?;
+                    }
+                    return Ok(output);
+                }
+            }
             "replace" => {
-                if a.is_empty() {
+                if a.is_empty() || values.len() < 3 || values.len() % 2 == 0 {
                     String::new()
                 } else {
                     let mut out = String::new();
@@ -820,11 +1031,17 @@ impl Eval<'_, '_> {
                 let index = position.map_or(0, |pos| a[..pos].chars().count() + 1);
                 return Ok(Value::text(index.to_string(), position.is_some()));
             }
-            "substr" => take_chars(
-                skip_chars(a, count(n(1).saturating_sub(1))),
-                count(n(2).saturating_sub(n(1)).saturating_add(1)),
-            )
-            .into(),
+            "substr" if values.len() == 3 => {
+                let first = count(n(1).saturating_sub(1));
+                let last = count(n(2));
+                if last <= first {
+                    String::new()
+                } else {
+                    return Ok(
+                        values[0].slice(take_chars(a, first).len(), take_chars(a, last).len())
+                    );
+                }
+            }
             "stripprefix" | "swapprefix" => {
                 let specified: Vec<_> = values
                     .iter()
@@ -851,10 +1068,14 @@ impl Eval<'_, '_> {
                 }
             }
             "tab" => repeated("\t", if args.is_empty() { 1 } else { count(n(0)) })?,
-            "trim" => a.trim().into(),
+            "trim" if !values.is_empty() => {
+                let start = a.len() - a.trim_start_matches(' ').len();
+                let end = a.trim_end_matches(' ').len().max(start);
+                return Ok(values[0].slice(start, end));
+            }
             "meta" => {
-                let values = self.exact_tag(&a.to_lowercase());
-                return Ok(values.map_or_else(Value::default, |x| {
+                let values = self.exact_tag(&case_key(a));
+                return Ok(values.map_or_else(Value::missing, |x| {
                     let s = if args.len() > 1 {
                         x.get(count(n(1))).cloned().unwrap_or_default()
                     } else {
@@ -878,26 +1099,30 @@ impl Eval<'_, '_> {
                 ));
             }
             "rgb" => {
-                self.style.rgb = if args.len() == 3 {
-                    Some([
-                        n(0).clamp(0, 255) as u8,
-                        n(1).clamp(0, 255) as u8,
-                        n(2).clamp(0, 255) as u8,
-                    ])
-                } else {
-                    None
-                };
+                if args.len() != 3 && !args.is_empty() {
+                    return Ok(Value::default());
+                }
+                self.style.rgb =
+                    if args.len() == 3 && [n(0), n(1), n(2)].into_iter().all(|v| v >= 0) {
+                        Some([
+                            n(0).clamp(0, 255) as u8,
+                            n(1).clamp(0, 255) as u8,
+                            n(2).clamp(0, 255) as u8,
+                        ])
+                    } else {
+                        None
+                    };
                 return Ok(Value::default());
             }
-            "year" => a.chars().take(4).collect(),
+            "year" => year(a).unwrap_or("").to_owned(),
             "get" => {
                 return Ok(self
                     .variables
-                    .get(&a.to_lowercase())
+                    .get(&case_key(a))
                     .map_or_else(Value::default, |s| Value::text(s, true)))
             }
             "put" | "puts" => {
-                self.variables.insert(a.to_lowercase(), b.to_owned());
+                self.variables.insert(case_key(a), b.to_owned());
                 return Ok(Value::text(
                     if name == "put" { b } else { "" },
                     name == "put",
@@ -950,6 +1175,114 @@ mod tests {
         assert_eq!(eval("$itematindex(10,%artist%)", &track), "");
         assert_eq!(eval("$itematindex(10,%title%)", &track), "Track");
         assert_eq!(eval("$hex(170,4) $roman(4001)", &track), "00aa MMMMI");
+    }
+
+    #[test]
+    fn optional_sections_discard_undefined_fields_but_keep_nested_alternatives() {
+        let mut track = ddb_playlist::uri_track("untagged.flac");
+        track.tags.insert("artist".into(), vec!["Север".into()]);
+        assert_eq!(eval("A[%artist% / %composer%]B", &track), "AB");
+        assert_eq!(eval("A[[%composer%][%artist%] / ]B", &track), "AСевер / B");
+        assert_eq!(eval("A[[%composer%]b]B", &track), "AB");
+        assert_eq!(eval("[fixed]%unknown%", &track), "fixed");
+        assert_eq!(eval("$if($len('猫'),present,absent)", &track), "present");
+    }
+
+    #[test]
+    fn unused_branches_do_not_write_variables_and_renders_have_separate_scopes() {
+        let track = ddb_playlist::uri_track("t.flac");
+        assert_eq!(eval("$puts(Chosen,old)$if($strcmp(x,x),$puts(Chosen,new),$puts(Chosen,bad))$get(chosen)", &track), "new");
+        assert_eq!(eval("$get(Chosen)", &track), "");
+    }
+
+    #[test]
+    fn paths_literal_escapes_and_control_characters_are_contextual() {
+        let track = ddb_playlist::uri_track("t.flac");
+        assert_eq!(eval(r"\[%filename%\]", &track), "[t]");
+        assert_eq!(eval("$directory(////collection////live////cut.flac)$filename(/archive/edition.pcm.flac)", &track), "liveedition.pcm.flac");
+        assert_eq!(eval("'夜''光'\n// unused %field%\n'$'", &track), "夜光$");
+        assert_eq!(
+            eval("$add(1,\n// remark containing punctuation )$\n8)", &track),
+            "9"
+        );
+        let program = Program::compile("$trim( \tSong\t )$crlf()$tab(2)").unwrap();
+        assert_eq!(
+            program.render(&Context::default()).unwrap().text,
+            "_Song____"
+        );
+        assert_eq!(
+            program
+                .render(&Context {
+                    multiline: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .text,
+            "\tSong\t\n\t\t"
+        );
+        assert_eq!(eval("$filename('/music/What?.flac')", &track), "What?.flac");
+        assert_eq!(
+            eval(
+                "$filename('https://example.invalid/What.flac?rate=1')",
+                &track
+            ),
+            "What.flac"
+        );
+        let zip =
+            ddb_vfs::zip_uri(std::path::Path::new("/music/set.zip"), "B/夜 live.flac").unwrap();
+        assert_eq!(
+            eval("%title% [%filename_ext%]", &ddb_playlist::uri_track(zip)),
+            "夜 live 夜 live.flac"
+        );
+    }
+
+    #[test]
+    fn number_and_case_conversions_match_playlist_semantics() {
+        let track = ddb_playlist::uri_track("t.flac");
+        assert_eq!(
+            eval(
+                "$div(5,2,2)|$num(-27,6)|$year(x016)|$year(2016text)|$replace(x,a,b,c)",
+                &track
+            ),
+            "1|-00027||2016|"
+        );
+        assert_eq!(
+            eval(
+                "$caps(SEÇİM ÖRNEĞİ)|$lower(İΣ)|$len(雪琥)|$len2(雪琥)",
+                &track
+            ),
+            "Seçim Örneği|iσ|2|4"
+        );
+    }
+
+    #[test]
+    fn styled_utf8_slices_leave_correct_spans_and_reset_color() {
+        let result = Program::compile("$left(<<雪🦢ab>>,2)$rgb(280,2,9)Ж$rgb(-1,-1,-1)z")
+            .unwrap()
+            .render(&Context::default())
+            .unwrap();
+        assert_eq!(result.text, "雪🦢Жz");
+        assert_eq!(
+            result.styles,
+            vec![
+                StyleSpan {
+                    start: 0,
+                    end: 7,
+                    style: Style {
+                        rgb: None,
+                        tint: -2
+                    }
+                },
+                StyleSpan {
+                    start: 7,
+                    end: 9,
+                    style: Style {
+                        rgb: Some([255, 2, 9]),
+                        tint: 0
+                    }
+                },
+            ]
+        );
     }
 
     #[test]

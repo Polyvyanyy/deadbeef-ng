@@ -430,9 +430,16 @@ fn gains_text(
         let (rem, _) = word(rest);
         let rem = rem.to_ascii_uppercase();
         if cmd.eq_ignore_ascii_case("rem")
-            && ((album.is_some() && rem.starts_with("REPLAYGAIN_ALBUM_"))
+            && ((album.is_some()
+                && matches!(
+                    rem.as_str(),
+                    "REPLAYGAIN_ALBUM_GAIN" | "REPLAYGAIN_ALBUM_PEAK"
+                ))
                 || (current.is_some_and(|number| tracks.contains_key(&number))
-                    && rem.starts_with("REPLAYGAIN_TRACK_")))
+                    && matches!(
+                        rem.as_str(),
+                        "REPLAYGAIN_TRACK_GAIN" | "REPLAYGAIN_TRACK_PEAK"
+                    )))
         {
             continue;
         }
@@ -479,9 +486,26 @@ pub fn write_replaygain_with_encoding(
     album: Option<Gain>,
     tracks: &BTreeMap<u32, Gain>,
 ) -> io::Result<()> {
-    use std::{fs, io::Write};
+    use std::{
+        fs,
+        io::{Read, Write},
+    };
     let path = fs::canonicalize(path)?;
-    let original = fs::read(&path)?;
+    let mode = fs::metadata(&path)?;
+    if !mode.is_file() || mode.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "CUE target is not a writable regular file",
+        ));
+    }
+    let read = || -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        fs::File::open(&path)?
+            .take(MAX_SHEET_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let original = read()?;
     let (decoded, codec, bom) = decode(&original, encoding)?;
     parse(&original, encoding)?;
     let result = gains_text(&decoded, album, tracks)?;
@@ -512,7 +536,7 @@ pub fn write_replaygain_with_encoding(
     temp.write_all(&original[..bom])?;
     temp.write_all(&encoded)?;
     temp.as_file().sync_all()?;
-    if fs::read(&path)? != original {
+    if read()? != original {
         return Err(io::Error::other("CUE changed during update"));
     }
     temp.persist(path)?;
@@ -566,6 +590,41 @@ mod tests {
         let sheet = parse(&bytes, Some("windows-1251")).unwrap();
         assert_eq!(sheet.album["artist"], ["Исполнитель"]);
     }
+    #[test]
+    fn replaygain_write_preserves_other_rem_lines_and_legacy_encoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("songs.cue");
+        let original = SHEET
+            .replace("Artist", "Ансамбль оригинальной музыки")
+            .replace(
+                " TRACK 02 AUDIO",
+                " TRACK 02 AUDIO\n  REM REPLAYGAIN_TRACK_NOTE preserve",
+            )
+            .replace('\n', "\r\n");
+        let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(&original);
+        std::fs::write(&path, bytes).unwrap();
+        let gains = BTreeMap::from([(
+            2,
+            Gain {
+                db: -2.15,
+                peak: 0.5,
+            },
+        )]);
+        write_replaygain_with_encoding(&path, Some("windows-1251"), None, &gains).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let document = parse(&saved, Some("windows-1251")).unwrap();
+        assert_eq!(document.album["artist"], ["Ансамбль оригинальной музыки"]);
+        assert_eq!(
+            document.entries[1].tags["replaygain_track_note"],
+            ["preserve"]
+        );
+        assert_eq!(
+            document.entries[1].tags["replaygain_track_gain"],
+            ["-2.15 dB"]
+        );
+        assert!(saved.windows(2).any(|b| b == b"\r\n"));
+    }
+
     #[test]
     fn replace_only_selected_gain_scope() {
         let sheet = update_embedded_text(
