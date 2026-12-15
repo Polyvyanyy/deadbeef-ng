@@ -348,13 +348,13 @@ mod tests {
                 order: BitOrder::MsbFirst,
             },
         };
-        let bytes = super::super::format_pod(wire).unwrap();
+        let bytes = super::super::format_pod(wire, None).unwrap();
         let result = read_format(Pod::from_bytes(&bytes).unwrap()).unwrap();
         assert_eq!(result.kind, Kind::NativeDsd);
         assert_eq!(result.rates, [Rate::Discrete(352_800)]);
         assert_eq!(result.encodings, ["MSB"]);
         wire.encoding = WireEncoding::S32Le;
-        let bytes = super::super::format_pod(wire).unwrap();
+        let bytes = super::super::format_pod(wire, None).unwrap();
         let result = read_format(Pod::from_bytes(&bytes).unwrap()).unwrap();
         assert_eq!(result.kind, Kind::Pcm);
         assert_eq!(result.rates, [Rate::Discrete(88_200)]);
