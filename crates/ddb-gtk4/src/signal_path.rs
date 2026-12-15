@@ -41,11 +41,14 @@ impl Readout {
             .as_deref()
             .filter(|path| active && path.epoch == head.epoch);
         let failure = snapshot.signal_path_failure.as_deref();
-        let warnings = path.map_or_else(Vec::new, dop_warnings);
+        let mut warnings = path.map_or_else(Vec::new, dop_warnings);
         let suggested_carrier_rate = path
             .filter(|_| !warnings.is_empty())
             .and_then(|path| path.expected_dop_rate_hz)
             .or_else(|| failure.and_then(|failure| failure.attempted.expected_dop_rate_hz));
+        if let Some(note) = path.and_then(pcm_clock_warning) {
+            warnings.push(note);
+        }
         Self {
             active,
             source: path
@@ -184,6 +187,21 @@ fn non_pipewire_route(path: &SignalPath) -> Option<String> {
         SignalBackend::Null => Some("Software Null output; no physical device.".into()),
         SignalBackend::Unknown | SignalBackend::PipeWire => None,
     }
+}
+
+fn pcm_clock_warning(path: &SignalPath) -> Option<String> {
+    if path.backend != SignalBackend::PipeWire || path.expected_dop_rate_hz.is_some() {
+        return None;
+    }
+    let wire = path.wire.filter(|wire| !wire.is_passthrough())?;
+    let graph = path
+        .output
+        .graph_rate_hz
+        .filter(|&rate| rate != 0 && rate != wire.rate)?;
+    Some(format!(
+        "Accepted PCM stream: {} Hz. Observed PipeWire graph clock: {graph} Hz. These rates differ; the downstream route is not verified bit-perfect.",
+        wire.rate,
+    ))
 }
 
 fn dop_warnings(path: &SignalPath) -> Vec<String> {
@@ -806,6 +824,31 @@ mod tests {
             .text()
             .contains("PipeWire graph clock: not measured"));
 
+        // The ordinary PCM warning compares observed graph clock with the
+        // accepted stream, not the source clock or a DoP request.
+        let mismatched = Arc::make_mut(snapshot.signal_path.as_mut().unwrap());
+        mismatched.wire.as_mut().unwrap().rate = 96_000;
+        mismatched.output.graph_rate_hz = Some(48_000);
+        mismatched.output.raw_link_verified = Some(true);
+        mismatched.output.sink_volume_unity = Some(true);
+        let readout = Readout::from_snapshot(&snapshot);
+        assert_eq!(readout.suggested_carrier_rate, None);
+        dialog.show(&readout);
+        assert!(dialog.warnings.is_visible());
+        assert!(dialog
+            .warning_text
+            .text()
+            .contains("Accepted PCM stream: 96000 Hz. Observed PipeWire graph clock: 48000 Hz."));
+        assert!(dialog
+            .warning_text
+            .text()
+            .contains("not verified bit-perfect"));
+        Arc::make_mut(snapshot.signal_path.as_mut().unwrap())
+            .output
+            .graph_rate_hz = Some(96_000);
+        dialog.show(&Readout::from_snapshot(&snapshot));
+        assert!(!dialog.warnings.is_visible());
+
         // An output release or unobserved path cannot keep an applied stage.
         let stale = Arc::make_mut(snapshot.signal_path.as_mut().unwrap());
         stale.dsp = None;
@@ -848,6 +891,26 @@ mod tests {
         assert!(dialog.failure_text.text().contains("BS2B crossfeed"));
         assert!(!dialog.processing.text().contains("BS2B"));
         window.close();
+    }
+
+    #[test]
+    fn pcm_warning_requires_an_accepted_stream_and_a_different_measured_graph() {
+        let mut path = pcm(WireEncoding::S32Le, SignalDsp::default());
+        let wire_rate = path.wire.unwrap().rate;
+        for rate in [None, Some(0), Some(wire_rate)] {
+            path.output.graph_rate_hz = rate;
+            assert_eq!(pcm_clock_warning(&path), None);
+        }
+        path.output.graph_rate_hz = Some(48_000);
+        path.wire.as_mut().unwrap().rate = 96_000;
+        assert!(pcm_clock_warning(&path).unwrap().contains("rates differ"));
+        path.backend = SignalBackend::Alsa;
+        assert_eq!(pcm_clock_warning(&path), None);
+        path.backend = SignalBackend::PipeWire;
+        path.wire.as_mut().unwrap().encoding = WireEncoding::DopS32Le;
+        assert_eq!(pcm_clock_warning(&path), None);
+        path.wire = None;
+        assert_eq!(pcm_clock_warning(&path), None);
     }
 
     #[test]
