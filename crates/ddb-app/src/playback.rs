@@ -21,15 +21,29 @@ use std::{
     time::Duration,
 };
 
+pub(crate) struct Startup {
+    pub options: PlaybackOptions,
+    pub profile: ResolvedProfile,
+    pub dither: ddb_audio::DitherMode,
+    pub headless: bool,
+    #[cfg(feature = "gtk4")]
+    pub visual: Option<crate::visualization::Feed>,
+}
+
 pub fn start(
     player: Arc<Player>,
     stop: Arc<AtomicBool>,
     kind: Output,
-    options: PlaybackOptions,
-    profile: ResolvedProfile,
-    dither: ddb_audio::DitherMode,
-    headless: bool,
+    startup: Startup,
 ) -> io::Result<JoinHandle<()>> {
+    let Startup {
+        options,
+        profile,
+        dither,
+        headless,
+        #[cfg(feature = "gtk4")]
+        visual,
+    } = startup;
     let output = output(kind, &options, profile.profile().bit_perfect)?;
     let signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
     let mut audio = Playback::new(output, options);
@@ -47,7 +61,19 @@ pub fn start(
     thread::Builder::new()
         .name("playback-control".into())
         .spawn(move || {
-            drive(&player, stop, events, audio, signal, profile, headless);
+            drive(
+                &player,
+                stop,
+                events,
+                audio,
+                signal,
+                LoopSettings {
+                    profile,
+                    headless,
+                    #[cfg(feature = "gtk4")]
+                    visual,
+                },
+            );
         })
 }
 
@@ -235,15 +261,27 @@ impl SignalReporter {
     }
 }
 
+struct LoopSettings {
+    profile: ResolvedProfile,
+    headless: bool,
+    #[cfg(feature = "gtk4")]
+    visual: Option<crate::visualization::Feed>,
+}
+
 fn drive(
     player: &Player,
     stop: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     mut audio: Playback,
     mut signal: SignalReporter,
-    profile: ResolvedProfile,
-    headless: bool,
+    settings: LoopSettings,
 ) {
+    let LoopSettings {
+        profile,
+        headless,
+        #[cfg(feature = "gtk4")]
+        mut visual,
+    } = settings;
     let replaygain = crate::preferences::ReplayPreferences::from(profile.profile().replaygain);
     let mut epoch = None;
     let mut paused = false;
@@ -531,6 +569,10 @@ fn drive(
             if reported && headless {
                 eprintln!("deadbeef-rs: playback failed: {reason}");
             }
+        }
+        #[cfg(feature = "gtk4")]
+        if let Some(visual) = &mut visual {
+            visual.pulse(&mut audio);
         }
         thread::sleep(Duration::from_millis(10));
     }

@@ -94,6 +94,7 @@ pub struct GtkFiles {
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
     spectrogram_scan: std::sync::Mutex<()>,
+    live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     #[cfg(feature = "sleep-inhibition")]
@@ -110,6 +111,7 @@ impl GtkFiles {
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
             spectrogram_scan: std::sync::Mutex::new(()),
+            live_visual: None,
             preferences: None,
             active_layout: None,
             #[cfg(feature = "sleep-inhibition")]
@@ -117,6 +119,14 @@ impl GtkFiles {
             #[cfg(feature = "medialib")]
             library: None,
         }
+    }
+
+    pub fn with_live_visual(
+        mut self,
+        lens: Option<std::sync::Arc<crate::visualization::Lens>>,
+    ) -> Self {
+        self.live_visual = lens;
+        self
     }
 
     pub fn with_preferences(mut self, settings: crate::preferences::Settings) -> Self {
@@ -146,6 +156,12 @@ impl GtkFiles {
 
 #[cfg(feature = "gtk4")]
 impl ddb_gtk4::files::FileControl for GtkFiles {
+    fn live_visual(&self) -> Option<std::sync::Arc<dyn ddb_gtk4::files::LiveVisualControl>> {
+        self.live_visual
+            .clone()
+            .map(|lens| lens as std::sync::Arc<_>)
+    }
+
     fn execute(
         &self,
         request: ddb_gtk4::files::FileRequest,

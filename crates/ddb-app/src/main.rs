@@ -18,6 +18,8 @@ mod sleep;
 mod spectrogram;
 #[cfg(feature = "gtk4")]
 mod track_properties;
+#[cfg(feature = "gtk4")]
+mod visualization;
 
 use ddb_cli::{
     ipc::{Address, Reply, Server},
@@ -253,14 +255,30 @@ fn run(
     if !headless {
         shortcuts::start(&prefs, player.clone(), stop.clone());
     }
+    #[cfg(feature = "gtk4")]
+    let (visual, visual_feed, visual_worker) = if headless {
+        (None, None, None)
+    } else {
+        match visualization::attach(stop.clone()) {
+            Ok((lens, feed, worker)) => (Some(lens), Some(feed), Some(worker)),
+            Err(err) => {
+                eprintln!("deadbeef-rs: cannot start visual analysis: {err}");
+                (None, None, None)
+            }
+        }
+    };
     let audio = playback::start(
         player.clone(),
         stop.clone(),
         selected,
-        audio_options,
-        device_profile,
-        preferences::dither_mode(&prefs),
-        headless,
+        playback::Startup {
+            options: audio_options,
+            profile: device_profile,
+            dither: preferences::dither_mode(&prefs),
+            headless,
+            #[cfg(feature = "gtk4")]
+            visual: visual_feed,
+        },
     )?;
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
@@ -299,6 +317,7 @@ fn run(
         #[cfg(feature = "gtk4")]
         {
             let front = files::GtkFiles::new(player.clone());
+            let front = front.with_live_visual(visual);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
             let front = if let Some(paths) = &paths {
@@ -335,6 +354,10 @@ fn run(
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
     let _ = audio.join();
+    #[cfg(feature = "gtk4")]
+    if let Some(worker) = visual_worker {
+        let _ = worker.join();
+    }
     #[cfg(feature = "sleep-inhibition")]
     if let Some(worker) = sleep_worker {
         let _ = worker.join();

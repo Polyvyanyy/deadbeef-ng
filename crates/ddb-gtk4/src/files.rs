@@ -1,6 +1,6 @@
 use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
 use ddb_core::{Control, StopAfterPolicy, TabSnapshot};
-use ddb_plugin_api::{EntryId, PlaylistId, TagMap};
+use ddb_plugin_api::{EntryId, PlaylistId, TagMap, WireFormat};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -264,9 +264,103 @@ pub struct LibraryGroup {
     pub artwork: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveVisualViews {
+    pub levels: bool,
+    pub spectrum: bool,
+    pub oscilloscope: bool,
+    pub waveform: bool,
+}
+
+impl LiveVisualViews {
+    pub fn any(self) -> bool {
+        self.levels || self.spectrum || self.oscilloscope || self.waveform
+    }
+}
+
+/// Latest observations of submitted PCM, not of physical DAC output.
+#[derive(Clone, Debug)]
+pub enum LiveVisualState {
+    Idle,
+    Pending { epoch: u64, format: WireFormat },
+    RawUnsupported { epoch: u64, format: WireFormat },
+    Data(LiveVisualData),
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveVisualData {
+    pub epoch: u64,
+    pub format: WireFormat,
+    /// First frame of this continuous presentation; changes after a discontinuity.
+    pub first_output_frame: u64,
+    /// Exclusive end position of submitted frames covered by this state.
+    pub through_output_frame: u64,
+    pub levels: Option<LiveLevels>,
+    pub spectrum: Option<LiveSpectrum>,
+    pub oscilloscope: Option<LiveOscilloscope>,
+    pub waveform: Option<LiveWaveform>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LiveChannelLevel {
+    /// Maximum absolute PCM sample since the preceding snapshot. Not true peak.
+    pub sample_peak: f32,
+    /// 300 ms VU-style deflection. 0 VU is calibrated to -18 dBFS RMS.
+    pub vu: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveLevels {
+    pub measured_frames: u64,
+    pub channels: Arc<[LiveChannelLevel]>,
+    /// Unknown before the full window, for silence, or on unmeasurable layouts.
+    pub momentary_lufs: Option<f64>,
+    pub short_term_lufs: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveSpectrum {
+    pub fft_frames: usize,
+    /// One-sided linear peak amplitudes. Bin k is k * wire rate / FFT size Hz.
+    pub amplitudes: Arc<[f32]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveOscilloscope {
+    pub first_output_frame: u64,
+    /// Actual consecutive PCM frames, interleaved by output channel.
+    pub interleaved_samples: Arc<[f32]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LiveWaveformColumn {
+    pub min: f32,
+    pub max: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveWaveform {
+    pub first_output_frame: u64,
+    pub frames_per_column: u32,
+    /// Recent signed min/max PCM envelopes, not a whole-file seek preview.
+    pub columns: Arc<[LiveWaveformColumn]>,
+}
+
+pub trait LiveVisualControl: Send + Sync {
+    /// Called from GTK. Publish interest without blocking or audio/device I/O.
+    fn set_views(&self, views: LiveVisualViews);
+
+    /// Do not block GTK. None means no new state could be read; use Idle to clear a view.
+    fn latest(&self) -> Option<Arc<LiveVisualState>>;
+}
+
 pub trait FileControl: Send + Sync {
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
+
+    fn live_visual(&self) -> Option<Arc<dyn LiveVisualControl>> {
+        None
+    }
 }
 
 pub(crate) async fn ask(
