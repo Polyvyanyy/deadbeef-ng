@@ -232,6 +232,7 @@ mod ingest;
 pub use ingest::*;
 
 pub mod config;
+pub mod cue_preferences;
 pub mod device_profiles;
 pub mod migration;
 pub mod playlist_export;

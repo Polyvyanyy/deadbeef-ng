@@ -20,7 +20,8 @@ pub use cue_reload::{
 const CUE_LIMIT: u64 = 8 * 1024 * 1024;
 const IMPORT_LIMIT: usize = 1_000_000;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CuePreference {
     #[default]
     ExternalFirst,
