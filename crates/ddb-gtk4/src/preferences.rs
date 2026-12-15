@@ -35,6 +35,14 @@ fn effective_audio_backend(chosen: AudioBackend, available: &[AudioBackend]) -> 
         .unwrap_or(AudioBackend::Auto)
 }
 
+const DEFAULT_DEVICE: u32 = 0;
+const MANUAL_DEVICE: u32 = 1;
+const NAMED_DEVICES: u32 = 2;
+
+fn device_choices() -> gtk::StringList {
+    gtk::StringList::new(&["System default", "Explicit Device ID"])
+}
+
 fn explicit_dsd_device(backend: AudioBackend, id: &str) -> bool {
     let id = id.trim();
     if id.is_empty() || id.len() > 255 || id.chars().any(char::is_control) {
@@ -549,14 +557,37 @@ impl Form {
         }
     }
 
+    fn sync_device_picker(&self) {
+        if self.updating.get() {
+            return;
+        }
+        let text = self.device.text();
+        let id = text.trim();
+        let selected = if id.is_empty() {
+            DEFAULT_DEVICE
+        } else {
+            self.listed
+                .borrow()
+                .iter()
+                .position(|choice| choice.id == id)
+                .map_or(MANUAL_DEVICE, |index| index as u32 + NAMED_DEVICES)
+        };
+        // Changing the list selection to reflect typed text must never rewrite
+        // the explicit ID back to System default.
+        self.updating.set(true);
+        self.devices.set_selected(selected);
+        self.updating.set(false);
+    }
+
     fn devices(self: &Rc<Self>) {
         let generation = self.sequence.get().wrapping_add(1);
         self.sequence.set(generation);
         let backend = self.backend();
         self.updating.set(true);
-        self.devices
-            .set_model(Some(&gtk::StringList::new(&["System default"])));
+        self.listed.borrow_mut().clear();
+        self.devices.set_model(Some(&device_choices()));
         self.updating.set(false);
+        self.sync_device_picker();
         self.devices.set_sensitive(false);
         self.device_note.set_label("Checking output devices…");
         let service = self.service.clone();
@@ -573,23 +604,23 @@ impl Form {
             match reply {
                 Ok(FileReply::PreferencesDevices(mut choices)) => {
                     choices.retain(|choice| !choice.id.is_empty());
-                    let devices = gtk::StringList::new(&["System default"]);
+                    let devices = device_choices();
                     for choice in &choices {
                         devices.append(&choice.label);
                     }
                     let typed = form.device.text();
-                    let selected = if typed.is_empty() {
-                        0
+                    let selected = if typed.trim().is_empty() {
+                        DEFAULT_DEVICE
                     } else {
                         choices
                             .iter()
-                            .position(|item| item.id == typed.as_str())
-                            .map_or(u32::MAX, |i| i as u32 + 1)
+                            .position(|item| item.id == typed.trim())
+                            .map_or(MANUAL_DEVICE, |i| i as u32 + NAMED_DEVICES)
                     };
                     form.devices.set_model(Some(&devices));
                     form.devices.set_selected(selected);
                     form.devices.set_sensitive(!choices.is_empty());
-                    form.device_note.set_label(if selected == u32::MAX {
+                    form.device_note.set_label(if selected == MANUAL_DEVICE {
                         "The saved device was not reported. Keep its ID or choose another device."
                     } else if choices.is_empty() {
                         "This output did not report separate devices."
@@ -659,7 +690,7 @@ fn build(
     {
         backend.set_selected(i as u32);
     }
-    let devices = gtk::DropDown::from_strings(&["System default"]);
+    let devices = gtk::DropDown::new(Some(device_choices()), None::<&gtk::Expression>);
     let device = gtk::Entry::builder()
         .placeholder_text("Empty uses the default device")
         .build();
@@ -764,6 +795,7 @@ fn build(
     let weak = Rc::downgrade(&form);
     device.connect_changed(move |_| {
         if let Some(form) = weak.upgrade() {
+            form.sync_device_picker();
             form.sync_dsd(true);
         }
     });
@@ -782,9 +814,12 @@ fn build(
             return;
         }
         match picker.selected() {
-            0 => form.device.set_text(""),
-            n if n != u32::MAX => {
-                if let Some(choice) = form.listed.borrow().get(n as usize - 1) {
+            DEFAULT_DEVICE => form.device.set_text(""),
+            MANUAL_DEVICE => {
+                form.device.grab_focus();
+            }
+            n if n >= NAMED_DEVICES && n != gtk::INVALID_LIST_POSITION => {
+                if let Some(choice) = form.listed.borrow().get((n - NAMED_DEVICES) as usize) {
                     form.device.set_text(&choice.id);
                 }
             }
@@ -1075,6 +1110,10 @@ mod tests {
             .child_at(1, 0)
             .and_downcast::<gtk::DropDown>()
             .unwrap();
+        let listed_devices = output
+            .child_at(1, 1)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap();
         let target = output.child_at(1, 2).and_downcast::<gtk::Entry>().unwrap();
         let mode = output
             .child_at(1, 4)
@@ -1094,6 +1133,8 @@ mod tests {
             "the routing alias is not an explicit sink"
         );
         target.set_text("alsa_output.synthetic.a");
+        assert_eq!(listed_devices.selected(), MANUAL_DEVICE);
+        assert_eq!(target.text(), "alsa_output.synthetic.a");
         assert!(mode.is_sensitive());
         mode.set_selected(1);
         assert!(
