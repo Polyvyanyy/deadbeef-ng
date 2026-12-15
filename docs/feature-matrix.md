@@ -26,7 +26,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3325 | Multiple rows for the playlist tabs | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #3313 | Group duration and total tracks number | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
 | #3302 | Media Library: search the full query result not just title | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
-| #3296 | Medialib: prevent erasing library index on missing folders | ddb-medialib | fix-by-design | An offline root cannot wipe the index. | Planned |
+| #3296 | Medialib: prevent erasing library index on missing folders | ddb-medialib | fix-by-design | Temporary directories and simulated mount identities cover a missing root, an exposed underlying directory, cache migration and recovery without wiping other roots. | Verified |
 | #3288 | Media Library: Support Multi-Group Files | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
 | #3269 | Right Click Popups Invisible or Under Main Window | ddb-gtk4 | fix-by-design | Test focused/empty/large GTK lists and verify responsive operations under controlled changes. | Planned |
 | #3268 | EQ improvements, inconsitent dragging and overlapping fix | ddb-gtk4 | fix-by-design | Test focused/empty/large GTK lists and verify responsive operations under controlled changes. | Planned |

@@ -43,6 +43,8 @@ bash tests/live_pipewire.sh
 
 The helper launches a private graph and software sink, disables hardware monitors, and stops both daemons when the test exits. This checks the native stream and reconfiguration, not physical bit-perfect delivery.
 
+The media library retains a configured root's last index while the directory is unavailable or a previously mounted root exposes its underlying directory. An empty replacement directory does not erase known tracks. Deleting files from the same available root still updates the index. Legacy caches lack filesystem identity; they retain known tracks until a scan finds the volume's contents or the root is removed from the configuration. `cargo test --offline --locked -p ddb-medialib` verifies recovery with temporary directories and simulated mount identities; it does not mount a real volume.
+
 ## Minimum Rust verification
 
 The lockfile and the metadata audit cover optional and target-specific dependencies, not only the packages built on the development host. This is complementary to Clippy. An undeclared dependency MSRV is not proof that a package compiles on Rust 1.82. Repeat the locked build and tests with an installed 1.82 toolchain to establish actual compiler compatibility, using the same native system requirements.

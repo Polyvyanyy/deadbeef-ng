@@ -22,8 +22,71 @@ pub struct Root {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Library {
-    files: BTreeMap<PathBuf, Vec<File>>,
+    files: BTreeMap<PathBuf, RootIndex>,
     pub offline: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct RootIdentity {
+    device: u64,
+    inode: u64,
+    mountpoint: bool,
+}
+
+impl RootIdentity {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_dir() {
+            return Err(io::Error::other("library root is not a directory"));
+        }
+        let device = meta.dev();
+        let mountpoint = path
+            .parent()
+            .and_then(|parent| fs::metadata(parent).ok())
+            .is_some_and(|parent| parent.dev() != device);
+        Ok(Self {
+            device,
+            inode: meta.ino(),
+            mountpoint,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum RootIndex {
+    Tracked {
+        identity: RootIdentity,
+        files: Vec<File>,
+    },
+    Legacy(Vec<File>),
+}
+
+impl RootIndex {
+    fn files(&self) -> &[File] {
+        match self {
+            Self::Tracked { files, .. } | Self::Legacy(files) => files,
+        }
+    }
+
+    fn can_publish(&self, next: &Self) -> bool {
+        let Self::Tracked { identity, files } = next else {
+            return false;
+        };
+        match self {
+            Self::Tracked { identity: old, .. } => {
+                // A bare mount directory may still exist after the volume is gone.
+                // A replacement mount with real tracks can establish a new identity.
+                !(self.exposes_underlying_dir(*identity)
+                    || *old != *identity && files.is_empty() && !self.files().is_empty())
+            }
+            Self::Legacy(previous) => previous.is_empty() || !files.is_empty(),
+        }
+    }
+
+    fn exposes_underlying_dir(&self, next: RootIdentity) -> bool {
+        matches!(self, Self::Tracked { identity, .. } if identity.mountpoint && !next.mountpoint)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,12 +162,12 @@ impl Library {
             .retain(|path, _| roots.iter().any(|root| path == &root.path));
         self.offline.clear();
         for root in roots {
-            let result = scan(root, probe);
-            match result {
-                Ok(records) => {
+            let previous = self.files.get(&root.path);
+            match scan(root, previous, probe) {
+                Ok(records) if previous.is_none_or(|previous| previous.can_publish(&records)) => {
                     self.files.insert(root.path.clone(), records);
                 }
-                Err(_) => {
+                _ => {
                     self.offline.insert(root.path.clone());
                 }
             }
@@ -116,8 +179,8 @@ impl Library {
         let mut entries = BTreeMap::<String, Vec<Arc<Track>>>::new();
         let words = words.to_lowercase();
         let terms: Vec<_> = words.split_whitespace().collect();
-        for files in self.files.values() {
-            for file in files {
+        for root in self.files.values() {
+            for file in root.files() {
                 let track = file.track();
                 if !seen.insert(track.key.clone()) {
                     continue;
@@ -238,10 +301,11 @@ impl Query {
     }
 }
 
-fn scan(root: &Root, probe: &Probe<'_>) -> io::Result<Vec<File>> {
+fn scan(root: &Root, previous: Option<&RootIndex>, probe: &Probe<'_>) -> io::Result<RootIndex> {
     let canonical_root = root.path.canonicalize()?;
-    if !canonical_root.is_dir() {
-        return Err(io::Error::other("library root is not a directory"));
+    let identity = RootIdentity::read(&canonical_root)?;
+    if previous.is_some_and(|previous| previous.exposes_underlying_dir(identity)) {
+        return Err(io::Error::other("library volume is not mounted"));
     }
     let mut pending = vec![canonical_root.clone()];
     let mut visited = HashSet::new();
@@ -282,7 +346,14 @@ fn scan(root: &Root, probe: &Probe<'_>) -> io::Result<Vec<File>> {
         }
     }
     records.sort_by(|a, b| (&a.path, a.start, a.stream).cmp(&(&b.path, b.start, b.stream)));
-    Ok(records)
+    let after = root.path.canonicalize()?;
+    if canonical_root != after || identity != RootIdentity::read(&after)? {
+        return Err(io::Error::other("library root changed during the scan"));
+    }
+    Ok(RootIndex::Tracked {
+        identity,
+        files: records,
+    })
 }
 
 /// File events are edge-triggered: while a rescan is queued, repeats are coalesced.
@@ -308,11 +379,40 @@ pub fn watch(
 mod tests {
     use super::*;
 
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> io::Result<Self> {
+            let root =
+                std::env::temp_dir().join(format!("ddb-library-{name}-{}", std::process::id()));
+            fs::create_dir(&root)?;
+            Ok(Self(root))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn probe(path: &Path) -> io::Result<Vec<Track>> {
+        Ok(vec![Track {
+            key: TrackKey {
+                uri: path.display().to_string(),
+                stream: None,
+                range: TrackRange::default(),
+            },
+            sample_rate: Some(44_100),
+            tags: BTreeMap::from([("artist".into(), vec!["A".into(), "B".into(), "A".into()])]),
+            cue: None,
+        }])
+    }
+
     #[test]
     fn cycle_and_missing_mount_preserve_index_and_multivalue_membership() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!("ddb-library-{}", std::process::id()));
-        fs::create_dir(&root)?;
-        let media = root.join("media");
+        let scratch = Scratch::new("missing")?;
+        let media = scratch.0.join("media");
         fs::create_dir(&media)?;
         fs::write(media.join("song.flac"), [])?;
         std::os::unix::fs::symlink(&media, media.join("cycle"))?;
@@ -321,18 +421,6 @@ mod tests {
             follow_links: true,
         };
         let mut lib = Library::default();
-        let probe = |path: &Path| {
-            Ok(vec![Track {
-                key: TrackKey {
-                    uri: path.display().to_string(),
-                    stream: None,
-                    range: TrackRange::default(),
-                },
-                sample_rate: Some(44_100),
-                tags: BTreeMap::from([("artist".into(), vec!["A".into(), "B".into(), "A".into()])]),
-                cue: None,
-            }])
-        };
         lib.refresh(std::slice::from_ref(&input), &probe);
         let matches = lib.query(Group::Artist, "media");
         assert_eq!(
@@ -340,14 +428,120 @@ mod tests {
             vec![("A", 1), ("B", 1)]
         );
         assert_eq!(matches.selection(["A", "B"]).len(), 1);
-        let index = root.join("index.json");
+        let index = scratch.0.join("index.json");
         lib.save(&index)?;
-        fs::rename(&media, root.join("offline"))?;
+        fs::rename(&media, scratch.0.join("offline"))?;
         let mut lib = Library::load(&index)?;
         lib.refresh(&[input], &probe);
         assert!(lib.offline.contains(&media));
         assert_eq!(lib.query(Group::Artist, "").selection(["A"]).len(), 1);
-        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_replacement_preserves_cache_until_the_root_returns() -> io::Result<()> {
+        let scratch = Scratch::new("replacement")?;
+        let media = scratch.0.join("media");
+        let away = scratch.0.join("away");
+        let second = scratch.0.join("second");
+        fs::create_dir(&media)?;
+        fs::create_dir(&second)?;
+        fs::write(media.join("old.flac"), [])?;
+        let inputs = [media.clone(), second.clone()].map(|path| Root {
+            path,
+            follow_links: false,
+        });
+        let index = scratch.0.join("index.json");
+        let mut lib = Library::default();
+        lib.refresh(&inputs, &probe);
+        lib.save(&index)?;
+        fs::rename(&media, &away)?;
+        fs::create_dir(&media)?;
+        fs::write(second.join("new.flac"), [])?;
+
+        let mut lib = Library::load(&index)?;
+        lib.refresh(&inputs, &probe);
+        assert_eq!(lib.offline, BTreeSet::from([media.clone()]));
+        assert_eq!(
+            lib.query(Group::Artist, "old.flac").selection(["A"]).len(),
+            1
+        );
+        assert_eq!(
+            lib.query(Group::Artist, "new.flac").selection(["A"]).len(),
+            1
+        );
+
+        fs::remove_dir(&media)?;
+        fs::rename(&away, &media)?;
+        lib.refresh(&inputs, &probe);
+        assert!(lib.offline.is_empty());
+        fs::remove_file(media.join("old.flac"))?;
+        lib.refresh(&inputs, &probe);
+        assert!(lib.offline.is_empty());
+        assert!(lib
+            .query(Group::Artist, "old.flac")
+            .selection(["A"])
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_cache_survives_empty_mount_directory_and_migrates() -> io::Result<()> {
+        let scratch = Scratch::new("legacy")?;
+        let media = scratch.0.join("media");
+        fs::create_dir(&media)?;
+        let old_path = media.join("old.flac");
+        let cached = File::new(old_path.clone(), probe(&old_path)?.remove(0));
+        let index = scratch.0.join("index.json");
+        fs::write(
+            &index,
+            serde_json::to_vec(&BTreeMap::from([(&media, vec![cached])]))?,
+        )?;
+        let mut lib = Library::load(&index)?;
+        let inputs = [Root {
+            path: media.clone(),
+            follow_links: false,
+        }];
+        lib.refresh(&inputs, &probe);
+        assert!(lib.offline.contains(&media));
+        assert_eq!(lib.query(Group::Artist, "").selection(["A"]).len(), 1);
+
+        fs::write(old_path, [])?;
+        lib.refresh(&inputs, &probe);
+        assert!(lib.offline.is_empty());
+        assert!(matches!(lib.files[&media], RootIndex::Tracked { .. }));
+        lib.save(&index)?;
+        assert_eq!(Library::load(&index)?, lib);
+        Ok(())
+    }
+
+    #[test]
+    fn mountpoint_cache_cannot_be_replaced_by_underlying_files() -> io::Result<()> {
+        let old = PathBuf::from("old.flac");
+        let new = PathBuf::from("new.flac");
+        let file = |path: &Path| -> io::Result<File> {
+            Ok(File::new(path.to_path_buf(), probe(path)?.remove(0)))
+        };
+        let previous = RootIndex::Tracked {
+            identity: RootIdentity {
+                device: 2,
+                inode: 2,
+                mountpoint: true,
+            },
+            files: vec![file(&old)?],
+        };
+        let candidate = |device, mountpoint| -> io::Result<RootIndex> {
+            Ok(RootIndex::Tracked {
+                identity: RootIdentity {
+                    device,
+                    inode: 3,
+                    mountpoint,
+                },
+                files: vec![file(&new)?],
+            })
+        };
+        assert!(!previous.can_publish(&candidate(1, false)?));
+        assert!(previous.can_publish(&candidate(3, true)?));
         Ok(())
     }
 }
