@@ -2,6 +2,7 @@
 use crate::playlist::TrackLength;
 use ddb_core::{
     Command, Control, LoopMode, PlaybackStatus, Playhead, SeekTarget, ShuffleMode, Snapshot,
+    StopAfter,
 };
 use ddb_plugin_api::{Encoding, Entry};
 use gtk::{gio, glib, prelude::*};
@@ -53,6 +54,26 @@ fn choose(menu: &gio::Menu, label: &str, action: &str, value: &str) {
     let item = gio::MenuItem::new(Some(label), None);
     item.set_action_and_target_value(Some(action), Some(&value.to_variant()));
     menu.append_item(&item);
+}
+
+fn stop_after_choice(mode: &str) -> Option<StopAfter> {
+    match mode {
+        "off" => Some(StopAfter::Off),
+        "track" => Some(StopAfter::Track),
+        "album" => Some(StopAfter::Album),
+        "queue" => Some(StopAfter::Queue),
+        _ => None,
+    }
+}
+
+fn stop_after_key(mode: StopAfter) -> &'static str {
+    match mode {
+        StopAfter::Off => "off",
+        StopAfter::Track => "track",
+        StopAfter::Album => "album",
+        StopAfter::Queue => "queue",
+        StopAfter::Entry(_) => "entry",
+    }
 }
 
 pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk::PopoverMenuBar {
@@ -123,6 +144,24 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
         }
     });
     window.add_action(&choose_shuffle);
+    let stop_player = control.clone();
+    let choose_stop = gio::SimpleAction::new_stateful(
+        "stop-after",
+        Some(glib::VariantTy::STRING),
+        &"off".to_variant(),
+    );
+    choose_stop.connect_activate(move |action, value| {
+        let Some(mode) = value
+            .and_then(|value| value.str())
+            .and_then(stop_after_choice)
+        else {
+            return;
+        };
+        if stop_player.try_command(Command::SetStopAfter(mode)).is_ok() {
+            action.set_state(&stop_after_key(mode).to_variant());
+        }
+    });
+    window.add_action(&choose_stop);
     let weak = window.downgrade();
     action(window, "about-player", move || {
         let Some(window) = weak.upgrade() else {
@@ -236,6 +275,16 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
         choose(&shuffle, label, "win.shuffle", value);
     }
     playback.append_submenu(Some("Shuffle"), &shuffle);
+    let stop_after = gio::Menu::new();
+    for (label, value) in [
+        ("Off", "off"),
+        ("Current track", "track"),
+        ("Current album", "album"),
+        ("End of queue", "queue"),
+    ] {
+        choose(&stop_after, label, "win.stop-after", value);
+    }
+    playback.append_submenu(Some("Stop After"), &stop_after);
     let help = gio::Menu::new();
     help.append(Some("About DeaDBeeF"), Some("win.about-player"));
     let menus = gio::Menu::new();
@@ -396,6 +445,7 @@ pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
                 ShuffleMode::Folders => "folders",
             },
         ),
+        ("stop-after", stop_after_key(snapshot.stop_after)),
     ] {
         if let Some(action) = window
             .lookup_action(name)
@@ -565,6 +615,21 @@ mod tests {
                 cue: None,
             }),
         }
+    }
+
+    #[test]
+    fn stop_after_menu_round_trips_only_the_supported_choices() {
+        for mode in [
+            StopAfter::Off,
+            StopAfter::Track,
+            StopAfter::Album,
+            StopAfter::Queue,
+        ] {
+            assert_eq!(stop_after_choice(stop_after_key(mode)), Some(mode));
+        }
+        assert_eq!(stop_after_key(StopAfter::Entry(EntryId(7))), "entry");
+        assert_eq!(stop_after_choice("entry"), None);
+        assert_eq!(stop_after_choice("none"), None);
     }
 
     #[test]
