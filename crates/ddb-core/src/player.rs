@@ -2087,6 +2087,50 @@ impl Player {
         refreshed.len()
     }
 
+    /// Resolve the explicitly selected occurrences in one editable tab.
+    /// No media I/O or format probing. The returned selection must preview
+    /// the full sheet before scanning, then match the unfiltered result group.
+    pub fn prepare_cue_album_selection(
+        &self,
+        tab: PlaylistId,
+        revision: u64,
+        selected: &[(EntryId, TrackKey)],
+    ) -> io::Result<CueAlbumSelection> {
+        if selected.is_empty() || selected.len() > MAX_RELOAD_ROWS {
+            return Err(bad("choose the CUE album tracks to scan"));
+        }
+        let indices: HashMap<_, _> = selected
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| (*id, index))
+            .collect();
+        if indices.len() != selected.len() {
+            return Err(bad("CUE album selection repeats a playlist row"));
+        }
+        let mut rows = vec![None; selected.len()];
+        {
+            let state = self.lock();
+            Self::ensure_open(&state)?;
+            let live = state.editable(tab)?;
+            if live.data.revision != revision {
+                return Err(bad("playlist changed; select the CUE album again"));
+            }
+            for row in live.data.entries.iter() {
+                if let Some(&index) = indices.get(&row.id) {
+                    if row.track.key != selected[index].1 {
+                        return Err(bad("a selected CUE row now refers to different audio"));
+                    }
+                    rows[index] = Some(row.clone());
+                }
+            }
+        }
+        let rows = rows
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("a selected CUE row is no longer in this playlist"))?;
+        CueAlbumSelection::new(rows)
+    }
+
     /// Review explicitly measured CUE gains against a CUE preview made before
     /// scanning. Captures exact row identities and opens a guarded sidecar
     /// without mutation. Off UI/audio threads.

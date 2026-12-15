@@ -12,10 +12,12 @@ use std::{
 
 #[path = "cue_reload.rs"]
 mod cue_reload;
+pub(crate) use cue_reload::MAX_RELOAD_ROWS;
 pub use cue_reload::{
     plan_cue_replaygain, prepare_cue_replaygain, preview_cue_reload, CrossFileCuePrelude,
-    CueCharset, CueReloadPreview, CueReloadRow, CueReplayGainCommit, CueReplayGainPlan,
-    CueSourceStamp, MeasuredCueAlbum, MeasuredCueReplayGain, MeasuredCueReplayGainProposal,
+    CueAlbumSelection, CueCharset, CueReloadPreview, CueReloadRow, CueReplayGainCommit,
+    CueReplayGainPlan, CueSourceStamp, MeasuredCueAlbum, MeasuredCueReplayGain,
+    MeasuredCueReplayGainProposal,
 };
 pub use ddb_cue::Gain as CueReplayGainValue;
 

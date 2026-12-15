@@ -7,7 +7,7 @@ use std::{sync::Arc, time::SystemTime};
 
 pub use ddb_cue::CueCharset;
 
-const MAX_RELOAD_ROWS: usize = 4096;
+pub(crate) const MAX_RELOAD_ROWS: usize = 4096;
 const MAX_RELOAD_SOURCES: usize = 512;
 
 #[derive(Clone)]
@@ -152,6 +152,85 @@ fn read_sheet(uri: &str) -> io::Result<(Vec<u8>, CueSourceStamp)> {
     Ok((bytes, stamp))
 }
 
+/// Exact occurrence selection for scanning one complete external CUE album.
+/// Reading, scanning and matching this selection never grants write permission.
+pub struct CueAlbumSelection {
+    sheet_uri: String,
+    entries: Vec<Entry>,
+}
+
+impl CueAlbumSelection {
+    pub(crate) fn new(entries: Vec<Entry>) -> io::Result<Self> {
+        let origin = entries
+            .first()
+            .and_then(|entry| entry.track.cue.as_ref())
+            .filter(|origin| !origin.embedded)
+            .ok_or_else(|| invalid("select tracks from one external local CUE sheet"))?;
+        let path = local_path(&origin.sheet_uri)?;
+        if !path.is_absolute() || !cue_file(&path) {
+            return Err(invalid("album scan needs an absolute local .cue origin"));
+        }
+        let mut tracks = BTreeSet::new();
+        if entries.iter().any(|entry| {
+            !entry.track.cue.as_ref().is_some_and(|cue| {
+                !cue.embedded && cue.sheet_uri == origin.sheet_uri && tracks.insert(cue.number)
+            })
+        }) {
+            return Err(invalid(
+                "select exactly one occurrence of each track from one CUE sheet",
+            ));
+        }
+        Ok(Self {
+            sheet_uri: origin.sheet_uri.clone(),
+            entries,
+        })
+    }
+
+    pub fn sheet_uri(&self) -> &str {
+        &self.sheet_uri
+    }
+
+    /// Exact selected entries in the caller's order, independent of adjacency.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Verify the entire sheet and the selected ranges before scanning.
+    /// This reads the external sheet and probes media; call off the UI thread.
+    pub fn preview(
+        &self,
+        charset: CueCharset,
+        probe: &ProbeSource<'_>,
+    ) -> io::Result<CueReloadPreview> {
+        preview_cue_reload_scope(&self.entries, charset, probe, true)
+    }
+
+    /// Match the whole, unfiltered scanner group before lifting album gains.
+    /// Order does not matter. This checks membership, not scan completion,
+    /// audio provenance or measurement values; check those independently.
+    pub fn verify_measured_members<'a>(
+        &self,
+        members: impl IntoIterator<Item = (EntryId, &'a TrackKey)>,
+    ) -> io::Result<()> {
+        let mut expected: BTreeMap<_, _> = self
+            .entries
+            .iter()
+            .map(|row| (row.id, &row.track.key))
+            .collect();
+        for (id, key) in members {
+            if expected.remove(&id) != Some(key) {
+                return Err(invalid(
+                    "measured CUE album includes an unexpected or repeated row",
+                ));
+            }
+        }
+        if !expected.is_empty() {
+            return Err(invalid("measured CUE album is missing selected rows"));
+        }
+        Ok(())
+    }
+}
+
 /// Re-read one exact local sidecar from selected existing occurrences. This
 /// does not change a playlist, save settings, or write to any media. A changed
 /// FILE mapping must be re-imported, never silently paired with a new image.
@@ -159,6 +238,15 @@ pub fn preview_cue_reload(
     entries: &[Entry],
     charset: CueCharset,
     probe: &ProbeSource<'_>,
+) -> io::Result<CueReloadPreview> {
+    preview_cue_reload_scope(entries, charset, probe, false)
+}
+
+fn preview_cue_reload_scope(
+    entries: &[Entry],
+    charset: CueCharset,
+    probe: &ProbeSource<'_>,
+    complete_album: bool,
 ) -> io::Result<CueReloadPreview> {
     let origin = entries
         .first()
@@ -193,6 +281,17 @@ pub fn preview_cue_reload(
     let mut importer = Importer::new(&options, probe);
     let (original, sheet_stamp) = read_sheet(&sheet_uri)?;
     let sheet = ddb_cue::parse(&original, charset.label())?;
+    let indexed: BTreeMap<_, _> = sheet
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "AUDIO")
+        .map(|entry| (entry.number, entry))
+        .collect();
+    if complete_album && entries.len() != indexed.len() {
+        return Err(invalid(
+            "select every AUDIO track from this CUE sheet to scan an album",
+        ));
+    }
     let base = path
         .parent()
         .ok_or_else(|| invalid("CUE path has no directory"))?;
@@ -209,12 +308,6 @@ pub fn preview_cue_reload(
         })
         .collect::<io::Result<_>>()?;
 
-    let indexed: BTreeMap<_, _> = sheet
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == "AUDIO")
-        .map(|entry| (entry.number, entry))
-        .collect();
     let mut selected = BTreeSet::new();
     for entry in entries {
         let cue = entry
@@ -242,6 +335,53 @@ pub fn preview_cue_reload(
         .map(|(file, (_, source))| Ok((file.clone(), importer.source(&source.uri)?)))
         .collect::<io::Result<_>>()?;
     let all_tracks = sheet.resolve(&sheet_uri, &sources)?;
+    if complete_album {
+        let resolved: BTreeMap<_, _> = all_tracks
+            .iter()
+            .filter_map(|row| Some((row.track.cue.as_ref()?.number, &row.track)))
+            .collect();
+        #[cfg(unix)]
+        let revisions: BTreeMap<_, _> = paths
+            .values()
+            .map(|(_, source)| (source.uri.as_str(), source))
+            .collect();
+        let mut ranges = BTreeSet::new();
+        for row in entries {
+            let number = row
+                .track
+                .cue
+                .as_ref()
+                .ok_or_else(|| invalid("CUE reference missing"))?
+                .number;
+            let after = resolved
+                .get(&number)
+                .ok_or_else(|| invalid("selected CUE track has no resolved audio range"))?;
+            let range = after.key.range;
+            let end = range
+                .end
+                .filter(|end| *end > range.start)
+                .ok_or_else(|| invalid("CUE album requires finite nonempty track ranges"))?;
+            if row.track.key != after.key || row.track.sample_rate != after.sample_rate {
+                return Err(invalid(
+                    "CUE audio geometry changed; reload the tracks before scanning",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let source = revisions
+                    .get(after.key.uri.as_str())
+                    .ok_or_else(|| invalid("missing resolved CUE source"))?;
+                let (device, inode, _, _) = source.stamp.identity;
+                if !ranges.insert((device, inode, range.start, end)) {
+                    return Err(invalid("CUE album repeats the same physical source range"));
+                }
+            }
+            #[cfg(not(unix))]
+            if !ranges.insert((after.key.uri.as_str(), range.start, end)) {
+                return Err(invalid("CUE album repeats the same source range"));
+            }
+        }
+    }
     let cross_file_pairs = cross_file_cue::validated_pairs(&sheet, &paths, &all_tracks, &selected);
     let mut tracks: Vec<_> = all_tracks
         .into_iter()
@@ -677,6 +817,145 @@ mod tests {
             tracks: imported.tracks,
         })?;
         Ok((sidecar, player, tab))
+    }
+
+    #[test]
+    fn cue_album_selection_checks_full_sheet_and_unfiltered_scanner_members() -> io::Result<()> {
+        const SHEET: &[u8] = b"FILE \"a.wav\" WAVE\r\nTRACK 01 AUDIO\r\n TITLE \"\xd2\xe8\xf5\xee\"\r\n INDEX 01 00:00:00\r\nTRACK 02 AUDIO\r\n INDEX 01 00:00:50\r\nFILE \"b.wav\" WAVE\r\nTRACK 03 AUDIO\r\n INDEX 01 00:00:02\r\nTRACK 04 MODE1/2352\r\n INDEX 01 00:01:00\r\n";
+        let scratch = tempfile::tempdir()?;
+        let path = fs::canonicalize(scratch.path())?;
+        let sheet = path.join("album.cue");
+        let other_sheet = path.join("other.cue");
+        for source in ["a.wav", "b.wav"] {
+            fs::write(
+                path.join(source),
+                b"synthetic input; decoder probed by fixture",
+            )?;
+        }
+        fs::write(&sheet, SHEET)?;
+        fs::write(&other_sheet, SHEET)?;
+        let charset = CueCharset::named("cp1251")?;
+        let mut options = ImportOptions::default();
+        for path in [&sheet, &other_sheet] {
+            options.encodings.insert(path.clone(), "cp1251".into());
+        }
+        let probe = |_: &str| {
+            Ok(ProbedSource {
+                sample_rate: 48_000,
+                total_frames: Some(144_000),
+            })
+        };
+        let import = |file: &PathBuf| {
+            import_media_paths(std::slice::from_ref(file), &options, &probe).map(|v| v.tracks)
+        };
+        let album = import(&sheet)?;
+        let foreign = import(&other_sheet)?;
+        assert_eq!(album.len(), 3);
+        assert_eq!(foreign.len(), 3);
+        let player = crate::Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let copy_tab = player.create_tab("Another copy")?;
+        let mut embedded = album[1].clone();
+        embedded.cue.as_mut().unwrap().embedded = true;
+        let raw = ddb_playlist::uri_track(sheet.to_str().unwrap());
+        player.apply(crate::Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![
+                album[0].clone(),
+                foreign[1].clone(),
+                album[1].clone(),
+                album[2].clone(),
+                album[1].clone(),
+                embedded,
+                raw,
+            ],
+        })?;
+        player.apply(crate::Command::Insert {
+            tab: copy_tab,
+            at: None,
+            tracks: album,
+        })?;
+        let current = player.snapshot();
+        let view = current.tabs.iter().find(|view| view.id == tab).unwrap();
+        let row = |at: usize| {
+            let row = &view.entries[at];
+            (row.id, row.track.key.clone())
+        };
+        let choose = |items: &[(EntryId, TrackKey)]| {
+            player.prepare_cue_album_selection(tab, view.revision, items)
+        };
+        let exact = [row(3), row(0), row(2)];
+        let receipt = choose(&exact)?;
+        assert_eq!(receipt.sheet_uri(), sheet.to_str().unwrap());
+        assert_eq!(
+            receipt
+                .entries()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            exact.iter().map(|row| row.0).collect::<Vec<_>>()
+        );
+        let review = receipt.preview(charset, &probe)?;
+        let range = |index: usize| review.rows()[index].replacement().track.key.range;
+        assert_eq!(range(1), ddb_plugin_api::TrackRange::new(0, Some(32_000))?);
+        assert_eq!(
+            range(2),
+            ddb_plugin_api::TrackRange::new(32_000, Some(144_000))?
+        );
+        assert_eq!(
+            range(0),
+            ddb_plugin_api::TrackRange::new(1_280, Some(48_000))?
+        );
+        assert_eq!(view.entries[0].track.key.uri, view.entries[2].track.key.uri);
+        assert_ne!(view.entries[2].track.key.uri, view.entries[3].track.key.uri);
+        assert_eq!(review.rows()[1].replacement().track.tags["title"], ["Тихо"]);
+
+        // Missing AUDIO must fail before any media probe, but ordinary
+        // single-track preview still works.
+        let prefix = choose(&[row(0), row(2)])?;
+        let no_probe = |_: &str| panic!("partial album reached the media probe");
+        assert!(prefix.preview(charset, &no_probe).is_err());
+        assert!(preview_cue_reload(&view.entries[..1], charset, &probe).is_ok());
+        for wrong in [
+            vec![row(0), row(1), row(3)], // same display metadata, different sheet
+            vec![row(0), row(2), row(4)], // duplicate occurrence of Track 02
+            vec![row(0), row(2), row(2)], // repeated ID
+            vec![row(0), row(5), row(3)], // embedded
+            vec![row(0), row(6), row(3)], // raw audio
+            vec![row(0), (row(2).0, row(3).1), row(3)], // correct ID, wrong key
+        ] {
+            assert!(choose(&wrong).is_err());
+        }
+        let copied = &current
+            .tabs
+            .iter()
+            .find(|view| view.id == copy_tab)
+            .unwrap()
+            .entries[1];
+        assert!(choose(&[row(0), (copied.id, copied.track.key.clone()), row(3)]).is_err());
+
+        let compare = |group: &[(EntryId, TrackKey)]| {
+            receipt.verify_measured_members(group.iter().map(|(id, key)| (*id, key)))
+        };
+        compare(&[row(0), row(2), row(3)])?; // order independent
+        assert!(compare(&[row(0), row(2)]).is_err());
+        assert!(compare(&[row(0), row(2), row(3), row(1)]).is_err());
+        assert!(compare(&[row(0), row(2), row(3), row(0)]).is_err());
+        assert!(compare(&[row(0), (copied.id, copied.track.key.clone()), row(3)]).is_err());
+        assert!(compare(&[row(0), (row(2).0, row(3).1), row(3)]).is_err());
+        let changed_probe = |_: &str| {
+            Ok(ProbedSource {
+                sample_rate: 96_000,
+                total_frames: Some(288_000),
+            })
+        };
+        assert!(receipt.preview(charset, &changed_probe).is_err());
+        assert_eq!(fs::read(sheet)?, SHEET);
+        assert_eq!(current, player.snapshot());
+        player.rename_tab(tab, "Changed revision".into())?;
+        assert!(choose(&exact).is_err());
+        Ok(())
     }
 
     #[test]
