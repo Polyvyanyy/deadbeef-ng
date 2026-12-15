@@ -979,18 +979,25 @@ impl PlaylistPane {
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Option<Entry> {
+        Self::checked_selection(view, active_entries).flatten()
+    }
+
+    /// None means this view has not yet projected the captured active rows.
+    /// Some(None) means this exact projection currently has no track selected.
+    pub(crate) fn checked_selection(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+    ) -> Option<Option<Entry>> {
         let selection = view.model().and_downcast::<gtk::SingleSelection>()?;
         let projection = selection.model().and_downcast::<Projection>()?;
         let data = projection.imp().results.borrow();
-        // Reject a selection still displayed while a newly active tab is
-        // waiting for its asynchronous playlist projection.
         if !Arc::ptr_eq(active_entries, &data.source.entries) {
             return None;
         }
-        let Row::Track(index) = data.row(selection.selected())? else {
-            return None;
-        };
-        data.source.entries.get(*index).cloned()
+        Some(match data.row(selection.selected()) {
+            Some(Row::Track(index)) => data.source.entries.get(*index).cloned(),
+            _ => None,
+        })
     }
 
     pub fn materialized_rows(&self) -> u64 {

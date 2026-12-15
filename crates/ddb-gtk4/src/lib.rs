@@ -16,6 +16,7 @@ mod library;
 mod live_visual;
 pub mod model;
 pub mod playlist;
+mod playlist_clipboard;
 mod plugins;
 mod preferences;
 mod signal_path;
@@ -99,6 +100,7 @@ pub fn run_with_files(
             &window,
             &control,
             files.as_ref().is_some_and(|files| files.can_convert()),
+            files.is_some(),
         ));
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);

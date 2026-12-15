@@ -80,6 +80,7 @@ pub fn menu(
     window: &gtk::ApplicationWindow,
     control: &Arc<dyn Control>,
     can_convert: bool,
+    playlist_clipboard: bool,
 ) -> gtk::PopoverMenuBar {
     let weak = window.downgrade();
     action(window, "quit-player", move || {
@@ -217,6 +218,16 @@ pub fn menu(
             ("Find…", "win.find-playlist"),
         ],
     );
+    if playlist_clipboard {
+        section(
+            &edit,
+            &[
+                ("Copy Playlist Track", "win.playlist-copy"),
+                ("Paste Tracks Before Selected", "win.playlist-paste-before"),
+                ("Paste Tracks at End", "win.playlist-paste-end"),
+            ],
+        );
+    }
     let mut track_actions = vec![
         ("Track Properties…", "win.track-properties"),
         ("Track Spectrogram…", "win.track-spectrogram"),

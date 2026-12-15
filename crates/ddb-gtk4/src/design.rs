@@ -6,6 +6,7 @@ use crate::{
     live_visual::{Hub, PanelKind},
     model::PlaylistModel,
     playlist::{PlaylistPane, PlaylistSettings},
+    playlist_clipboard,
 };
 use ddb_core::{Command, Control};
 use ddb_plugin_api::{Entry, EntryId};
@@ -31,6 +32,7 @@ struct View {
     live_visual: Option<Rc<Hub>>,
     history: Rc<History>,
     bookmarks: Option<Rc<bookmarks::Actions>>,
+    clipboard: Option<Rc<playlist_clipboard::Actions>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
@@ -77,6 +79,38 @@ impl View {
             other.get_or_insert(entry);
         }
         other
+    }
+
+    fn clipboard_scope(&self, list: Option<&gtk::ListView>) -> Option<playlist_clipboard::Scope> {
+        let state = self.player.snapshot();
+        let tab = state.tabs.iter().find(|tab| Some(tab.id) == state.active)?;
+        let capture = |list: &gtk::ListView| {
+            Some(playlist_clipboard::Scope {
+                tab: tab.clone(),
+                selected: PlaylistPane::checked_selection(list, &tab.entries)?
+                    .map(|entry| entry.id),
+            })
+        };
+        if let Some(list) = list {
+            return list.is_mapped().then(|| capture(list)).flatten();
+        }
+        let focus = self
+            .window
+            .upgrade()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        let mut first = None;
+        for target in self.search_targets.borrow().iter() {
+            let Some(list) = target.list.upgrade().filter(|list| list.is_mapped()) else {
+                continue;
+            };
+            if focus.as_ref().is_some_and(|focus| {
+                focus == list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&list)
+            }) {
+                return capture(&list);
+            }
+            first.get_or_insert(list);
+        }
+        first.as_ref().and_then(capture)
     }
 
     fn rebuild(self: &Rc<Self>) {
@@ -304,6 +338,18 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 },
             ) {
                 Ok(pane) => {
+                    if let Some(clipboard) = &view.clipboard {
+                        let weak = Rc::downgrade(view);
+                        let list = pane.view.downgrade();
+                        let clipboard = clipboard.clone();
+                        playlist_clipboard::install_shortcuts(&pane.view, move |action| {
+                            let scope = weak.upgrade().and_then(|view| {
+                                list.upgrade()
+                                    .and_then(|list| view.clipboard_scope(Some(&list)))
+                            });
+                            clipboard.activate(action, scope);
+                        });
+                    }
                     view.search_targets.borrow_mut().push(SearchTarget {
                         bar: pane.search_bar.downgrade(),
                         entry: pane.search.downgrade(),
@@ -484,6 +530,9 @@ pub fn surface(
         )),
         player,
         history,
+        clipboard: files
+            .as_ref()
+            .map(|service| playlist_clipboard::Actions::new(window, notice, service.clone())),
         bookmarks: files.as_ref().map(|service| {
             bookmarks::Actions::new(window, notice, service.clone(), player_for_bookmarks)
         }),
@@ -549,6 +598,12 @@ pub fn surface(
         let weak = Rc::downgrade(&view);
         bookmarks.install(window, move || {
             weak.upgrade().and_then(|view| view.selected_entry())
+        });
+    }
+    if let Some(clipboard) = &view.clipboard {
+        let weak = Rc::downgrade(&view);
+        clipboard.install(window, move || {
+            weak.upgrade().and_then(|view| view.clipboard_scope(None))
         });
     }
     view.rebuild();
