@@ -131,6 +131,7 @@ fn drive(
     let mut position = None;
     let mut natural_epoch = None;
     let mut divisor = 1u64;
+    let mut source_format = None;
     #[cfg(not(feature = "dsd"))]
     let _ = pcm_dsd;
     while !stop.load(Ordering::Acquire) {
@@ -155,8 +156,10 @@ fn drive(
                 audio.set_gain(head.linear_gain)?;
                 gain = Some(head.linear_gain.to_bits());
                 position = None;
+                source_format = None;
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
                     let (decoder, seekable) = open(track)?;
+                    source_format = Some(decoder.format());
                     let segments = plan(
                         player,
                         &snapshot,
@@ -220,6 +223,9 @@ fn drive(
                         audio.stop()?;
                         return Ok(());
                     }
+                    if let Some(format) = source_format {
+                        player.report_source_format(head.epoch, format);
+                    }
                     if restored != head.position_frames {
                         player.report_position(head.epoch, restored);
                     }
@@ -278,6 +284,9 @@ fn drive(
                                     }),
                                     head.seekable,
                                 );
+                                if let Some(format) = source_format {
+                                    player.report_source_format(expected, format);
+                                }
                                 let relative = current
                                     .absolute_frames
                                     .saturating_sub(track.key.range.start.div_ceil(divisor));

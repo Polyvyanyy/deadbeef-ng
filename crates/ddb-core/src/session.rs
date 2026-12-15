@@ -407,6 +407,15 @@ mod tests {
         let id = source.snapshot().tabs[0].entries[1].id;
         source.apply(Command::PlayEntry(id))?;
         let epoch = source.snapshot().playhead.epoch;
+        assert!(source.report_source_format(
+            epoch,
+            Format {
+                rate: 44_100,
+                channels: 2,
+                channel_mask: 0,
+                encoding: ddb_plugin_api::Encoding::S32 { valid_bits: 24 },
+            },
+        ));
         assert!(source.report_ready(epoch, 48_000, Some(48_000), true));
         assert!(source.report_position(epoch, 46_080));
 
@@ -427,6 +436,7 @@ mod tests {
                 assert_eq!(head.entry, Some(id));
                 assert_eq!(head.position_frames, 46_080);
                 assert_eq!(head.rate_hz, 48_000);
+                assert_eq!(head.source_format, None);
                 assert_eq!(head.length_frames, Some(48_000));
                 let paused = saved_paused || force_paused;
                 assert_eq!(

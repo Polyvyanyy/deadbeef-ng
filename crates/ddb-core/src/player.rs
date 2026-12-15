@@ -477,6 +477,7 @@ impl State {
         self.restoring_saved = false;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
+        self.playhead.source_format = None;
         let saved = self.resume.take().filter(|saved| saved.entry == entry.id);
         let source_rate = entry.track.sample_rate.unwrap_or(0);
         let rate = saved
@@ -516,6 +517,7 @@ impl State {
         self.playhead.position_frames = 0;
         self.playhead.seekable = false;
         self.playhead.entry = None;
+        self.playhead.source_format = None;
         self.playing = None;
         self.paused_pending = false;
     }
@@ -1293,9 +1295,11 @@ impl Player {
             return false;
         }
         let entry = state.playhead.entry;
+        let source_format = state.playhead.source_format;
         update(&mut state.playhead);
         state.playhead.epoch = epoch;
         state.playhead.entry = entry;
+        state.playhead.source_format = source_format;
         state.changed();
         true
     }
@@ -1379,6 +1383,22 @@ impl Player {
         }
         state.changed();
         Ok(true)
+    }
+
+    /// Report the original decoder format, not the negotiated output format.
+    pub fn report_source_format(&self, epoch: u64, format: Format) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch
+            || state.playhead.entry.is_none()
+            || format.validate().is_err()
+        {
+            return false;
+        }
+        if state.playhead.source_format != Some(format) {
+            state.playhead.source_format = Some(format);
+            state.changed();
+        }
+        true
     }
 
     pub fn report_ready(
@@ -1630,6 +1650,66 @@ mod tests {
             finish(&player, ids[3]);
             assert_eq!(player.snapshot().playhead.entry, Some(ids[4]));
         }
+    }
+
+    #[test]
+    fn confirmed_source_format_belongs_to_the_current_playback_epoch() {
+        use ddb_plugin_api::Encoding;
+
+        let (player, _, ids) = loaded();
+        let dsd = Format {
+            rate: 2_822_400,
+            channels: 2,
+            channel_mask: 0,
+            encoding: Encoding::DsdMsb,
+        };
+        let pcm = Format {
+            rate: 44_100,
+            channels: 2,
+            channel_mask: 0,
+            encoding: Encoding::S32 { valid_bits: 24 },
+        };
+        let idle = player.snapshot();
+        assert!(!player.report_source_format(idle.playhead.epoch, dsd));
+        player.apply(Command::PlayEntry(ids[0])).unwrap();
+        let opening = player.snapshot();
+        let epoch = opening.playhead.epoch;
+        assert_eq!(opening.playhead.source_format, None);
+        assert!(!player.report_source_format(epoch, Format { rate: 0, ..dsd }));
+        assert_eq!(player.snapshot().version, opening.version);
+
+        assert!(player.report_source_format(epoch, dsd));
+        let confirmed = player.snapshot();
+        assert!(confirmed.version > opening.version);
+        assert_eq!(confirmed.playhead.source_format, Some(dsd));
+        assert_eq!(confirmed.playhead.status, PlaybackStatus::Buffering);
+        assert!(player.report_ready(epoch, 176_400, Some(352_800), true));
+        assert!(player.update_playhead(epoch, |head| head.source_format = Some(pcm)));
+        let playing = player.snapshot().playhead;
+        assert_eq!(playing.source_format, Some(dsd));
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        assert_eq!(playing.rate_hz, 176_400);
+
+        player.apply(Command::Next).unwrap();
+        let next = player.snapshot().playhead;
+        assert_eq!(next.entry, Some(ids[1]));
+        assert_eq!(next.source_format, None);
+        assert!(!player.report_source_format(epoch, dsd));
+        assert!(player.report_source_format(next.epoch, pcm));
+        assert!(!player.report_error(epoch, "old decoder failed"));
+        assert_eq!(player.snapshot().playhead.source_format, Some(pcm));
+
+        assert!(player.report_error(next.epoch, "current decoder failed"));
+        let recovery = player.snapshot().playhead;
+        assert_eq!(recovery.entry, Some(ids[2]));
+        assert_eq!(recovery.source_format, None);
+        assert!(!player.report_source_format(next.epoch, pcm));
+        assert!(player.report_source_format(recovery.epoch, pcm));
+        player.apply(Command::Stop).unwrap();
+        let stopped = player.snapshot().playhead;
+        assert_eq!(stopped.source_format, None);
+        assert!(!player.report_source_format(recovery.epoch, pcm));
+        assert!(!player.report_source_format(stopped.epoch, pcm));
     }
 
     #[test]

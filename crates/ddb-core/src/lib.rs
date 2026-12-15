@@ -1,7 +1,7 @@
 //! Playback commands and immutable snapshots shared by player front ends.
 #![forbid(unsafe_code)]
 
-use ddb_plugin_api::{Entry, EntryId, PlaylistId, Track};
+use ddb_plugin_api::{Entry, EntryId, Format, PlaylistId, Track};
 use std::sync::{mpsc::Receiver, Arc};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,6 +39,8 @@ pub struct Playhead {
     pub position_frames: u64,
     pub length_frames: Option<u64>,
     pub rate_hz: u32,
+    /// Decoder-reported format before conversion; separate from the playhead clock.
+    pub source_format: Option<Format>,
     pub seekable: bool,
     pub status: PlaybackStatus,
     pub linear_gain: f64,
