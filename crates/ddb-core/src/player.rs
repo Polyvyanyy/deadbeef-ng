@@ -33,6 +33,24 @@ fn bad(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+fn all_queue_entries_exist(
+    requested: &[EntryId],
+    visible: impl IntoIterator<Item = EntryId>,
+) -> bool {
+    match requested {
+        [] => true,
+        [id] => visible.into_iter().any(|entry| entry == *id),
+        ids => {
+            // Deduplicate only the validation work. Queue order and repetitions
+            // come from the input, not from this unordered membership check.
+            let mut wanted: HashSet<_> = ids.iter().copied().collect();
+            visible
+                .into_iter()
+                .any(|entry| wanted.remove(&entry) && wanted.is_empty())
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Origin {
     path: PathBuf,
@@ -1507,9 +1525,15 @@ impl Player {
         Ok(())
     }
 
+    /// Append exact live playlist occurrences in request order, retaining repeats.
+    /// A requested ID that no longer exists rejects the entire batch.
     pub fn enqueue(&self, entries: &[EntryId]) -> io::Result<()> {
         let mut state = self.lock();
-        if entries.iter().any(|id| state.entry(*id).is_none()) {
+        let visible = state
+            .tabs
+            .values()
+            .flat_map(|tab| tab.data.entries.iter().map(|row| row.id));
+        if !all_queue_entries_exist(entries, visible) {
             return Err(bad("unknown queue entry"));
         }
         state.queue.extend(entries.iter().copied());
@@ -2330,6 +2354,87 @@ mod tests {
         assert_eq!(loaded.tabs[1].selected, edited.tabs[1].selected);
         assert_eq!(loaded.queue, initial.queue);
         assert_eq!(loaded.playhead.status, PlaybackStatus::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_queue_validation_visits_each_row_at_most_once() {
+        const ROWS: u64 = 2048;
+        let requested = (1..=ROWS).rev().map(EntryId).collect::<Vec<_>>();
+        let visits = std::cell::Cell::new(0_u64);
+        let visible = || {
+            (1..=ROWS)
+                .map(EntryId)
+                .inspect(|_| visits.set(visits.get() + 1))
+        };
+        assert!(all_queue_entries_exist(&requested, visible()));
+        assert_eq!(visits.get(), ROWS);
+        visits.set(0);
+        assert!(all_queue_entries_exist(&[], visible()));
+        assert_eq!(visits.get(), 0);
+        assert!(all_queue_entries_exist(&[EntryId(3)], visible()));
+        assert_eq!(visits.get(), 3);
+        visits.set(0);
+        assert!(!all_queue_entries_exist(
+            &[EntryId(2), EntryId(ROWS + 1), EntryId(2)],
+            visible()
+        ));
+        assert_eq!(visits.get(), ROWS);
+    }
+
+    #[test]
+    fn enqueue_large_selection_is_exact_and_atomic_across_tabs() -> io::Result<()> {
+        const PER_TAB: usize = 50_000;
+        let player = Player::new();
+        let first = player.snapshot().active.unwrap();
+        let second = player.create_tab("Other occurrences")?;
+        for tab in [first, second] {
+            player.apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: vec![ddb_playlist::uri_track("same-source.flac"); PER_TAB],
+            })?;
+        }
+        let back = player.snapshot();
+        let current = back.tabs[0].entries[0].id;
+        let already_queued = back.tabs[1].entries[0].id;
+        player.apply(Command::PlayEntry(current))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 44_100, Some(88_200), true));
+        assert!(player.report_position(epoch, 1234));
+        player.apply(Command::Select {
+            tab: first,
+            entries: vec![current],
+        })?;
+        player.enqueue(&[already_queued])?;
+        let before = player.snapshot();
+
+        let mut requested: Vec<_> = before.tabs[1]
+            .entries
+            .iter()
+            .rev()
+            .zip(before.tabs[0].entries.iter().rev())
+            .flat_map(|(right, left)| [right.id, left.id])
+            .collect();
+        let repeated = requested[0];
+        requested.extend([repeated, already_queued]);
+
+        requested.push(EntryId(u64::MAX));
+        assert_eq!(
+            player.enqueue(&requested).unwrap_err().to_string(),
+            "unknown queue entry"
+        );
+        assert_eq!(player.snapshot(), before);
+        requested.pop();
+
+        player.enqueue(&requested)?;
+        let after = player.snapshot();
+        assert_eq!(after.queue[0], already_queued);
+        assert_eq!(&after.queue[1..], requested);
+        assert_eq!(after.active, before.active);
+        assert_eq!(after.tabs, before.tabs);
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.playing, before.playing);
         Ok(())
     }
 
