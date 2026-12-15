@@ -1,6 +1,6 @@
 //! Persistent application preferences. Requests always go through the player.
 use crate::{
-    chrome,
+    chrome, device_profile,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
         PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
@@ -64,7 +64,7 @@ fn explicit_dsd_device(backend: AudioBackend, id: &str) -> bool {
     }
 }
 
-fn page() -> gtk::Box {
+pub(crate) fn page() -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_start(18);
     content.set_margin_end(18);
@@ -73,7 +73,7 @@ fn page() -> gtk::Box {
     content
 }
 
-fn scroll_page(content: &gtk::Box) -> gtk::ScrolledWindow {
+pub(crate) fn scroll_page(content: &gtk::Box) -> gtk::ScrolledWindow {
     gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -91,7 +91,8 @@ fn fit_preference_size(width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-fn preference_size(parent: &gtk::ApplicationWindow) -> (i32, i32) {
+pub(crate) fn preference_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
+    let parent: &gtk::Window = parent.as_ref();
     let display = gtk::prelude::WidgetExt::display(parent);
     parent
         .surface()
@@ -109,13 +110,13 @@ fn preference_size(parent: &gtk::ApplicationWindow) -> (i32, i32) {
         .unwrap_or((690, 550))
 }
 
-fn heading(title: &str) -> gtk::Label {
+pub(crate) fn heading(title: &str) -> gtk::Label {
     let heading = gtk::Label::builder().label(title).xalign(0.0).build();
     heading.add_css_class("title-4");
     heading
 }
 
-fn note(text: &str) -> gtk::Label {
+pub(crate) fn note(text: &str) -> gtk::Label {
     let label = gtk::Label::builder()
         .label(text)
         .xalign(0.0)
@@ -125,7 +126,7 @@ fn note(text: &str) -> gtk::Label {
     label
 }
 
-fn row(grid: &gtk::Grid, position: i32, title: &str, value: &impl IsA<gtk::Widget>) {
+pub(crate) fn row(grid: &gtk::Grid, position: i32, title: &str, value: &impl IsA<gtk::Widget>) {
     let label = gtk::Label::builder().label(title).xalign(0.0).build();
     let value: &gtk::Widget = value.as_ref();
     value.set_hexpand(true);
@@ -153,7 +154,7 @@ const RG_PROCESSING: [(ReplayGainProcessingSetting, &str); 4] = [
     ),
 ];
 
-fn picker<T: PartialEq + Copy>(choices: &[(T, &str)], current: T) -> gtk::DropDown {
+pub(crate) fn picker<T: PartialEq + Copy>(choices: &[(T, &str)], current: T) -> gtk::DropDown {
     let labels = choices.iter().map(|&(_, label)| label).collect::<Vec<_>>();
     let picker = gtk::DropDown::from_strings(&labels);
     if let Some(index) = choices.iter().position(|&(value, _)| value == current) {
@@ -162,7 +163,7 @@ fn picker<T: PartialEq + Copy>(choices: &[(T, &str)], current: T) -> gtk::DropDo
     picker
 }
 
-fn selected<T: Copy>(choices: &[(T, &str)], picker: &gtk::DropDown) -> T {
+pub(crate) fn selected<T: Copy>(choices: &[(T, &str)], picker: &gtk::DropDown) -> T {
     choices
         .get(picker.selected() as usize)
         .unwrap_or(&choices[0])
@@ -574,6 +575,8 @@ struct Form {
     devices: gtk::DropDown,
     device: gtk::Entry,
     device_note: gtk::Label,
+    profile_button: gtk::Button,
+    profile_loading: Cell<bool>,
     dsd: gtk::DropDown,
     dsd_note: gtk::Label,
     dop_confirm: gtk::CheckButton,
@@ -609,7 +612,86 @@ impl Form {
         effective_audio_backend(self.backend(), &self.available)
     }
 
+    fn profile_target(&self) -> Option<ddb_core::device_profiles::DeviceKey> {
+        let backend = self.backend();
+        self.available
+            .contains(&backend)
+            .then(|| device_profile::target(backend, &self.device.text()))
+            .flatten()
+    }
+
+    fn sync_profile_button(&self) {
+        self.profile_button
+            .set_sensitive(!self.profile_loading.get() && self.profile_target().is_some());
+    }
+
+    fn open_profile(self: &Rc<Self>, owner: &gtk::Window) {
+        let Some(key) = self.profile_target() else {
+            return;
+        };
+        if self.profile_loading.replace(true) {
+            return;
+        }
+        self.sync_profile_button();
+        self.status.set_label("Loading the device profile…");
+        let backend = self.backend();
+        let device = key.id().to_owned();
+        let service = self.service.clone();
+        let weak_form = Rc::downgrade(self);
+        let weak_owner = owner.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let reply = ask(
+                service.clone(),
+                FileRequest::DeviceProfileLoad {
+                    backend,
+                    device: device.clone(),
+                },
+            )
+            .await;
+            let Some(form) = weak_form.upgrade() else {
+                return;
+            };
+            form.profile_loading.set(false);
+            form.sync_profile_button();
+            if form.profile_target().as_ref() != Some(&key) {
+                form.status
+                    .set_label("Output device changed. Open its profile to edit it.");
+                return;
+            }
+            match reply {
+                Ok(FileReply::DeviceProfile {
+                    profile,
+                    dop_confirmed,
+                    exists,
+                }) => {
+                    if let Some(owner) = weak_owner
+                        .upgrade()
+                        .filter(gtk::prelude::WidgetExt::is_visible)
+                    {
+                        form.status
+                            .set_label("Profile changes apply to this endpoint after restart.");
+                        device_profile::dialog(
+                            &owner,
+                            service,
+                            backend,
+                            device,
+                            profile,
+                            dop_confirmed,
+                            exists,
+                        )
+                        .present();
+                    }
+                }
+                Ok(_) => form
+                    .status
+                    .set_label("The player did not return a device profile."),
+                Err(reason) => form.status.set_label(&reason),
+            }
+        });
+    }
+
     fn sync_dsd(&self, invalidate_confirmation: bool) {
+        self.sync_profile_button();
         let backend = self.effective_backend();
         let direct = explicit_dsd_device(backend, &self.device.text());
         self.dsd.set_sensitive(direct);
@@ -846,6 +928,12 @@ fn build(
     grid.attach(&dsd_note, 1, 5, 1, 1);
     grid.attach(&dop_confirm, 1, 6, 1, 1);
     audio.append(&grid);
+    audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    audio.append(&heading("Per-device profile"));
+    audio.append(&note("Select PipeWire or ALSA and a stable device ID to edit a separate profile. Use a named PipeWire sink or ALSA hw:CARD=name,DEV=n."));
+    let profile_button = gtk::Button::with_label("Edit Device Profile…");
+    profile_button.set_halign(gtk::Align::Start);
+    audio.append(&profile_button);
     tabs.append_page(&scroll_page(&audio), Some(&gtk::Label::new(Some("Sound"))));
 
     let (playback_page, playback) = PlaybackPage::new(&snapshot.values);
@@ -912,6 +1000,8 @@ fn build(
         devices: devices.clone(),
         device: device.clone(),
         device_note,
+        profile_button: profile_button.clone(),
+        profile_loading: Cell::new(false),
         dsd: dsd.clone(),
         dsd_note,
         dop_confirm,
@@ -966,6 +1056,14 @@ fn build(
                 }
             }
             _ => {}
+        }
+    });
+
+    let weak_form = Rc::downgrade(&form);
+    let weak_owner = window.downgrade();
+    profile_button.connect_clicked(move |_| {
+        if let (Some(form), Some(owner)) = (weak_form.upgrade(), weak_owner.upgrade()) {
+            form.open_profile(&owner);
         }
     });
 
