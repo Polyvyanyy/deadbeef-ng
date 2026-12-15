@@ -6,12 +6,12 @@ use ddb_core::{
     bookmarks::Observation as BookmarkEvent,
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
-    Control, Event, PlaybackStatus, Player, SignalDither, SignalDsp, SignalDspStages, SignalPath,
-    SignalProcessing, SignalReplayGain, Snapshot,
+    Control, Event, PlaybackStatus, Player, SignalBackend, SignalDither, SignalDsp,
+    SignalDspStages, SignalPath, SignalProcessing, SignalReplayGain, Snapshot,
 };
 use ddb_plugin_api::{
-    AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, Media, OutputDiagnostics,
-    Track, WireFormat,
+    AlsaRoute, AudioOutput, Decoder, DecoderFactory, Encoding, EntryId, Format, Media,
+    OutputDiagnostics, Track, WireFormat,
 };
 use std::{
     collections::HashSet,
@@ -322,6 +322,7 @@ struct Observation {
     wire: Option<WireFormat>,
     output: OutputDiagnostics,
     dsp: Option<SignalDsp>,
+    alsa_route: Option<AlsaRoute>,
 }
 
 impl Observation {
@@ -359,6 +360,7 @@ impl Observation {
             wire,
             output: audio.output_diagnostics(),
             dsp,
+            alsa_route: audio.alsa_route(),
         }
     }
 }
@@ -413,6 +415,14 @@ impl SignalReporter {
             source: observed.source,
             wire: observed.wire,
             output: observed.output,
+            backend: match self.backend {
+                Output::PipeWire => SignalBackend::PipeWire,
+                Output::Alsa => SignalBackend::Alsa,
+                Output::Null => SignalBackend::Null,
+            },
+            alsa_route: (self.backend == Output::Alsa && observed.wire.is_some())
+                .then_some(observed.alsa_route)
+                .flatten(),
             requested_sink: self.device.clone(),
             actual_sink,
             processing,
@@ -576,6 +586,7 @@ fn drive(
                                 wire: None,
                                 output: OutputDiagnostics::default(),
                                 dsp: None,
+                                alsa_route: None,
                             },
                         );
                     }
@@ -863,6 +874,7 @@ fn drive(
                         wire: audio.negotiated_format().or(head.wire_format),
                         output: audio.last_output_failure_diagnostics(),
                         dsp: None,
+                        alsa_route: None,
                     },
                 );
             }
@@ -1147,6 +1159,7 @@ mod playback_start_tests {
             wire: None,
             output: OutputDiagnostics::default(),
             dsp: None,
+            alsa_route: None,
         });
         assert_eq!(unknown.source, source);
         assert_eq!(unknown.expected_dop_rate_hz, Some(176_400));
@@ -1159,6 +1172,7 @@ mod playback_start_tests {
             source,
             wire,
             dsp: None,
+            alsa_route: None,
             output: OutputDiagnostics {
                 graph_rate_hz: Some(48_000),
                 sink_volume_unity: Some(false),
@@ -1176,6 +1190,7 @@ mod playback_start_tests {
             epoch: 7,
             source,
             dsp: Some(SignalDsp::default()),
+            alsa_route: None,
             wire: wire.map(|wire| WireFormat {
                 rate: 88_200,
                 encoding: WireEncoding::F32Le,

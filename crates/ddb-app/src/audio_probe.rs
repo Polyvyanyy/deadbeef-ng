@@ -4,7 +4,7 @@ use std::path::Path;
 pub fn print_inventory() {
     println!("PipeWire audio sinks (advertised formats, not hardware verification):");
     print_pipewire();
-    println!("ALSA direct playback endpoints (read-only /proc/asound, no devices opened):");
+    println!("ALSA kernel playback inventory (read-only /proc/asound; no PCM opened):");
     match alsa_proc(Path::new("/proc/asound")) {
         Ok(endpoints) if endpoints.is_empty() => println!("  No playback endpoints visible."),
         Ok(endpoints) => {
@@ -16,10 +16,10 @@ pub fn print_inventory() {
                     label(&endpoint.name)
                 );
                 if endpoint.observed_dsd_formats.is_empty() {
-                    println!("    Native DSD: unknown (no active DSD format in proc)");
+                    println!("    Native DSD: unknown (no configured DSD format in proc)");
                 } else {
                     println!(
-                        "    Native DSD observed on existing stream: {}",
+                        "    Native DSD configured on an existing kernel substream: {}",
                         endpoint.observed_dsd_formats.join(", ")
                     );
                 }
@@ -30,6 +30,7 @@ pub fn print_inventory() {
             label(&error.to_string())
         ),
     }
+    println!("  Playback handle and DAC not verified.");
 }
 
 #[cfg(feature = "pipewire")]

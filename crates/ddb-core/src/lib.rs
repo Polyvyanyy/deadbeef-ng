@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use ddb_plugin_api::{
-    Entry, EntryId, Format, OutputDiagnostics, PlaylistId, Track, TrackKey, WireFormat,
+    AlsaRoute, Entry, EntryId, Format, OutputDiagnostics, PlaylistId, Track, TrackKey, WireFormat,
 };
 use std::sync::{mpsc::Receiver, Arc};
 
@@ -203,12 +203,23 @@ pub struct SignalDsp {
 }
 
 /// Observations for one active playback epoch; an absent value is unknown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SignalBackend {
+    #[default]
+    Unknown,
+    PipeWire,
+    Alsa,
+    Null,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SignalPath {
     pub epoch: u64,
     pub source: Option<Format>,
     pub wire: Option<WireFormat>,
     pub output: OutputDiagnostics,
+    pub backend: SignalBackend,
+    pub alsa_route: Option<AlsaRoute>,
     pub requested_sink: Option<String>,
     pub actual_sink: Option<String>,
     pub processing: SignalProcessing,

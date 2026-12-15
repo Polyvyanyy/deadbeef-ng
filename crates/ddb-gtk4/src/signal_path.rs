@@ -1,9 +1,9 @@
 //! Read-only playback diagnostics with separate source, transport and graph observations.
 use ddb_core::{
-    PlaybackStatus, SignalDither, SignalDsp, SignalDspStages, SignalPath, SignalPathFailure,
-    SignalProcessing, Snapshot,
+    PlaybackStatus, SignalBackend, SignalDither, SignalDsp, SignalDspStages, SignalPath,
+    SignalPathFailure, SignalProcessing, SignalReplayGain, Snapshot,
 };
-use ddb_plugin_api::{BitOrder, DsdWord, Encoding, Format, WireEncoding, WireFormat};
+use ddb_plugin_api::{AlsaRoute, BitOrder, DsdWord, Encoding, Format, WireEncoding, WireFormat};
 use gtk::{glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
@@ -26,6 +26,7 @@ pub(crate) struct Readout {
     pub accepted: Option<WireFormat>,
     pub expected_dop_rate: Option<u32>,
     pub graph: Option<GraphView>,
+    pub output_route: Option<String>,
     pub warnings: Vec<String>,
     pub last_failure: Option<String>,
     pub suggested_carrier_rate: Option<u32>,
@@ -55,7 +56,10 @@ impl Readout {
                 .and_then(|path| path.wire)
                 .or_else(|| active.then_some(head.wire_format).flatten()),
             expected_dop_rate: path.and_then(|path| path.expected_dop_rate_hz),
-            graph: path.map(GraphView::from_path),
+            graph: path
+                .filter(|path| path.backend == SignalBackend::PipeWire)
+                .map(GraphView::from_path),
+            output_route: path.and_then(non_pipewire_route),
             warnings,
             last_failure: failure.map(failure_text),
             suggested_carrier_rate,
@@ -119,6 +123,16 @@ fn dsp_text(mut dsp: SignalDsp, wire: WireFormat) -> String {
         lines.push("No dither reported in submitted PCM.".to_owned());
     }
     lines.push(
+        match dsp.replaygain {
+            SignalReplayGain::Applied => "ReplayGain gain was observed in submitted PCM.",
+            SignalReplayGain::NotObserved => "No ReplayGain gain was reported in submitted PCM.",
+            SignalReplayGain::Untracked => {
+                "ReplayGain contribution could not be isolated from other processing."
+            }
+        }
+        .into(),
+    );
+    lines.push(
         "Only the listed player stages are tracked; this is not a complete DSP chain.".to_owned(),
     );
     lines.join("\n")
@@ -152,7 +166,30 @@ impl GraphView {
     }
 }
 
+fn non_pipewire_route(path: &SignalPath) -> Option<String> {
+    match path.backend {
+        SignalBackend::Alsa => {
+            let requested = path.requested_sink.as_deref().unwrap_or("not specified");
+            let observed = match path.alsa_route {
+                Some(AlsaRoute::KernelPcm) => {
+                    "Direct ALSA kernel PCM observed on this handle. DAC not verified."
+                }
+                Some(AlsaRoute::SoftwarePlugin) => {
+                    "An ALSA software PCM plugin was observed on this handle."
+                }
+                None => "No accepted ALSA PCM handle type was measured.",
+            };
+            Some(format!("Requested ALSA endpoint: {requested}\n{observed}"))
+        }
+        SignalBackend::Null => Some("Software Null output; no physical device.".into()),
+        SignalBackend::Unknown | SignalBackend::PipeWire => None,
+    }
+}
+
 fn dop_warnings(path: &SignalPath) -> Vec<String> {
+    if path.backend != SignalBackend::PipeWire {
+        return Vec::new();
+    }
     let Some(required) = path.expected_dop_rate_hz else {
         return Vec::new();
     };
@@ -207,6 +244,9 @@ fn failure_text(failure: &SignalPathFailure) -> String {
     }
     if let Some(sink) = &attempt.actual_sink {
         lines.push(format!("Linked sink during the attempt: {sink}"));
+    }
+    if let Some(route) = non_pipewire_route(attempt) {
+        lines.push(route);
     }
     let warnings = dop_warnings(attempt);
     let mut text = lines.join("\n");
@@ -374,7 +414,7 @@ impl Dialog {
         let source = section(&current, "Source reported by decoder");
         let processing = section(&current, "Processing");
         let accepted = section(&current, "Accepted output transport");
-        let graph = section(&current, "Output route and PipeWire graph");
+        let graph = section(&current, "Output route");
         let warning_note = value_label();
         warning_note.set_label(
             "A matching stream format does not verify that a physical DAC received unaltered audio.",
@@ -486,12 +526,13 @@ impl Dialog {
             format.push_str(&format!("\nRequested DoP carrier: {rate} Hz"));
         }
         self.accepted.set_label(&format);
-        self.graph.set_label(
-            &path
-                .graph
-                .as_ref()
-                .map_or_else(|| "Not measured for this path".into(), graph_text),
-        );
+        let route = path
+            .graph
+            .as_ref()
+            .map(graph_text)
+            .or_else(|| path.output_route.clone())
+            .unwrap_or_else(|| "Not measured for this path".into());
+        self.graph.set_label(&route);
 
         self.warnings.set_visible(!path.warnings.is_empty());
         self.warning_text.set_label(&path.warnings.join("\n\n"));
@@ -600,6 +641,7 @@ mod tests {
     fn pcm(encoding: WireEncoding, observed: SignalDsp) -> SignalPath {
         SignalPath {
             epoch: 7,
+            backend: SignalBackend::PipeWire,
             source: Some(Format {
                 rate: 48_000,
                 channels: 2,
@@ -616,6 +658,42 @@ mod tests {
             dsp: Some(observed),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn alsa_handle_evidence_is_not_a_pipewire_graph_or_verified_dac() {
+        let mut path = pcm(WireEncoding::S16Le, SignalDsp::default());
+        path.backend = SignalBackend::Alsa;
+        path.requested_sink = Some("synthetic.endpoint".into());
+        path.alsa_route = Some(AlsaRoute::SoftwarePlugin);
+        let readout = Readout::from_snapshot(&Snapshot {
+            playhead: ddb_core::Playhead {
+                entry: Some(ddb_plugin_api::EntryId(7)),
+                epoch: 7,
+                status: PlaybackStatus::Playing,
+                ..Default::default()
+            },
+            signal_path: Some(std::sync::Arc::new(path.clone())),
+            ..Default::default()
+        });
+        assert!(readout.graph.is_none());
+        assert!(readout
+            .output_route
+            .unwrap()
+            .contains("software PCM plugin"));
+        path.alsa_route = Some(AlsaRoute::KernelPcm);
+        assert!(non_pipewire_route(&path)
+            .unwrap()
+            .contains("DAC not verified"));
+        path.alsa_route = None;
+        assert!(non_pipewire_route(&path)
+            .unwrap()
+            .contains("No accepted ALSA PCM handle"));
+        path.backend = SignalBackend::Null;
+        assert_eq!(
+            non_pipewire_route(&path).as_deref(),
+            Some("Software Null output; no physical device.")
+        );
     }
 
     #[test]
@@ -792,6 +870,8 @@ mod tests {
         };
         let attempt = SignalPath {
             epoch: 7,
+            backend: SignalBackend::PipeWire,
+            alsa_route: None,
             source: Some(source),
             wire: Some(wire),
             output: OutputDiagnostics {

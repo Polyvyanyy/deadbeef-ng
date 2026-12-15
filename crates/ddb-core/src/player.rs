@@ -2063,6 +2063,8 @@ impl Player {
                 .is_some_and(|wire| wire.rate == 0 || wire.channels == 0)
             || path.output.graph_rate_hz == Some(0)
             || path.expected_dop_rate_hz == Some(0)
+            || path.alsa_route.is_some()
+                && (path.backend != crate::SignalBackend::Alsa || path.wire.is_none())
             || path.dsp.is_some_and(|dsp| {
                 path.wire.is_none_or(|wire| wire.is_passthrough())
                     || !dsp.submitted.subset_of(dsp.prepared)
@@ -2117,12 +2119,14 @@ impl Player {
             let released = format.is_none()
                 && (path.output != OutputDiagnostics::default()
                     || path.actual_sink.is_some()
+                    || path.alsa_route.is_some()
                     || path.dsp.is_some());
             if path.wire != format || released {
                 let path = Arc::make_mut(path);
                 path.wire = format;
                 path.output = OutputDiagnostics::default();
                 path.actual_sink = None;
+                path.alsa_route = None;
                 path.dsp = None;
                 changed = true;
             }
@@ -3327,6 +3331,8 @@ mod tests {
                 sink_volume_unity: None,
                 raw_link_verified: Some(false),
             },
+            backend: crate::SignalBackend::PipeWire,
+            alsa_route: None,
             requested_sink: Some("configured-output".into()),
             actual_sink: Some("observed-output".into()),
             processing: SignalProcessing::Bypassed,
@@ -3383,6 +3389,41 @@ mod tests {
         player.apply(Command::Next)?;
         assert_eq!(player.snapshot().signal_path, None);
         assert_eq!(player.snapshot().signal_path_failure, None);
+        Ok(())
+    }
+
+    #[test]
+    fn alsa_route_needs_an_active_alsa_transport_and_clears_on_release() -> io::Result<()> {
+        let (player, _, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        let wire = WireFormat {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: ddb_plugin_api::WireEncoding::S16Le,
+        };
+        let mut path = SignalPath {
+            epoch,
+            wire: Some(wire),
+            backend: crate::SignalBackend::Alsa,
+            alsa_route: Some(ddb_plugin_api::AlsaRoute::SoftwarePlugin),
+            ..Default::default()
+        };
+        assert!(!player.report_signal_path(SignalPath {
+            wire: None,
+            ..path.clone()
+        }));
+        assert!(!player.report_signal_path(SignalPath {
+            backend: crate::SignalBackend::PipeWire,
+            ..path.clone()
+        }));
+        assert!(player.report_wire_format(epoch, Some(wire)));
+        assert!(player.report_signal_path(path.clone()));
+        assert!(player.report_wire_format(epoch, None));
+        path.wire = None;
+        path.alsa_route = None;
+        assert_eq!(player.snapshot().signal_path.as_deref(), Some(&path));
         Ok(())
     }
 
