@@ -1,11 +1,9 @@
-use super::{
-    invalid, item_key, name, Artwork, Edit, Metadata, Options, TagMap, TagSource, MAX_COVER_BYTES,
-};
+use super::{invalid, item_key, Edit, Metadata, Options, TagSource, MAX_COVER_BYTES};
 use id3::{
-    frame::{Content, ExtendedText, Picture, PictureType},
+    frame::{ExtendedText, Picture, PictureType},
     Tag, TagLike, Version,
 };
-use lofty::tag::{ItemKey, TagType};
+use lofty::tag::TagType;
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -131,66 +129,12 @@ pub(crate) fn read(
         return Ok(None);
     };
     let tag = read_tag(reader, &dsf)?;
-    let mut tags = TagMap::new();
-    for frame in tag.frames() {
-        let (key, value) = match frame.content() {
-            Content::Text(value) => {
-                let id = frame.id();
-                let key = if id == "TPE2" && !options.tpe2_is_album_artist {
-                    "band".into()
-                } else {
-                    name(&ItemKey::from_key(TagType::Id3v2, id))
-                };
-                (key, value.as_str())
-            }
-            Content::ExtendedText(text) => (
-                name(&ItemKey::from_key(TagType::Id3v2, &text.description)),
-                text.value.as_str(),
-            ),
-            Content::Comment(comment) => ("comment".into(), comment.text.as_str()),
-            Content::Lyrics(lyrics) => ("lyrics".into(), lyrics.text.as_str()),
-            Content::Popularimeter(rating) => {
-                tags.entry("rating".into())
-                    .or_default()
-                    .push(super::popm_to_stars(rating.rating).to_string());
-                continue;
-            }
-            _ => continue,
-        };
-        let values = value
-            .split_terminator('\0')
-            .flat_map(|value| {
-                if tag.version() == Version::Id3v23 {
-                    super::id3v23_values(&key, value)
-                } else {
-                    vec![value]
-                }
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        tags.entry(key).or_default().extend(values);
-    }
-    let artwork = if options.include_artwork {
-        tag.pictures()
-            .filter(|p| p.data.len() <= MAX_COVER_BYTES)
-            .map(|p| Artwork {
-                bytes: p.data.clone(),
-                mime: Some(p.mime_type.clone()),
-                description: Some(p.description.clone()),
-                picture_type: u8::from(p.picture_type),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(Some(Metadata {
-        tags,
-        artwork,
-        sample_rate: Some(dsf.rate),
-        channels: Some(dsf.channels),
-        duration_millis: u64::try_from(u128::from(dsf.samples) * 1000 / u128::from(dsf.rate))
-            .unwrap_or(u64::MAX),
-    }))
+    let mut metadata = super::id3_metadata::project(&tag, options);
+    metadata.sample_rate = Some(dsf.rate);
+    metadata.channels = Some(dsf.channels);
+    metadata.duration_millis =
+        u64::try_from(u128::from(dsf.samples) * 1000 / u128::from(dsf.rate)).unwrap_or(u64::MAX);
+    Ok(Some(metadata))
 }
 
 pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
@@ -300,6 +244,7 @@ pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TagMap;
 
     #[test]
     fn dsf_tag_update_preserves_payload_and_supports_multivalues() {

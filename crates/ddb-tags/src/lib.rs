@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod dff;
 mod dsf;
 #[cfg(target_os = "linux")]
 mod flac_blocks;
@@ -10,6 +11,7 @@ pub mod flac_replaygain;
 pub mod front_cover;
 #[cfg(target_os = "linux")]
 mod guarded_audio;
+mod id3_metadata;
 mod selection;
 mod wave_info;
 
@@ -144,6 +146,18 @@ fn parse<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<TaggedF
                 "RF64 metadata is not supported",
             ));
         }
+        Ok(()) if &header[..4] == b"FRM8" => {
+            let mut form = [0; 4];
+            source.read_exact(&mut form)?;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                if &form == b"DSD " {
+                    "DSDIFF metadata writing is not supported"
+                } else {
+                    "unsupported FRM8 form"
+                },
+            ));
+        }
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => (),
         Err(error) => return Err(error),
@@ -262,6 +276,7 @@ pub fn read<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<Meta
     }
     let mut prefix = [0; 4];
     let id3v23 = match source.read_exact(&mut prefix) {
+        Ok(()) if &prefix == b"FRM8" => return dff::read(&mut source, options),
         Ok(()) => &prefix == b"ID3\x03",
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
         Err(error) => return Err(error),
