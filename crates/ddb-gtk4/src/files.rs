@@ -1,6 +1,6 @@
 use ddb_core::device_profiles::{DeviceProfile, PeqProfile};
 use ddb_core::{Control, StopAfterPolicy, TabSnapshot};
-use ddb_plugin_api::{EntryId, PlaylistId, TagMap, WireFormat};
+use ddb_plugin_api::{EntryId, PlaylistId, TagMap, TrackKey, WireFormat};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -58,6 +58,11 @@ pub enum FileRequest {
         entry: EntryId,
         cancel: Arc<AtomicBool>,
     },
+    Bookmark {
+        action: BookmarkAction,
+        entry: EntryId,
+        key: TrackKey,
+    },
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryGroups {
@@ -76,6 +81,14 @@ pub enum FileRequest {
         revision: u64,
         discard: bool,
     },
+}
+
+/// Explicit bookmark actions. Implementations recheck the exact live entry and local source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BookmarkAction {
+    SetCurrent,
+    Resume,
+    Clear,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +214,8 @@ pub struct PreferencesValues {
     pub pipewire_dop_confirmed: bool,
     pub resume_previous: bool,
     pub resume_paused: bool,
+    pub bookmark_autosave: bool,
+    pub bookmark_min_duration_seconds: u64,
     pub stop_after_policy: StopAfterPolicy,
     pub network_user_agent: Option<String>,
     pub network_proxy_enabled: bool,
@@ -222,6 +237,7 @@ pub struct PreferencesSnapshot {
     pub values: PreferencesValues,
     pub backends: Vec<AudioBackend>,
     pub current_backend: AudioBackend,
+    pub bookmarks_available: bool,
     pub dsd_pcm_fir_available: bool,
     pub medialib_available: bool,
     pub notifications_available: bool,
