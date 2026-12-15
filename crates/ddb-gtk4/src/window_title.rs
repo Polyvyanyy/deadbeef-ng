@@ -92,7 +92,11 @@ impl Titles {
 
     fn render(&self, snapshot: &Snapshot) -> String {
         let head = snapshot.playhead;
-        let active = head.status != PlaybackStatus::Stopped && snapshot.playing.is_some();
+        let track = snapshot
+            .playing
+            .as_deref()
+            .filter(|_| head.status != PlaybackStatus::Stopped);
+        let active = track.is_some();
         let program = if active { &self.playing } else { &self.stopped };
         let Some(program) = program else {
             return DEFAULT.to_owned();
@@ -104,7 +108,7 @@ impl Titles {
         let running = active && head.status == PlaybackStatus::Playing;
         let paused = active && head.status == PlaybackStatus::Paused;
         let context = Context {
-            track: active.then(|| snapshot.playing.as_deref()).flatten(),
+            track,
             playlist: tab.map(|tab| tab.title.as_str()),
             list_total: tab.map(|tab| tab.entries.len()),
             playing: running,
