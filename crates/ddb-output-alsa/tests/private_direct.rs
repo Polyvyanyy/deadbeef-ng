@@ -1,6 +1,7 @@
 use ddb_output_alsa::AlsaOutput;
 use ddb_plugin_api::{
-    AudioOutput, BitOrder, DsdWord, OutputError, Render, RenderReport, WireEncoding, WireFormat,
+    AlsaRoute, AudioOutput, BitOrder, DsdWord, OutputError, Render, RenderReport, WireEncoding,
+    WireFormat,
 };
 use std::{
     env, fs, io,
@@ -172,6 +173,7 @@ fn private_alsa_fixture(kind: &str) {
 
     let submitted = Arc::new(AtomicUsize::new(0));
     let mut output = AlsaOutput::default();
+    assert_eq!(output.alsa_route(), None);
     let requests = [
         wire(WireEncoding::DopS32Le, 176_400),
         wire(WireEncoding::Dop24PackedLe, 176_400),
@@ -203,6 +205,7 @@ fn private_alsa_fixture(kind: &str) {
             Err(OutputError::Unavailable(_))
         ));
         assert_eq!(submitted.load(Ordering::Acquire), 0);
+        assert_eq!(output.alsa_route(), None);
     }
     match fs::metadata("rejected.raw") {
         Ok(metadata) => assert_eq!(metadata.len(), 0),
@@ -212,8 +215,11 @@ fn private_alsa_fixture(kind: &str) {
 
     output.hardware_only = false;
     let pcm = wire(WireEncoding::S32Le, 48_000);
+    let observed = Some(AlsaRoute::SoftwarePlugin);
     output.open(Some("reference"), pcm).unwrap();
+    assert_eq!(output.alsa_route(), observed);
     output.start(render(pcm, &submitted)).unwrap();
+    assert_eq!(output.alsa_route(), observed);
     let deadline = Instant::now() + Duration::from_secs(3);
     while submitted.load(Ordering::Acquire) < FRAMES && Instant::now() < deadline {
         assert_eq!(output.poll_error(), None);
@@ -222,6 +228,29 @@ fn private_alsa_fixture(kind: &str) {
     assert_eq!(submitted.load(Ordering::Acquire), FRAMES);
     output.drain().unwrap();
     output.stop().unwrap();
+    assert_eq!(output.alsa_route(), None);
     assert_eq!(fs::read("reference.raw").unwrap(), [0x2a; FRAMES * 8]);
+
+    output.open(Some("null"), pcm).unwrap();
+    assert_eq!(output.alsa_route(), observed);
+    let wrong = wire(WireEncoding::S32Le, 44_100);
+    assert!(matches!(
+        output.start(render(wrong, &submitted)),
+        Err(OutputError::Unsupported(_))
+    ));
+    assert_eq!(output.alsa_route(), None);
+    assert_eq!(submitted.load(Ordering::Acquire), FRAMES);
+
+    output.open(Some("null"), pcm).unwrap();
+    output.start(render(pcm, &submitted)).unwrap();
+    output.set_active(false).unwrap();
+    assert_eq!(output.alsa_route(), observed);
+    output.set_active(true).unwrap();
+    assert_eq!(output.alsa_route(), observed);
+    assert!(matches!(
+        output.open(Some("missing_pcm_in_private_config"), pcm),
+        Err(OutputError::Unavailable(_))
+    ));
+    assert_eq!(output.alsa_route(), None);
     assert!(!Path::new("unexpected-default.raw").exists());
 }

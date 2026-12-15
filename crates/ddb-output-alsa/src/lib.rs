@@ -8,7 +8,8 @@ use alsa::{
     Direction, ValueOr,
 };
 use ddb_plugin_api::{
-    AudioOutput, BitOrder, DsdWord, OutputDevice, OutputError, Render, WireEncoding, WireFormat,
+    AlsaRoute, AudioOutput, BitOrder, DsdWord, OutputDevice, OutputError, Render, WireEncoding,
+    WireFormat,
 };
 use std::{
     ffi::CString,
@@ -38,6 +39,7 @@ pub struct AlsaOutput {
     control: Option<Sender<Control>>,
     faults: Option<Receiver<OutputError>>,
     delay: Arc<AtomicU64>,
+    active_route: Option<AlsaRoute>,
     /// Require a direct kernel PCM for all formats, not only Native DSD and DoP.
     pub hardware_only: bool,
 }
@@ -46,6 +48,15 @@ struct Opened {
     pcm: PCM,
     format: WireFormat,
     period_frames: usize,
+    route: Option<AlsaRoute>,
+}
+
+fn observed_route(kind: alsa::Result<Type>) -> Option<AlsaRoute> {
+    match kind {
+        Ok(Type::Hw) => Some(AlsaRoute::KernelPcm),
+        Ok(_) => Some(AlsaRoute::SoftwarePlugin),
+        Err(_) => None,
+    }
 }
 
 fn tail_ready_to_drain(tail_written: bool, elapsed: Duration) -> Result<bool, OutputError> {
@@ -117,10 +128,11 @@ fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opene
     let c_name = CString::new(name)
         .map_err(|_| OutputError::Unavailable("invalid ALSA device name".into()))?;
     let pcm = PCM::open(&c_name, Direction::Playback, true).map_err(device_error)?;
+    let kind = pcm.get_type();
     if strict {
         // ALSA configuration may redefine an hw: name as a software plugin.
         // Inspect the same handle that will be configured and used for samples.
-        verify_hardware_pcm(name, pcm.get_type())?;
+        verify_hardware_pcm(name, kind)?;
     }
     {
         let hw = HwParams::any(&pcm).map_err(device_error)?;
@@ -171,6 +183,7 @@ fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opene
         pcm,
         format,
         period_frames,
+        route: observed_route(kind),
     })
 }
 
@@ -215,6 +228,7 @@ fn run(
         pcm,
         format,
         period_frames,
+        ..
     } = opened;
     let frame_bytes = format.frame_bytes();
     let mut data = vec![0; period_frames * frame_bytes];
@@ -353,6 +367,7 @@ impl AudioOutput for AlsaOutput {
         if opened.format != source.format() {
             return Err(OutputError::Unsupported(source.format()));
         }
+        let route = opened.route;
         let (control, recv) = mpsc::channel();
         let (faults, fault_rx) = mpsc::channel();
         let delay = self.delay.clone();
@@ -365,6 +380,7 @@ impl AudioOutput for AlsaOutput {
             })
             .map_err(|e| OutputError::Backend(e.to_string()))?;
         self.worker = Some(worker);
+        self.active_route = route;
         self.control = Some(control);
         self.faults = Some(fault_rx);
         Ok(())
@@ -383,6 +399,7 @@ impl AudioOutput for AlsaOutput {
     }
 
     fn stop(&mut self) -> Result<(), OutputError> {
+        self.active_route = None;
         if let Some(channel) = self.control.take() {
             let _ = channel.send(Control::Stop);
         }
@@ -398,6 +415,17 @@ impl AudioOutput for AlsaOutput {
 
     fn poll_error(&mut self) -> Option<OutputError> {
         self.faults.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+
+    fn alsa_route(&self) -> Option<AlsaRoute> {
+        if let Some(opened) = &self.opened {
+            return opened.route;
+        }
+        self.active_route.filter(|_| {
+            self.worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        })
     }
 }
 
@@ -433,6 +461,7 @@ mod tests {
         let opened = open_pcm("null", wire, false).unwrap();
         assert_eq!(opened.pcm.frames_to_bytes(1), 6);
         assert!(opened.period_frames > 0);
+        assert_eq!(opened.route, Some(AlsaRoute::SoftwarePlugin));
     }
 
     struct Finite {
@@ -490,6 +519,8 @@ mod tests {
     fn only_known_hardware_pcm_type_passes_strict_check() {
         assert_eq!(verify_hardware_pcm("hw:0,0", Ok(Type::Hw)), Ok(()));
         let unknown = alsa::Error::unsupported("snd_pcm_type");
+        assert_eq!(observed_route(Ok(Type::Hw)), Some(AlsaRoute::KernelPcm));
+        assert_eq!(observed_route(Err(unknown)), None);
         assert!(matches!(
             verify_hardware_pcm("hw:0,0", Err(unknown)),
             Err(OutputError::Unavailable(message)) if message.contains("could not verify")

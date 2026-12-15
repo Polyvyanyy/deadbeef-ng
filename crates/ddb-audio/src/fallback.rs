@@ -1,5 +1,5 @@
 use ddb_plugin_api::{
-    AudioOutput, OutputDevice, OutputDiagnostics, OutputError, Render, WireFormat,
+    AlsaRoute, AudioOutput, OutputDevice, OutputDiagnostics, OutputError, Render, WireFormat,
 };
 
 /// Preference-ordered output routing. An explicitly selected backend/device
@@ -131,6 +131,11 @@ impl AudioOutput for FallbackOutput {
             .map_or_else(OutputDiagnostics::default, |(_, output)| {
                 output.diagnostics()
             })
+    }
+    fn alsa_route(&self) -> Option<AlsaRoute> {
+        self.active
+            .and_then(|i| self.outputs.get(i))
+            .and_then(|(_, output)| output.alsa_route())
     }
     fn stop(&mut self) -> Result<(), OutputError> {
         if let Some(i) = self.active.take() {

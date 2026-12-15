@@ -4,7 +4,7 @@ use ddb_dsp::{
     ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
 };
 use ddb_plugin_api::{
-    AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
+    AlsaRoute, AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
     OutputDevice, OutputDiagnostics, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
 };
 use std::{
@@ -1176,6 +1176,14 @@ impl Playback {
         }
     }
 
+    /// ALSA PCM handle type observed for the current accepted transport, not
+    /// a physical DAC or end-to-end bit-perfect claim. A corked stream retains
+    /// its observation; a released, stopped, or failed stream does not.
+    pub fn alsa_route(&self) -> Option<AlsaRoute> {
+        self.negotiated_format()?;
+        self.output.alsa_route()
+    }
+
     /// The observations captured before cleanup following a failed `poll()`.
     /// Starting a new plan or calling `stop()` clears the previous observations.
     pub fn last_output_failure_diagnostics(&self) -> OutputDiagnostics {
@@ -1928,6 +1936,7 @@ mod tests {
         fail_open: Option<OutputError>,
         fail_after_start: Option<OutputError>,
         observed: OutputDiagnostics,
+        observed_alsa_route: Option<AlsaRoute>,
         source: Option<Box<dyn Render>>,
         active: bool,
         quantum_frames: Option<usize>,
@@ -1999,6 +2008,9 @@ mod tests {
             } else {
                 OutputDiagnostics::default()
             }
+        }
+        fn alsa_route(&self) -> Option<AlsaRoute> {
+            self.observed_alsa_route
         }
         fn poll_error(&mut self) -> Option<OutputError> {
             if self.active {
@@ -3769,6 +3781,59 @@ mod tests {
     }
 
     #[test]
+    fn alsa_route_reports_only_the_accepted_output_through_cork_and_release() {
+        let mut output = crate::FallbackOutput::default();
+        output
+            .register(
+                "alsa",
+                Box::new(Harness {
+                    observed_alsa_route: Some(AlsaRoute::SoftwarePlugin),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let mut playback = Playback::new(
+            Box::new(output),
+            PlaybackOptions {
+                pause_release: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let play = |playback: &mut Playback| {
+            playback.play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 1,
+                    samples: vec![0.5; 128],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+        };
+
+        assert_eq!(playback.alsa_route(), None);
+        play(&mut playback).unwrap();
+        let observed = Some(AlsaRoute::SoftwarePlugin);
+        assert_eq!(playback.alsa_route(), observed);
+        assert_eq!(playback.poll().unwrap().status, PlaybackStatus::Playing);
+        playback.pause().unwrap();
+        assert_eq!(playback.alsa_route(), observed);
+
+        playback.options.pause_release = Duration::ZERO;
+        assert_eq!(playback.poll().unwrap().status, PlaybackStatus::Paused);
+        assert_eq!(playback.alsa_route(), None);
+        playback.resume().unwrap();
+        assert_eq!(playback.alsa_route(), observed);
+        playback.stop().unwrap();
+        assert_eq!(playback.alsa_route(), None);
+
+        playback.change_device(Some("missing/pcm".into())).unwrap();
+        assert!(play(&mut playback).is_err());
+        assert_eq!(playback.alsa_route(), None);
+    }
+
+    #[test]
     fn output_failure_observations_survive_terminal_cleanup() {
         let observed = OutputDiagnostics {
             graph_rate_hz: Some(48_000),
@@ -3782,6 +3847,7 @@ mod tests {
                 Box::new(Harness {
                     fail_after_start: Some(OutputError::Backend("test failure".into())),
                     observed,
+                    observed_alsa_route: Some(AlsaRoute::SoftwarePlugin),
                     ..Default::default()
                 }),
             )
@@ -3801,10 +3867,12 @@ mod tests {
             .unwrap();
         playback.poll().unwrap();
         assert_eq!(playback.output_diagnostics(), observed);
+        assert_eq!(playback.alsa_route(), Some(AlsaRoute::SoftwarePlugin));
         assert!(playback.pcm_processing().is_some());
         assert!(playback.poll().is_err());
         assert_eq!(playback.negotiated_format(), None);
         assert_eq!(playback.pcm_processing(), None);
+        assert_eq!(playback.alsa_route(), None);
         assert_eq!(playback.output_diagnostics(), OutputDiagnostics::default());
         assert_eq!(playback.last_output_failure_diagnostics(), observed);
         playback.stop().unwrap();
