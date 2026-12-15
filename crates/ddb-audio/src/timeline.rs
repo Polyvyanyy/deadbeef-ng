@@ -1,3 +1,4 @@
+use crate::{visual, VisualWindow};
 use ddb_plugin_api::{BitOrder, Render, RenderReport, WireEncoding, WireFormat};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
@@ -32,7 +33,6 @@ struct RenderSpan {
 struct Shared {
     finished: AtomicBool,
     lost_history: AtomicBool,
-    visualize: AtomicBool,
 }
 
 /// Producer and control-side playhead. A seek replaces the entire pair after
@@ -42,7 +42,7 @@ pub struct AudioProducer {
     frame_bytes: usize,
     shared: Arc<Shared>,
     history: Consumer<RenderSpan>,
-    visual: Consumer<u8>,
+    visual: visual::VisualReader,
     spans: VecDeque<RenderSpan>,
     stats: RenderStats,
     written: u64,
@@ -53,7 +53,7 @@ pub struct AudioRender {
     audio: Consumer<u8>,
     shared: Arc<Shared>,
     history: Producer<RenderSpan>,
-    visual: Producer<u8>,
+    visual: visual::VisualWriter,
     format: WireFormat,
     stats: RenderStats,
     next_marker: u8,
@@ -75,12 +75,7 @@ pub fn timeline(
     }
     let (audio_tx, audio_rx) = RingBuffer::new(capacity.unwrap_or_default());
     let (history_tx, history_rx) = RingBuffer::new(HISTORY_CAPACITY);
-    let visual_capacity = if format.is_passthrough() {
-        0
-    } else {
-        (format.rate as usize / 8).min(2 * 1024 * 1024 / frame_bytes) * frame_bytes
-    };
-    let (visual_tx, visual_rx) = RingBuffer::new(visual_capacity);
+    let (visual_rx, visual_tx) = visual::tap(format, epoch);
     let shared = Arc::new(Shared::default());
     let stats = RenderStats {
         epoch,
@@ -138,22 +133,15 @@ impl AudioProducer {
         }
     }
 
-    /// Visualization can lag or be disabled without delaying audio. Calling
-    /// this method opts into the bounded RT tee for subsequent callbacks.
-    pub fn read_visual(&mut self, bytes: &mut [u8]) -> usize {
-        self.shared.visualize.store(true, Ordering::Relaxed);
-        let frames = (self.visual.slots() / self.frame_bytes).min(bytes.len() / self.frame_bytes);
-        if frames == 0 {
-            return 0;
-        }
-        if let Ok(chunk) = self.visual.read_chunk(frames * self.frame_bytes) {
-            let (a, b) = chunk.as_slices();
-            bytes[..a.len()].copy_from_slice(a);
-            bytes[a.len()..a.len() + b.len()].copy_from_slice(b);
-            chunk.commit_all();
-            return frames;
-        }
-        0
+    /// Enable or disable the best-effort visualization copy. Disabled by default.
+    pub fn set_visualization_enabled(&mut self, enabled: bool) {
+        self.visual.set_enabled(enabled);
+    }
+
+    /// Nonblocking read of one contiguous visual span. Writes complete
+    /// interleaved frames only. Does not implicitly enable the tap.
+    pub fn read_visual(&mut self, samples: &mut [f32]) -> Option<VisualWindow> {
+        self.visual.read(samples)
     }
 
     pub fn finish(&self) {
@@ -292,16 +280,7 @@ impl Render for AudioRender {
         let output = if eof { preroll + media } else { room };
         if let Some(out) = dst.get_mut(..output * frame_bytes) {
             self.fill_transport(out, prefix_bytes, count);
-            if self.shared.visualize.load(Ordering::Relaxed) && !self.format.is_passthrough() {
-                let size = out
-                    .len()
-                    .min(self.visual.slots() / frame_bytes * frame_bytes);
-                if size != 0 {
-                    if let Ok(chunk) = self.visual.write_chunk_uninit(size) {
-                        chunk.fill_from_iter(out.iter().take(size).copied());
-                    }
-                }
-            }
+            self.visual.copy(out, self.stats.output_frames);
         }
         let before = self.stats;
         self.stats.media_frames = before.media_frames.saturating_add(media as u64);
@@ -488,6 +467,63 @@ mod tests {
             }
         );
         assert_eq!(out, [7; 16]);
+    }
+
+    #[test]
+    fn visual_overflow_drops_no_audio_and_reports_discontinuous_output_clock() {
+        let format = WireFormat {
+            rate: 8_000,
+            ..fmt(WireEncoding::S16Le)
+        };
+        let (mut producer, mut render) = timeline(format, 2_000, 13).unwrap();
+        let mut byte_out = [0; 6_400];
+        let mut view = [9.0; 41];
+        assert_eq!(producer.write(&[42; 6_400]), 1_600);
+        assert_eq!(render.render(&mut byte_out).media_frames, 1_600);
+        assert_eq!(byte_out, [42; 6_400]);
+        assert!(producer.read_visual(&mut view).is_none());
+
+        producer.set_visualization_enabled(true);
+        assert_eq!(producer.write(&[32; 6_400]), 1_600);
+        assert_eq!(render.render(&mut byte_out).media_frames, 1_600);
+        assert_eq!(byte_out, [32; 6_400]);
+        let mut read = 0_u64;
+        while let Some(window) = producer.read_visual(&mut view) {
+            assert_eq!(window.epoch, 13);
+            assert_eq!(window.first_output_frame, 1_600 + read);
+            assert!(view[..window.frames * 2]
+                .iter()
+                .all(|&f| f == 8_224.0 / 32_768.0));
+            read += window.frames as u64;
+        }
+        assert_eq!(read, 1_000); // The slow consumer missed the last 600 frames.
+        assert_eq!(render.stats().underrun_frames, 0);
+        assert_eq!(producer.write(&[0, 32, 0, 128]), 1);
+        assert_eq!(render.render(&mut byte_out[..4]).media_frames, 1);
+        assert_eq!(
+            producer.read_visual(&mut view).unwrap().first_output_frame,
+            3_200
+        );
+        assert_eq!(&view[..2], &[0.25, -1.0]);
+        assert_eq!(producer.position(0).unwrap().1, 3_201);
+    }
+
+    #[test]
+    fn visual_clock_contains_submitted_preroll_and_underrun_only_inside_output() {
+        let format = fmt(WireEncoding::S16Le);
+        let (mut producer, mut render) = timeline(format, 1, 2).unwrap();
+        producer.set_visualization_enabled(true);
+        render.prepend_silence(1);
+        assert_eq!(producer.write(&[0, 32, 0, 128]), 1);
+        let mut out = [7; 13];
+        assert_eq!(render.render(&mut out).media_frames, 1);
+        let mut view = [9.0; 8];
+        let window = producer.read_visual(&mut view).unwrap();
+        assert_eq!((window.first_output_frame, window.frames), (0, 3));
+        assert_eq!(view, [0.0, 0.0, 0.25, -1.0, 0.0, 0.0, 9.0, 9.0]);
+        assert_eq!(out[12], 7);
+        assert_eq!(producer.position(0).unwrap().1, 1);
+        assert_eq!(render.stats().underrun_frames, 1);
     }
 
     #[test]

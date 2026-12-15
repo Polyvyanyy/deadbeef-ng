@@ -3,6 +3,7 @@
 
 mod abx;
 mod timeline;
+mod visual;
 
 pub use abx::{
     abx_binomial_p, AbxAnswer, AbxExcerpt, AbxListen, AbxProgress, AbxRender, AbxResult,
@@ -14,6 +15,7 @@ pub use ddb_dsp::{
     ReplayGainMode, ReplayGainProcessing, MAX_FIR_FRAMES, MAX_IR_WAV_BYTES, MAX_PEQ_BANDS,
 };
 pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};
+pub use visual::{VisualRead, VisualWindow};
 
 mod playback;
 pub use playback::{

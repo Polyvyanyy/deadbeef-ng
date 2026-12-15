@@ -1,4 +1,4 @@
-use crate::{timeline, AudioProducer, AudioRender};
+use crate::{timeline, AudioProducer, AudioRender, VisualRead};
 use ddb_dsp::{
     Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
     ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
@@ -819,6 +819,7 @@ pub struct Playback {
     format_preroll_ms: u32,
     last_started_wire: Option<WireFormat>,
     effects: Effects,
+    visualization_enabled: bool,
 }
 
 impl Playback {
@@ -837,6 +838,7 @@ impl Playback {
             format_preroll_ms: 0,
             last_started_wire: None,
             effects: Effects::default(),
+            visualization_enabled: false,
         }
     }
 
@@ -1023,6 +1025,9 @@ impl Playback {
                 return Err(error);
             }
         };
+        session
+            .producer
+            .set_visualization_enabled(self.visualization_enabled);
         self.arm_format_preroll(&mut session);
         self.session = Some(session);
         Ok(())
@@ -1218,6 +1223,8 @@ impl Playback {
         self.current.status = PlaybackStatus::Buffering;
         self.current.underrun_frames = 0;
         self.current.volume_writable = !wire.is_passthrough() && !self.effects.bit_perfect;
+        next.producer
+            .set_visualization_enabled(self.visualization_enabled);
         self.arm_format_preroll(&mut next);
         self.session = Some(next);
         self.released = false;
@@ -1453,15 +1460,35 @@ impl Playback {
         self.effects.replaygain.clear();
     }
 
-    /// Pull interleaved data for visualization. Passthrough streams never
-    /// expose DSD payload as waveform data. Length is reported in frames.
-    pub fn read_visual(&mut self, dst: &mut [u8]) -> Option<(WireFormat, usize)> {
-        let session = self.session.as_mut()?;
-        if session.wire.is_passthrough() {
-            return None;
+    /// Enable the PCM-only visual tap while any visual consumer is visible.
+    /// This preference persists across playback epochs. Turning it off also
+    /// discards buffered visualization samples.
+    pub fn set_visualization_enabled(&mut self, enabled: bool) {
+        self.visualization_enabled = enabled;
+        if let Some(session) = &mut self.session {
+            session.producer.set_visualization_enabled(enabled);
         }
-        let frames = session.producer.read_visual(dst);
-        Some((session.wire, frames))
+    }
+
+    /// Nonblocking copy of interleaved PCM from the submitted wire. Only the
+    /// returned whole frames are written. Call from the player service and
+    /// keep FFT, metering and widget updates off the render callback.
+    pub fn read_visual(&mut self, dst: &mut [f32]) -> VisualRead {
+        if !self.visualization_enabled {
+            return VisualRead::Disabled;
+        }
+        let Some(session) = self.session.as_mut().filter(|_| !self.released) else {
+            return VisualRead::NoStream;
+        };
+        let epoch = self.current.epoch;
+        let format = session.wire;
+        if format.is_passthrough() {
+            return VisualRead::Unsupported { epoch, format };
+        }
+        session
+            .producer
+            .read_visual(dst)
+            .map_or(VisualRead::Pending { epoch, format }, VisualRead::Pcm)
     }
 
     pub fn change_device(&mut self, device: Option<String>) -> Result<(), PlaybackError> {
@@ -1786,6 +1813,92 @@ mod tests {
     }
 
     #[test]
+    fn visualization_exports_actual_pcm_and_resets_on_seek_reopen_disable_and_stop() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let mut view = [8.0; 4];
+        assert_eq!(playback.read_visual(&mut view), VisualRead::Disabled);
+        playback.set_visualization_enabled(true);
+        assert_eq!(playback.read_visual(&mut view), VisualRead::NoStream);
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 1,
+                    samples: (1..=64).map(|i| i as f32 / 64.0).collect(),
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        let epoch = playback.poll().unwrap().epoch;
+        let format = playback.negotiated_format().unwrap();
+        assert_eq!(
+            playback.read_visual(&mut view),
+            VisualRead::Pending { epoch, format }
+        );
+        playback.poll().unwrap();
+        let VisualRead::Pcm(window) = playback.read_visual(&mut view) else {
+            panic!("missing visualization window");
+        };
+        assert_eq!(
+            (
+                window.epoch,
+                window.format,
+                window.first_output_frame,
+                window.frames
+            ),
+            (epoch, format, 0, 4)
+        );
+        assert_eq!(
+            view.into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            trace.lock().unwrap().wire[..16],
+        );
+        assert_eq!(view, [1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0, 4.0 / 64.0]);
+
+        // Three old samples remain unread; even the pending state changes epoch.
+        playback.seek(32).unwrap();
+        let seek_epoch = playback.poll().unwrap().epoch;
+        assert_ne!(seek_epoch, epoch);
+        assert_eq!(
+            playback.read_visual(&mut view),
+            VisualRead::Pending {
+                epoch: seek_epoch,
+                format
+            }
+        );
+        playback.poll().unwrap();
+        let VisualRead::Pcm(window) = playback.read_visual(&mut view) else {
+            panic!("missing visualization after seek");
+        };
+        assert_eq!((window.epoch, window.first_output_frame), (seek_epoch, 0));
+        assert_eq!(view[0], 33.0 / 64.0);
+
+        playback.set_visualization_enabled(false);
+        playback.poll().unwrap();
+        assert_eq!(playback.read_visual(&mut view), VisualRead::Disabled);
+        playback.set_visualization_enabled(true);
+        assert_eq!(
+            playback.read_visual(&mut view),
+            VisualRead::Pending {
+                epoch: seek_epoch,
+                format
+            }
+        );
+        playback.poll().unwrap();
+        let VisualRead::Pcm(window) = playback.read_visual(&mut view) else {
+            panic!("missing visualization after reenable");
+        };
+        assert_eq!((window.epoch, window.first_output_frame), (seek_epoch, 14));
+        playback.stop().unwrap();
+        assert_eq!(playback.read_visual(&mut view), VisualRead::NoStream);
+    }
+
+    #[test]
     fn negotiated_format_reports_the_candidate_accepted_by_the_fallback_output() {
         let primary = Harness {
             reject_rate: Some(96_000),
@@ -2048,6 +2161,7 @@ mod tests {
                     ..PlaybackOptions::default()
                 },
             );
+            playback.set_visualization_enabled(true);
             playback.set_rate_override(Some(48_000)).unwrap();
             playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
             playback
@@ -2074,7 +2188,17 @@ mod tests {
             assert_eq!(playback.negotiated_format(), Some(wire));
             assert!(!playback.parametric_eq_active());
             assert!(!playback.convolver_active());
-            assert_eq!(playback.poll().unwrap().rate_hz, 2_822_400);
+            let pos = playback.poll().unwrap();
+            assert_eq!(pos.rate_hz, 2_822_400);
+            let mut visual = [9.0; 2];
+            assert_eq!(
+                playback.read_visual(&mut visual),
+                VisualRead::Unsupported {
+                    epoch: pos.epoch,
+                    format: wire
+                },
+            );
+            assert_eq!(visual, [9.0; 2]);
             playback.set_rate_override(Some(96_000)).unwrap();
             assert_eq!(playback.negotiated_format(), Some(wire));
             wait_eof(&mut playback);
