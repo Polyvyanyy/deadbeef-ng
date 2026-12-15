@@ -69,6 +69,37 @@ pub struct PlaybackPosition {
     pub underrun_frames: u64,
 }
 
+/// Observed PCM stages on the application's side of the selected output.
+/// This is not an exhaustive chain: segment-local SuperEQ, ReplayGain and
+/// software volume are not reported here.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PcmStages {
+    pub parametric_eq: bool,
+    pub bs2b: bool,
+    pub fir_convolver: bool,
+    pub pitch_tempo: bool,
+    /// The application resampler, not any output-side rate conversion.
+    pub resampler: bool,
+    /// The integer quantizer's mode, never an inferred property of the sink.
+    pub dither: Option<DitherMode>,
+}
+
+/// Stage observations for one open transport epoch. This does not describe
+/// processing downstream in the audio server, adapter, or DAC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcmProcessingSnapshot {
+    pub epoch: u64,
+    pub wire: WireFormat,
+    /// Stages set up for this session. An armed integer quantizer may still
+    /// be bypassed by PCM already representable at the accepted precision.
+    pub prepared: PcmStages,
+    /// Stages that processed at least one block delivered to the output
+    /// callback in this epoch, as observed by the last control-side poll.
+    /// Format pre-roll and underrun fills alone do not qualify. In particular
+    /// this is not a claim about heard sound or each individual queued frame.
+    pub submitted: PcmStages,
+}
+
 /// One track's physical frames with independent authored silence before them.
 /// For a stored INDEX 00, include the audio in the surrounding source range;
 /// it does not belong in pregap_frames.
@@ -313,6 +344,10 @@ struct Session {
     decoded_dsd: Vec<u8>,
     dsd: DsdPacking,
     dither: Option<IntegerDither>,
+    dither_mode: Option<DitherMode>,
+    direct_output_dithered: bool,
+    first_dithered_frame: Option<u64>,
+    submitted_frames: u64,
     eq: Option<SuperEq>,
     peq: Option<ParametricEq>,
     bs2b: Option<Bs2bCrossfeed>,
@@ -452,7 +487,11 @@ impl Session {
                 Vec::new()
             },
             dsd: DsdPacking::new(source.channels),
+            dither_mode: dither.as_ref().map(|_| effects.dither),
             dither,
+            direct_output_dithered: false,
+            first_dithered_frame: None,
+            submitted_frames: 0,
             eq,
             peq,
             bs2b,
@@ -477,6 +516,34 @@ impl Session {
             || self.convolver.is_some()
             || self.resampler.is_some()
             || self.tempo.is_some()
+    }
+
+    fn pcm_processing(&self, epoch: u64) -> PcmProcessingSnapshot {
+        let prepared = PcmStages {
+            parametric_eq: self.peq.is_some(),
+            bs2b: self.bs2b.is_some(),
+            fir_convolver: self.convolver.is_some(),
+            pitch_tempo: self.tempo.is_some(),
+            resampler: self.resampler.is_some(),
+            dither: self.dither_mode,
+        };
+        // The fixed stages apply to all this epoch's processed PCM. Dither
+        // also depends on the exact integer fast path taken by a block.
+        let mut submitted = if self.submitted_frames != 0 {
+            prepared
+        } else {
+            PcmStages::default()
+        };
+        submitted.dither = self
+            .first_dithered_frame
+            .filter(|&frame| frame < self.submitted_frames)
+            .and(self.dither_mode);
+        PcmProcessingSnapshot {
+            epoch,
+            wire: self.wire,
+            prepared,
+            submitted,
+        }
     }
 
     fn range(&self) -> TrackRange {
@@ -579,6 +646,8 @@ impl Session {
                     .dither
                     .as_ref()
                     .is_some_and(|q| valid_bits > q.target_bits());
+                self.direct_output_dithered =
+                    !float_processing && self.dither.is_some() && (modified || narrowing);
                 for frame in self.decoded_i32[..count * channels].chunks_exact(channels) {
                     let volume = volume();
                     for (channel, &value) in frame.iter().enumerate() {
@@ -600,6 +669,8 @@ impl Session {
                 }
             }
             Encoding::F32 => {
+                // A quantizer only exists for an integer transport.
+                self.direct_output_dithered = !float_processing && self.dither.is_some();
                 for frame in self.decoded_f32[..count * channels].chunks_exact(channels) {
                     let volume = volume();
                     for (channel, &value) in frame.iter().enumerate() {
@@ -769,15 +840,25 @@ impl Session {
     ) -> Result<(), PlaybackError> {
         for _ in 0..16 {
             if self.output_sent < self.output.len() {
-                let written =
-                    self.producer.write(&self.output[self.output_sent..]) * self.wire.frame_bytes();
-                self.output_sent += written;
+                let first = self.producer.written_frames();
+                let written = self.producer.write(&self.output[self.output_sent..]);
+                // A float DSP block always uses the integer quantizer when
+                // present, including output flushed from tempo/resampling.
+                if written != 0
+                    && self.first_dithered_frame.is_none()
+                    && (self.direct_output_dithered
+                        || (self.dither.is_some() && self.float_processing()))
+                {
+                    self.first_dithered_frame = Some(first);
+                }
+                self.output_sent += written * self.wire.frame_bytes();
                 if self.output_sent < self.output.len() {
                     break;
                 }
             }
             self.output.clear();
             self.output_sent = 0;
+            self.direct_output_dithered = false;
             if self.finalized {
                 self.producer.finish();
                 break;
@@ -901,6 +982,19 @@ impl Playback {
             return None;
         }
         self.session.as_ref().map(|session| session.wire)
+    }
+
+    /// DSP stages actually prepared and observed for the current output.
+    /// An unreleased paused stream keeps its most recent observations;
+    /// stop, release, or terminal failure has no current snapshot. Exact PCM,
+    /// DoP, and native DSD expose empty stage sets, not a hardware claim.
+    pub fn pcm_processing(&self) -> Option<PcmProcessingSnapshot> {
+        if self.released {
+            return None;
+        }
+        self.session
+            .as_ref()
+            .map(|session| session.pcm_processing(self.current.epoch))
     }
 
     /// Latest optional output observations for this open playback session.
@@ -1102,6 +1196,7 @@ impl Playback {
             self.current.status = PlaybackStatus::Playing;
         }
         let (stats, heard) = session.producer.position(self.output.delay_frames())?;
+        session.submitted_frames = stats.media_frames;
         if stats.complete {
             // A device may continue to report its fixed graph latency after
             // the source stops submitting frames. Its drain acknowledgment,
@@ -2288,9 +2383,17 @@ mod tests {
                 encoding,
             };
             assert_eq!(playback.negotiated_format(), Some(wire));
+            assert_eq!(
+                playback.pcm_processing().unwrap().prepared,
+                PcmStages::default()
+            );
             assert!(!playback.parametric_eq_active());
             assert!(!playback.convolver_active());
             let pos = playback.poll().unwrap();
+            assert_eq!(
+                playback.pcm_processing().unwrap().submitted,
+                PcmStages::default()
+            );
             assert_eq!(pos.rate_hz, 2_822_400);
             let mut visual = [9.0; 2];
             assert_eq!(
@@ -2496,7 +2599,16 @@ mod tests {
         assert!(!playback.parametric_eq_active());
         assert!(!playback.convolver_active());
         assert!(playback.set_gain(0.1).is_err());
+        assert_eq!(
+            playback.pcm_processing().unwrap().prepared,
+            PcmStages::default()
+        );
         playback.poll().unwrap();
+        playback.poll().unwrap();
+        assert_eq!(
+            playback.pcm_processing().unwrap().submitted,
+            PcmStages::default()
+        );
         playback.set_rate_override(Some(96_000)).unwrap();
         wait_eof(&mut playback);
         let trace = trace.lock().unwrap();
@@ -2528,6 +2640,18 @@ mod tests {
                     TrackRange::default(),
                 )
                 .unwrap();
+            let expected_mode = (integer && mode != DitherMode::Off).then_some(mode);
+            assert_eq!(
+                playback.pcm_processing().unwrap().prepared.dither,
+                expected_mode
+            );
+            playback.poll().unwrap();
+            assert_eq!(playback.pcm_processing().unwrap().submitted.dither, None);
+            playback.poll().unwrap();
+            assert_eq!(
+                playback.pcm_processing().unwrap().submitted.dither,
+                expected_mode
+            );
             wait_eof(&mut playback);
             let bytes = trace.lock().unwrap().wire.clone();
             assert_eq!(bytes.len(), 800);
@@ -2595,6 +2719,164 @@ mod tests {
             self.at += count as u64;
             Ok(count)
         }
+    }
+
+    #[test]
+    fn pcm_processing_reports_submitted_stages_after_format_preroll_only() {
+        let output = Harness {
+            quantum_frames: Some(96),
+            ..Harness::default()
+        };
+        let trace = output.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(output),
+            PlaybackOptions {
+                buffer_ms: 10,
+                pause_release: Duration::ZERO,
+                ..PlaybackOptions::default()
+            },
+        );
+        assert_eq!(playback.pcm_processing(), None);
+        playback.set_format_preroll_ms(1).unwrap();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 2,
+                    samples: vec![0.1; 200],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        wait_eof(&mut playback);
+        playback
+            .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -6 dB").unwrap()))
+            .unwrap();
+        playback.set_bs2b(Some(Bs2bPreset::Default)).unwrap();
+        playback
+            .set_convolver(Some(
+                FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
+            ))
+            .unwrap();
+        playback.set_rate_override(Some(96_000)).unwrap();
+        playback.set_pitch_tempo(1.0, 1.0).unwrap();
+        playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
+        let mut input = Vec::new();
+        for n in 0..8192 {
+            input.extend([(std::f32::consts::TAU * n as f32 / 48.0).sin() * 0.25, 0.0]);
+        }
+        playback
+            .play(
+                EntryId(2),
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 2,
+                    samples: input,
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        let prepared = PcmStages {
+            parametric_eq: true,
+            bs2b: true,
+            fir_convolver: true,
+            pitch_tempo: true,
+            resampler: true,
+            dither: None,
+        };
+        let open = playback.pcm_processing().unwrap();
+        assert_eq!(open.prepared, prepared);
+        assert_eq!(open.submitted, PcmStages::default());
+        assert_eq!(
+            (open.wire.rate, open.wire.encoding),
+            (96_000, WireEncoding::F32Le)
+        );
+        for _ in 0..16 {
+            assert_eq!(playback.poll().unwrap().position_frames, 0);
+            assert_eq!(playback.pcm_processing().unwrap(), open);
+            if trace.lock().unwrap().wire.len() == 96 * 8 {
+                break;
+            }
+        }
+        assert_eq!(trace.lock().unwrap().wire, [0; 96 * 8]);
+        assert!(playback.poll().unwrap().position_frames > 0);
+        assert_eq!(playback.pcm_processing().unwrap().submitted, prepared);
+
+        playback.seek(123).unwrap();
+        let seeked = playback.pcm_processing().unwrap();
+        assert_ne!(seeked.epoch, open.epoch);
+        assert_eq!(seeked.prepared, prepared);
+        assert_eq!(seeked.submitted, PcmStages::default());
+        for _ in 0..16 {
+            playback.poll().unwrap();
+            if playback.pcm_processing().unwrap().submitted == prepared {
+                break;
+            }
+        }
+        let active = playback.pcm_processing().unwrap();
+        assert_eq!(active.submitted, prepared);
+        playback.pause().unwrap();
+        assert_eq!(playback.pcm_processing(), Some(active));
+        playback.poll().unwrap();
+        assert_eq!(playback.pcm_processing(), None); // transport released
+        playback.resume().unwrap();
+        assert_ne!(playback.pcm_processing().unwrap().epoch, active.epoch);
+        assert_eq!(
+            playback.pcm_processing().unwrap().submitted,
+            PcmStages::default()
+        );
+        playback.stop().unwrap();
+        assert_eq!(playback.pcm_processing(), None);
+    }
+
+    #[test]
+    fn pcm_processing_dither_waits_for_the_first_narrowed_frame_at_the_output() {
+        let output = Harness {
+            quantum_frames: Some(100),
+            ..Harness::default()
+        };
+        let trace = output.trace.clone();
+        let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+        playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
+        playback.set_replaygain(
+            EntryId(2),
+            ReplayGain {
+                mode: ReplayGainMode::Track,
+                processing: ReplayGainProcessing::Gain,
+                missing_preamp_db: -6.0,
+                ..ReplayGain::default()
+            },
+            &TagMap::new(),
+        );
+        playback
+            .play_sequence(
+                Box::new(Silence16 { at: 0 }),
+                &[
+                    (EntryId(1), TrackRange::new(0, Some(200)).unwrap()),
+                    (EntryId(2), TrackRange::new(200, Some(400)).unwrap()),
+                ],
+            )
+            .unwrap();
+        let prepared = PcmStages {
+            dither: Some(DitherMode::NoiseShaped),
+            ..PcmStages::default()
+        };
+        for offset in [0, 100, 200] {
+            playback.poll().unwrap();
+            let snapshot = playback.pcm_processing().unwrap();
+            assert_eq!(snapshot.wire.encoding, WireEncoding::S16Le);
+            assert_eq!(snapshot.prepared, prepared);
+            assert_eq!(snapshot.submitted, PcmStages::default());
+            assert_eq!(trace.lock().unwrap().wire, vec![0; offset * 2]);
+        }
+        playback.poll().unwrap();
+        assert_eq!(playback.pcm_processing().unwrap().submitted, prepared);
+        assert!(trace.lock().unwrap().wire[400..].iter().any(|&b| b != 0));
+        wait_eof(&mut playback);
+        assert_eq!(playback.pcm_processing(), None);
     }
 
     #[test]
@@ -2959,8 +3241,10 @@ mod tests {
             .unwrap();
         playback.poll().unwrap();
         assert_eq!(playback.output_diagnostics(), observed);
+        assert!(playback.pcm_processing().is_some());
         assert!(playback.poll().is_err());
         assert_eq!(playback.negotiated_format(), None);
+        assert_eq!(playback.pcm_processing(), None);
         assert_eq!(playback.output_diagnostics(), OutputDiagnostics::default());
         assert_eq!(playback.last_output_failure_diagnostics(), observed);
         playback.stop().unwrap();

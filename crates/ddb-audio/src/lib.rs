@@ -29,8 +29,8 @@ pub use visual::{VisualRead, VisualWindow};
 
 mod playback;
 pub use playback::{
-    DsdMode, Playback, PlaybackError, PlaybackOptions, PlaybackPosition, PlaybackSegment,
-    PlaybackStatus,
+    DsdMode, PcmProcessingSnapshot, PcmStages, Playback, PlaybackError, PlaybackOptions,
+    PlaybackPosition, PlaybackSegment, PlaybackStatus,
 };
 
 mod fallback;
