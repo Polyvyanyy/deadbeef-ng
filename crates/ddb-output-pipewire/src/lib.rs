@@ -32,6 +32,7 @@ use std::{
 };
 
 mod diagnostics;
+mod routing_format;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const ITERATION: Duration = Duration::from_millis(8);
@@ -181,7 +182,9 @@ fn dsd_parameters(format: WireFormat) -> Option<(i32, i32, u32)> {
     Some((rate, interleave, order))
 }
 
-fn channel_positions(format: WireFormat) -> Option<[u32; spa::param::audio::MAX_CHANNELS]> {
+type Positions = [u32; spa::param::audio::MAX_CHANNELS];
+
+fn channel_positions(format: WireFormat) -> Option<Positions> {
     let speaker_order = [
         sys::SPA_AUDIO_CHANNEL_FL,
         sys::SPA_AUDIO_CHANNEL_FR,
@@ -225,8 +228,10 @@ fn channel_positions(format: WireFormat) -> Option<[u32; spa::param::audio::MAX_
     Some(positions)
 }
 
-fn format_pod(format: WireFormat) -> Result<Vec<u8>, OutputError> {
-    let positions = channel_positions(format).ok_or(OutputError::Unsupported(format))?;
+fn format_pod(format: WireFormat, route: Option<Positions>) -> Result<Vec<u8>, OutputError> {
+    let positions = route
+        .or_else(|| channel_positions(format))
+        .ok_or(OutputError::Unsupported(format))?;
     let properties = if let Some(pcm) = pcm_format(format.encoding) {
         if !(8_000..=768_000).contains(&format.rate) {
             return Err(OutputError::Unsupported(format));
@@ -260,7 +265,7 @@ fn format_pod(format: WireFormat) -> Result<Vec<u8>, OutputError> {
             Property::new(sys::SPA_FORMAT_AUDIO_interleave, Value::Int(interleave)),
             Property::new(sys::SPA_FORMAT_AUDIO_bitorder, Value::Id(Id(order))),
         ];
-        if format.channel_mask != 0 {
+        if route.is_some() || format.channel_mask != 0 {
             props.push(Property::new(
                 sys::SPA_FORMAT_AUDIO_position,
                 Value::ValueArray(ValueArray::Id(
@@ -285,7 +290,7 @@ fn format_pod(format: WireFormat) -> Result<Vec<u8>, OutputError> {
         .map_err(backend)
 }
 
-fn matches_format(format: WireFormat, pod: &Pod) -> bool {
+fn matches_format(format: WireFormat, pod: &Pod, route: Option<Positions>) -> bool {
     use spa::param::{
         format::{MediaSubtype, MediaType},
         format_utils::parse_format,
@@ -293,10 +298,10 @@ fn matches_format(format: WireFormat, pod: &Pod) -> bool {
     let Ok((MediaType::Audio, subtype)) = parse_format(pod) else {
         return false;
     };
-    let wanted = channel_positions(format);
+    let wanted = route.or_else(|| channel_positions(format));
     let channels = usize::from(format.channels);
     let positioned = |actual: &[u32]| {
-        format.channel_mask == 0
+        (route.is_none() && format.channel_mask == 0)
             || wanted.is_some_and(|positions| positions.get(..channels) == actual.get(..channels))
     };
     if let Some(raw) = pcm_format(format.encoding) {
@@ -433,8 +438,6 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         graph_rate,
         evidence,
     } = task;
-    let pod = format_pod(format)?;
-    let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
     let (loop_, core) = open_core()?;
     let mut props = properties! {
         "media.type" => "Audio",
@@ -478,6 +481,14 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         props.insert("channelmix.disable", "true");
         props.insert("node.lock-rate", "true");
     }
+    let route = match sink_id {
+        Some(id) if format.is_passthrough() || strict_pcm => {
+            routing_format::advertised_aux_lanes(&loop_, &core, id, format)?
+        }
+        _ => None,
+    };
+    let pod = format_pod(format, route)?;
+    let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
     let stream = pw::stream::StreamBox::new(&core, "deadbeef-rs", props).map_err(backend)?;
 
     // Separate registrations prevent RT and control callbacks from sharing
@@ -496,7 +507,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
             if id == sys::SPA_PARAM_Format {
                 has_param.set(pod.is_some());
                 verified.store(
-                    pod.is_some_and(|p| matches_format(format, p)),
+                    pod.is_some_and(|p| matches_format(format, p, route)),
                     Ordering::Release,
                 );
             }
@@ -561,7 +572,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     }
     stream.set_active(false).map_err(backend)?;
     let monitor = sink_id.and_then(|id| {
-        diagnostics::Monitor::new(&core, stream.node_id(), id, format, evidence.clone()).ok()
+        diagnostics::Monitor::new(&core, stream.node_id(), id, format, route, evidence.clone()).ok()
     });
     let _ = ready.send(Ok(()));
     let mut drain = None::<(Instant, Reply)>;
@@ -952,15 +963,16 @@ mod tests {
             channel_mask: 3,
             encoding: WireEncoding::S24PackedLe,
         };
-        let bytes = format_pod(wire).unwrap();
+        let bytes = format_pod(wire, None).unwrap();
         let pod = Pod::from_bytes(&bytes).unwrap();
-        assert!(matches_format(wire, pod));
+        assert!(matches_format(wire, pod, None));
         assert!(!matches_format(
             WireFormat {
                 encoding: WireEncoding::S24Le,
                 ..wire
             },
-            pod
+            pod,
+            None,
         ));
         let dsd = WireFormat {
             rate: 88_200,
@@ -970,8 +982,8 @@ mod tests {
             },
             ..wire
         };
-        let bytes = format_pod(dsd).unwrap();
-        assert!(matches_format(dsd, Pod::from_bytes(&bytes).unwrap()));
+        let bytes = format_pod(dsd, None).unwrap();
+        assert!(matches_format(dsd, Pod::from_bytes(&bytes).unwrap(), None));
         assert_eq!(
             dsd_parameters(dsd).map(|(rate, interleave, _)| (rate, interleave)),
             Some((352_800, -4))

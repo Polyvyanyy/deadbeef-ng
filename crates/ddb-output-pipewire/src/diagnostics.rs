@@ -1,4 +1,4 @@
-use super::{matches_format, WireFormat};
+use super::{matches_format, Positions, WireFormat};
 use pipewire::{self as pw, spa};
 use spa::{
     param::ParamType,
@@ -149,6 +149,7 @@ impl Monitor {
         stream_id: u32,
         sink_id: u32,
         format: WireFormat,
+        route: Option<Positions>,
         evidence: Arc<Evidence>,
     ) -> Result<Self, pw::Error> {
         use pw::types::ObjectType;
@@ -221,7 +222,8 @@ impl Monitor {
                             use pw::link::LinkState;
                             let accepted = match info.state() {
                                 LinkState::Paused | LinkState::Active => info.format().map(|pod| {
-                                    info.input_node_id() == sink_id && matches_format(format, pod)
+                                    info.input_node_id() == sink_id
+                                        && matches_format(format, pod, route)
                                 }),
                                 LinkState::Error(_) | LinkState::Unlinked => Some(false),
                                 _ => None,
