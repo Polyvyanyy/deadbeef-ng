@@ -1,6 +1,7 @@
 //! GTK front end. Only commands and immutable state cross into the player.
 #![forbid(unsafe_code)]
 
+mod abx;
 pub mod abx_control;
 mod appearance;
 mod artwork;
@@ -152,6 +153,7 @@ pub fn run_with_desktop_settings(
             files
                 .as_ref()
                 .is_some_and(|files| files.can_migrate_legacy()),
+            files.as_ref().and_then(|files| files.abx()).is_some(),
         ));
         hotkeys.install(&window);
         let transport = chrome::Transport::new(control.clone());

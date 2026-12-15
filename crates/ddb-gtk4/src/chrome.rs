@@ -88,6 +88,7 @@ pub fn menu(
     playlist_clipboard: bool,
     smart_playlists: bool,
     legacy_migration: bool,
+    blind_comparison: bool,
 ) -> gtk::PopoverMenuBar {
     let weak = window.downgrade();
     action(window, "quit-player", move || {
@@ -255,6 +256,9 @@ pub fn menu(
     ];
     if can_convert {
         track_actions.push(("Convert to WAV…", "win.convert-selection"));
+    }
+    if blind_comparison {
+        track_actions.push(("Blind Comparison…", "win.blind-comparison"));
     }
     track_actions.push(("Preferences…", "win.preferences"));
     section(&edit, &track_actions);

@@ -659,6 +659,7 @@ fn row_context(
     item: &gtk::ListItem,
     selection: glib::WeakRef<gtk::MultiSelection>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
+    abx: Option<Rc<crate::abx::Actions>>,
 ) {
     let cells_ref = cells.downgrade();
     let item = item.downgrade();
@@ -700,7 +701,24 @@ fn row_context(
             return;
         };
         let bookmarks = bookmarks.as_ref().filter(|actions| actions.for_row(&entry));
-        if actions.is_empty() && bookmarks.is_none() {
+        // A comparison clicked in a playlist menu uses exactly that pane's
+        // existing marks. Right-clicking an unmarked row may select it for
+        // ordinary context actions, but cannot silently redefine ABX.
+        let compare = abx.as_ref().and_then(|abx| {
+            let selection = selection.upgrade()?;
+            if !selection.is_selected(item.position()) {
+                return None;
+            }
+            let projection = selection.model().and_downcast::<Projection>()?;
+            if !projection.imp().fresh.get() {
+                return None;
+            }
+            let targets =
+                PlaylistPane::projected_comparison_targets(&selection, &projection.results())
+                    .ok()?;
+            Some((abx.clone(), targets))
+        });
+        if actions.is_empty() && bookmarks.is_none() && compare.is_none() {
             return;
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -719,7 +737,7 @@ fn row_context(
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        let has_track_actions = !actions.is_empty();
+        let has_track_actions = !actions.is_empty() || compare.is_some();
         for (title, _, action) in actions {
             let item = gtk::Button::with_label(title);
             item.set_has_frame(false);
@@ -734,6 +752,18 @@ fn row_context(
                 if let Some(popup) = weak.upgrade() {
                     popup.popdown();
                 }
+            });
+            menu.append(&item);
+        }
+        if let Some((abx, targets)) = compare {
+            let item = gtk::Button::with_label("Blind Comparison…");
+            item.set_has_frame(false);
+            let popup = popup.downgrade();
+            item.connect_clicked(move |_| {
+                if let Some(popup) = popup.upgrade() {
+                    popup.popdown();
+                }
+                abx.open(Ok(targets.clone()));
             });
             menu.append(&item);
         }
@@ -772,6 +802,7 @@ fn make_columns(
     source: &PlaylistModel,
     bound: Rc<RefCell<BoundRows>>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
+    abx: Option<Rc<crate::abx::Actions>>,
 ) -> Result<(gtk::Box, gtk::ListView), &'static str> {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("ddb-playlist-header");
@@ -828,7 +859,13 @@ fn make_columns(
                 cells.append(&column_label(column, size));
             }
         }
-        row_context(&cells, item, select_for_context.clone(), bookmarks.clone());
+        row_context(
+            &cells,
+            item,
+            select_for_context.clone(),
+            bookmarks.clone(),
+            abx.clone(),
+        );
         let item_ref = item.downgrade();
         let selection_ref = select_for_context.clone();
         let click = gtk::GestureClick::builder()
@@ -1115,13 +1152,14 @@ impl PlaylistPane {
         settings: &PlaylistSettings,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
-        Self::with_bookmarks(source, settings, None, None, activate)
+        Self::with_bookmarks(source, settings, None, None, None, activate)
     }
 
     pub(crate) fn with_bookmarks(
         source: &PlaylistModel,
         settings: &PlaylistSettings,
         bookmarks: Option<Rc<crate::bookmarks::Actions>>,
+        abx: Option<Rc<crate::abx::Actions>>,
         notice: Option<&gtk::Label>,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
@@ -1137,6 +1175,7 @@ impl PlaylistPane {
             source,
             bound.clone(),
             bookmarks,
+            abx,
         )?;
         let status = gtk::Label::builder()
             .xalign(0.0)
@@ -1418,6 +1457,42 @@ impl PlaylistPane {
         Some(entry)
     }
 
+    fn projected_comparison_targets(
+        selection: &gtk::MultiSelection,
+        data: &Results,
+    ) -> Result<Vec<crate::files::TrackActionTarget>, String> {
+        let ids = Self::bounded_selected(selection, data, 2).map_err(|()| {
+            "Mark just two tracks for comparison, or one to compare its EQ.".to_owned()
+        })?;
+        if ids.is_empty() {
+            return Err("Mark two tracks for comparison, or one to compare its EQ.".to_owned());
+        }
+        ids.into_iter()
+            .map(|id| {
+                let entry = data
+                    .positions
+                    .get(&id)
+                    .and_then(|position| data.entry(*position))
+                    .ok_or_else(|| {
+                        "Wait for the active playlist selection to finish updating.".to_owned()
+                    })?;
+                Ok(crate::files::TrackActionTarget {
+                    entry: id,
+                    key: entry.track.key.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn comparison_targets(
+        view: &gtk::ListView,
+        active_entries: &Arc<[Entry]>,
+    ) -> Result<Vec<crate::files::TrackActionTarget>, String> {
+        let (selection, projection) = Self::visible_selection(view, active_entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        Self::projected_comparison_targets(&selection, &projection.results())
+    }
+
     pub(crate) fn property_selection(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
@@ -1601,6 +1676,19 @@ mod tests {
             PlaylistPane::property_selection(&pane.view, &tab.entries),
             Ok(vec![EntryId(10), EntryId(12)])
         );
+        let before_comparison = pane.materialized_rows();
+        let abx = PlaylistPane::comparison_targets(&pane.view, &tab.entries).unwrap();
+        assert_eq!([abx[0].entry, abx[1].entry], [EntryId(10), EntryId(12)]);
+        assert_eq!(
+            abx[0].key, abx[1].key,
+            "identical source, distinct occurrences"
+        );
+        assert_eq!(pane.materialized_rows(), before_comparison);
+        marked.add(results.positions[&EntryId(11)]);
+        selection.set_selection(&marked, &mask);
+        assert!(PlaylistPane::comparison_targets(&pane.view, &tab.entries).is_err());
+        marked.remove(results.positions[&EntryId(11)]);
+        selection.set_selection(&marked, &mask);
         assert!(matches!(
             PlaylistPane::checked_selection(&pane.view, &tab.entries),
             Some(None)

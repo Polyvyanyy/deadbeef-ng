@@ -33,6 +33,7 @@ struct View {
     history: Rc<History>,
     bookmarks: Option<Rc<bookmarks::Actions>>,
     clipboard: Option<Rc<playlist_clipboard::Actions>>,
+    abx: Option<Rc<crate::abx::Actions>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
@@ -103,6 +104,19 @@ impl View {
             .playlist_with_focus()
             .ok_or("Show the active playlist first.")?;
         PlaylistPane::property_selection(&list, &tab.entries)
+    }
+
+    fn comparison_targets(&self) -> Result<Vec<crate::files::TrackActionTarget>, String> {
+        let state = self.player.snapshot();
+        let tab = state
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == state.active)
+            .ok_or("No active playlist.")?;
+        let list = self
+            .playlist_with_focus()
+            .ok_or("Show the active playlist first.")?;
+        PlaylistPane::comparison_targets(&list, &tab.entries)
     }
 
     fn clipboard_scope(&self, list: Option<&gtk::ListView>) -> Option<playlist_clipboard::Scope> {
@@ -340,6 +354,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 &view.model,
                 settings,
                 view.bookmarks.clone(),
+                view.abx.clone(),
                 view.notice.upgrade().as_ref(),
                 move |entry| {
                     let _ = player.try_command(Command::PlayEntry(entry.id));
@@ -547,6 +562,10 @@ pub fn surface(
         )),
         player,
         history,
+        abx: files
+            .as_ref()
+            .and_then(|service| service.abx())
+            .map(|service| crate::abx::Actions::new(window, notice, service)),
         clipboard: files
             .as_ref()
             .map(|service| playlist_clipboard::Actions::new(window, notice, service.clone())),
@@ -613,6 +632,17 @@ pub fn surface(
             notice,
             move || weak.upgrade().and_then(|view| view.selected_entry()),
         );
+    }
+    if let Some(abx) = &view.abx {
+        let weak = Rc::downgrade(&view);
+        let abx = abx.clone();
+        chrome::action(window, "blind-comparison", move || {
+            let captured = weak
+                .upgrade()
+                .ok_or_else(|| "The playlist has closed.".to_owned())
+                .and_then(|view| view.comparison_targets());
+            abx.open(captured);
+        });
     }
     if let Some(bookmarks) = &view.bookmarks {
         let weak = Rc::downgrade(&view);
