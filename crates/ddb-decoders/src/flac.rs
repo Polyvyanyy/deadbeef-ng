@@ -1,5 +1,6 @@
 //! Native FLAC frames with sample-accurate seeking and integer output.
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, Media};
+use md5::{Digest, Md5};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 
 fn bad() -> io::Error {
@@ -9,6 +10,105 @@ fn get<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     let mut b = [0; N];
     r.read_exact(&mut b)?;
     Ok(b)
+}
+
+/// Outcome of a FLAC STREAMINFO audio checksum check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlacMd5 {
+    /// The stream does not supply a digest. Audio frames are not
+    /// scanned in this case.
+    NotAvailable,
+    /// The complete decoded stream matches the stored digest.
+    Match { digest: [u8; 16], frames: u64 },
+    /// All frames decoded, but their combined digest did not match.
+    Mismatch {
+        expected: [u8; 16],
+        actual: [u8; 16],
+        frames: u64,
+    },
+}
+
+fn check_cancel(cancelled: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "FLAC checksum verification cancelled",
+        ));
+    }
+    Ok(())
+}
+
+/// Compare a native FLAC file's full original PCM with its STREAMINFO
+/// MD5. The source is rewound; playlist cuts, ReplayGain and any later
+/// PCM conversion do not affect the digest. Memory is bounded by
+/// frame-sized decode buffers and a small hashing buffer. No seek index is cached.
+///
+/// Cancellation is cooperative, including inside frame reads. It
+/// returns `Interrupted` and cannot preempt a blocking media read.
+/// Malformed metadata, invalid frame CRCs and truncation are I/O errors,
+/// not digest mismatches. A zero STREAMINFO digest is `NotAvailable`.
+pub fn verify_flac_md5(
+    mut source: Box<dyn Media>,
+    mut cancelled: impl FnMut() -> bool,
+) -> io::Result<FlacMd5> {
+    check_cancel(&mut cancelled)?;
+    if !source.is_seekable() {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "FLAC verification requires a seekable source",
+        ));
+    }
+    source.seek(SeekFrom::Start(0))?;
+    let mut decoder = Flac::open_with(source, false, &mut cancelled)?;
+    let expected = decoder.stream_md5;
+    if expected == [0; 16] {
+        return Ok(FlacMd5::NotAvailable);
+    }
+    let Encoding::S32 { valid_bits } = decoder.format.encoding else {
+        return Err(bad());
+    };
+    let width = usize::from(valid_bits).div_ceil(8);
+    let shift = 32 - valid_bits;
+    let mut frames = 0;
+    let mut hash = Md5::new();
+    let mut packed = [0; 4096];
+    while decoder.decode_block_with(false, &mut cancelled)? {
+        if decoder.block_start != frames {
+            return Err(bad());
+        }
+        // STREAMINFO hashes the original signed interleaved samples
+        // in little-endian order. Removing the output alignment with
+        // an arithmetic shift preserves sign padding above 20 bits.
+        for samples in decoder.block.chunks(packed.len() / width) {
+            check_cancel(&mut cancelled)?;
+            let bytes = &mut packed[..samples.len() * width];
+            for (sample, bytes) in samples.iter().zip(bytes.chunks_exact_mut(width)) {
+                bytes.copy_from_slice(&(*sample >> shift).to_le_bytes()[..width]);
+            }
+            hash.update(bytes);
+        }
+        frames = decoder.block_end;
+    }
+    if decoder.total.is_some_and(|known| known != frames) {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "FLAC ended before its declared sample count",
+        ));
+    }
+    check_cancel(&mut cancelled)?;
+    let actual = hash.finalize().into();
+    Ok(if actual == expected {
+        FlacMd5::Match {
+            digest: actual,
+            frames,
+        }
+    } else {
+        FlacMd5::Mismatch {
+            expected,
+            actual,
+            frames,
+        }
+    })
 }
 
 pub fn native_flac(source: &mut dyn Media) -> io::Result<bool> {
@@ -35,6 +135,7 @@ pub struct Flac {
     byte_pos: u64,
     file_size: Option<u64>,
     total: Option<u64>,
+    stream_md5: [u8; 16],
     fixed_block: usize,
     max_block: usize,
     index: Vec<(u64, u64)>,
@@ -46,6 +147,14 @@ pub struct Flac {
 
 impl Flac {
     pub fn open(source: Box<dyn Media>) -> io::Result<Self> {
+        Self::open_with(source, true, &mut || false)
+    }
+
+    fn open_with(
+        source: Box<dyn Media>,
+        seek_index: bool,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> io::Result<Self> {
         let file_size = source.byte_len();
         let limit = file_size.unwrap_or(u64::MAX);
         let mut r = BufReader::new(source);
@@ -56,7 +165,9 @@ impl Flac {
         let mut format = None;
         let (mut fixed_block, mut max_block, mut total) = (0, 0, None);
         let mut index = Vec::new();
+        let mut stream_md5 = [0; 16];
         loop {
+            check_cancel(cancelled)?;
             let [tag, a, b, c] = get(&mut r)?;
             let n = usize::from(a) * 65536 + usize::from(b) * 256 + usize::from(c);
             let next = pos
@@ -66,6 +177,7 @@ impl Flac {
             match tag & 127 {
                 0 if pos == 4 && n == 34 => {
                     let b = get::<34>(&mut r)?;
+                    stream_md5.copy_from_slice(&b[18..]);
                     let min_block = usize::from(u16::from_be_bytes([b[0], b[1]]));
                     max_block = usize::from(u16::from_be_bytes([b[2], b[3]]));
                     if min_block < 16 || max_block < min_block {
@@ -92,7 +204,7 @@ impl Flac {
                     format = Some(spec);
                 }
                 0 => return Err(bad()),
-                3 if n % 18 == 0 && index.is_empty() => {
+                3 if seek_index && n % 18 == 0 && index.is_empty() => {
                     if n / 18 > 1_000_000 {
                         return Err(bad());
                     }
@@ -127,6 +239,7 @@ impl Flac {
             byte_pos: pos,
             file_size,
             total,
+            stream_md5,
             fixed_block,
             max_block,
             index,
@@ -187,6 +300,15 @@ impl Flac {
     }
 
     fn decode_block(&mut self, cache_index: bool) -> io::Result<bool> {
+        self.decode_block_with(cache_index, &mut || false)
+    }
+
+    fn decode_block_with(
+        &mut self,
+        cache_index: bool,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> io::Result<bool> {
+        check_cancel(cancelled)?;
         let offset = self.byte_pos;
         if self.file_size == Some(offset) {
             return Ok(false);
@@ -196,7 +318,7 @@ impl Flac {
             return Ok(false);
         }
         let mut crc8 = Crc8(0);
-        let mut br = Bits::new(&mut self.r);
+        let mut br = Bits::new(&mut self.r, cancelled);
         br.crc(start[0]);
         let mut h = |byte: u8| {
             crc8.add(byte);
@@ -479,15 +601,17 @@ impl Crc8 {
 
 struct Bits<'a, R> {
     r: &'a mut R,
+    cancelled: &'a mut dyn FnMut() -> bool,
     pending: u8,
     remaining: u8,
     crc: u16,
     bytes: u64,
 }
 impl<'a, R: Read> Bits<'a, R> {
-    fn new(r: &'a mut R) -> Self {
+    fn new(r: &'a mut R, cancelled: &'a mut dyn FnMut() -> bool) -> Self {
         Self {
             r,
+            cancelled,
             pending: 0,
             remaining: 0,
             crc: 0,
@@ -501,6 +625,9 @@ impl<'a, R: Read> Bits<'a, R> {
         }
     }
     fn byte(&mut self) -> io::Result<u8> {
+        if self.bytes & 4095 == 0 {
+            check_cancel(self.cancelled)?;
+        }
         let [b] = get(self.r)?;
         self.crc(b);
         self.bytes += 1;

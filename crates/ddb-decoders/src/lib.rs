@@ -3,6 +3,7 @@
 
 mod aiff;
 mod flac;
+pub use flac::{verify_flac_md5, FlacMd5};
 mod lossless;
 mod mp4_trim;
 mod musepack;

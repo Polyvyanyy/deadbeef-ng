@@ -570,6 +570,7 @@ dependencies = [
  "crc32fast",
  "ddb-plugin-api",
  "encoding_rs",
+ "md-5",
  "oxideav-core",
  "oxideav-musepack",
  "oxideav-tta",
