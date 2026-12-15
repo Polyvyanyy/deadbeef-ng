@@ -52,6 +52,12 @@ context.properties = {
 
 Users should preserve other rates needed by their graph. The player must never create this file, change sink volume or restart PipeWire automatically. Non-unity gain needs a separate warning, not a clock-only remedy. See the [DoP 1.1 frame specification](https://dsd-guide.com/sites/default/files/white-papers/DoP_openStandard_1v1.pdf) for marker and payload order.
 
+### Transition pre-roll and device profiles
+
+After an output transition that changes the accepted sample rate or switches between PCM and native/DoP, an optional per-device 0–1000 ms pre-roll sends silence in the **new** transport before the first media sample. Zero preserves immediate start. Use exact PCM zeros or native DSD `0x69` silence in correctly ordered words. In DoP the silence is framed with the same continuous `0x05`/`0xFA` sequence and phase carried into the first media frame. Count pre-roll in transport frames, not the source/visible playback clock; do not advance source position, emit a premature track boundary, or duplicate data. Same-rate gapless transitions, underruns, and seeks without a physical format transition do not acquire a new delay. Cancel on stop/change and test pause/reopen, zero and worst-case bounds and rapid transitions in a private simulator. This protects against a class of DAC startup mutes, not a claim about any particular device.
+
+A per-device profile is keyed by backend and independently validated stable ID: exact named PipeWire sink or explicit ALSA hardware identity, not a transient numeric graph object or another backend's similarly spelled device. Store DSD transport selection, bit-perfect intent, pre-roll, PEQ/AutoEq preset, ReplayGain and preamp; preserve older global preferences as fallback where no exact profile exists. Apply the resolved profile on successful CLI or GUI device change. Re-confirm DoP for the exact destination; never copy confirmation from a different sink. Passthrough/bit-perfect continues to bypass conflicting PCM effects even if the preset stores them. An unavailable explicit output must be explained rather than silently swapping an unrelated profile onto the default device.
+
 ## DSP, analysis and visualization
 
 The PCM graph supports the 18-band EQ and per-track presets. Add parametric EQ with validated, bounded AutoEq/EqualizerAPO text import, BS2B crossfeed, and a FIR stage with bounded PCM WAV impulse loading. Parse and allocate off-thread; prebuild kernels and state, then publish at a safe boundary while keeping destruction off the RT thread. Test topology, impulse/dry/bypass behavior, reset after seek/track/rate change, and RT allocation freedom. No stage can appear in a native DSD or DoP graph.
@@ -64,11 +70,23 @@ The control plane has bounded submission and immutable snapshots; a version chan
 
 Use separate configuration, application state, cache and runtime paths. Write configuration and user exports atomically. Save uses the active tab's origin, if saving it in that format is supported. Save As explicitly chooses the destination and rebinds only after success. Non-native formats that cannot store sample ranges or rich tags require visible loss warnings. Prefer a private per-user IPC socket; shutdown stops intake, releases audio and stops workers, saves state, then removes the socket it owns. Exiting normally does not generate a crash marker.
 
+One shared quantization policy handles TPDF and noise-shaped dither when actually reducing precision to a narrower integer PCM format, both in playback and Converter. Do not dither F32, identical-width exact PCM, native DSD or DoP. When conversion is intentional, keep noise generation and error-feedback bounded per channel, saturate to the target width, and reset deterministically on the documented stream/seek boundaries. Test independent statistical/reference signals, gain/clipping boundaries and byte-exact bypass, not the mere presence of a setting.
+
+Track Spectrogram is an explicitly requested, bounded and cancellable background STFT, not a live audio-render callback. Display calibrated dB levels, real time/frequency axes in kHz, selectable logarithmic/linear mapping, and a Nyquist limit derived from the analysis sample rate. For native hi-res and DSD use a disclosed analysis decoder/rate capable of preserving the tested band; filtered or unmeasured ultrasonic data is not a measured bandwidth cutoff. Validate time-frequency geometry against known synthetic impulses/tones and a reference analyzer.
+
+ABX comparison uses two enabled sources or DSP presets at a common, synchronized media position on one verified output path. Apply measured LUFS or ReplayGain alignment on the comparison path only; never modify the normal playback config and never apply gain to a native/DoP bit-preserving path. Expose known A/B and randomized blind X (and complementary blind Y where offered), instant aligned switching within the supported pair, trial recording, and an exact one-sided binomial probability under independent guessing. Conceal identity in labels, waveform/path and UI history until reveal; report insufficient measurements, incompatible transports and insufficient trials as such, rather than claiming blindness or a result.
+
 ## Smart playlists and safe migration
 
 A Smart Playlist persists a bounded typed expression, e.g. `format IS "DSD"`, `sample_rate >= 96000`, `genre HAS "Jazz"`, `rating >= 4`. Evaluate a stable indexed library snapshot off the UI/RT threads; unknown metadata is not zero, and query parsing must not evaluate code, shell commands or raw SQL. Name the allowed fields/operators, expose parse errors, and keep dynamic membership distinct from manual edit/reorder and export of a snapshot.
 
 The migration wizard takes an explicitly selected old profile, can recognize `~/.config/deadbeef/config`, legacy `.dbpl`, columns, Title Formatting and EQ presets, and previews a typed import/skip/error plan before any new-profile writes. It never sets paths, executes commands, enables old plugins, overwrites old files, or copies credentials. Keep unknown and lossy fields visible; use bounded parsers and atomic writes; support synthetic fixtures and isolated XDG rehearsal.
+
+## Chapters and long-form playback
+
+Expand known embedded MKA, M4B, Opus and Ogg chapter structures into virtual playlist entries using the same source identity and half-open range model as CUE. Convert timestamps to the decoder clock once using checked arithmetic, respect multiple media streams/track IDs, preserve chapter text and order, and reject malformed, conflicting or out-of-file intervals without inventing time from tag names or extensions. Verify native fixture boundaries, direct chapter seek and continuous playback versus the whole source separately for every container family.
+
+Optional long-track Bookmark/Resume is separate from resuming the entire prior session. Store an explicit bookmark and a configured auto-save policy for sources beyond the chosen duration threshold, identified by stable source/stream/range and original clock. Restore coherently after rate conversion and seek; handle unknown length, EOF, changed source identity and ordinary short songs explicitly. Never overwrite a valid bookmark merely because an open attempt failed or a paused entry has not played. Provide create, resume and clear controls, persisted and exercised after restart.
 
 ## User interfaces and diagnostics
 
@@ -77,6 +95,10 @@ GTK shows a clickable live Signal Path with warnings and copyable guidance. Desi
 `deadbeef-rs --probe-audio` inventories PipeWire sinks and their advertised rates/DSD formats separately from an observed active route, and enumerates direct ALSA `hw:` PCM endpoints using `/proc/asound`. If the proc view or available read-only descriptors do not reveal `DSD_U32_*` support, report unknown rather than opening a playback stream or guessing. Do not claim device capability from the presence of a card or an ALSA enum.
 
 An optional `remote-api` Cargo feature is disabled in normal builds. Even with it compiled, no listener starts without explicit enablement. Bind loopback by default; LAN exposure requires explicit binding and authentication. Bound HTTP/WebSocket clients, messages and commands; do not grant filesystem, shell, arbitrary URL or unauthenticated playback control. Reuse the typed control interface, never touch the RT path, and keep the desktop/local IPC functional when compiled without the feature.
+
+Desktop sleep inhibition is opt-in. With `Playing`, own one relevant D-Bus ScreenSaver cookie or logind sleep inhibitor descriptor; release it reliably on pause, stop, disable, disconnect or process exit without affecting any other client's inhibitor. An unavailable session/host API is visible and does not break playback. Use fake bus endpoints and simulated lifecycle before any real desktop acceptance. Do not suspend the machine during a test.
+
+The final GTK acceptance audit [must pass](gtk4-acceptance.md) before final RPM creation. It maps every applicable matrix behavior and each implemented backend capability to a real discoverable GTK control and its typed handler, observed interaction and equivalent reference behavior, on an identified build. Headless CLI/packaging tools are not substitutes for corresponding GUI entry points where needed. Unknown/default-off desktop integrations can be exercised against a safe fake service; never run user shell commands, publish external scrobbles or perform unrelated external mutations to prove GUI coverage.
 
 ## Compatibility and verification
 
