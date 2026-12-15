@@ -285,6 +285,7 @@ struct State {
     queue_return: Option<EntryId>,
     from_queue: bool,
     stopped_at: Option<EntryId>,
+    terminal_retry: Option<EntryId>,
     resume: Option<ResumePosition>,
     restoring_saved: bool,
     failed: BTreeSet<EntryId>,
@@ -323,6 +324,7 @@ impl State {
             queue_return: None,
             from_queue: false,
             stopped_at: None,
+            terminal_retry: None,
             resume: None,
             restoring_saved: false,
             failed: BTreeSet::new(),
@@ -563,6 +565,7 @@ impl State {
 
     fn play(&mut self, entry: Entry, note: bool) {
         self.stopped_at = None;
+        self.terminal_retry = None;
         self.restoring_saved = false;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.entry = Some(entry.id);
@@ -600,6 +603,7 @@ impl State {
     }
 
     fn stop(&mut self) {
+        self.terminal_retry = None;
         self.restoring_saved = false;
         self.playhead.epoch = self.playhead.epoch.wrapping_add(1);
         self.playhead.status = PlaybackStatus::Stopped;
@@ -717,7 +721,8 @@ impl State {
 
     fn advance(&mut self, natural_end: bool) {
         let stopped_at = self.stopped_at.take();
-        let current = self.playhead.entry.or(stopped_at);
+        let retry = self.terminal_retry.take();
+        let current = self.playhead.entry.or(stopped_at).or(retry);
 
         // Deleted queue rows should not keep Stop After Queue armed past its last track.
         while self
@@ -863,7 +868,12 @@ impl State {
                     }
                 }
                 PlaybackStatus::Stopped => {
-                    if let Some((_, entry)) = self.resume.and_then(|saved| self.entry(saved.entry))
+                    if let Some(id) = self.terminal_retry.take() {
+                        if let Some((_, entry)) = self.entry(id) {
+                            self.play(entry, true);
+                        }
+                    } else if let Some((_, entry)) =
+                        self.resume.and_then(|saved| self.entry(saved.entry))
                     {
                         if self.queue.front().copied() == Some(entry.id) {
                             self.queue.pop_front();
@@ -1494,6 +1504,29 @@ impl Player {
         true
     }
 
+    /// Stop after a playback failure that must not trigger automatic fallback.
+    ///
+    /// Keep the selection and queue unchanged. A subsequent Play retries the
+    /// failed entry, if still present, without consuming the queue. A stale
+    /// epoch or an already stopped player is left untouched.
+    pub fn report_terminal_error(&self, epoch: u64, reason: impl Into<String>) -> bool {
+        let mut state = self.lock();
+        if state.playhead.epoch != epoch {
+            return false;
+        }
+        let Some(current) = state.playhead.entry else {
+            return false;
+        };
+        state.notify(Event::Failure {
+            request_id: RequestId(0),
+            reason: reason.into(),
+        });
+        state.stop();
+        state.terminal_retry = Some(current);
+        state.changed();
+        true
+    }
+
     /// Preview an uninterrupted sequential continuation without consuming the queue.
     pub fn continuous_next(&self, current: EntryId) -> Option<Entry> {
         let state = self.lock();
@@ -1976,6 +2009,82 @@ mod tests {
                 assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_error_stops_and_explicit_play_retries_without_consuming_queue() -> io::Result<()> {
+        let player = Player::new();
+        let songs = player.snapshot().active.unwrap();
+        let ids = insert_named(&player, songs, &["first.dsf", "second.flac"]);
+        let requests = player.create_tab("Requests")?;
+        let queued = insert_named(&player, requests, &["queued.flac"])[0];
+        player.apply(Command::PlayEntry(ids[0]))?;
+        player.apply(Command::Select {
+            tab: songs,
+            entries: ids.clone(),
+        })?;
+        player.enqueue(&[queued])?;
+        let epoch = player.snapshot().playhead.epoch;
+        let dsd = Format {
+            rate: 2_822_400,
+            channels: 2,
+            channel_mask: 0,
+            encoding: ddb_plugin_api::Encoding::DsdMsb,
+        };
+        assert!(player.report_source_format(epoch, dsd));
+        let before = player.snapshot();
+        let events = player.subscribe(8);
+
+        assert!(player.report_terminal_error(epoch, "selected output cannot play this format"));
+        let stopped = player.snapshot();
+        assert_ne!(stopped.playhead.epoch, epoch);
+        assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(stopped.playhead.entry, None);
+        assert_eq!(stopped.playhead.source_format, None);
+        assert_eq!(stopped.playing, None);
+        assert_eq!(stopped.active, before.active);
+        assert_eq!(stopped.tabs, before.tabs);
+        assert_eq!(stopped.queue.as_ref(), &[queued]);
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Failure {
+                request_id: RequestId(0),
+                reason: "selected output cannot play this format".into(),
+            })
+        );
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Changed {
+                version: stopped.version
+            })
+        );
+        assert!(!player.report_terminal_error(epoch, "stale output error"));
+        assert!(!player.report_terminal_error(stopped.playhead.epoch, "already stopped"));
+        assert!(!player.report_ended(epoch));
+        assert_eq!(events.try_iter().count(), 0);
+        assert_eq!(player.snapshot(), stopped);
+
+        // A new output configuration can explicitly retry the same source.
+        player.apply(Command::Play)?;
+        let retry = player.snapshot();
+        assert_eq!(retry.playhead.entry, Some(ids[0]));
+        assert_eq!(retry.playhead.status, PlaybackStatus::Buffering);
+        assert_eq!(retry.queue.as_ref(), &[queued]);
+        assert!(!player.report_terminal_error(epoch, "retired output"));
+        assert!(player.report_source_format(retry.playhead.epoch, dsd));
+        assert!(player.report_ready(retry.playhead.epoch, 176_400, Some(10_000), true));
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Playing);
+
+        // Ordinary errors still skip to the queue. A terminal error within that
+        // queue does not drop the interrupted playlist's continuation point.
+        assert!(player.report_error(retry.playhead.epoch, "ordinary decode error"));
+        let queue_epoch = player.snapshot().playhead.epoch;
+        assert_eq!(player.snapshot().playhead.entry, Some(queued));
+        assert!(player.report_terminal_error(queue_epoch, "terminal queued error"));
+        player.apply(Command::Play)?;
+        finish(&player, queued);
+        assert_eq!(player.snapshot().playhead.entry, Some(ids[1]));
         Ok(())
     }
 

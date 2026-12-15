@@ -424,6 +424,7 @@ impl Form {
                 Some(value.to_owned())
             },
             dsd,
+            pipewire_dop_confirmed: false,
             resume_previous: self.playback.resume.is_active(),
             resume_paused: self.playback.pause.is_active(),
             rg_source: selected(&RG_SOURCES, &self.playback.source),
@@ -830,6 +831,7 @@ mod tests {
             backend: AudioBackend::Null,
             device: None,
             dsd: DsdSetting::Auto,
+            pipewire_dop_confirmed: false,
             resume_previous: false,
             resume_paused: true,
             rg_source: ReplayGainSourceSetting::PlaybackOrder,

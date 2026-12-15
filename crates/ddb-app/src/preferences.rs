@@ -40,6 +40,46 @@ fn saved_options(prefs: &Preferences) -> PlaybackOptions {
     options
 }
 
+fn named_pipewire_sink(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+        && !name.starts_with('@')
+        && !name.bytes().all(|byte| byte.is_ascii_digit())
+        && !["default", "auto", "sysdefault"]
+            .iter()
+            .any(|alias| name.eq_ignore_ascii_case(alias))
+}
+
+fn confirmed_dop_sink(prefs: &Preferences) -> Option<&str> {
+    prefs
+        .components
+        .get("output")?
+        .get("pipewire_dop_device")?
+        .as_str()
+        .filter(|id| named_pipewire_sink(id))
+}
+
+fn validate_dsd_choice(
+    backend: Output,
+    mode: DsdMode,
+    device: Option<&str>,
+    confirmed: bool,
+) -> io::Result<()> {
+    if mode == DsdMode::Auto {
+        return Ok(());
+    }
+    let device =
+        device.ok_or_else(|| error("Native DSD and DoP require an explicit output device"))?;
+    match backend {
+        Output::PipeWire if !named_pipewire_sink(device) => Err(error("Select a named PipeWire sink, not a default or transient ID, for Native DSD or DoP")),
+        Output::PipeWire if mode == DsdMode::Dop && !confirmed => Err(error("DoP is not enabled for this PipeWire sink. Confirm that this exact endpoint supports DoP in Sound preferences")),
+        Output::Alsa if !device.starts_with("hw:") || device.len() <= 3 => Err(error("Native DSD and DoP require a direct ALSA hw: device")),
+        _ => Ok(()),
+    }
+}
+
 pub fn resume_requested(prefs: &Preferences) -> Option<bool> {
     let force_paused = prefs
         .core
@@ -165,11 +205,12 @@ pub fn audio_setup(
     } else {
         saved_options(prefs)
     };
-    if options.dsd_mode != DsdMode::Auto && options.device.is_none() {
-        return Err(error(
-            "Native DSD and DoP require an explicit output device",
-        ));
-    }
+    validate_dsd_choice(
+        backend,
+        options.dsd_mode,
+        options.device.as_deref(),
+        confirmed_dop_sink(prefs).is_some_and(|id| options.device.as_deref() == Some(id)),
+    )?;
     Ok((backend, options))
 }
 
@@ -223,6 +264,8 @@ mod gtk_settings {
         pub fn load(&self) -> io::Result<PreferencesSnapshot> {
             let prefs = Preferences::load(&self.path)?;
             let audio = saved_options(&prefs);
+            let pipewire_dop_confirmed =
+                confirmed_dop_sink(&prefs).is_some_and(|id| audio.device.as_deref() == Some(id));
             let replay = ReplayPreferences::load(&prefs);
             let enabled = |component: &str, name: &str, default: bool| {
                 prefs
@@ -248,6 +291,7 @@ mod gtk_settings {
                         DsdMode::Native => DsdSetting::Native,
                         DsdMode::Dop => DsdSetting::Dop,
                     },
+                    pipewire_dop_confirmed,
                     resume_previous: resume_requested(&prefs).is_some(),
                     resume_paused: prefs
                         .core
@@ -307,15 +351,17 @@ mod gtk_settings {
             if output == Output::Null && device.is_some_and(|name| name != "null") {
                 return Err(error("The software output only accepts its null device"));
             }
-            if values.dsd != DsdSetting::Auto
-                && (!cfg!(feature = "dsd")
-                    || output != Output::Alsa
-                    || !device.is_some_and(|name| name.starts_with("hw:") && name.len() > 3))
-            {
+            let dsd_mode = match values.dsd {
+                DsdSetting::Auto => DsdMode::Auto,
+                DsdSetting::Native => DsdMode::Native,
+                DsdSetting::Dop => DsdMode::Dop,
+            };
+            if dsd_mode != DsdMode::Auto && (!cfg!(feature = "dsd") || output == Output::Null) {
                 return Err(error(
-                    "Native DSD and DoP require an explicitly selected direct ALSA hw: device",
+                    "Native DSD and DoP require a DSD-enabled build and a hardware output backend",
                 ));
             }
+            validate_dsd_choice(output, dsd_mode, device, values.pipewire_dop_confirmed)?;
             if [values.rg_preamp_db, values.rg_missing_preamp_db]
                 .iter()
                 .any(|db| !(-12.0..=12.0).contains(db))
@@ -327,6 +373,15 @@ mod gtk_settings {
             prefs.set(Some("output"), "backend", backend.into());
             prefs.set(Some("output"), "device_backend", key(output).into());
             prefs.set(Some("output"), "device", device.unwrap_or_default().into());
+            let confirmed = if output == Output::PipeWire
+                && dsd_mode == DsdMode::Dop
+                && values.pipewire_dop_confirmed
+            {
+                device.unwrap_or_default()
+            } else {
+                ""
+            };
+            prefs.set(Some("output"), "pipewire_dop_device", confirmed.into());
             prefs.set(
                 Some("output"),
                 "dsd_mode",
@@ -563,6 +618,49 @@ mod gtk_settings {
             invalid.device = Some("plughw:0,0".into());
             assert!(after.save(invalid).is_err());
             assert_eq!(Preferences::load(&path)?, prefs);
+            Ok(())
+        }
+
+        #[cfg(all(feature = "pipewire", feature = "dsd"))]
+        #[test]
+        fn pipewire_forced_dsd_needs_an_exact_endpoint_and_dop_confirmation() -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("preferences.json");
+            let store = Settings::new(path.clone(), Output::PipeWire);
+            let mut settings = store.load()?.values;
+            settings.backend = AudioBackend::PipeWire;
+            settings.dsd = DsdSetting::Native;
+            for alias in ["default", "@DEFAULT_AUDIO_SINK@", "1234", ""] {
+                settings.device = Some(alias.into());
+                assert!(store.save(settings.clone()).is_err());
+            }
+            settings.device = Some("test.output.dsd".into());
+            settings.pipewire_dop_confirmed = false;
+            store.save(settings.clone())?;
+            assert_eq!(
+                audio_setup(None, &Preferences::load(&path)?)?.1.dsd_mode,
+                DsdMode::Native
+            );
+
+            settings.dsd = DsdSetting::Dop;
+            assert!(store.save(settings.clone()).is_err());
+            settings.pipewire_dop_confirmed = true;
+            store.save(settings.clone())?;
+            let mut prefs = Preferences::load(&path)?;
+            let (backend, options) = audio_setup(None, &prefs)?;
+            assert_eq!(backend, Output::PipeWire);
+            assert_eq!(options.dsd_mode, DsdMode::Dop);
+            assert_eq!(options.device.as_deref(), Some("test.output.dsd"));
+            prefs.set(Some("output"), "device", "changed.output".into());
+            assert!(audio_setup(None, &prefs).is_err());
+
+            settings.dsd = DsdSetting::Auto;
+            store.save(settings)?;
+            assert!(!store.load()?.values.pipewire_dop_confirmed);
+            assert_eq!(
+                audio_setup(None, &Preferences::load(&path)?)?.1.dsd_mode,
+                DsdMode::Auto
+            );
             Ok(())
         }
     }

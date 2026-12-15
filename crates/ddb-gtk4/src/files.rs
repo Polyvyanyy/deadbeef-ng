@@ -111,6 +111,8 @@ pub struct PreferencesValues {
     pub backend: AudioBackend,
     pub device: Option<String>,
     pub dsd: DsdSetting,
+    /// The user vouched for DoP on the exact configured PipeWire device.
+    pub pipewire_dop_confirmed: bool,
     pub resume_previous: bool,
     pub resume_paused: bool,
     pub rg_source: ReplayGainSourceSetting,

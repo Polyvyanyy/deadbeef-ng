@@ -23,8 +23,8 @@ pub fn start(
     replaygain: crate::preferences::ReplayPreferences,
     headless: bool,
 ) -> io::Result<JoinHandle<()>> {
-    let output = output(kind)?;
-    let pcm_dsd = matches!(options.dsd_mode, DsdMode::Auto);
+    let output = output(kind, &options)?;
+    let dsd_mode = options.dsd_mode;
     let events = player.subscribe(128);
     thread::Builder::new()
         .name("playback-control".into())
@@ -34,17 +34,22 @@ pub fn start(
                 stop,
                 events,
                 Playback::new(output, options),
-                pcm_dsd,
+                dsd_mode,
                 replaygain,
                 headless,
             );
         })
 }
 
-fn output(kind: Output) -> io::Result<Box<dyn AudioOutput>> {
+fn output(kind: Output, _options: &PlaybackOptions) -> io::Result<Box<dyn AudioOutput>> {
     Ok(match kind {
         #[cfg(feature = "pipewire")]
-        Output::PipeWire => Box::new(ddb_output_pipewire::PipeWireOutput::default()),
+        Output::PipeWire => {
+            let mut output = ddb_output_pipewire::PipeWireOutput::default();
+            // audio_setup has verified the opt-in for this exact sink.
+            output.allow_dop = _options.dsd_mode == DsdMode::Dop && _options.device.is_some();
+            Box::new(output)
+        }
         #[cfg(feature = "alsa")]
         Output::Alsa => Box::new(ddb_output_alsa::AlsaOutput::default()),
         #[cfg(feature = "null-output")]
@@ -121,7 +126,7 @@ fn drive(
     stop: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     mut audio: Playback,
-    pcm_dsd: bool,
+    dsd_mode: DsdMode,
     replaygain: crate::preferences::ReplayPreferences,
     headless: bool,
 ) {
@@ -132,8 +137,6 @@ fn drive(
     let mut natural_epoch = None;
     let mut divisor = 1u64;
     let mut source_format = None;
-    #[cfg(not(feature = "dsd"))]
-    let _ = pcm_dsd;
     while !stop.load(Ordering::Acquire) {
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
@@ -169,7 +172,7 @@ fn drive(
                     );
                     divisor = 1;
                     #[cfg(feature = "dsd")]
-                    let (decoder, segments) = if pcm_dsd
+                    let (decoder, segments) = if dsd_mode == DsdMode::Auto
                         && decoder.format().encoding == ddb_plugin_api::Encoding::DsdMsb
                     {
                         let rate = decoder.format().rate;
@@ -336,8 +339,25 @@ fn drive(
         })();
         if let Err(error) = result {
             let _ = audio.stop();
-            let reason = error.to_string();
-            if player.report_error(head.epoch, reason.clone()) && headless {
+            let forced_dsd = dsd_mode != DsdMode::Auto
+                && source_format
+                    .is_some_and(|fmt| fmt.encoding == ddb_plugin_api::Encoding::DsdMsb);
+            let reason = if forced_dsd {
+                let mode = if dsd_mode == DsdMode::Native {
+                    "Native DSD"
+                } else {
+                    "DoP"
+                };
+                format!("{mode} failed on the selected output: {error}. PCM fallback is disabled for this mode.")
+            } else {
+                error.to_string()
+            };
+            let reported = if forced_dsd {
+                player.report_terminal_error(head.epoch, reason.clone())
+            } else {
+                player.report_error(head.epoch, reason.clone())
+            };
+            if reported && headless {
                 eprintln!("deadbeef-rs: playback failed: {reason}");
             }
         }
