@@ -89,6 +89,17 @@ impl Dir {
         })
     }
 
+    fn explain(&self, error: io::Error) -> io::Error {
+        let anchor = format!("/proc/self/fd/{}/", self.open.as_raw_fd());
+        let display = format!("{}/", self.display.display());
+        let message = error.to_string();
+        if message.contains(&anchor) {
+            io::Error::new(error.kind(), message.replace(&anchor, &display))
+        } else {
+            error
+        }
+    }
+
     fn anchor(&self) -> io::Result<PathBuf> {
         let actual = fs::symlink_metadata(&self.display)?;
         if !actual.is_dir() || (actual.dev(), actual.ino()) != self.node {
@@ -233,7 +244,8 @@ impl Converter {
         }
         // Recheck *all* inputs/destinations and the source signatures before
         // workers write anything; each actual open still checks its same FD.
-        let _ = ddb_converter::preflight_wav(&jobs, prepared.preset, &|key| prepared.open(key))?;
+        let _ = ddb_converter::preflight_wav(&jobs, prepared.preset, &|key| prepared.open(key))
+            .map_err(|error| prepared.folder.explain(error))?;
         let results = ddb_converter::batch_wav_with_preset_and_metadata(
             &jobs,
             prepared.preset,
@@ -242,7 +254,8 @@ impl Converter {
             cancel,
             |_, _| {},     // Batch status is indeterminate; no fabricated percentage.
             |_, _| Ok(()), // This UI scope exports audio, not tags or artwork.
-        )?;
+        )
+        .map_err(|error| prepared.folder.explain(error))?;
         let mut result = Summary {
             written: Vec::new(),
             failures: Vec::new(),
@@ -255,7 +268,9 @@ impl Converter {
                 }
                 Ok(Outcome::Skipped) => result.failures.push(format!("{name}: output skipped")),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => result.cancelled = true,
-                Err(err) => result.failures.push(format!("{name}: {err}")),
+                Err(err) => result
+                    .failures
+                    .push(format!("{name}: {}", prepared.folder.explain(err))),
             }
         }
         Ok(result)
@@ -295,6 +310,7 @@ impl Prepared {
 
     fn preview(&self) -> io::Result<Vec<WavOutputPlan>> {
         ddb_converter::preflight_wav(&self.jobs()?, self.preset, &|key| self.open(key))
+            .map_err(|error| self.folder.explain(error))
     }
 }
 
@@ -389,9 +405,14 @@ mod tests {
         assert!(converter
             .run(&player, ticket, &AtomicBool::new(false))
             .is_err());
-        assert!(converter
+        let refused = converter
             .preview(&player, rows, &output, WavPreset::Preserve)
-            .is_err());
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(output.to_str().unwrap()) && !refused.contains("/proc/self/fd/"),
+            "{refused}"
+        );
         assert_eq!(fs::read(input)?, bytes);
         Ok(())
     }
