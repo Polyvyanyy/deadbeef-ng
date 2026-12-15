@@ -6,8 +6,9 @@ use ddb_core::{
     bookmarks::Observation as BookmarkEvent,
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
-    Control, Event, PlaybackStatus, Player, SignalBackend, SignalDither, SignalDsp,
-    SignalDspStages, SignalPath, SignalProcessing, SignalReplayGain, Snapshot, SourceCodec,
+    Control, CrossFileCueCompletion, Event, PlaybackStatus, Player, SignalBackend, SignalDither,
+    SignalDsp, SignalDspStages, SignalPath, SignalProcessing, SignalReplayGain, Snapshot,
+    SourceCodec,
 };
 #[cfg(feature = "dsd")]
 use ddb_plugin_api::DecoderFactory;
@@ -509,6 +510,11 @@ fn drive(
     let mut gain = None;
     let mut position = None;
     let mut natural_epoch = None;
+    let mut cross_tail: Option<crate::cross_file_cue::Transition> = None;
+    let mut consumed_cross_tail: Option<crate::cross_file_cue::Consumed> = None;
+    let mut deferred_cross_end = false;
+    let mut recover_cross_seek = None;
+    let mut applied_seek: Option<(u64, u64)> = None;
     let mut divisor = 1u64;
     let mut source_format = None;
     let mut source_codec = None;
@@ -543,20 +549,16 @@ fn drive(
         }
         #[cfg(feature = "gtk4")]
         let mut resume_reply: Option<BookmarkReply> = None;
-        let seek = events
-            .try_iter()
-            .take(128)
-            .filter_map(|event| match event {
-                Event::Seeked {
-                    epoch,
-                    position_frames,
-                } if epoch == head.epoch => Some(position_frames),
-                _ => None,
-            })
-            .last();
+        // Seek events are advisory and can be coalesced or dropped. A
+        // same-epoch seek must be honored before an outgoing lead-in poll.
+        events.try_iter().take(128).for_each(drop);
+        let seek = player
+            .latest_seek(head.epoch)
+            .filter(|(sequence, _)| applied_seek != Some((head.epoch, *sequence)));
+        let mut cross_error_is_terminal = cross_tail.is_some();
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             if epoch != Some(head.epoch) {
-                let _ = audio.stop();
+                audio.stop()?;
                 if !configured_overrides.is_empty() {
                     // No session after stop: clear only exact entries configured
                     // for the old plan. This bounded poll cannot decode frames.
@@ -576,7 +578,19 @@ fn drive(
                 position = None;
                 source_format = None;
                 source_codec = None;
+                cross_tail = None;
+                deferred_cross_end = false;
+                let drained_tail = consumed_cross_tail.take();
+                let recovery = recover_cross_seek.take() == Some(head.epoch);
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
+                    let resume_from_tail =
+                        drained_tail.filter(|tail| tail.targets(head.epoch, id, track));
+                    cross_error_is_terminal = recovery || resume_from_tail.is_some();
+                    let cross_candidate = if recovery || seek.is_some() {
+                        None
+                    } else {
+                        crate::cross_file_cue::prepare(player, &snapshot, id, track)
+                    };
                     #[cfg(feature = "gtk4")]
                     let prepared = requested_resume.take().map(|resume| {
                         resume_reply = Some(resume.reply);
@@ -599,7 +613,15 @@ fn drive(
                             },
                             Some(native),
                         ),
-                        None => (open_observed(track, bookmarks.is_some())?, None),
+                        None => (
+                            open_observed(
+                                track,
+                                bookmarks.is_some()
+                                    || cross_candidate.is_some()
+                                    || resume_from_tail.is_some(),
+                            )?,
+                            None,
+                        ),
                     };
                     let ObservedDecoder {
                         decoder,
@@ -621,8 +643,9 @@ fn drive(
                         }
                     }
                     if seekable {
-                        bookmark_input =
-                            metadata.map(|metadata| (metadata, decoder.total_frames()));
+                        if let Some(metadata) = metadata.as_ref().filter(|_| bookmarks.is_some()) {
+                            bookmark_input = Some((metadata.clone(), decoder.total_frames()));
+                        }
                     }
                     if signal.mode != DsdMode::Auto
                         && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb)
@@ -647,13 +670,34 @@ fn drive(
                             "This bit-perfect profile would convert DSD to PCM. Select Native DSD or confirmed DoP, or disable bit-perfect",
                         ).into());
                     }
-                    let segments = plan(
+                    let mut segments = plan(
                         player,
                         &snapshot,
                         id,
                         track,
                         natural_epoch == Some(head.epoch),
                     );
+                    if let Some(tail) = resume_from_tail {
+                        let program = tail
+                            .program(metadata.as_ref())
+                            .filter(|program| {
+                                *program == track.key.range
+                                    && seekable
+                                    && format.rate == tail.program_rate()
+                                    && format.encoding != Encoding::DsdMsb
+                                    && decoder.total_frames().is_some_and(|end| program.end.is_some_and(|stop| stop <= end))
+                            })
+                            .ok_or_else(|| io::Error::other(
+                                "The incoming CUE file changed after the lead-in. Re-import the sheet before playing it.",
+                            ))?;
+                        // The previous path already played the authored gap.
+                        // Pin the reviewed INDEX 01, even if the current sheet
+                        // would now supply a different INDEX 00 on this source.
+                        if let Some(first) = segments.first_mut() {
+                            first.range = program;
+                            first.pregap_frames = 0;
+                        }
+                    }
                     divisor = 1;
                     #[cfg(feature = "dsd")]
                     let (decoder, segments) = if signal.mode == DsdMode::Auto
@@ -716,19 +760,46 @@ fn drive(
                             }
                         }
                     }
-                    let restored = if let Some(native) = bookmark_target {
+                    let restored = if recovery && seekable {
+                        // An explicit seek is allowed to land exactly on EOF,
+                        // unlike a remembered start position from a previous run.
+                        let mapped = rescale_frames(
+                            seek.map_or(head.position_frames, |(_, target)| target),
+                            head.rate_hz,
+                            rate,
+                        );
+                        len.map_or(mapped, |len| mapped.min(len))
+                    } else if let Some(native) = bookmark_target {
                         presentation_bookmark(native, track.key.range.start, divisor, len)
                     } else if seekable {
-                        resume_frame(head.position_frames, head.rate_hz, rate, len)
+                        resume_frame(
+                            seek.map_or(head.position_frames, |(_, target)| target),
+                            head.rate_hz,
+                            rate,
+                            len,
+                        )
                     } else {
                         0
                     };
-                    audio.play_segments(decoder, &segments)?;
+                    let absolute = origin.saturating_add(restored);
+                    if recovery {
+                        // The drain released A. Open the replacement at the
+                        // accepted cursor, without a discarded stream or a
+                        // shortened plan that rejects a later backward seek.
+                        audio.play_segments_from(decoder, &segments, absolute)?;
+                    } else {
+                        audio.play_segments(decoder, &segments)?;
+                    }
                     if let (Some(source), Some(wire)) = (source_format, audio.negotiated_format()) {
                         profile.processing_for(source, wire)?;
                     }
-                    if restored != 0 {
-                        audio.seek(origin.saturating_add(restored))?;
+                    if !recovery && restored != 0 {
+                        audio.seek(absolute)?;
+                    }
+                    if let Some(candidate) = cross_candidate {
+                        if candidate.arm(&mut audio, seekable, metadata.as_ref()) {
+                            cross_tail = Some(candidate);
+                        }
                     }
                     if !player.report_ready(head.epoch, rate, len, seekable) {
                         audio.stop()?;
@@ -747,6 +818,9 @@ fn drive(
                         {
                             bookmark.begin(head.epoch, track, format, *total, Some(metadata));
                         }
+                    }
+                    if let Some((sequence, _)) = seek {
+                        applied_seek = Some((head.epoch, sequence));
                     }
                     if restored != head.position_frames {
                         player.report_position(head.epoch, restored);
@@ -772,7 +846,44 @@ fn drive(
                     }
                     paused = wants_pause;
                 }
-                let current = audio.poll()?;
+                if let Some((sequence, relative)) =
+                    seek.filter(|(sequence, _)| applied_seek != Some((head.epoch, *sequence)))
+                {
+                    // An old EOF cannot consume the newly-seeked epoch. If
+                    // its hardware handle was already released on drain,
+                    // reopen the same A program at Core's accepted position.
+                    if deferred_cross_end {
+                        cross_tail = None;
+                        deferred_cross_end = false;
+                        recover_cross_seek = Some(head.epoch);
+                        epoch = None;
+                        return Ok(());
+                    }
+                    cross_tail = None;
+                    audio.seek(
+                        track
+                            .key
+                            .range
+                            .start
+                            .div_ceil(divisor)
+                            .saturating_add(relative),
+                    )?;
+                    applied_seek = Some((head.epoch, sequence));
+                    if let Some(format) = source_format {
+                        player.report_decoded_source(head.epoch, format, source_codec);
+                    }
+                    if let Some(bookmark) = &mut bookmarks {
+                        bookmark.position(head.epoch, relative, divisor, true);
+                    }
+                    position = None;
+                }
+                let current = if let Some(tail) = &cross_tail {
+                    audio.poll_with_outgoing_pcm_tail(|_, candidate| {
+                        tail.allows(player, candidate)
+                    })?
+                } else {
+                    audio.poll()?
+                };
                 if !current.ended && (current.entry.is_none() || current.entry == head.entry) {
                     signal.observe(
                         player,
@@ -787,23 +898,7 @@ fn drive(
                         h.volume_writable = current.volume_writable
                     });
                 }
-                if let Some(relative) = seek {
-                    audio.seek(
-                        track
-                            .key
-                            .range
-                            .start
-                            .div_ceil(divisor)
-                            .saturating_add(relative),
-                    )?;
-                    if let Some(format) = source_format {
-                        player.report_decoded_source(head.epoch, format, source_codec);
-                    }
-                    if let Some(bookmark) = &mut bookmarks {
-                        bookmark.position(head.epoch, relative, divisor, true);
-                    }
-                    position = None;
-                } else if current.entry != head.entry && current.entry.is_some() {
+                if current.entry != head.entry && current.entry.is_some() {
                     // The sink has crossed a boundary without reopening the decoder.
                     // Keep its queued PCM only while core still chooses that same row.
                     let mut expected = head.epoch;
@@ -887,7 +982,29 @@ fn drive(
                     if let Some(bookmark) = &mut bookmarks {
                         bookmark.event(BookmarkEvent::Ended);
                     }
-                    if player.report_ended(head.epoch) {
+                    let drained = audio.outgoing_pcm_tail_drained(current.epoch);
+                    if let Some(tail) = &cross_tail {
+                        deferred_cross_end = true;
+                        match tail.complete(player) {
+                            CrossFileCueCompletion::Natural { epoch } => {
+                                natural_epoch = Some(epoch);
+                                // Successful delivery of the logical A
+                                // program is not evidence that its optional
+                                // tail was admitted or actually drained.
+                                let tail = cross_tail.take();
+                                consumed_cross_tail =
+                                    tail.filter(|_| drained).map(|tail| tail.consumed(epoch));
+                            }
+                            CrossFileCueCompletion::Other { .. } => {
+                                cross_tail = None;
+                                natural_epoch = None;
+                            }
+                            CrossFileCueCompletion::Paused | CrossFileCueCompletion::Stale => {
+                                // Never report the stale EOF as ordinary.
+                                // Resume or a same-epoch Seek may arrive next.
+                            }
+                        }
+                    } else if player.report_ended(head.epoch) {
                         natural_epoch = Some(player.snapshot().playhead.epoch);
                     }
                 } else {
@@ -941,7 +1058,8 @@ fn drive(
             } else {
                 error.to_string()
             };
-            let reported = if forced_dsd || profile.profile().bit_perfect {
+            let reported = if forced_dsd || cross_error_is_terminal || profile.profile().bit_perfect
+            {
                 player.report_terminal_error(head.epoch, reason.clone())
             } else {
                 player.report_error(head.epoch, reason.clone())
@@ -1393,6 +1511,250 @@ mod playback_start_tests {
             });
         assert_eq!(segments[0].range.start, 49_280);
         Ok(())
+    }
+
+    #[cfg(feature = "null-output")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AtDrain {
+        Advance,
+        Pause,
+        Seek,
+    }
+
+    #[cfg(feature = "null-output")]
+    fn cross_file_cue_handoff(at_drain: AtDrain) -> io::Result<()> {
+        use ddb_core::{config::Preferences, Command, ImportOptions, SeekTarget};
+        use ddb_plugin_api::{OutputDevice, OutputError, Render};
+        use std::{fs, path::Path, sync::Mutex, time::Instant};
+
+        type Streams = Arc<Mutex<Vec<(WireFormat, Vec<u8>)>>>;
+
+        struct Recorded {
+            null: ddb_output_null::NullOutput,
+            format: Option<WireFormat>,
+            finished: Streams,
+            on_first_drain: Option<(Arc<Player>, AtDrain)>,
+        }
+
+        impl AudioOutput for Recorded {
+            fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+                self.null.devices()
+            }
+
+            fn open(
+                &mut self,
+                device: Option<&str>,
+                format: WireFormat,
+            ) -> Result<(), OutputError> {
+                self.null.open(device, format)?;
+                self.format = Some(format);
+                Ok(())
+            }
+
+            fn start(&mut self, render: Box<dyn Render>) -> Result<(), OutputError> {
+                self.null.start(render)
+            }
+
+            fn set_active(&mut self, active: bool) -> Result<(), OutputError> {
+                self.null.set_active(active)
+            }
+
+            fn delay_frames(&self) -> u64 {
+                self.null.delay_frames()
+            }
+
+            fn drain(&mut self) -> Result<(), OutputError> {
+                if let Some((player, action)) = self.on_first_drain.take() {
+                    let command = match action {
+                        AtDrain::Advance => None,
+                        AtDrain::Pause => Some(Command::Pause),
+                        AtDrain::Seek => Some(Command::Seek {
+                            epoch: player.snapshot().playhead.epoch,
+                            target: SeekTarget::AbsoluteFrames(640),
+                        }),
+                    };
+                    if let Some(command) = command {
+                        player
+                            .apply(command)
+                            .map_err(|err| OutputError::Backend(err.to_string()))?;
+                    }
+                }
+                self.null.drain()
+            }
+
+            fn stop(&mut self) -> Result<(), OutputError> {
+                if let Some(format) = self.format.take() {
+                    self.finished
+                        .lock()
+                        .unwrap()
+                        .push((format, self.null.captured().to_vec()));
+                }
+                self.null.stop()
+            }
+
+            fn poll_error(&mut self) -> Option<OutputError> {
+                self.null.pump(256).err()
+            }
+        }
+
+        fn wave(path: &Path, rate: u32, count: u32, offset: i16) -> io::Result<Vec<u8>> {
+            let mut raw = Vec::new();
+            for frame in 0..count {
+                raw.extend_from_slice(&(offset + (frame % 251) as i16).to_le_bytes());
+            }
+            let n = raw.len() as u32;
+            let mut wave = b"RIFF".to_vec();
+            wave.extend_from_slice(&(36 + n).to_le_bytes());
+            wave.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            wave.extend_from_slice(&rate.to_le_bytes());
+            wave.extend_from_slice(&(rate * 2).to_le_bytes());
+            wave.extend_from_slice(b"\x02\0\x10\0data");
+            wave.extend_from_slice(&n.to_le_bytes());
+            wave.extend_from_slice(&raw);
+            fs::write(path, wave)?;
+            Ok(raw)
+        }
+
+        let dir = tempfile::tempdir()?;
+        let a = wave(&dir.path().join("disc-a.wav"), 44_100, 8820, 1000)?;
+        let b = wave(&dir.path().join("disc-b.wav"), 48_000, 14_400, 2500)?;
+        let sheet = dir.path().join("two.cue");
+        fs::write(
+            &sheet,
+            b"FILE disc-a.wav WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\nTRACK 02 AUDIO\n PREGAP 00:00:03\n INDEX 00 00:00:10\nFILE disc-b.wav WAVE\n INDEX 01 00:00:02\n",
+        )?;
+        let imported = ddb_core::import_media_paths(&[sheet], &ImportOptions::default(), &probe)?;
+        assert_eq!(imported.tracks.len(), 2);
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: imported.tracks,
+        })?;
+        let initial = player.snapshot();
+        let first = initial.tabs[0].entries[0].id;
+        assert_eq!(initial.tabs[0].entries[0].track.key.range.end, Some(5880));
+        assert_eq!(initial.tabs[0].entries[1].track.key.range.start, 1280);
+        let events = player.subscribe(128);
+        player.apply(Command::PlayEntry(first))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_player = player.clone();
+        let finished = Streams::default();
+        let trace = finished.clone();
+        let (_, options, profile) =
+            crate::preferences::audio_setup(Some(Output::Null), None, &Preferences::default())?;
+        let audio = Playback::new(
+            Box::new(Recorded {
+                null: ddb_output_null::NullOutput::with_capture(131_072),
+                format: None,
+                finished: trace,
+                on_first_drain: Some((player.clone(), at_drain)),
+            }),
+            options,
+        );
+        let worker = thread::spawn(move || {
+            drive(
+                &worker_player,
+                worker_stop,
+                events,
+                audio,
+                SignalReporter::new(Output::Null, DsdMode::Auto, None),
+                LoopSettings {
+                    profile,
+                    bookmarks: None,
+                    dsp_error: None,
+                    graphic_eq: TrackEqOverrides::default(),
+                    #[cfg(feature = "gtk4")]
+                    abx: None,
+                    #[cfg(feature = "gtk4")]
+                    bookmark_requests: None,
+                    #[cfg(feature = "dsd")]
+                    dsd_pcm_fir: Ok(None),
+                    headless: true,
+                    #[cfg(feature = "gtk4")]
+                    visual: None,
+                },
+            );
+        });
+        let mut waited_at_pause = false;
+        let start = Instant::now();
+        while player.snapshot().playhead.status != PlaybackStatus::Stopped
+            && start.elapsed() < Duration::from_secs(6)
+        {
+            if at_drain == AtDrain::Pause
+                && !waited_at_pause
+                && player.snapshot().playhead.status == PlaybackStatus::Paused
+            {
+                thread::sleep(Duration::from_millis(70));
+                let paused = player.snapshot();
+                assert_eq!(paused.playhead.status, PlaybackStatus::Paused);
+                assert_eq!(paused.playhead.entry, Some(first));
+                assert_eq!(finished.lock().unwrap().len(), 1);
+                player.apply(Command::Play)?;
+                waited_at_pause = true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if at_drain == AtDrain::Pause {
+            assert!(
+                waited_at_pause,
+                "never observed the pause while A's drain completed"
+            );
+        }
+        let ended = player.snapshot().playhead.status == PlaybackStatus::Stopped;
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(ended, "the final range never ended");
+        let streams = finished.lock().unwrap();
+        assert_eq!(streams[0].0.rate, 44_100);
+        assert!(streams
+            .iter()
+            .all(|(wire, _)| wire.encoding == WireEncoding::S16Le));
+        let mut expected_a = a[..5880 * 2].to_vec();
+        expected_a.resize((5880 + 1764) * 2, 0);
+        expected_a.extend_from_slice(&a[5880 * 2..]);
+        assert_eq!(
+            streams[0].1, expected_a,
+            "stored A audio and exactly one lead-in"
+        );
+        if at_drain == AtDrain::Seek {
+            assert_eq!(streams.len(), 3);
+            assert_eq!(streams[1].0.rate, 44_100);
+            assert_eq!(streams[1].1, a[640 * 2..5880 * 2]);
+            assert_eq!(streams[2].0.rate, 48_000);
+            let mut normal_b = vec![0; 1920 * 2];
+            normal_b.extend_from_slice(&b[1280 * 2..]);
+            assert_eq!(streams[2].1, normal_b);
+        } else {
+            assert_eq!(streams.len(), 2, "A must stay on one output stream");
+            assert_eq!(streams[1].0.rate, 48_000);
+            assert_eq!(
+                streams[1].1,
+                &b[1280 * 2..],
+                "incoming audio starts at INDEX 01"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "null-output")]
+    #[test]
+    fn cross_file_cue_handoff_outputs_the_old_tail_and_exactly_one_pregap() -> io::Result<()> {
+        cross_file_cue_handoff(AtDrain::Advance)
+    }
+
+    #[cfg(feature = "null-output")]
+    #[test]
+    fn cross_file_cue_handoff_defers_natural_next_if_paused_during_drain() -> io::Result<()> {
+        cross_file_cue_handoff(AtDrain::Pause)
+    }
+
+    #[cfg(feature = "null-output")]
+    #[test]
+    fn cross_file_cue_handoff_reopens_a_when_seek_arrives_during_drain() -> io::Result<()> {
+        cross_file_cue_handoff(AtDrain::Seek)
     }
 
     #[test]
