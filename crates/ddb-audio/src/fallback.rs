@@ -26,6 +26,8 @@ impl FallbackOutput {
         Ok(())
     }
 
+    /// Backend that still owns the stream, including after a failed stop.
+    /// Ownership alone does not imply that audio is currently running.
     pub fn active_backend(&self) -> Option<&str> {
         self.active
             .and_then(|i| self.outputs.get(i))
@@ -138,8 +140,9 @@ impl AudioOutput for FallbackOutput {
             .and_then(|(_, output)| output.alsa_route())
     }
     fn stop(&mut self) -> Result<(), OutputError> {
-        if let Some(i) = self.active.take() {
+        if let Some(i) = self.active {
             self.outputs[i].1.stop()?;
+            self.active = None;
         }
         Ok(())
     }
@@ -149,8 +152,17 @@ impl AudioOutput for FallbackOutput {
 mod tests {
     use super::*;
     use ddb_plugin_api::WireEncoding;
+    use std::sync::{Arc, Mutex};
 
-    struct Mock(bool);
+    #[derive(Default)]
+    struct Ownership {
+        opened: bool,
+        open_calls: usize,
+        stop_calls: usize,
+        refuse_stops: usize,
+    }
+
+    struct Mock(bool, Option<Arc<Mutex<Ownership>>>);
     impl AudioOutput for Mock {
         fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
             if self.0 {
@@ -164,7 +176,13 @@ mod tests {
             }
         }
         fn open(&mut self, _: Option<&str>, _: WireFormat) -> Result<(), OutputError> {
-            self.devices().map(|_| ())
+            self.devices()?;
+            if let Some(ownership) = &self.1 {
+                let mut state = ownership.lock().unwrap();
+                state.open_calls += 1;
+                state.opened = true;
+            }
+            Ok(())
         }
         fn start(&mut self, _: Box<dyn Render>) -> Result<(), OutputError> {
             Ok(())
@@ -179,6 +197,15 @@ mod tests {
             Ok(())
         }
         fn stop(&mut self) -> Result<(), OutputError> {
+            if let Some(ownership) = &self.1 {
+                let mut state = ownership.lock().unwrap();
+                state.stop_calls += 1;
+                if state.refuse_stops > 0 {
+                    state.refuse_stops -= 1;
+                    return Err(OutputError::Busy("test handle is still owned".into()));
+                }
+                state.opened = false;
+            }
             Ok(())
         }
         fn poll_error(&mut self) -> Option<OutputError> {
@@ -189,8 +216,12 @@ mod tests {
     #[test]
     fn defaults_fall_back_but_explicit_devices_never_do() {
         let mut output = FallbackOutput::default();
-        output.register("preferred", Box::new(Mock(false))).unwrap();
-        output.register("alternate", Box::new(Mock(true))).unwrap();
+        output
+            .register("preferred", Box::new(Mock(false, None)))
+            .unwrap();
+        output
+            .register("alternate", Box::new(Mock(true, None)))
+            .unwrap();
         let format = WireFormat {
             rate: 48_000,
             channels: 2,
@@ -202,5 +233,59 @@ mod tests {
         assert_eq!(output.active_backend(), Some("alternate"));
         assert!(output.open(Some("preferred/default"), format).is_err());
         assert_eq!(output.active_backend(), None);
+    }
+
+    #[test]
+    fn failed_release_preserves_backend_until_a_successful_stop() {
+        let old = Arc::new(Mutex::new(Ownership {
+            refuse_stops: 3,
+            ..Ownership::default()
+        }));
+        let next = Arc::new(Mutex::new(Ownership::default()));
+        let mut output = FallbackOutput::default();
+        output
+            .register("old", Box::new(Mock(true, Some(old.clone()))))
+            .unwrap();
+        output
+            .register("next", Box::new(Mock(true, Some(next.clone()))))
+            .unwrap();
+        let format = WireFormat {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::S32Le,
+        };
+
+        output.open(Some("old/named"), format).unwrap();
+        assert!(matches!(output.stop(), Err(OutputError::Busy(_))));
+        assert_eq!(output.active_backend(), Some("old"));
+
+        // Neither a different exact endpoint nor automatic routing may open
+        // while the previous backend has not acknowledged release.
+        assert!(matches!(
+            output.open(Some("next/named"), format),
+            Err(OutputError::Busy(_))
+        ));
+        assert!(matches!(
+            output.open(None, format),
+            Err(OutputError::Busy(_))
+        ));
+        {
+            let current = old.lock().unwrap();
+            let target = next.lock().unwrap();
+            assert_eq!(
+                (current.opened, current.open_calls, current.stop_calls),
+                (true, 1, 3)
+            );
+            assert_eq!((target.opened, target.open_calls), (false, 0));
+        }
+
+        output.stop().unwrap();
+        assert_eq!(output.active_backend(), None);
+        assert!(!old.lock().unwrap().opened);
+        output.open(Some("next/named"), format).unwrap();
+        assert_eq!(output.active_backend(), Some("next"));
+        assert_eq!(old.lock().unwrap().stop_calls, 4);
+        assert_eq!(next.lock().unwrap().open_calls, 1);
     }
 }
