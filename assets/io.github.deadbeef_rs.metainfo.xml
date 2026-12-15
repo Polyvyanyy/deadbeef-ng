@@ -2,6 +2,7 @@
 <component type="desktop-application">
   <id>io.github.deadbeef_rs</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
   <name>DeaDBeeF RS</name>
   <summary>Play and organize audio files</summary>
   <summary xml:lang="ru">Музыкальный плеер и медиатека</summary>
