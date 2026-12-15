@@ -15,6 +15,7 @@ pub use abx::{
 pub use abx_playback::{AbxPlayback, AbxPlaybackError, AbxPlaybackState};
 pub use abx_prepare::{AbxPcmPair, MAX_ABX_PEQ_WARMUP_SECONDS};
 
+pub use ddb_dsp::EqPreset;
 pub use ddb_dsp::{
     Bs2bPreset, DitherMode, FirImpulse, LiveChannelLevel, LiveLevels, PeqBand, PeqKind,
     PeqParseError, PeqPreset, ReplayGain, ReplayGainMode, ReplayGainProcessing, MAX_FIR_FRAMES,
@@ -28,6 +29,7 @@ pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};
 pub use visual::{VisualRead, VisualWindow};
 
 mod playback;
+pub use playback::EqOverrideRemoval;
 pub use playback::{
     DsdMode, PcmProcessingSnapshot, PcmStages, Playback, PlaybackError, PlaybackOptions,
     PlaybackPosition, PlaybackSegment, PlaybackStatus,

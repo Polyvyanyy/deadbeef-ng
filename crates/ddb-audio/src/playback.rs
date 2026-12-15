@@ -110,6 +110,15 @@ pub struct PlaybackSegment {
     pub pregap_frames: u64,
 }
 
+/// Result of removing one playlist entry's graphic EQ override.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EqOverrideRemoval {
+    Removed,
+    AlreadyInherited,
+    /// The requested transport epoch is no longer current; nothing changed.
+    StaleEpoch,
+}
+
 #[derive(Debug)]
 pub enum PlaybackError {
     Decode(io::Error),
@@ -1452,6 +1461,29 @@ impl Playback {
         Ok(())
     }
 
+    /// Stop overriding the global graphic EQ for this entry. An explicit
+    /// flat preset is different from an inherited (absent) preset.
+    ///
+    /// The caller supplies the epoch from the current playback position.
+    /// In the same open PCM session, subsequent decode blocks use the global
+    /// preset when they encounter this entry. This neither flushes already
+    /// prepared audio nor resets filter history, seeks, or reopens the sink.
+    /// Exact PCM and DSD/DoP continue to bypass the EQ.
+    pub fn clear_equalizer_override(
+        &mut self,
+        expected_epoch: u64,
+        entry: EntryId,
+    ) -> EqOverrideRemoval {
+        if self.current.epoch != expected_epoch {
+            return EqOverrideRemoval::StaleEpoch;
+        }
+        if self.effects.eq_per_track.remove(&entry).is_some() {
+            EqOverrideRemoval::Removed
+        } else {
+            EqOverrideRemoval::AlreadyInherited
+        }
+    }
+
     /// Configure parametric EQ for ordinary PCM; `None` disables the stage.
     /// Applying a changed preset to an active PCM stream rebuilds its processing
     /// from the current source position. Exact PCM, DoP and native DSD ignore it.
@@ -2360,6 +2392,15 @@ mod tests {
             );
             playback.set_visualization_enabled(true);
             playback.set_rate_override(Some(48_000)).unwrap();
+            playback
+                .set_equalizer(
+                    Some(EntryId(1)),
+                    EqPreset {
+                        preamp_db: -18.0,
+                        ..EqPreset::default()
+                    },
+                )
+                .unwrap();
             playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
             playback
                 .set_convolver(Some(
@@ -2404,6 +2445,10 @@ mod tests {
                 },
             );
             assert_eq!(visual, [9.0; 2]);
+            assert_eq!(
+                playback.clear_equalizer_override(pos.epoch, EntryId(1)),
+                EqOverrideRemoval::Removed
+            );
             playback.set_rate_override(Some(96_000)).unwrap();
             assert_eq!(playback.negotiated_format(), Some(wire));
             wait_eof(&mut playback);
@@ -2585,6 +2630,9 @@ mod tests {
             },
             &TagMap::from([("REPLAYGAIN_TRACK_PEAK".into(), vec!["10".into()])]),
         );
+        playback
+            .set_equalizer(Some(EntryId(8)), EqPreset::default())
+            .unwrap();
         playback.set_bit_perfect(true).unwrap();
         playback
             .play(
@@ -2596,6 +2644,10 @@ mod tests {
                 TrackRange::new(1, Some(41)).unwrap(),
             )
             .unwrap();
+        assert_eq!(
+            playback.clear_equalizer_override(playback.current.epoch, EntryId(8)),
+            EqOverrideRemoval::Removed
+        );
         assert!(!playback.parametric_eq_active());
         assert!(!playback.convolver_active());
         assert!(playback.set_gain(0.1).is_err());
@@ -2909,6 +2961,105 @@ mod tests {
                 .collect();
             assert!(samples.iter().all(|v| (-1..=1).contains(v)));
             assert_eq!(samples.iter().any(|&v| v != 0), expect_noise);
+        }
+    }
+
+    #[test]
+    fn graphic_eq_clear_inherits_for_later_blocks_without_rewriting_queued_audio() {
+        let sink = Harness {
+            quantum_frames: Some(240),
+            ..Harness::default()
+        };
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                buffer_ms: 10,
+                ..PlaybackOptions::default()
+            },
+        );
+        let global = EqPreset {
+            preamp_db: -6.0,
+            ..EqPreset::default()
+        };
+        let custom = EqPreset {
+            preamp_db: 6.0,
+            ..EqPreset::default()
+        };
+        let first = EntryId(1);
+        let sibling = EntryId(2);
+        playback.set_equalizer(None, global).unwrap();
+        playback.set_equalizer(Some(first), custom).unwrap();
+        playback
+            .set_equalizer(Some(sibling), EqPreset::default())
+            .unwrap();
+        let source: Vec<_> = (0..32_768)
+            .map(|n| (100 + n % 251) as f32 / 2048.0)
+            .collect();
+        playback
+            .play_sequence(
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 1,
+                    samples: source.clone(),
+                    at: 0,
+                }),
+                &[
+                    (first, TrackRange::new(0, Some(16_384)).unwrap()),
+                    (sibling, TrackRange::new(16_384, Some(32_768)).unwrap()),
+                ],
+            )
+            .unwrap();
+        let initial = playback.poll().unwrap();
+        assert_eq!(initial.absolute_frames, 0);
+        assert_eq!(
+            playback.clear_equalizer_override(initial.epoch.wrapping_sub(1), first),
+            EqOverrideRemoval::StaleEpoch
+        );
+        assert_eq!(playback.effects.eq_per_track.get(&first), Some(&custom));
+        let played = playback.poll().unwrap();
+        assert_eq!(played.absolute_frames, 240);
+        assert_eq!(
+            playback.clear_equalizer_override(played.epoch, first),
+            EqOverrideRemoval::Removed
+        );
+        assert_eq!(
+            playback.clear_equalizer_override(played.epoch, first),
+            EqOverrideRemoval::AlreadyInherited
+        );
+        assert_eq!(playback.current, played);
+        assert_eq!(playback.effects.eq_default, global);
+        assert_eq!(
+            playback.effects.eq_per_track.get(&sibling),
+            Some(&EqPreset::default())
+        );
+        assert_eq!(wait_eof(&mut playback), [first, sibling]);
+        let got = trace.lock().unwrap();
+        assert_eq!(got.opens, 1);
+        assert_eq!(got.wire.len(), source.len() * 4);
+        let captured: Vec<_> = got
+            .wire
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let check = |i: usize, gain| {
+            let expected = (f64::from(source[i]) * ddb_dsp::db_to_linear(gain)) as f32;
+            assert!(
+                (captured[i] - expected).abs() < 2e-7,
+                "frame {i}: {}",
+                captured[i]
+            );
+        };
+        // Distinct interiors, away from the existing convolution transition.
+        // Frame 240 and later were already staged; they retain the override.
+        for i in 240..2_000 {
+            check(i, 6.0);
+        }
+        for i in 8_000..16_000 {
+            check(i, -6.0);
+        }
+        for i in 18_000..32_768 {
+            check(i, 0.0);
         }
     }
 
