@@ -1,12 +1,8 @@
-use crate::files::{ask, FileControl, FileReply, FileRequest, LibraryGroup};
-use gtk::{gio, glib, prelude::*};
-use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeMap,
-    path::PathBuf,
-    rc::Rc,
-    sync::Arc,
+use crate::files::{
+    ask, FileControl, FileReply, FileRequest, LibraryGroup, LibraryGroupKey, LibrarySelection,
 };
+use gtk::{gio, glib, prelude::*};
+use std::{cell::Cell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
 
 const PAGE: usize = 512;
 
@@ -19,9 +15,12 @@ struct Folder {
 
 impl Folder {
     fn insert(&mut self, group: LibraryGroup) {
+        let LibraryGroupKey::Folder(path) = group.key else {
+            return;
+        };
         let mut parent = self;
         let mut scope = PathBuf::from("/");
-        for piece in std::path::Path::new(&group.key).components() {
+        for piece in path.components() {
             let name = piece.as_os_str().to_string_lossy();
             if name == "/" {
                 continue;
@@ -37,29 +36,30 @@ impl Folder {
                 });
         }
     }
-    fn keys(&self) -> Vec<String> {
-        vec![self.scope.to_string_lossy().into_owned()]
-    }
 }
 
-fn group_at(model: &gio::ListModel, position: u32) -> Vec<String> {
-    let Some(item) = model.item(position) else {
-        return Vec::new();
-    };
+fn group_at(model: &gio::ListModel, position: u32) -> Option<LibraryGroupKey> {
+    let item = model.item(position)?;
     if let Some(row) = item.downcast_ref::<gtk::TreeListRow>() {
         return row
             .item()
             .and_downcast::<glib::BoxedAnyObject>()
-            .map(|item| item.borrow::<Folder>().keys())
-            .unwrap_or_default();
+            .map(|item| LibraryGroupKey::Folder(item.borrow::<Folder>().scope.clone()));
     }
     item.downcast_ref::<glib::BoxedAnyObject>()
-        .map(|item| vec![item.borrow::<LibraryGroup>().key.clone()])
-        .unwrap_or_default()
+        .map(|item| item.borrow::<LibraryGroup>().key.clone())
 }
 
 fn group_label(group: &LibraryGroup) -> String {
-    format!("{} ({})", group.key, group.track_count)
+    match &group.key {
+        LibraryGroupKey::Album { artist, title } => format!(
+            "{} – {} ({})",
+            artist.as_deref().unwrap_or("Unknown Artist"),
+            title.as_deref().unwrap_or("Unknown Album"),
+            group.track_count
+        ),
+        LibraryGroupKey::Folder(path) => format!("{} ({})", path.display(), group.track_count),
+    }
 }
 
 fn folder_store(folder: &Folder) -> gio::ListStore {
@@ -198,7 +198,6 @@ struct Panel {
     content: glib::WeakRef<gtk::ScrolledWindow>,
     notice: glib::WeakRef<gtk::Label>,
     search: glib::WeakRef<gtk::SearchEntry>,
-    selected: RefCell<Option<gtk::SingleSelection>>,
 }
 
 impl Panel {
@@ -208,32 +207,36 @@ impl Panel {
         }
     }
 
-    fn select(&self, play: bool) {
-        let Some(selection) = self.selected.borrow().clone() else {
-            return;
-        };
-        let Some(list) = selection.model() else {
-            return;
-        };
-        let groups = group_at(&list, selection.selected());
-        if groups.is_empty() {
+    fn select(
+        self: &Rc<Self>,
+        generation: u64,
+        revision: u64,
+        filter: &str,
+        model: &gtk::SingleSelection,
+        position: u32,
+        play: bool,
+    ) {
+        if self.generation.get() != generation {
             return;
         }
+        let Some(key) = model.model().and_then(|model| group_at(&model, position)) else {
+            return;
+        };
+        let selection = LibrarySelection {
+            revision,
+            filter: filter.to_owned(),
+            key,
+        };
+        let this = Rc::downgrade(self);
         let service = self.service.clone();
-        let albums = self.albums;
-        let notice = self.notice.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = ask(
-                service,
-                FileRequest::LibrarySelect {
-                    albums,
-                    groups,
-                    play,
-                },
-            )
-            .await;
-            if let (Some(label), Err(error)) = (notice.upgrade(), result) {
-                label.set_label(&error);
+            if let Err(error) = ask(service, FileRequest::LibrarySelect { selection, play }).await {
+                if let Some(this) = this
+                    .upgrade()
+                    .filter(|this| this.generation.get() == generation)
+                {
+                    this.notice(&error);
+                }
             }
         });
     }
@@ -242,7 +245,7 @@ impl Panel {
         let this = self.clone();
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
-        let filter = self
+        let filter: String = self
             .search
             .upgrade()
             .map(|entry| entry.text().into())
@@ -253,7 +256,7 @@ impl Panel {
                 this.service.clone(),
                 FileRequest::LibraryGroups {
                     albums: this.albums,
-                    filter,
+                    filter: filter.clone(),
                     offset,
                 },
             )
@@ -265,39 +268,44 @@ impl Panel {
                 return;
             };
             match result {
-                Ok(FileReply::LibraryGroups(groups)) => {
+                Ok(FileReply::LibraryGroups(page)) => {
                     let selection = gtk::SingleSelection::builder()
                         .autoselect(false)
                         .can_unselect(true)
                         .build();
-                    let total = groups.len();
+                    let total = page.groups.len();
                     let child = if this.albums {
-                        cover_grid(groups, &selection)
+                        cover_grid(page.groups, &selection)
                     } else {
-                        folder_view(groups, &selection)
+                        folder_view(page.groups, &selection)
                     };
-                    // Replace the selection scene as a unit; old, recycled rows never apply it.
+                    // Selection and activation are bound to the same displayed query.
+                    let revision = page.revision;
                     let weak = Rc::downgrade(&this);
-                    selection.connect_selected_notify(move |_| {
+                    let selected_filter = filter.clone();
+                    selection.connect_selected_notify(move |selection| {
                         if let Some(this) = weak.upgrade() {
-                            this.select(false);
+                            this.select(
+                                generation,
+                                revision,
+                                &selected_filter,
+                                selection,
+                                selection.selected(),
+                                false,
+                            );
                         }
                     });
                     let weak = Rc::downgrade(&this);
+                    let activate = move |position: u32| {
+                        if let Some(this) = weak.upgrade() {
+                            this.select(generation, revision, &filter, &selection, position, true);
+                        }
+                    };
                     if let Some(view) = child.downcast_ref::<gtk::GridView>() {
-                        view.connect_activate(move |_, _| {
-                            if let Some(this) = weak.upgrade() {
-                                this.select(true);
-                            }
-                        });
+                        view.connect_activate(move |_, position| activate(position));
                     } else if let Some(view) = child.downcast_ref::<gtk::ListView>() {
-                        view.connect_activate(move |_, _| {
-                            if let Some(this) = weak.upgrade() {
-                                this.select(true);
-                            }
-                        });
+                        view.connect_activate(move |_, position| activate(position));
                     }
-                    *this.selected.borrow_mut() = Some(selection);
                     content.set_child(Some(&child));
                     this.notice(if total == 0 { "No matching music" } else { "" });
                 }
@@ -318,11 +326,17 @@ pub fn panel(
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search library"));
-    tools.append(&search);
-    let add = gtk::Button::with_label("Add library folder…");
+    search.set_width_chars(12);
+    search.set_hexpand(true);
+    panel.append(&search);
+    let add = gtk::Button::with_label("Add folder…");
     let refresh = gtk::Button::with_label("Refresh");
-    let prev = gtk::Button::with_label("Previous page");
-    let next = gtk::Button::with_label("Next page");
+    let prev = gtk::Button::from_icon_name("go-previous-symbolic");
+    prev.set_tooltip_text(Some("Previous page"));
+    prev.update_property(&[gtk::accessible::Property::Label("Previous page")]);
+    let next = gtk::Button::from_icon_name("go-next-symbolic");
+    next.set_tooltip_text(Some("Next page"));
+    next.update_property(&[gtk::accessible::Property::Label("Next page")]);
     for button in [&add, &refresh, &prev, &next] {
         tools.append(button);
     }
@@ -342,7 +356,6 @@ pub fn panel(
         content: view.downgrade(),
         notice: notice.downgrade(),
         search: search.downgrade(),
-        selected: RefCell::new(None),
     });
     state.refresh();
     let update = state.clone();
@@ -409,11 +422,11 @@ mod tests {
         let mut root = Folder::default();
         for path in ["/albums", "/albums/artist/a", "/albums/artist/b"] {
             root.insert(LibraryGroup {
-                key: path.into(),
+                key: LibraryGroupKey::Folder(path.into()),
                 track_count: 1,
                 artwork: None,
             });
         }
-        assert_eq!(root.children["albums"].keys(), ["/albums"]);
+        assert_eq!(root.children["albums"].scope, PathBuf::from("/albums"));
     }
 }

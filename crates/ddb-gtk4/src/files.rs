@@ -88,8 +88,7 @@ pub enum FileRequest {
         offset: usize,
     },
     LibrarySelect {
-        albums: bool,
-        groups: Vec<String>,
+        selection: LibrarySelection,
         play: bool,
     },
     Save(SaveRequest),
@@ -155,7 +154,7 @@ pub enum FileReply {
         failures: Vec<String>,
         cancelled: bool,
     },
-    LibraryGroups(Vec<LibraryGroup>),
+    LibraryGroups(LibraryPage),
 }
 
 /// One exact playlist row, including stream/range identity for local CUE tracks.
@@ -415,11 +414,34 @@ pub enum FlacVerification {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LibraryGroupKey {
+    Folder(PathBuf),
+    Album {
+        artist: Option<String>,
+        title: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct LibraryGroup {
-    pub key: String,
+    pub key: LibraryGroupKey,
     pub track_count: usize,
     pub artwork: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LibraryPage {
+    pub revision: u64,
+    pub groups: Vec<LibraryGroup>,
+}
+
+/// Bind an action to the already displayed result, not pending search text.
+#[derive(Clone, Debug)]
+pub struct LibrarySelection {
+    pub revision: u64,
+    pub filter: String,
+    pub key: LibraryGroupKey,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

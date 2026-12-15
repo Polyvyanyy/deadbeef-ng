@@ -256,6 +256,20 @@ pub enum Group {
     Album,
 }
 
+/// Album identity is a pair, never a display label or concatenation of tags.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct AlbumKey {
+    pub artist: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum GroupKey {
+    Folder(PathBuf),
+    Name(String),
+    Album(AlbumKey),
+}
+
 type Probe<'a> = dyn Fn(&Path) -> io::Result<Vec<Track>> + 'a;
 type FormatProbe<'a> = dyn Fn(&Path) -> io::Result<Vec<ProbedTrack>> + 'a;
 
@@ -354,7 +368,7 @@ impl Library {
 
     pub fn query(&self, group: Group, words: &str) -> Query {
         let mut seen = HashSet::new();
-        let mut entries = BTreeMap::<String, Vec<Arc<Track>>>::new();
+        let mut entries = BTreeMap::<GroupKey, Vec<Arc<Track>>>::new();
         let words = words.to_lowercase();
         let terms: Vec<_> = words.split_whitespace().collect();
         for root in self.files.values() {
@@ -378,18 +392,38 @@ impl Library {
                     continue;
                 }
                 let track = Arc::new(track);
-                let labels = match group {
-                    Group::Folder => vec![file
-                        .path
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default()],
-                    Group::Artist => tags(&file.tags, "artist"),
-                    Group::Genre => tags(&file.tags, "genre"),
-                    Group::Album => tags(&file.tags, "album"),
+                let keys = match group {
+                    Group::Folder => vec![GroupKey::Folder(
+                        file.path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_default(),
+                    )],
+                    Group::Artist => tags(&file.tags, "artist")
+                        .into_iter()
+                        .map(GroupKey::Name)
+                        .collect(),
+                    Group::Genre => tags(&file.tags, "genre")
+                        .into_iter()
+                        .map(GroupKey::Name)
+                        .collect(),
+                    Group::Album => vec![GroupKey::Album(AlbumKey {
+                        artist: first_tag(
+                            &file.tags,
+                            &[
+                                "album artist",
+                                "albumartist",
+                                "band",
+                                "artist",
+                                "composer",
+                                "performer",
+                            ],
+                        ),
+                        title: first_tag(&file.tags, &["album", "venue"]),
+                    })],
                 };
-                for label in labels {
-                    entries.entry(label).or_default().push(track.clone());
+                for key in keys {
+                    entries.entry(key).or_default().push(track.clone());
                 }
             }
         }
@@ -454,20 +488,31 @@ fn tags(tags: &TagMap, name: &str) -> Vec<String> {
         .collect()
 }
 
+fn first_tag(tags: &TagMap, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|name| tags.get(*name))
+        .flatten()
+        .find_map(|value| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        })
+}
+
 pub struct Query {
-    entries: BTreeMap<String, Vec<Arc<Track>>>,
+    entries: BTreeMap<GroupKey, Vec<Arc<Track>>>,
 }
 
 impl Query {
-    pub fn groups(&self, offset: usize, limit: usize) -> impl Iterator<Item = (&str, usize)> {
+    pub fn groups(&self, offset: usize, limit: usize) -> impl Iterator<Item = (&GroupKey, usize)> {
         self.entries
             .iter()
             .skip(offset)
             .take(limit)
-            .map(|(group, rows)| (group.as_str(), rows.len()))
+            .map(|(group, rows)| (group, rows.len()))
     }
 
-    pub fn selection<'a>(&self, groups: impl IntoIterator<Item = &'a str>) -> Vec<Arc<Track>> {
+    pub fn selection<'a>(&self, groups: impl IntoIterator<Item = &'a GroupKey>) -> Vec<Arc<Track>> {
         let mut seen = HashSet::new();
         groups
             .into_iter()
@@ -705,16 +750,93 @@ mod tests {
         let matches = lib.query(Group::Artist, "media");
         assert_eq!(
             matches.groups(0, 10).collect::<Vec<_>>(),
-            vec![("A", 1), ("B", 1)]
+            vec![
+                (&GroupKey::Name("A".into()), 1),
+                (&GroupKey::Name("B".into()), 1)
+            ]
         );
-        assert_eq!(matches.selection(["A", "B"]).len(), 1);
+        assert_eq!(
+            matches
+                .selection([&GroupKey::Name("A".into()), &GroupKey::Name("B".into())])
+                .len(),
+            1
+        );
         let index = scratch.0.join("index.json");
         lib.save(&index)?;
         fs::rename(&media, scratch.0.join("offline"))?;
         let mut lib = Library::load(&index)?;
         lib.refresh(&[input], &probe);
         assert!(lib.offline.contains(&media));
-        assert_eq!(lib.query(Group::Artist, "").selection(["A"]).len(), 1);
+        assert_eq!(
+            lib.query(Group::Artist, "")
+                .selection([&GroupKey::Name("A".into())])
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn album_artist_is_part_of_the_key_and_selection_uses_the_filtered_query() -> io::Result<()> {
+        let scratch = Scratch::new("album-identities")?;
+        let root = Root {
+            path: scratch.0.clone(),
+            follow_links: false,
+        };
+        let fixtures = [
+            ("aster-one.flac", "Aster", "", "Shared Skies", "Tuning"),
+            ("aster-two.flac", "Guest", "Aster", "Shared Skies", "Duet"),
+            ("birch-one.flac", "Birch", "", "Shared Skies", "Current"),
+            ("birch-two.flac", "Birch", "", "Shared Skies", "Still"),
+            ("ambiguous-one.flac", "X – Y", "", "Z", "One"),
+            ("ambiguous-two.flac", "X", "", "Y – Z", "Two"),
+        ];
+        for (file, ..) in fixtures {
+            fs::write(root.path.join(file), [])?;
+        }
+        let mut library = Library::default();
+        library.refresh(&[root], &|path| {
+            let (_, artist, album_artist, album, title) = fixtures
+                .into_iter()
+                .find(|(file, ..)| path.file_name().is_some_and(|name| name == *file))
+                .unwrap();
+            let mut track = Track {
+                key: TrackKey {
+                    uri: path.to_string_lossy().into_owned(),
+                    stream: None,
+                    range: TrackRange::default(),
+                },
+                tags: TagMap::new(),
+                sample_rate: None,
+                cue: None,
+            };
+            for (name, value) in [
+                ("artist", artist),
+                ("album artist", album_artist),
+                ("album", album),
+                ("title", title),
+            ] {
+                track.tags.insert(name.into(), vec![value.into()]);
+            }
+            Ok(vec![track])
+        });
+
+        let all = library.query(Group::Album, "");
+        assert_eq!(all.groups(0, 10).count(), 4);
+        let album = |artist| {
+            GroupKey::Album(AlbumKey {
+                artist: Some(String::from(artist)),
+                title: Some("Shared Skies".into()),
+            })
+        };
+        assert_eq!(all.selection([&album("Aster")]).len(), 2);
+        assert_eq!(all.selection([&album("Birch")]).len(), 2);
+        let filtered = library.query(Group::Album, "birch current");
+        let birch = album("Birch");
+        assert_eq!(filtered.groups(0, 10).collect::<Vec<_>>(), [(&birch, 1)]);
+        assert!(filtered.selection([&album("Aster")]).is_empty());
+        assert_eq!(filtered.selection([&birch])[0].tags["title"], ["Current"]);
+        assert_eq!(filtered.selection([&birch]).len(), 1);
         Ok(())
     }
 
@@ -743,11 +865,15 @@ mod tests {
         lib.refresh(&inputs, &probe);
         assert_eq!(lib.offline, BTreeSet::from([media.clone()]));
         assert_eq!(
-            lib.query(Group::Artist, "old.flac").selection(["A"]).len(),
+            lib.query(Group::Artist, "old.flac")
+                .selection([&GroupKey::Name("A".into())])
+                .len(),
             1
         );
         assert_eq!(
-            lib.query(Group::Artist, "new.flac").selection(["A"]).len(),
+            lib.query(Group::Artist, "new.flac")
+                .selection([&GroupKey::Name("A".into())])
+                .len(),
             1
         );
 
@@ -760,7 +886,7 @@ mod tests {
         assert!(lib.offline.is_empty());
         assert!(lib
             .query(Group::Artist, "old.flac")
-            .selection(["A"])
+            .selection([&GroupKey::Name("A".into())])
             .is_empty());
         Ok(())
     }
@@ -784,7 +910,12 @@ mod tests {
         }];
         lib.refresh(&inputs, &probe);
         assert!(lib.offline.contains(&media));
-        assert_eq!(lib.query(Group::Artist, "").selection(["A"]).len(), 1);
+        assert_eq!(
+            lib.query(Group::Artist, "")
+                .selection([&GroupKey::Name("A".into())])
+                .len(),
+            1
+        );
 
         fs::write(old_path, [])?;
         lib.refresh(&inputs, &probe);

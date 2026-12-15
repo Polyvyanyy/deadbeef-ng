@@ -497,15 +497,11 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 #[cfg(feature = "medialib")]
-                FileRequest::LibrarySelect {
-                    albums,
-                    groups,
-                    play,
-                } => {
+                FileRequest::LibrarySelect { selection, play } => {
                     self.library
                         .as_ref()
                         .ok_or_else(|| io::Error::other("media library is unavailable"))?
-                        .select(p, albums, &groups, play)?;
+                        .select(p, selection, play)?;
                 }
                 #[cfg(not(feature = "medialib"))]
                 FileRequest::LibraryAdd(_)

@@ -4,7 +4,8 @@ use ddb_core::{
     config::{Paths, Preferences},
     Command, Control, Player,
 };
-use ddb_medialib::{Group, Library, Root};
+use ddb_gtk4::files::{LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection};
+use ddb_medialib::{AlbumKey, Group, GroupKey, Library, Root};
 use ddb_plugin_api::PlaylistId;
 use std::{
     io,
@@ -107,70 +108,83 @@ impl MediaLibrary {
         Ok(())
     }
 
-    pub fn groups(
-        &self,
-        albums: bool,
-        filter: &str,
-        offset: usize,
-    ) -> Vec<ddb_gtk4::files::LibraryGroup> {
+    pub fn groups(&self, albums: bool, filter: &str, offset: usize) -> LibraryPage {
         let roots = lock(&self.roots).clone();
         let index = lock(&self.index).clone();
         let group = if albums { Group::Album } else { Group::Folder };
         let results = index.query(group, filter);
-        results
+        let groups = results
             .groups(offset, PAGE)
-            .map(|(key, track_count)| {
-                let artwork = if albums {
-                    results.selection([key]).first().and_then(|track| {
-                        let file = ddb_vfs::local_path(&track.key.uri).ok()?;
-                        let root = roots.iter().find(|root| file.starts_with(&root.path))?;
-                        let picture = ddb_desktop::artwork::resolve(
-                            &file,
-                            &root.path,
-                            ddb_desktop::artwork::DEFAULT_PRIORITY,
-                            || Ok(None),
-                        )?;
-                        match picture {
-                            ddb_desktop::artwork::Artwork::LocalFile(path) => Some(path),
-                            ddb_desktop::artwork::Artwork::Embedded(_) => None,
-                        }
-                    })
-                } else {
-                    None
+            .filter_map(|(key, track_count)| {
+                let (ui_key, artwork) = match key {
+                    GroupKey::Album(album) => {
+                        let artwork = results.selection([key]).first().and_then(|track| {
+                            let file = ddb_vfs::local_path(&track.key.uri).ok()?;
+                            let root = roots.iter().find(|root| file.starts_with(&root.path))?;
+                            let picture = ddb_desktop::artwork::resolve(
+                                &file,
+                                &root.path,
+                                ddb_desktop::artwork::DEFAULT_PRIORITY,
+                                || Ok(None),
+                            )?;
+                            match picture {
+                                ddb_desktop::artwork::Artwork::LocalFile(path) => Some(path),
+                                ddb_desktop::artwork::Artwork::Embedded(_) => None,
+                            }
+                        });
+                        (
+                            LibraryGroupKey::Album {
+                                artist: album.artist.clone(),
+                                title: album.title.clone(),
+                            },
+                            artwork,
+                        )
+                    }
+                    GroupKey::Folder(path) => (LibraryGroupKey::Folder(path.clone()), None),
+                    GroupKey::Name(_) => return None,
                 };
-                ddb_gtk4::files::LibraryGroup {
-                    key: key.to_owned(),
+                Some(LibraryGroup {
+                    key: ui_key,
                     track_count,
                     artwork,
-                }
+                })
             })
-            .collect()
+            .collect();
+        LibraryPage {
+            revision: index.revision(),
+            groups,
+        }
     }
 
     pub fn select(
         &self,
         player: &Player,
-        albums: bool,
-        groups: &[String],
+        selection: LibrarySelection,
         play: bool,
     ) -> io::Result<()> {
         let index = lock(&self.index).clone();
-        let group = if albums { Group::Album } else { Group::Folder };
-        let query = index.query(group, "");
-        let tracks = if albums {
-            query.selection(groups.iter().map(String::as_str))
-        } else {
-            query.selection(
-                query
-                    .groups(0, usize::MAX)
-                    .map(|(name, _)| name)
-                    .filter(|name| {
-                        groups
-                            .iter()
-                            .any(|parent| Path::new(name).starts_with(parent))
-                    }),
-            )
+        if index.revision() != selection.revision {
+            return Err(io::Error::other(
+                "Library results changed; refresh before selecting.",
+            ));
+        }
+        let tracks = match selection.key {
+            LibraryGroupKey::Album { artist, title } => index
+                .query(Group::Album, &selection.filter)
+                .selection([&GroupKey::Album(AlbumKey { artist, title })]),
+            LibraryGroupKey::Folder(parent) => {
+                let query = index.query(Group::Folder, &selection.filter);
+                query.selection(query.groups(0, usize::MAX).filter_map(|(key, _)| {
+                    matches!(key, GroupKey::Folder(path) if path.starts_with(&parent))
+                        .then_some(key)
+                }))
+            }
         };
+        if tracks.is_empty() {
+            return Err(io::Error::other(
+                "This library selection has no matching tracks.",
+            ));
+        }
         let tracks: Vec<_> = tracks.into_iter().map(|track| (*track).clone()).collect();
         let mut selection = lock(&self.selection);
         let state = player.snapshot();
@@ -278,5 +292,90 @@ impl MediaLibrary {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_preserves_the_visible_album_filter_and_rejects_stale_results() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let media = scratch.path().join("media");
+        std::fs::create_dir(&media)?;
+        let fixtures = [
+            ("01.flac", "Aster", "Obscured"),
+            ("02.flac", "Birch", "Current"),
+            ("03.flac", "Birch", "Other"),
+        ];
+        for (name, ..) in fixtures {
+            std::fs::write(media.join(name), [])?;
+        }
+        let roots = vec![Root {
+            path: media.clone(),
+            follow_links: false,
+        }];
+        let probe = |path: &Path| {
+            let (_, artist, title) = fixtures
+                .into_iter()
+                .find(|(file, ..)| path.file_name().is_some_and(|name| name == *file))
+                .unwrap();
+            let mut track = ddb_playlist::uri_track(path.to_str().unwrap());
+            for (name, value) in [
+                ("artist", artist),
+                ("album", "Shared Skies"),
+                ("title", title),
+            ] {
+                track.tags.insert(name.into(), vec![value.into()]);
+            }
+            Ok(vec![track])
+        };
+        let mut index = Library::default();
+        index.refresh(&roots, &probe);
+        let library = MediaLibrary {
+            paths: Paths {
+                preferences: scratch.path().join("preferences.json"),
+                session: scratch.path().join("session.json"),
+            },
+            roots: Mutex::new(roots.clone()),
+            index: Mutex::new(Arc::new(index.clone())),
+            scanning: Mutex::new(()),
+            roots_revision: AtomicU64::new(0),
+            selection: Mutex::new(None),
+        };
+        let player = Player::new();
+        let default = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab: default,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("unrelated.flac")],
+        })?;
+        let originals = player.snapshot().tabs[0].entries.clone();
+        assert_eq!(library.groups(true, "", 0).groups.len(), 2);
+        let filter = "birch current";
+        let page = library.groups(true, filter, 0);
+        assert_eq!(page.groups.len(), 1);
+        assert_eq!(page.groups[0].track_count, 1);
+        let selection = LibrarySelection {
+            key: page.groups[0].key.clone(),
+            filter: filter.into(),
+            revision: page.revision,
+        };
+        library.select(&player, selection.clone(), false)?;
+        let selected = player.snapshot();
+        assert_eq!(selected.tabs[0].entries, originals);
+        assert_eq!(selected.tabs[1].entries.len(), 1);
+        assert_eq!(selected.tabs[1].entries[0].track.tags["title"], ["Current"]);
+        assert!(selected.playing.is_none());
+        assert!(selected.queue.is_empty());
+
+        std::fs::remove_file(media.join("02.flac"))?;
+        index.refresh(&roots, &probe);
+        *lock(&library.index) = Arc::new(index);
+        assert!(library.select(&player, selection, true).is_err());
+        assert_eq!(player.snapshot().tabs[1].entries, selected.tabs[1].entries);
+        assert!(player.snapshot().playing.is_none());
+        Ok(())
     }
 }
