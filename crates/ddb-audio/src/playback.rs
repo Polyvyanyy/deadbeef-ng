@@ -1,7 +1,7 @@
 use crate::{timeline, AudioProducer, AudioRender};
 use ddb_dsp::{
-    EqPreset, ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler,
-    SuperEq,
+    Bs2bCrossfeed, Bs2bPreset, EqPreset, ParametricEq, PeqPreset, PitchTempo, ReplayGain,
+    ReplayGainAdjustment, SincResampler, SuperEq,
 };
 use ddb_plugin_api::{
     AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
@@ -302,6 +302,7 @@ struct Session {
     dsd: DsdPacking,
     eq: Option<SuperEq>,
     peq: Option<ParametricEq>,
+    bs2b: Option<Bs2bCrossfeed>,
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
@@ -358,6 +359,17 @@ impl Session {
         } else {
             None
         };
+        let bs2b = effects
+            .bs2b
+            .filter(|_| {
+                !wire.is_passthrough() && !effects.bit_perfect && Bs2bCrossfeed::supports(source)
+            })
+            .map(|preset| {
+                let mut stage = Bs2bCrossfeed::new(preset);
+                stage.prepare(source)?;
+                Ok::<_, io::Error>(stage)
+            })
+            .transpose()?;
         let resampler = if !wire.is_passthrough() && wire.rate != source.rate {
             Some(SincResampler::new(
                 source.rate,
@@ -400,6 +412,7 @@ impl Session {
             dsd: DsdPacking::new(source.channels),
             eq,
             peq,
+            bs2b,
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
@@ -414,7 +427,11 @@ impl Session {
     }
 
     fn float_processing(&self) -> bool {
-        self.eq.is_some() || self.peq.is_some() || self.resampler.is_some() || self.tempo.is_some()
+        self.eq.is_some()
+            || self.peq.is_some()
+            || self.bs2b.is_some()
+            || self.resampler.is_some()
+            || self.tempo.is_some()
     }
 
     fn range(&self) -> TrackRange {
@@ -618,6 +635,9 @@ impl Session {
         if let Some(peq) = &mut self.peq {
             peq.process(valid);
         }
+        if let Some(bs2b) = &mut self.bs2b {
+            bs2b.process(valid);
+        }
         let samples = if let Some(tempo) = &mut self.tempo {
             tempo.push(valid, &mut self.tempo_samples)?;
             &self.tempo_samples
@@ -698,6 +718,7 @@ struct Effects {
     eq_default: EqPreset,
     eq_per_track: BTreeMap<EntryId, EqPreset>,
     peq: Option<PeqPreset>,
+    bs2b: Option<Bs2bPreset>,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
     bit_perfect: bool,
@@ -1238,6 +1259,29 @@ impl Playback {
             .is_some_and(|session| session.peq.is_some())
     }
 
+    /// Configure headphone crossfeed for eligible stereo PCM, or disable it
+    /// with `None`. It is bypassed for non-stereo, exact PCM and DSD transport.
+    pub fn set_bs2b(&mut self, preset: Option<Bs2bPreset>) -> Result<(), PlaybackError> {
+        if self.effects.bs2b != preset {
+            self.effects.bs2b = preset;
+            if !self.effects.bit_perfect
+                && self.session.as_ref().is_some_and(|session| {
+                    !session.wire.is_passthrough() && Bs2bCrossfeed::supports(session.source)
+                })
+            {
+                self.seek(self.current.absolute_frames)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the active session actually has crossfeed enabled.
+    pub fn bs2b_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.bs2b.is_some())
+    }
+
     /// Register settings before the first poll for every entry in a play
     /// plan. Changes do not rewrite PCM already queued to the sink.
     pub fn set_replaygain(&mut self, entry: EntryId, settings: ReplayGain, tags: &TagMap) {
@@ -1334,6 +1378,7 @@ mod tests {
 
     struct FloatPcm {
         rate: u32,
+        channels: u16,
         samples: Vec<f32>,
         at: usize,
     }
@@ -1342,14 +1387,14 @@ mod tests {
         fn format(&self) -> Format {
             Format {
                 rate: self.rate,
-                channels: 1,
-                channel_mask: 0,
+                channels: self.channels,
+                channel_mask: if self.channels == 2 { 3 } else { 0 },
                 encoding: Encoding::F32,
             }
         }
 
         fn total_frames(&self) -> Option<u64> {
-            Some(self.samples.len() as u64)
+            Some(self.samples.len() as u64 / u64::from(self.channels))
         }
 
         fn position(&self) -> u64 {
@@ -1359,7 +1404,7 @@ mod tests {
         fn seek(&mut self, absolute: u64) -> io::Result<()> {
             self.at = usize::try_from(absolute)
                 .ok()
-                .filter(|at| *at <= self.samples.len())
+                .filter(|at| *at <= self.samples.len() / usize::from(self.channels))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "test seek beyond EOF")
                 })?;
@@ -1370,8 +1415,11 @@ mod tests {
             let AudioMut::F32(out) = dst else {
                 return Err(io::Error::other("unexpected sample type"));
             };
-            let frames = out.len().min(self.samples.len() - self.at);
-            out[..frames].copy_from_slice(&self.samples[self.at..self.at + frames]);
+            let channels = usize::from(self.channels);
+            let frames = (out.len() / channels).min(self.samples.len() / channels - self.at);
+            let offset = self.at * channels;
+            let samples = frames * channels;
+            out[..samples].copy_from_slice(&self.samples[offset..offset + samples]);
             self.at += frames;
             Ok(frames)
         }
@@ -1447,12 +1495,13 @@ mod tests {
                     return Some(error);
                 }
                 if let Some(source) = &mut self.source {
-                    let mut out = [0_u8; 28];
-                    let report = source.render(&mut out);
+                    let frame_bytes = source.format().frame_bytes();
+                    let mut out = [0_u8; 56];
+                    let report = source.render(&mut out[..7 * frame_bytes]);
                     let mut trace = self.trace.lock().unwrap();
                     trace
                         .wire
-                        .extend_from_slice(&out[..report.output_frames * 4]);
+                        .extend_from_slice(&out[..report.output_frames * frame_bytes]);
                     if report.eof {
                         self.active = false;
                     }
@@ -1551,6 +1600,7 @@ mod tests {
                     EntryId(1),
                     Box::new(FloatPcm {
                         rate: presentation,
+                        channels: 1,
                         samples: vec![0.5; FRAMES as usize],
                         at: 0,
                     }),
@@ -1603,6 +1653,7 @@ mod tests {
             .play_segments(
                 Box::new(FloatPcm {
                     rate: 44_100,
+                    channels: 1,
                     samples: vec![0.5; 200],
                     at: 0,
                 }),
@@ -1655,6 +1706,7 @@ mod tests {
             EntryId(1),
             Box::new(FloatPcm {
                 rate: 44_100,
+                channels: 1,
                 samples: vec![0.5],
                 at: 0,
             }),
@@ -1846,6 +1898,7 @@ mod tests {
                 EntryId(1),
                 Box::new(FloatPcm {
                     rate: 48_000,
+                    channels: 1,
                     samples: input.clone(),
                     at: 0,
                 }),
@@ -1866,6 +1919,47 @@ mod tests {
             |samples: &[f32]| -> f64 { samples.iter().map(|&x| f64::from(x).powi(2)).sum() };
         let delta_db = 10.0 * (energy(&output[480..]) / energy(&input[480..])).log10();
         assert!((delta_db - 4.0).abs() < 0.03, "{delta_db}");
+    }
+
+    #[test]
+    fn bs2b_feeds_the_opposite_channel_only_for_ordinary_stereo_pcm() {
+        for (channels, exact) in [(2, false), (2, true), (1, false)] {
+            let sink = Harness::default();
+            let trace = sink.trace.clone();
+            let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+            playback.set_bs2b(Some(Bs2bPreset::Default)).unwrap();
+            playback.set_bit_perfect(exact).unwrap();
+            let mut input = vec![0.0_f32; usize::from(channels) * 128];
+            input[0] = 0.1;
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(FloatPcm {
+                        rate: 48_000,
+                        channels,
+                        samples: input.clone(),
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            assert_eq!(playback.bs2b_active(), channels == 2 && !exact);
+            wait_eof(&mut playback);
+            let trace = trace.lock().unwrap();
+            if channels == 2 && !exact {
+                let cross = f32::from_le_bytes(trace.wire[4..8].try_into().unwrap());
+                assert!((cross - 0.003268515).abs() < 2e-8);
+            } else {
+                assert_eq!(
+                    trace.wire,
+                    input
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(trace.wire.len(), 128 * usize::from(channels) * 4);
+        }
     }
 
     #[test]
@@ -1936,6 +2030,7 @@ mod tests {
             .play_sequence(
                 Box::new(FloatPcm {
                     rate: 48_000,
+                    channels: 1,
                     samples: input,
                     at: 0,
                 }),
@@ -1964,6 +2059,7 @@ mod tests {
                 EntryId(1),
                 Box::new(FloatPcm {
                     rate: 48_000,
+                    channels: 1,
                     samples: vec![2.0],
                     at: 0,
                 }),
@@ -2068,6 +2164,7 @@ mod tests {
                 EntryId(1),
                 Box::new(FloatPcm {
                     rate: 44_100,
+                    channels: 1,
                     samples: vec![0.5; 32],
                     at: 0,
                 }),

@@ -1,10 +1,12 @@
 //! PCM processing stages. Transport-encoded DSD never enters this crate.
 #![forbid(unsafe_code)]
 
+mod crossfeed;
 mod equalizer;
 mod parametric;
 mod resample;
 
+pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use equalizer::{EqPreset, SuperEq, EQ_BANDS_HZ};
 pub use parametric::{ParametricEq, PeqBand, PeqKind, PeqParseError, PeqPreset, MAX_PEQ_BANDS};
 pub use resample::SincResampler;
