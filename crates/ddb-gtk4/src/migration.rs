@@ -1,6 +1,7 @@
 use crate::files::{
     ask, FileControl, FileReply, FileRequest, LegacyConfigSource, MigrationInputs, MigrationPreview,
 };
+use crate::window_title::{Runtime, WindowTitleMode};
 use ddb_core::migration::PreferenceField;
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -20,6 +21,7 @@ enum Pick {
 struct Wizard {
     window: glib::WeakRef<gtk::Window>,
     front: Arc<dyn FileControl>,
+    titles: Runtime,
     input: RefCell<MigrationInputs>,
     ticket: Cell<Option<u64>>,
     busy: Cell<bool>,
@@ -30,9 +32,13 @@ struct Wizard {
     preview: gtk::Button,
     import: gtk::Button,
     settings: gtk::Button,
+    apply_titles: gtk::Button,
+    title_report: gtk::Label,
     editors: Vec<gtk::Button>,
     playlists: RefCell<Vec<(usize, gtk::CheckButton)>>,
     preferences: RefCell<Vec<(PreferenceField, gtk::CheckButton)>>,
+    reviewed_titles: RefCell<Vec<(WindowTitleMode, gtk::CheckButton)>>,
+    titles_applied: Cell<bool>,
 }
 
 fn note(label: &str) -> gtk::Label {
@@ -78,6 +84,16 @@ impl Wizard {
         for (_, checked) in self.preferences.borrow().iter() {
             checked.set_sensitive(!busy);
         }
+        let can_choose_titles = !busy && !self.titles_applied.get();
+        let titles = self.reviewed_titles.borrow();
+        for (_, checked) in titles.iter() {
+            checked.set_sensitive(can_choose_titles);
+        }
+        self.apply_titles.set_sensitive(
+            can_choose_titles
+                && self.ticket.get().is_some()
+                && titles.iter().any(|(_, checked)| checked.is_active()),
+        );
         let inputs = self.input.borrow();
         self.preview.set_sensitive(
             !busy
@@ -104,10 +120,18 @@ impl Wizard {
         );
     }
 
+    fn report_titles(&self, message: &str) {
+        self.title_report.set_label(message);
+        self.title_report.set_visible(!message.is_empty());
+    }
+
     fn clear_review(&self) {
         self.ticket.set(None);
         self.playlists.borrow_mut().clear();
         self.preferences.borrow_mut().clear();
+        self.reviewed_titles.borrow_mut().clear();
+        self.titles_applied.set(false);
+        self.report_titles("");
         while let Some(child) = self.details.first_child() {
             self.details.remove(&child);
         }
@@ -221,6 +245,47 @@ impl Wizard {
         self.ticket.set(Some(preview.ticket));
         self.report
             .set_label("Review and select exactly what to import. All items start unchecked.");
+        if !preview.window_titles.is_empty() {
+            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let title = note("Window title formats");
+            title.set_hexpand(true);
+            title.add_css_class("heading");
+            bar.append(&title);
+            if preview.window_titles.iter().any(|row| row.example.is_ok()) {
+                bar.append(&self.apply_titles);
+            }
+            self.details.append(&bar);
+            self.details.append(&self.title_report);
+            for row in preview.window_titles {
+                let detail = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                if !row.expression.is_empty() {
+                    detail.append(&note(&format!("Expression: {}", row.expression)));
+                }
+                match row.example {
+                    Ok(example) => {
+                        let button = gtk::CheckButton::with_label(row.mode.label());
+                        let weak = Rc::downgrade(self);
+                        button.connect_toggled(move |_| {
+                            if let Some(this) = weak.upgrade() {
+                                this.buttons();
+                            }
+                        });
+                        self.details.append(&button);
+                        detail.set_margin_start(22);
+                        detail.append(&note(&format!("Example with sample data: {example}")));
+                        self.reviewed_titles.borrow_mut().push((row.mode, button));
+                    }
+                    Err(reason) => {
+                        self.details.append(&note(row.mode.label()));
+                        detail.set_margin_start(22);
+                        detail.append(&note(&format!("Not transferable: {reason}")));
+                    }
+                }
+                self.details.append(&detail);
+            }
+            self.details
+                .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
         self.details
             .append(&note("Playlists (new tabs; originals are never edited)"));
         if preview.playlists.is_empty() {
@@ -281,7 +346,7 @@ impl Wizard {
                 list.append(&note(&item));
             }
             let disclosure = gtk::Expander::new(Some(
-                "Review only: columns, title formatting, EQ, and playback modes",
+                "Review only: columns, grouping, EQ, and playback modes",
             ));
             disclosure.set_child(Some(&list));
             self.details.append(&disclosure);
@@ -297,8 +362,13 @@ impl Wizard {
             self.clear_review();
         }
         self.buttons();
-        self.report
-            .set_label("Working with the selected migration data…");
+        let applying_titles = matches!(request, FileRequest::MigrationApplyWindowTitles { .. });
+        if applying_titles {
+            self.report_titles("Saving the checked window titles…");
+        } else {
+            self.report
+                .set_label("Working with the selected migration data…");
+        }
         let this = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let reply = ask(this.front.clone(), request).await;
@@ -317,7 +387,21 @@ impl Wizard {
                 Ok(FileReply::MigrationPreferencesApplied { changed }) => this.report.set_label(&format!(
                     "{changed} selected preference values changed. Saved; takes effect after restart.",
                 )),
+                Ok(FileReply::MigrationWindowTitlesApplied { titles, changed }) => {
+                    this.titles.migrated(&titles, &changed);
+                    this.titles_applied.set(true);
+                    if changed.is_empty() {
+                        this.report_titles("The checked titles already match. Nothing was changed.");
+                    } else {
+                        let names = changed.into_iter().map(WindowTitleMode::label).collect::<Vec<_>>().join(", ");
+                        this.report_titles(&format!(
+                            "Saved: {names}. Effective now; no restart needed."
+                        ));
+                    }
+                }
+                Err(error) if applying_titles => this.report_titles(&error),
                 Err(error) => this.report.set_label(&error),
+                _ if applying_titles => this.report_titles("Window title import did not finish."),
                 _ => this.report.set_label("Migration request did not finish."),
             }
             this.buttons();
@@ -325,16 +409,20 @@ impl Wizard {
     }
 }
 
-pub(crate) fn install(window: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
+pub(crate) fn install(
+    window: &gtk::ApplicationWindow,
+    front: Arc<dyn FileControl>,
+    titles: Runtime,
+) {
     let weak = window.downgrade();
     crate::chrome::action(window, "legacy-migration", move || {
         if let Some(window) = weak.upgrade() {
-            present(&window, front.clone());
+            present(&window, front.clone(), titles.clone());
         }
     });
 }
 
-fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
+fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>, titles: Runtime) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_start(12);
     content.set_margin_end(12);
@@ -363,6 +451,8 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
     let sources = note("");
     let report = note("");
     let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let title_report = note("");
+    let apply_titles = gtk::Button::with_label("Apply Checked Window Titles");
     content.append(&sources);
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     content.append(&report);
@@ -402,6 +492,7 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
     let wizard = Rc::new(Wizard {
         window: dialog.downgrade(),
         front,
+        titles,
         sources,
         report,
         details,
@@ -412,6 +503,8 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
         preview: preview.clone(),
         import: import.clone(),
         settings: settings.clone(),
+        apply_titles: apply_titles.clone(),
+        title_report,
         editors: vec![
             profile.clone(),
             config.clone(),
@@ -421,6 +514,8 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
         ],
         playlists: RefCell::default(),
         preferences: RefCell::default(),
+        reviewed_titles: RefCell::default(),
+        titles_applied: Cell::default(),
     });
     for (button, mode) in [
         (&profile, Pick::Profile),
@@ -476,6 +571,21 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>) {
                     .map(|(field, _)| *field)
                     .collect();
                 wizard.request(FileRequest::MigrationApplyPreferences { ticket, selected });
+            }
+        }
+    });
+    let weak = Rc::downgrade(&wizard);
+    apply_titles.connect_clicked(move |_| {
+        if let Some(wizard) = weak.upgrade() {
+            if let Some(ticket) = wizard.ticket.get() {
+                let selected = wizard
+                    .reviewed_titles
+                    .borrow()
+                    .iter()
+                    .filter(|(_, checked)| checked.is_active())
+                    .map(|(mode, _)| *mode)
+                    .collect();
+                wizard.request(FileRequest::MigrationApplyWindowTitles { ticket, selected });
             }
         }
     });

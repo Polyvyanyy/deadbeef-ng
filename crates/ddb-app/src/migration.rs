@@ -1,4 +1,5 @@
 //! Read explicitly selected legacy inputs and commit independent migration scopes.
+use crate::preferences::{set_window_title, window_title_value, window_titles};
 use ddb_core::{
     config::Preferences,
     migration::{
@@ -6,7 +7,13 @@ use ddb_core::{
     },
     Control, Player,
 };
-use ddb_gtk4::files::{LegacyConfigSource, MigrationInputs, MigrationPlaylist, MigrationPreview};
+use ddb_gtk4::{
+    files::{
+        LegacyConfigSource, MigrationInputs, MigrationPlaylist, MigrationPreview,
+        MigrationWindowTitle,
+    },
+    window_title::{TitleFormats, WindowTitleMode},
+};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -26,7 +33,76 @@ pub struct Wizard {
 #[derive(Default)]
 struct Stage {
     next: u64,
-    pending: Option<(u64, Preview)>,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    ticket: u64,
+    preview: Preview,
+    titles: Option<TitleStage>,
+}
+
+struct TitleStage {
+    config: PathBuf,
+    bytes: Vec<u8>,
+    candidates: Vec<TitleCandidate>,
+}
+
+struct TitleCandidate {
+    mode: WindowTitleMode,
+    expression: String,
+    previous: Option<serde_json::Value>,
+}
+
+const TITLE_MODES: [WindowTitleMode; 2] = [WindowTitleMode::Playing, WindowTitleMode::Stopped];
+
+fn title_rows<'a>(
+    bytes: &[u8],
+    preview: &'a Preview,
+) -> Vec<(MigrationWindowTitle, Option<&'a str>)> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // Core preview already rejects non-UTF-8 configs.
+        return Vec::new();
+    };
+    let keys = ["gtkui.titlebar_playing_tf", "gtkui.titlebar_stopped_tf"];
+    let mut found = [(0usize, ""); 2];
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_start_matches([' ', '\t']);
+        let (key, expression) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+        if let Some(index) = keys.iter().position(|wanted| *wanted == key) {
+            found[index].0 += 1;
+            found[index].1 = expression.trim_start_matches([' ', '\t']);
+        }
+    }
+    let parsed = [
+        &preview.preferences.titlebar_playing,
+        &preview.preferences.titlebar_stopped,
+    ];
+    TITLE_MODES
+        .into_iter()
+        .zip(found)
+        .zip(parsed)
+        .filter_map(|((mode, (count, display)), parsed)| {
+            if count == 0 {
+                return None;
+            }
+            let expression = parsed.as_ref().map(|tf| tf.source.as_str());
+            let example = match (count, expression) {
+                (1, Some(expression)) => mode.migration_example(expression),
+                (1, None) => Err("Invalid legacy value; the current title is kept.".into()),
+                _ => Err("Ambiguous: the legacy config defines this title more than once.".into()),
+            };
+            let candidate = expression.filter(|_| example.is_ok());
+            Some((
+                MigrationWindowTitle {
+                    mode,
+                    expression: candidate.map_or_else(|| shown(display), str::to_owned),
+                    example,
+                },
+                candidate,
+            ))
+        })
+        .collect()
 }
 
 fn err(reason: impl Into<String>) -> io::Error {
@@ -193,8 +269,45 @@ impl Wizard {
             .next
             .checked_add(1)
             .ok_or_else(|| err("Migration preview tickets are exhausted."))?;
-        let response = dto(stage.next, &parsed, &inputs.playlists);
-        stage.pending = Some((stage.next, parsed));
+        let mut response = dto(stage.next, &parsed, &inputs.playlists);
+        let mut title_stage = None;
+        if let Some((path, bytes)) = config_path.zip(config) {
+            let mut rows = title_rows(&bytes, &parsed);
+            if rows.iter().any(|(_, candidate)| candidate.is_some()) {
+                match Preferences::load(&self.preferences) {
+                    Ok(current) => {
+                        let candidates = rows
+                            .iter()
+                            .filter_map(|(row, text)| {
+                                Some(TitleCandidate {
+                                    mode: row.mode,
+                                    expression: text.as_ref()?.to_string(),
+                                    previous: window_title_value(&current, row.mode).cloned(),
+                                })
+                            })
+                            .collect();
+                        title_stage = Some(TitleStage {
+                            config: path,
+                            bytes,
+                            candidates,
+                        });
+                    }
+                    Err(_) => {
+                        for (row, candidate) in &mut rows {
+                            if candidate.is_some() {
+                                row.example = Err("Cannot read the current title settings. Nothing can be transferred.".into());
+                            }
+                        }
+                    }
+                }
+            }
+            response.window_titles = rows.into_iter().map(|(row, _)| row).collect();
+        }
+        stage.pending = Some(Pending {
+            ticket: stage.next,
+            preview: parsed,
+            titles: title_stage,
+        });
         Ok(response)
     }
 
@@ -211,7 +324,7 @@ impl Wizard {
             .stage
             .lock()
             .map_err(|_| err("Migration preview is unavailable."))?;
-        let preview = captured(&state, ticket)?;
+        let preview = &captured(&state, ticket)?.preview;
         let selection = Selection {
             playlists: selected.into_iter().collect(),
             ..Selection::default()
@@ -261,28 +374,101 @@ impl Wizard {
             ..Selection::default()
         };
         let current = Preferences::load(&self.preferences)?;
-        let plan = migration::plan(captured(&state, ticket)?, &selection, &current, &[])
-            .map_err(io::Error::other)?;
+        let plan = migration::plan(
+            &captured(&state, ticket)?.preview,
+            &selection,
+            &current,
+            &[],
+        )
+        .map_err(io::Error::other)?;
         if !plan.changed_preferences.is_empty() {
             plan.preferences.save(&self.preferences)?;
         }
         Ok(plan.changed_preferences.len())
     }
+
+    pub fn apply_window_titles(
+        &self,
+        ticket: u64,
+        selected: Vec<WindowTitleMode>,
+    ) -> io::Result<(TitleFormats, Vec<WindowTitleMode>)> {
+        if selected.is_empty()
+            || selected.len() > TITLE_MODES.len()
+            || (selected.len() == 2 && selected[0] == selected[1])
+        {
+            return Err(err("Select the reviewed title or titles to transfer."));
+        }
+        let mut state = self
+            .stage
+            .lock()
+            .map_err(|_| err("Migration preview is unavailable."))?;
+        let titles = captured(&state, ticket)?.titles.as_ref().ok_or_else(|| {
+            err("No transferable window titles. Preview the selected config again.")
+        })?;
+        let candidates = selected
+            .into_iter()
+            .map(|mode| {
+                titles
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.mode == mode)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "{} cannot be transferred from this preview.",
+                            mode.label()
+                        ))
+                    })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if bounded(&titles.config, CONFIG_BYTES)? != titles.bytes {
+            return Err(err(
+                "The legacy config changed after Preview. Preview it again before applying.",
+            ));
+        }
+
+        let mut current = Preferences::load(&self.preferences)?;
+        let mut changed = Vec::new();
+        for candidate in candidates {
+            let previous = window_title_value(&current, candidate.mode);
+            if previous != candidate.previous.as_ref() {
+                return Err(err(format!(
+                    "{} changed after Preview. Review it again before applying.",
+                    candidate.mode.label()
+                )));
+            }
+            candidate
+                .mode
+                .migration_example(&candidate.expression)
+                .map_err(err)?;
+            if previous.and_then(serde_json::Value::as_str) != Some(candidate.expression.as_str()) {
+                set_window_title(&mut current, candidate.mode, candidate.expression.clone());
+                changed.push(candidate.mode);
+            }
+        }
+        if !changed.is_empty() {
+            current.save(&self.preferences)?;
+        }
+        // The title permission expires on success; playlist/ordinary preference
+        // actions still have their own exact choices in the same preview.
+        if let Some(pending) = &mut state.pending {
+            pending.titles = None;
+        }
+        Ok((window_titles(&current), changed))
+    }
 }
 
-fn captured(state: &Stage, ticket: u64) -> io::Result<&Preview> {
+fn captured(state: &Stage, ticket: u64) -> io::Result<&Pending> {
     state
         .pending
         .as_ref()
-        .filter(|(current, _)| *current == ticket)
-        .map(|(_, preview)| preview)
+        .filter(|current| current.ticket == ticket)
         .ok_or_else(|| err("This preview expired. Preview the selected files again."))
 }
 
 fn dtype(kind: PreviewOnly) -> &'static str {
     match kind {
         PreviewOnly::RepeatAndShuffle => "Repeat and shuffle",
-        PreviewOnly::TitleFormatting => "Title formatting",
+        PreviewOnly::TitleFormatting => "Playlist grouping",
         PreviewOnly::Columns => "Playlist and search columns",
         PreviewOnly::RawEqualizer => "Config equalizer",
         PreviewOnly::EqualizerPreset => "Equalizer preset",
@@ -317,6 +503,10 @@ fn dto(ticket: u64, preview: &Preview, paths: &[PathBuf]) -> MigrationPreview {
     let warnings = preview
         .warnings
         .iter()
+        .filter(|warning| {
+            !matches!(warning, Warning::PreviewOnly(PreviewOnly::TitleFormatting))
+                || prefs.playlist_group_by.is_some()
+        })
         .map(|warning| match warning {
             Warning::PreviewOnly(kind) => format!("{}: review only; not applied.", dtype(*kind)),
             Warning::IgnoredConfigRows(count) => {
@@ -345,22 +535,16 @@ fn dto(ticket: u64, preview: &Preview, paths: &[PathBuf]) -> MigrationPreview {
             prefs.repeat, prefs.shuffle
         ));
     }
-    for (label, tf) in [
-        ("Playing window title", &prefs.titlebar_playing),
-        ("Stopped window title", &prefs.titlebar_stopped),
-        ("Group by", &prefs.playlist_group_by),
-    ] {
-        if let Some(tf) = tf {
-            review_only.push(format!(
-                "{label}: {} ({})",
-                shown(&tf.source),
-                if tf.syntax_accepted {
-                    "parser accepts; rendering may differ"
-                } else {
-                    "syntax not accepted"
-                }
-            ));
-        }
+    if let Some(grouping) = &prefs.playlist_group_by {
+        review_only.push(format!(
+            "Group by: {} ({})",
+            shown(&grouping.source),
+            if grouping.syntax_accepted {
+                "parser accepts; rendering may differ"
+            } else {
+                "syntax not accepted"
+            }
+        ));
     }
     for (label, columns) in [
         ("Playlist", &preview.playlist_columns),
@@ -395,6 +579,7 @@ fn dto(ticket: u64, preview: &Preview, paths: &[PathBuf]) -> MigrationPreview {
         ticket,
         playlists,
         preferences,
+        window_titles: Vec::new(),
         warnings,
         review_only,
     }
@@ -548,6 +733,194 @@ mod tests {
         assert_eq!(std::fs::read(config)?, data);
         assert_eq!(std::fs::read(dbpl)?, source);
         assert!(!music.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn wizard_window_titles_apply_only_checked_exact_scope_and_refuse_stale_reviews(
+    ) -> io::Result<()> {
+        use WindowTitleMode::{Playing, Stopped};
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config");
+        let target = dir.path().join("preferences.json");
+        let legacy_playing = "$if(%ispaused%,PAUSED,PLAY): %artist% / %title%";
+        let legacy_stopped = "LEGACY: %_playlist_name%";
+        let config_text = format!(
+            "gtkui.titlebar_playing_tf {legacy_playing}\ngtkui.titlebar_stopped_tf {legacy_stopped}\n\
+             gtkui.playlist.group_by_tf %album%\neq.enable 1\nresume_last_session 1\n"
+        );
+        std::fs::write(&config, &config_text)?;
+        let mut baseline = Preferences::default();
+        set_window_title(&mut baseline, Playing, "Current playing".into());
+        set_window_title(&mut baseline, Stopped, "Current stopped".into());
+        baseline.set(Some("unrelated"), "preserve", true.into());
+        baseline.save(&target)?;
+        let original = std::fs::read(&target)?;
+
+        let player = std::sync::Arc::new(Player::new());
+        let snapshot = player.snapshot();
+        let app = crate::files::GtkFiles::new(player.clone()).with_migration(target.clone());
+        let ask = |request| app.execute(request).map_err(io::Error::other);
+        let preview = || -> io::Result<_> {
+            let inputs = MigrationInputs {
+                config: Some(LegacyConfigSource::File(config.clone())),
+                ..MigrationInputs::default()
+            };
+            let FileReply::MigrationPreview(preview) = ask(FileRequest::MigrationPreview(inputs))?
+            else {
+                panic!("expected a migration preview");
+            };
+            Ok(preview)
+        };
+        let apply =
+            |ticket, selected| ask(FileRequest::MigrationApplyWindowTitles { ticket, selected });
+        let first = preview()?;
+        assert_eq!(first.window_titles.len(), 2);
+        assert_eq!(first.window_titles[0].expression, legacy_playing);
+        let example = first.window_titles[0].example.as_ref().unwrap();
+        assert!(example.contains("PLAY: Sample Artist / Sample Track"));
+        assert!(example.contains("PAUSED: Sample Artist / Sample Track"));
+        assert_eq!(
+            first.window_titles[1].example.as_deref().unwrap(),
+            "LEGACY: Example Playlist",
+        );
+        assert!(first
+            .review_only
+            .iter()
+            .any(|row| row.starts_with("Group by")));
+        assert!(first
+            .review_only
+            .iter()
+            .any(|row| row.starts_with("Config EQ")));
+        assert!(!first
+            .review_only
+            .iter()
+            .any(|row| row.contains(legacy_playing)));
+        assert_eq!(std::fs::read(&target)?, original);
+        assert!(apply(first.ticket, vec![]).is_err());
+        assert!(apply(first.ticket, vec![Playing, Playing]).is_err());
+
+        let second = preview()?;
+        assert!(apply(first.ticket, vec![Playing]).is_err());
+        std::fs::write(&config, format!("{config_text}# file changed\n"))?;
+        assert!(apply(second.ticket, vec![Playing])
+            .unwrap_err()
+            .to_string()
+            .contains("legacy config changed"));
+        assert_eq!(std::fs::read(&target)?, original);
+        std::fs::write(&config, &config_text)?;
+
+        let third = preview()?;
+        let mut external = baseline.clone();
+        set_window_title(&mut external, Stopped, "Edited after Preview".into());
+        external.save(&target)?;
+        let concurrent = std::fs::read(&target)?;
+        assert!(apply(third.ticket, vec![Playing, Stopped])
+            .unwrap_err()
+            .to_string()
+            .contains("changed after Preview"));
+        assert_eq!(
+            std::fs::read(&target)?,
+            concurrent,
+            "no partial commit of first valid field"
+        );
+
+        let FileReply::MigrationWindowTitlesApplied { titles, changed } =
+            apply(third.ticket, vec![Playing])?
+        else {
+            panic!("expected a typed result");
+        };
+        assert_eq!(changed, [Playing]);
+        assert_eq!(titles.playing, legacy_playing);
+        assert_eq!(titles.stopped, "Edited after Preview");
+        set_window_title(&mut external, Playing, legacy_playing.into());
+        assert_eq!(Preferences::load(&target)?, external);
+        assert_eq!(player.snapshot(), snapshot);
+        assert_eq!(std::fs::read_to_string(&config)?, config_text);
+        let saved = std::fs::read(&target)?;
+        assert!(apply(third.ticket, vec![Stopped]).is_err());
+        let no_op = preview()?;
+        assert!(matches!(
+            apply(no_op.ticket, vec![Playing])?,
+            FileReply::MigrationWindowTitlesApplied {changed, ..} if changed.is_empty()
+        ));
+        assert_eq!(std::fs::read(&target)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn wizard_window_titles_reject_blanks_ambiguous_keys_and_unavailable_context() -> io::Result<()>
+    {
+        use WindowTitleMode::{Playing, Stopped};
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config");
+        let target = dir.path().join("preferences.json");
+        let wizard = Wizard::new(target.clone());
+        let baseline = br#"{"version":1,"core":{},"components":{"window_titles":{"playing":"Existing","stopped":42}}}"#;
+        std::fs::write(&target, baseline)?;
+        for (data, mode, diagnostic) in [
+            ("gtkui.titlebar_playing_tf \t\n", Playing, "Blank"),
+            (
+                "gtkui.titlebar_playing_tf %title%\ngtkui.titlebar_playing_tf %title%\n",
+                Playing,
+                "Ambiguous",
+            ),
+            (
+                "gtkui.titlebar_stopped_tf %title%\n",
+                Stopped,
+                "unavailable",
+            ),
+            (
+                "gtkui.titlebar_playing_tf $not_supported(%artist%)\n",
+                Playing,
+                "unsupported",
+            ),
+            (
+                "gtkui.titlebar_stopped_tf $if(%_playlist_name%,\n",
+                Stopped,
+                "invalid expression",
+            ),
+            (
+                "gtkui.titlebar_playing_tf \0bad\n",
+                Playing,
+                "Invalid legacy value",
+            ),
+        ] {
+            std::fs::write(&config, data)?;
+            let preview = wizard.preview(MigrationInputs {
+                config: Some(LegacyConfigSource::File(config.clone())),
+                ..MigrationInputs::default()
+            })?;
+            assert_eq!(preview.window_titles.len(), 1);
+            let row = &preview.window_titles[0];
+            assert_eq!(row.mode, mode);
+            assert!(
+                row.example.as_ref().unwrap_err().contains(diagnostic),
+                "{row:?}"
+            );
+            assert!(wizard
+                .apply_window_titles(preview.ticket, vec![mode])
+                .is_err());
+            assert_eq!(std::fs::read(&target)?, baseline);
+            assert_eq!(std::fs::read_to_string(&config)?, data);
+        }
+        // Do not validate/rewrite the unchecked raw value, even if it is invalid.
+        std::fs::write(&config, "gtkui.titlebar_playing_tf %title%\n")?;
+        let one = wizard.preview(MigrationInputs {
+            config: Some(LegacyConfigSource::File(config)),
+            ..MigrationInputs::default()
+        })?;
+        assert!(wizard
+            .apply_window_titles(one.ticket, vec![Playing, Stopped])
+            .is_err());
+        assert_eq!(std::fs::read(&target)?, baseline);
+        assert!(wizard
+            .apply_window_titles(one.ticket, vec![Playing])
+            .is_ok());
+        assert_eq!(
+            Preferences::load(&target)?.components["window_titles"]["stopped"],
+            42
+        );
         Ok(())
     }
 

@@ -140,6 +140,10 @@ pub enum FileRequest {
         ticket: u64,
         selected: Vec<PreferenceField>,
     },
+    MigrationApplyWindowTitles {
+        ticket: u64,
+        selected: Vec<crate::window_title::WindowTitleMode>,
+    },
     SmartPlaylistEdit(PlaylistId),
     SmartPlaylistPreview {
         target: Option<SmartTabToken>,
@@ -253,6 +257,10 @@ pub enum FileReply {
     },
     MigrationPreferencesApplied {
         changed: usize,
+    },
+    MigrationWindowTitlesApplied {
+        titles: crate::window_title::TitleFormats,
+        changed: Vec<crate::window_title::WindowTitleMode>,
     },
     SmartPlaylistDraft(SmartTabSnapshot),
     SmartPlaylistPreview(SmartPlaylistPreview),
@@ -817,10 +825,18 @@ pub struct MigrationPlaylist {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationWindowTitle {
+    pub mode: crate::window_title::WindowTitleMode,
+    pub expression: String,
+    pub example: Result<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MigrationPreview {
     pub ticket: u64,
     pub playlists: Vec<MigrationPlaylist>,
     pub preferences: Vec<(PreferenceField, bool)>,
+    pub window_titles: Vec<MigrationWindowTitle>,
     pub warnings: Vec<String>,
     pub review_only: Vec<String>,
 }

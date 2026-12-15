@@ -4,6 +4,7 @@ use ddb_core::{
     tf::{Context, ContextInput, Diagnostic, Program},
     PlaybackStatus, Snapshot,
 };
+use ddb_plugin_api::{Track, TrackKey, TrackRange};
 use gtk::{glib, prelude::*};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -18,25 +19,86 @@ pub struct TitleFormats {
     pub stopped: String,
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowTitleMode {
     Playing,
     Stopped,
+}
+
+impl WindowTitleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playing => "Playing / paused window title",
+            Self::Stopped => "Stopped window title",
+        }
+    }
+
+    /// Validate a single migration input and show its actual formatter output on
+    /// fixed sample data. Blank legacy expressions are not reset instructions.
+    pub fn migration_example(self, text: &str) -> Result<String, String> {
+        let program = compile(text, self)?
+            .ok_or_else(|| "Blank expression; the current title is kept.".to_owned())?;
+        let track = Track {
+            key: TrackKey {
+                uri: "/example/Sample Track.wav".into(),
+                stream: None,
+                range: TrackRange::default(),
+            },
+            tags: [
+                ("artist".into(), vec!["Sample Artist".into()]),
+                ("album".into(), vec!["Sample Album".into()]),
+                ("title".into(), vec!["Sample Track".into()]),
+                ("track".into(), vec!["3".into()]),
+            ]
+            .into_iter()
+            .collect(),
+            sample_rate: Some(48_000),
+            cue: None,
+        };
+        let active = self == Self::Playing;
+        let context = Context {
+            track: active.then_some(&track),
+            playlist: Some("Example Playlist"),
+            list_total: Some(5),
+            playing: active,
+            position_frames: active.then_some(576_000),
+            rate: if active { 48_000 } else { 0 },
+            channels: active.then_some(2),
+            ..Context::default()
+        };
+        let result = render(&program, &context)
+            .map_err(|error| format!("Cannot render the example: {error}"))?;
+        if active {
+            let paused = render(
+                &program,
+                &Context {
+                    playing: false,
+                    paused: true,
+                    ..context
+                },
+            )
+            .map_err(|error| format!("Cannot render the paused example: {error}"))?;
+            if paused != result {
+                return Ok(format!("Playing: {result} · Paused: {paused}"));
+            }
+        }
+        Ok(result)
+    }
 }
 
 impl TitleFormats {
     /// Reject syntax and definite unsupported context inputs before changing prefs.
     pub fn validate(&self) -> Result<(), String> {
-        compile(&self.playing, Mode::Playing)?;
-        compile(&self.stopped, Mode::Stopped)?;
+        compile(&self.playing, WindowTitleMode::Playing)?;
+        compile(&self.stopped, WindowTitleMode::Stopped)?;
         Ok(())
     }
 }
 
-fn compile(text: &str, mode: Mode) -> Result<Option<Program>, String> {
+fn compile(text: &str, mode: WindowTitleMode) -> Result<Option<Program>, String> {
     let label = match mode {
-        Mode::Playing => "Playing window title",
-        Mode::Stopped => "Stopped window title",
+        WindowTitleMode::Playing => "Playing window title",
+        WindowTitleMode::Stopped => "Stopped window title",
     };
     if text.len() > MAX_EXPRESSION_BYTES || text.chars().any(char::is_control) {
         return Err(format!(
@@ -54,7 +116,7 @@ fn compile(text: &str, mode: Mode) -> Result<Option<Program>, String> {
         ContextInput::PlaybackBitrate,
         ContextInput::SelectionDuration,
     ];
-    if matches!(mode, Mode::Stopped) {
+    if matches!(mode, WindowTitleMode::Stopped) {
         unavailable.extend([ContextInput::Track, ContextInput::PlaybackClock]);
     }
     let report = program.diagnostics(&unavailable);
@@ -83,11 +145,30 @@ struct Titles {
 
 impl Titles {
     fn replace(&mut self, settings: &TitleFormats) {
+        self.replace_selected(
+            settings,
+            &[WindowTitleMode::Playing, WindowTitleMode::Stopped],
+        );
+    }
+
+    fn replace_selected(&mut self, settings: &TitleFormats, modes: &[WindowTitleMode]) {
+        if modes.is_empty() {
+            return;
+        }
+        let initial = self.generation == 0;
         self.generation = self.generation.wrapping_add(1);
         self.painted = None;
         // Invalid values edited outside Preferences fall back independently.
-        self.playing = compile(&settings.playing, Mode::Playing).ok().flatten();
-        self.stopped = compile(&settings.stopped, Mode::Stopped).ok().flatten();
+        if initial || modes.contains(&WindowTitleMode::Playing) {
+            self.playing = compile(&settings.playing, WindowTitleMode::Playing)
+                .ok()
+                .flatten();
+        }
+        if initial || modes.contains(&WindowTitleMode::Stopped) {
+            self.stopped = compile(&settings.stopped, WindowTitleMode::Stopped)
+                .ok()
+                .flatten();
+        }
     }
 
     fn render(&self, snapshot: &Snapshot) -> String {
@@ -123,21 +204,20 @@ impl Titles {
             random_seed: if active { head.epoch } else { 0 },
             ..Context::default()
         };
-        let rendered = program.render(&context).ok().map(|result| {
-            result
-                .text
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(MAX_RENDER_CHARS)
-                .collect::<String>()
-        });
-        rendered
-            .as_deref()
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-            .unwrap_or(DEFAULT)
-            .to_owned()
+        render(program, &context).unwrap_or_else(|_| DEFAULT.to_owned())
     }
+}
+
+fn render(program: &Program, context: &Context<'_>) -> std::io::Result<String> {
+    let text: String = program
+        .render(context)?
+        .text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_RENDER_CHARS)
+        .collect();
+    let text = text.trim();
+    Ok(if text.is_empty() { DEFAULT } else { text }.to_owned())
 }
 
 #[derive(Clone, Default)]
@@ -163,6 +243,12 @@ impl Runtime {
 
     pub(crate) fn saved(&self, settings: &TitleFormats) {
         self.0.borrow_mut().replace(settings);
+    }
+
+    pub(crate) fn migrated(&self, settings: &TitleFormats, changed: &[WindowTitleMode]) {
+        // If startup is still loading, the durable result supplies both fields;
+        // otherwise recompile only the modes explicitly imported by the user.
+        self.0.borrow_mut().replace_selected(settings, changed);
     }
 
     pub(crate) fn refresh(&self, window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
@@ -288,5 +374,15 @@ mod tests {
         assert_eq!(state.render(&snapshot), DEFAULT);
         snapshot.playhead.status = PlaybackStatus::Stopped;
         assert_eq!(state.render(&snapshot), "Still valid");
+        state.replace_selected(
+            &TitleFormats {
+                playing: "Imported".into(),
+                stopped: "Unselected external edit".into(),
+            },
+            &[WindowTitleMode::Playing],
+        );
+        assert_eq!(state.render(&snapshot), "Still valid");
+        snapshot.playhead.status = PlaybackStatus::Playing;
+        assert_eq!(state.render(&snapshot), "Imported");
     }
 }

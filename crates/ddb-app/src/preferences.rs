@@ -447,7 +447,7 @@ mod gtk_settings {
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
-    use ddb_gtk4::window_title::TitleFormats;
+    use ddb_gtk4::window_title::{TitleFormats, WindowTitleMode};
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
@@ -541,19 +541,37 @@ mod gtk_settings {
         device_profiles::DeviceKey::new(backend, device)
     }
 
-    fn window_titles(prefs: &Preferences) -> TitleFormats {
-        let entry = |key| {
-            prefs
-                .components
-                .get("window_titles")
-                .and_then(|values| values.get(key))
+    fn window_title_key(mode: WindowTitleMode) -> &'static str {
+        match mode {
+            WindowTitleMode::Playing => "playing",
+            WindowTitleMode::Stopped => "stopped",
+        }
+    }
+
+    pub(crate) fn window_title_value(
+        prefs: &Preferences,
+        mode: WindowTitleMode,
+    ) -> Option<&serde_json::Value> {
+        prefs
+            .components
+            .get("window_titles")
+            .and_then(|values| values.get(window_title_key(mode)))
+    }
+
+    pub(crate) fn set_window_title(prefs: &mut Preferences, mode: WindowTitleMode, text: String) {
+        prefs.set(Some("window_titles"), window_title_key(mode), text.into());
+    }
+
+    pub(crate) fn window_titles(prefs: &Preferences) -> TitleFormats {
+        let entry = |mode| {
+            window_title_value(prefs, mode)
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
                 .to_owned()
         };
         TitleFormats {
-            playing: entry("playing"),
-            stopped: entry("stopped"),
+            playing: entry(WindowTitleMode::Playing),
+            stopped: entry(WindowTitleMode::Stopped),
         }
     }
 
@@ -849,15 +867,15 @@ mod gtk_settings {
                 PlaylistDensity::Relaxed => "relaxed",
             };
             if window_titles(&prefs) != values.window_titles {
-                prefs.set(
-                    Some("window_titles"),
-                    "playing",
-                    values.window_titles.playing.into(),
+                set_window_title(
+                    &mut prefs,
+                    WindowTitleMode::Playing,
+                    values.window_titles.playing,
                 );
-                prefs.set(
-                    Some("window_titles"),
-                    "stopped",
-                    values.window_titles.stopped.into(),
+                set_window_title(
+                    &mut prefs,
+                    WindowTitleMode::Stopped,
+                    values.window_titles.stopped,
                 );
             }
             prefs.set(Some("appearance"), "playlist_density", density.into());
@@ -1590,3 +1608,5 @@ mod gtk_settings {
 
 #[cfg(feature = "gtk4")]
 pub use gtk_settings::{appearance_settings, shortcut_settings, Settings};
+#[cfg(feature = "gtk4")]
+pub(crate) use gtk_settings::{set_window_title, window_title_value, window_titles};

@@ -661,6 +661,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     let changed = wizard.apply_preferences(ticket, selected)?;
                     return Ok(FileReply::MigrationPreferencesApplied { changed });
                 }
+                FileRequest::MigrationApplyWindowTitles { ticket, selected } => {
+                    let wizard = self
+                        .migration
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
+                    let (titles, changed) = wizard.apply_window_titles(ticket, selected)?;
+                    return Ok(FileReply::MigrationWindowTitlesApplied { titles, changed });
+                }
                 #[cfg(feature = "medialib")]
                 FileRequest::SmartPlaylistEdit(tab) => {
                     if self.library.is_none() {

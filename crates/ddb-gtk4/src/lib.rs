@@ -146,7 +146,7 @@ pub fn run_with_desktop_settings(
                 window_titles.clone(),
             );
             if files.can_migrate_legacy() {
-                migration::install(&window, files.clone());
+                migration::install(&window, files.clone(), window_titles.clone());
             }
             if files.can_edit_smart_playlists() {
                 smart_playlists::install(&window, control.clone(), files.clone(), &notice);
