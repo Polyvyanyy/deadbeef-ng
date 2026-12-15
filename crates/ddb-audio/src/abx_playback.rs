@@ -1,8 +1,15 @@
 //! Control-side lifetime for one blind comparison output.
 
-use crate::{AbxAnswer, AbxListen, AbxProgress, AbxSession};
-use ddb_plugin_api::{AudioOutput, OutputError, WireFormat};
-use std::{error::Error, fmt, io};
+use crate::{AbxAnswer, AbxListen, AbxProgress, AbxRender, AbxSession};
+use ddb_plugin_api::{AudioOutput, OutputError, Render, RenderReport, WireFormat};
+use std::{
+    error::Error,
+    fmt, io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AbxPlaybackState {
@@ -54,6 +61,30 @@ fn bad(reason: &'static str) -> AbxPlaybackError {
     io::Error::new(io::ErrorKind::InvalidInput, reason).into()
 }
 
+struct CancellableRender {
+    source: AbxRender,
+    cancel: Arc<AtomicBool>,
+    frame_bytes: usize,
+}
+
+impl Render for CancellableRender {
+    fn format(&self) -> WireFormat {
+        self.source.format()
+    }
+
+    fn render(&mut self, dst: &mut [u8]) -> RenderReport {
+        if !self.cancel.load(Ordering::Acquire) {
+            return self.source.render(dst);
+        }
+        let frames = dst.len() / self.frame_bytes;
+        dst[..frames * self.frame_bytes].fill(0);
+        RenderReport {
+            output_frames: frames,
+            ..RenderReport::default()
+        }
+    }
+}
+
 /// Owns the only live comparison stream. Drive this on an output/control
 /// worker, not GTK or the render callback. The caller supplies an exclusive
 /// *instance* of an exact-format backend, not an instruction to acquire a
@@ -62,6 +93,7 @@ pub struct AbxPlayback {
     session: AbxSession,
     output: Box<dyn AudioOutput>,
     device: String,
+    cancel: Option<Arc<AtomicBool>>,
     state: AbxPlaybackState,
     owned_stream: bool,
 }
@@ -76,6 +108,34 @@ impl AbxPlayback {
         session: AbxSession,
         output: Box<dyn AudioOutput>,
         device: &str,
+    ) -> Result<Self, AbxPlaybackError> {
+        Self::start_inner(session, output, device, None)
+    }
+
+    /// Like [Self::start], with a one-shot cancellation flag shared with the
+    /// caller. Start with false, store true with Release to request cancellation,
+    /// and never reset or reuse the flag for another comparison.
+    ///
+    /// A control call already in progress may need to return before cleanup.
+    /// A render callback that observes cancellation supplies only PCM silence,
+    /// without advancing the source. An in-flight callback or already queued
+    /// samples cannot be recalled. Keep driving [Self::poll] or call [Self::stop]
+    /// on the control worker to release the output. Acknowledged cancellation
+    /// returns an Interrupted session error, or the backend error if stop fails.
+    pub fn start_cancellable(
+        session: AbxSession,
+        output: Box<dyn AudioOutput>,
+        device: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, AbxPlaybackError> {
+        Self::start_inner(session, output, device, Some(cancel))
+    }
+
+    fn start_inner(
+        session: AbxSession,
+        output: Box<dyn AudioOutput>,
+        device: &str,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, AbxPlaybackError> {
         let id = device.rsplit('/').next().unwrap_or_default();
         if id.is_empty()
@@ -94,6 +154,7 @@ impl AbxPlayback {
             session,
             output,
             device: device.to_owned(),
+            cancel,
             state: AbxPlaybackState::Stopped,
             owned_stream: false,
         };
@@ -101,22 +162,51 @@ impl AbxPlayback {
         Ok(playback)
     }
 
+    fn stop_if_cancelled(&mut self) -> Result<(), AbxPlaybackError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        {
+            self.set_inactive_state(AbxPlaybackState::Stopped)?;
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "ABX playback cancelled").into(),
+            );
+        }
+        Ok(())
+    }
+
     fn connect_from(&mut self, frame: u64) -> Result<(), AbxPlaybackError> {
+        self.stop_if_cancelled()?;
         if self.session.progress().result.is_some() {
             return Err(bad("ABX trials are complete"));
         }
         let render = self.session.renderer_from_frame(frame)?;
-        // The supplied backend might partially open before it reports a
-        // failure. Cleanup owns this attempt from here onward.
+        let source: Box<dyn Render> = match &self.cancel {
+            Some(cancel) => Box::new(CancellableRender {
+                frame_bytes: render.format().frame_bytes(),
+                source: render,
+                cancel: cancel.clone(),
+            }),
+            None => Box::new(render),
+        };
+
+        // The supplied backend might partially open before reporting failure.
+        // Own this attempt before entering the backend, including on cancellation.
+        self.stop_if_cancelled()?;
         self.owned_stream = true;
-        let result = self
+        let opened = self
             .output
-            .open(Some(&self.device), self.session.wire_format())
-            .and_then(|()| {
-                self.session.set_paused(false);
-                self.output.start(Box::new(render))
-            });
-        if let Err(error) = result {
+            .open(Some(&self.device), self.session.wire_format());
+        self.stop_if_cancelled()?;
+        if let Err(error) = opened {
+            return Err(self.abort(error));
+        }
+        self.session.set_paused(false);
+        self.stop_if_cancelled()?;
+        let started = self.output.start(source);
+        self.stop_if_cancelled()?;
+        if let Err(error) = started {
             return Err(self.abort(error));
         }
         self.state = AbxPlaybackState::Playing;
@@ -158,11 +248,11 @@ impl AbxPlayback {
         self.session.wire_format()
     }
 
-    fn ensure_comparing(&self) -> Result<(), AbxPlaybackError> {
+    fn ensure_comparing(&mut self) -> Result<(), AbxPlaybackError> {
         match self.state {
             AbxPlaybackState::Complete => Err(bad("ABX trials are complete")),
             AbxPlaybackState::Stopped => Err(bad("ABX playback is stopped")),
-            _ => Ok(()),
+            _ => self.stop_if_cancelled(),
         }
     }
 
@@ -179,7 +269,9 @@ impl AbxPlayback {
             return Ok(());
         }
         self.session.set_paused(true);
-        if let Err(error) = self.output.set_active(false) {
+        let result = self.output.set_active(false);
+        self.stop_if_cancelled()?;
+        if let Err(error) = result {
             return Err(self.abort(error));
         }
         self.state = AbxPlaybackState::Paused;
@@ -196,7 +288,10 @@ impl AbxPlayback {
                 return self.connect_from(self.session.progress().position_frames);
             }
             self.session.set_paused(false);
-            if let Err(error) = self.output.set_active(true) {
+            self.stop_if_cancelled()?;
+            let result = self.output.set_active(true);
+            self.stop_if_cancelled()?;
+            if let Err(error) = result {
                 return Err(self.abort(error));
             }
             self.state = AbxPlaybackState::Playing;
@@ -219,6 +314,7 @@ impl AbxPlayback {
         } else {
             // No backend owns the cursor while parked. Claim the same lease
             // used by a live renderer before replacing its position.
+            self.stop_if_cancelled()?;
             drop(self.session.renderer_from_frame(frame)?);
             Ok(())
         }
@@ -236,6 +332,7 @@ impl AbxPlayback {
     pub fn answer(&mut self, answer: AbxAnswer) -> Result<(), AbxPlaybackError> {
         self.ensure_comparing()?;
         self.session.answer(answer)?;
+        self.stop_if_cancelled()?;
         if self.session.progress().result.is_some() {
             self.set_inactive_state(AbxPlaybackState::Complete)?;
         }
@@ -245,20 +342,28 @@ impl AbxPlayback {
     /// Process backend failure and acknowledged EOF. Do not guess that
     /// the backend finished based only on a zero or fixed latency estimate.
     pub fn poll(&mut self) -> Result<AbxPlaybackState, AbxPlaybackError> {
-        if !matches!(
+        if matches!(
             self.state,
-            AbxPlaybackState::Playing | AbxPlaybackState::Paused
+            AbxPlaybackState::Stopped | AbxPlaybackState::Complete
         ) {
             return Ok(self.state);
         }
-        if let Some(error) = self.output.poll_error() {
+        self.stop_if_cancelled()?;
+        if self.state == AbxPlaybackState::Exhausted {
+            return Ok(self.state);
+        }
+        let fault = self.output.poll_error();
+        self.stop_if_cancelled()?;
+        if let Some(error) = fault {
             return Err(self.abort(error));
         }
         let progress = self.session.progress();
         if self.state == AbxPlaybackState::Playing
             && progress.position_frames == progress.length_frames
         {
-            if let Err(error) = self.output.drain() {
+            let drained = self.output.drain();
+            self.stop_if_cancelled()?;
+            if let Err(error) = drained {
                 return Err(self.abort(error));
             }
             self.set_inactive_state(AbxPlaybackState::Exhausted)?;
@@ -266,6 +371,9 @@ impl AbxPlayback {
         Ok(self.state)
     }
 
+    /// Release the comparison output. Only success acknowledges closure. If
+    /// the backend fails to stop, retry on this worker before reusing the
+    /// endpoint; dropping the controller makes one best-effort attempt.
     pub fn stop(&mut self) -> Result<(), AbxPlaybackError> {
         let state = if self.state == AbxPlaybackState::Complete {
             AbxPlaybackState::Complete

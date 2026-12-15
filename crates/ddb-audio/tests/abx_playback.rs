@@ -6,7 +6,16 @@ use ddb_plugin_api::{
     AudioOutput, Encoding, Format, OutputDevice, OutputError, Render, RenderReport, WireEncoding,
     WireFormat,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
 
 const A: [f32; 8] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 0.9375];
 const B: [f32; 8] = [-0.125, -0.25, -0.375, -0.5, -0.625, -0.75, -0.875, -0.9375];
@@ -32,6 +41,24 @@ fn session(trials: u16) -> AbxSession {
     AbxSession::prepare(excerpt(&A), excerpt(&B), trials).unwrap()
 }
 
+struct Gate {
+    entered: SyncSender<()>,
+    release: Receiver<()>,
+}
+
+impl Gate {
+    fn wait(self) {
+        self.entered.send(()).unwrap();
+        self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+}
+
+fn gate() -> (Gate, Receiver<()>, SyncSender<()>) {
+    let (entered, ready) = mpsc::sync_channel(0);
+    let (resume, release) = mpsc::sync_channel(0);
+    (Gate { entered, release }, ready, resume)
+}
+
 #[derive(Default)]
 struct Probe {
     requests: Vec<(Option<String>, WireFormat)>,
@@ -46,6 +73,9 @@ struct Probe {
     fail_start: Option<OutputError>,
     fail_poll: Option<OutputError>,
     fail_drain: Option<OutputError>,
+    fail_stop: Option<OutputError>,
+    gate_open: Option<(usize, Gate)>,
+    gate_start: Option<(usize, Gate)>,
 }
 
 impl Probe {
@@ -78,6 +108,16 @@ impl AudioOutput for Device {
             return Err(error);
         }
         assert_eq!(format, WIRE);
+        let gate = state
+            .gate_open
+            .as_ref()
+            .filter(|(nth, _)| *nth == state.requests.len())
+            .map(|_| ());
+        let gate = gate.and_then(|()| state.gate_open.take());
+        drop(state);
+        if let Some((_, gate)) = gate {
+            gate.wait();
+        }
         Ok(())
     }
 
@@ -91,6 +131,16 @@ impl AudioOutput for Device {
         state.active = true;
         state.eof = false;
         state.started += 1;
+        let gate = state
+            .gate_start
+            .as_ref()
+            .filter(|(nth, _)| *nth == state.started)
+            .map(|_| ());
+        let gate = gate.and_then(|()| state.gate_start.take());
+        drop(state);
+        if let Some((_, gate)) = gate {
+            gate.wait();
+        }
         Ok(())
     }
 
@@ -120,9 +170,12 @@ impl AudioOutput for Device {
 
     fn stop(&mut self) -> Result<(), OutputError> {
         let mut state = self.0.lock().unwrap();
+        state.stops += 1;
+        if let Some(failure) = state.fail_stop.take() {
+            return Err(failure);
+        }
         state.active = false;
         state.source = None;
-        state.stops += 1;
         Ok(())
     }
 
@@ -133,6 +186,147 @@ impl AudioOutput for Device {
 
 fn sink(probe: &Arc<Mutex<Probe>>) -> Box<dyn AudioOutput> {
     Box::new(Device(probe.clone()))
+}
+
+fn assert_cancelled<T>(result: Result<T, AbxPlaybackError>) {
+    assert!(matches!(
+        result,
+        Err(AbxPlaybackError::Session(error)) if error.kind() == io::ErrorKind::Interrupted
+    ));
+}
+
+#[test]
+fn pre_cancelled_abx_never_opens_the_output() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert_cancelled(AbxPlayback::start_cancellable(
+        session(2),
+        sink(&probe),
+        DEVICE,
+        cancel,
+    ));
+    let state = probe.lock().unwrap();
+    assert!(state.requests.is_empty());
+    assert_eq!((state.started, state.stops), (0, 0));
+}
+
+#[test]
+fn cancel_during_abx_open_closes_without_a_late_start() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (blocked_open, entered, release) = gate();
+    probe.lock().unwrap().gate_open = Some((1, blocked_open));
+    let backend = sink(&probe);
+    let token = cancel.clone();
+    let worker =
+        thread::spawn(move || AbxPlayback::start_cancellable(session(2), backend, DEVICE, token));
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    cancel.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    assert_cancelled(worker.join().unwrap());
+    let state = probe.lock().unwrap();
+    assert_eq!(state.requests, [(Some(DEVICE.to_owned()), WIRE)]);
+    assert_eq!((state.started, state.stops), (0, 1));
+    assert!(state.source.is_none());
+}
+
+#[test]
+fn cancel_during_in_flight_abx_start_fences_pcm_without_advancing() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (blocked_start, entered, release) = gate();
+    probe.lock().unwrap().gate_start = Some((1, blocked_start));
+    let backend = sink(&probe);
+    let token = cancel.clone();
+    let worker =
+        thread::spawn(move || AbxPlayback::start_cancellable(session(2), backend, DEVICE, token));
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    cancel.store(true, Ordering::Release);
+    {
+        let mut state = probe.lock().unwrap();
+        let mut bytes = [0xff; 17];
+        assert_eq!(
+            state.source.as_mut().unwrap().render(&mut bytes),
+            RenderReport {
+                output_frames: 4,
+                ..RenderReport::default()
+            }
+        );
+        assert_eq!(&bytes[..16], &[0; 16]);
+        assert_eq!(bytes[16], 0xff);
+    }
+    release.send(()).unwrap();
+    assert_cancelled(worker.join().unwrap());
+    let state = probe.lock().unwrap();
+    assert_eq!((state.started, state.stops), (1, 1));
+    assert!(state.source.is_none());
+}
+
+#[test]
+fn cancelled_abx_seek_or_replay_never_starts_the_reopened_output() {
+    for seek in [true, false] {
+        let probe: Arc<Mutex<Probe>> = Arc::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (blocked_reopen, entered, release) = gate();
+        probe.lock().unwrap().gate_open = Some((2, blocked_reopen));
+        let backend = sink(&probe);
+        let token = cancel.clone();
+        let worker = thread::spawn(move || {
+            let mut output =
+                AbxPlayback::start_cancellable(session(2), backend, DEVICE, token).unwrap();
+            let result = if seek {
+                output.seek_frame(2)
+            } else {
+                output.replay()
+            };
+            (result, output.state(), output.progress().result)
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        cancel.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        let (result, state, score) = worker.join().unwrap();
+        assert_cancelled(result);
+        assert_eq!(state, AbxPlaybackState::Stopped);
+        assert_eq!(score, None);
+        let state = probe.lock().unwrap();
+        assert_eq!(state.requests, vec![(Some(DEVICE.to_owned()), WIRE); 2]);
+        assert_eq!((state.started, state.stops), (1, 2));
+        assert!(state.source.is_none());
+    }
+}
+
+#[test]
+fn requested_cancel_can_be_fenced_before_poll_and_cleanup_failure_is_retryable() {
+    let probe: Arc<Mutex<Probe>> = Arc::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut output =
+        AbxPlayback::start_cancellable(session(2), sink(&probe), DEVICE, cancel.clone()).unwrap();
+    output.select(AbxListen::X).unwrap();
+    assert_eq!(probe.lock().unwrap().pump(1).0.media_frames, 1);
+    cancel.store(true, Ordering::Release);
+    let (report, samples) = probe.lock().unwrap().pump(3);
+    assert_eq!(
+        report,
+        RenderReport {
+            output_frames: 3,
+            ..RenderReport::default()
+        }
+    );
+    assert_eq!(samples, [0.0; 3]);
+    assert_eq!(output.progress().position_frames, 1);
+
+    probe.lock().unwrap().fail_stop = Some(OutputError::Backend("stop not acknowledged".into()));
+    assert!(matches!(
+        output.poll(),
+        Err(AbxPlaybackError::Output(OutputError::Backend(message))) if message == "stop not acknowledged"
+    ));
+    assert_eq!(output.state(), AbxPlaybackState::Stopped);
+    assert!(output.resume().is_err());
+    assert!(probe.lock().unwrap().source.is_some());
+    output.stop().unwrap();
+    assert_eq!(output.progress().result, None);
+    assert!(probe.lock().unwrap().source.is_none());
+    assert_eq!(probe.lock().unwrap().stops, 2);
 }
 
 #[test]
