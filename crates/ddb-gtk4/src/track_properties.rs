@@ -443,7 +443,7 @@ fn dialog(
         .map(|target| crate::track_analysis::AnalysisPane::new(service.clone(), target));
     if let Some(analysis) = analysis.clone() {
         window.connect_close_request(move |_| {
-            analysis.cancel();
+            analysis.close();
             glib::Propagation::Proceed
         });
     }

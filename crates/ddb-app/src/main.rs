@@ -22,6 +22,8 @@ mod plugin_inventory;
 mod preferences;
 #[cfg(feature = "remote-api")]
 mod remote;
+#[cfg(feature = "gtk4")]
+mod replaygain_write;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
 #[cfg(feature = "sleep-inhibition")]

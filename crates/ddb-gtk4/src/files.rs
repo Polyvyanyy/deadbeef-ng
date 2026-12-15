@@ -73,6 +73,15 @@ pub enum FileRequest {
         target: TrackActionTarget,
         cancel: Arc<AtomicBool>,
     },
+    PreviewTrackReplayGain {
+        ticket: u64,
+    },
+    ApplyTrackReplayGain {
+        ticket: u64,
+    },
+    DiscardTrackReplayGain {
+        ticket: u64,
+    },
     LoadFrontCover {
         target: TrackActionTarget,
     },
@@ -182,7 +191,15 @@ pub enum FileReply {
         failures: Vec<String>,
     },
     FlacVerification(FlacVerification),
-    TrackAnalysis(TrackAnalysis),
+    TrackAnalysis {
+        values: TrackAnalysis,
+        replaygain_ticket: Option<u64>,
+    },
+    TrackReplayGainPreview(TrackReplayGainPreview),
+    TrackReplayGainSaved {
+        changed: bool,
+        refreshed: bool,
+    },
     FrontCoverCurrent(FrontCoverView),
     FrontCoverPreview(FrontCoverSummary),
     FrontCoverSaved {
@@ -559,6 +576,15 @@ pub struct CueReloadSummary {
     pub pregap_frames: u64,
     pub changed: bool,
     pub can_remember_encoding: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackReplayGainPreview {
+    pub ticket: u64,
+    pub file_name: String,
+    pub gain_db: f64,
+    pub peak: f64,
+    pub will_write: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,14 +1,17 @@
 //! Read-only analysis of an exact, local playlist occurrence.
-use ddb_core::{replaygain_write::FlacSourceStamp, Player};
+use ddb_core::{
+    replaygain_write::{AnalyzedFlacReplayGain, FlacSourceStamp, ReplayGainValue},
+    Player,
+};
 use ddb_gtk4::files::{TrackActionTarget, TrackAnalysis};
-use ddb_plugin_api::TrackKey;
+use ddb_plugin_api::{Track, TrackKey};
 use ddb_rg::{preflight_scan, run_scan, ScanInput, ScanMode, ScanOutcome};
 use std::{
     fs, io,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -23,11 +26,16 @@ pub fn local_media(key: &TrackKey) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+pub struct MeasuredTrack {
+    pub values: TrackAnalysis,
+    pub write_candidate: Option<(Arc<Track>, AnalyzedFlacReplayGain)>,
+}
+
 pub fn analyze(
     player: &Player,
     target: TrackActionTarget,
     cancel: &AtomicBool,
-) -> io::Result<TrackAnalysis> {
+) -> io::Result<MeasuredTrack> {
     let stopped = || io::Error::new(io::ErrorKind::Interrupted, "Track analysis cancelled");
     if cancel.load(Ordering::Acquire) {
         return Err(stopped());
@@ -54,6 +62,7 @@ pub fn analyze(
 
     // Compare the metadata of the file actually handed to each decoder,
     // not just that of a path checked prior to opening it.
+    let used_source = OnceLock::new();
     let open = |key: &TrackKey| {
         if key != &target.key {
             return Err(changed());
@@ -62,9 +71,11 @@ pub fn analyze(
         let metadata = metadata
             .filter(|_| seekable)
             .ok_or_else(|| io::Error::other("Analysis requires a seekable local track"))?;
-        if FlacSourceStamp::from_open_metadata(&metadata)? != stamp {
+        let actual = FlacSourceStamp::from_open_metadata(&metadata)?;
+        if actual != stamp {
             return Err(changed());
         }
+        used_source.get_or_init(|| actual);
         Ok(decoder)
     };
     let plan = preflight_scan(
@@ -101,7 +112,7 @@ pub fn analyze(
         ScanOutcome::Failed(error) => return Err(error),
         ScanOutcome::Cancelled => return Err(stopped()),
     };
-    Ok(TrackAnalysis {
+    let values = TrackAnalysis {
         start: row.planned.input.key.range.start,
         end: row.planned.end,
         rate_hz: row.planned.format.rate,
@@ -110,6 +121,37 @@ pub fn analyze(
         dynamic_range_db: measurement.track_metrics.dynamic_range_db,
         sample_peak: measurement.track.peak,
         track_gain_db: measurement.track.db,
+    };
+    let write_candidate = used_source
+        .get()
+        .copied()
+        .zip(measurement.track.db)
+        .filter(|(_, gain)| {
+            cfg!(target_os = "linux")
+                && gain.is_finite()
+                && measurement.track.peak.is_finite()
+                && canonical
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("flac"))
+                && crate::track_properties::flac_capability(std::slice::from_ref(&original))
+        })
+        .map(|(source, gain_db)| {
+            let analyzed = AnalyzedFlacReplayGain {
+                entry: target.entry,
+                key: target.key,
+                source,
+                track_gain: ReplayGainValue {
+                    gain_db,
+                    peak: measurement.track.peak,
+                },
+                album_gain: None,
+            };
+            (original, analyzed)
+        });
+    Ok(MeasuredTrack {
+        values,
+        write_candidate,
     })
 }
 
@@ -158,7 +200,9 @@ mod tests {
             entry: row.id,
             key: row.track.key.clone(),
         };
-        let result = analyze(&player, target.clone(), &AtomicBool::new(false))?;
+        let measured = analyze(&player, target.clone(), &AtomicBool::new(false))?;
+        assert!(measured.write_candidate.is_none());
+        let result = measured.values;
         assert_eq!(
             (result.start, result.end, result.rate_hz),
             (9600, 57_600, rate)
@@ -171,7 +215,8 @@ mod tests {
         assert_eq!(player.snapshot().version, before.version);
         assert_eq!(
             analyze(&player, target.clone(), &AtomicBool::new(true))
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .kind(),
             io::ErrorKind::Interrupted
         );

@@ -72,7 +72,7 @@ fn open_local_media(path: &Path) -> io::Result<Box<dyn Media>> {
     ddb_vfs::Vfs::new(Duration::ZERO).open(path)
 }
 
-fn flac_capability(rows: &[Arc<Track>]) -> bool {
+pub(crate) fn flac_capability(rows: &[Arc<Track>]) -> bool {
     let [track] = rows else { return false };
     let Some((path, _)) = whole_local(track) else {
         return false;

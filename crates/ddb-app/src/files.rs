@@ -116,6 +116,7 @@ pub struct GtkFiles {
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
     analysis_scan: std::sync::Mutex<()>,
+    replaygain_write: crate::replaygain_write::GainEditor,
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
@@ -140,6 +141,7 @@ impl GtkFiles {
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
             analysis_scan: std::sync::Mutex::new(()),
+            replaygain_write: crate::replaygain_write::GainEditor::default(),
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
@@ -395,11 +397,25 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .analysis_scan
                         .try_lock()
                         .map_err(|_| io::Error::other("Another track is already being analyzed"))?;
-                    return Ok(FileReply::TrackAnalysis(crate::audio_analysis::analyze(
-                        p,
-                        target,
-                        cancel.as_ref(),
-                    )?));
+                    self.replaygain_write.cancel_current()?;
+                    let analysis = crate::audio_analysis::analyze(p, target, cancel.as_ref())?;
+                    let replaygain_ticket = self.replaygain_write.keep(analysis.write_candidate)?;
+                    return Ok(FileReply::TrackAnalysis {
+                        values: analysis.values,
+                        replaygain_ticket,
+                    });
+                }
+                FileRequest::PreviewTrackReplayGain { ticket } => {
+                    return Ok(FileReply::TrackReplayGainPreview(
+                        self.replaygain_write.preview(p, ticket)?,
+                    ));
+                }
+                FileRequest::ApplyTrackReplayGain { ticket } => {
+                    let (changed, refreshed) = self.replaygain_write.apply(p, ticket)?;
+                    return Ok(FileReply::TrackReplayGainSaved { changed, refreshed });
+                }
+                FileRequest::DiscardTrackReplayGain { ticket } => {
+                    self.replaygain_write.discard(ticket)?
                 }
                 FileRequest::TrackVerifyFlac { entry, cancel } => {
                     let _scan = self.flac_scan.try_lock().map_err(|_| {
