@@ -388,6 +388,30 @@ impl<'a> Dbpl<'a> {
     }
 }
 
+// The fixed fields don't distinguish explicitly set neutral values from
+// the defaults. The corresponding internal metadata keys do.
+const DBPL_REPLAYGAIN: [(&str, &str, bool); 4] = [
+    (":REPLAYGAIN_ALBUMGAIN", "replaygain_album_gain", false),
+    (":REPLAYGAIN_ALBUMPEAK", "replaygain_album_peak", true),
+    (":REPLAYGAIN_TRACKGAIN", "replaygain_track_gain", false),
+    (":REPLAYGAIN_TRACKPEAK", "replaygain_track_peak", true),
+];
+
+fn valid_dbpl_replaygain(value: &str, peak: bool) -> bool {
+    let mut parts = value.split_whitespace();
+    let Some(number) = parts.next() else {
+        return false;
+    };
+    if let Some(unit) = parts.next() {
+        if peak || !unit.eq_ignore_ascii_case("dB") || parts.next().is_some() {
+            return false;
+        }
+    }
+    number
+        .parse::<f32>()
+        .is_ok_and(|value| value.is_finite() && (!peak || value >= 0.0))
+}
+
 fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
     let mut inp = Dbpl(data);
     if inp.take(4)? != b"DBPL" || inp.byte()? != 1 {
@@ -414,17 +438,14 @@ fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
         let n = inp.byte()? as usize;
         inp.take(n)?; // Legacy file type.
         let mut tags = TagMap::new();
-        for (key, default) in [
-            ("replaygain_album_gain", 0.0),
-            ("replaygain_album_peak", 1.0),
-            ("replaygain_track_gain", 0.0),
-            ("replaygain_track_peak", 1.0),
-        ] {
+        for (_, key, peak) in DBPL_REPLAYGAIN {
             let x = f32::from_le_bytes(*inp.block::<4>()?);
-            if x.is_finite() && x != default {
+            let recorded = if peak { x > 0.0 && x != 1.0 } else { x != 0.0 };
+            if x.is_finite() && recorded {
                 tags.insert(key.to_owned(), vec![x.to_string()]);
             }
         }
+        let mut explicit_replaygain = [None; DBPL_REPLAYGAIN.len()];
         let mut sample_rate = None;
         let flags = if minor == 2 {
             u32::from_le_bytes(*inp.block::<4>()?)
@@ -458,13 +479,30 @@ fn dbpl(data: &[u8], origin: &str) -> io::Result<Vec<Track>> {
                         .parse()
                         .map_err(|_| invalid("invalid DBPL endsample"))?
                 }
-                k if !k.starts_with(':') => {
+                k if k.starts_with(':') => {
+                    if let Some(index) = DBPL_REPLAYGAIN
+                        .iter()
+                        .position(|(internal, _, _)| internal.eq_ignore_ascii_case(k))
+                    {
+                        let value = value.trim();
+                        if valid_dbpl_replaygain(value, DBPL_REPLAYGAIN[index].2) {
+                            explicit_replaygain[index] = Some(value);
+                        }
+                    }
+                }
+                k => {
                     tags.insert(
                         k.to_lowercase(),
                         value.split_terminator('\0').map(str::to_owned).collect(),
                     );
                 }
-                _ => {}
+            }
+        }
+        // A valid explicit internal field overrides the fixed value, even
+        // when it is neutral. Malformed text cannot supply that evidence.
+        for ((_, key, _), value) in DBPL_REPLAYGAIN.into_iter().zip(explicit_replaygain) {
+            if let Some(value) = value {
+                tags.insert(key.to_owned(), vec![value.to_owned()]);
             }
         }
         if uri.is_empty() {
@@ -846,6 +884,101 @@ mod tests {
             assert_eq!(track.tags["artist"], ["First", "Second"]);
             assert!(!track.tags.contains_key(":samplerate"));
             assert!(track.key.stream.is_none() && track.cue.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dbpl_distinguishes_explicit_replaygain_from_legacy_placeholders() -> io::Result<()> {
+        fn text(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        let valid = [
+            (":REPLAYGAIN_TRACKGAIN", "0.00 dB"),
+            (":REPLAYGAIN_TRACKPEAK", "1.000000"),
+        ];
+        let conflict = [
+            (":REPLAYGAIN_ALBUMGAIN", "+4.25 dB"),
+            (":REPLAYGAIN_ALBUMPEAK", "1.125000"),
+            valid[0],
+            valid[1],
+            ("replaygain_track_gain", "-8.20 dB"),
+        ];
+        let invalid = [
+            (":REPLAYGAIN_ALBUMGAIN", "12 nonsense"),
+            (":REPLAYGAIN_ALBUMGAIN", "12dB"),
+            (":REPLAYGAIN_ALBUMPEAK", "-1.0"),
+            (":REPLAYGAIN_TRACKGAIN", "NaN dB"),
+            (":REPLAYGAIN_TRACKPEAK", "Inf"),
+        ];
+        let peak_only = [(":replaygain_trackpeak", "0.000000")];
+        type GainFields<'a> = &'a [(&'a str, &'a str)];
+        let rows: [([f32; 4], GainFields<'_>); 7] = [
+            ([-4.75, 0.94, 0.0, 1.0], &valid),
+            ([0.0, 1.0, 0.0, 1.0], &[]),
+            ([0.0, 0.0, 0.0, 0.0], &[]),
+            ([-2.0, 0.8, -3.25, 0.75], &conflict),
+            ([-4.0, 0.9, -3.0, 0.8], &invalid),
+            ([f32::NAN, f32::INFINITY, 0.0, 1.0], &invalid),
+            ([0.0, 1.0, 0.0, 0.0], &peak_only),
+        ];
+        let mut bytes = b"DBPL\x01\x02".to_vec();
+        bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for (fixed, metadata) in rows {
+            text(&mut bytes, "disc.wav");
+            bytes.push(0); // Decoder ID.
+            bytes.extend_from_slice(&1i16.to_le_bytes());
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&587i32.to_le_bytes());
+            bytes.extend_from_slice(&1.0f32.to_le_bytes());
+            bytes.push(0); // File type.
+            for value in fixed {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&(metadata.len() as u16).to_le_bytes());
+            for (key, value) in metadata {
+                text(&mut bytes, key);
+                text(&mut bytes, value);
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+
+        let tracks = Format::Dbpl.import(&bytes, "/fixture/replaygain.dbpl")?;
+        let keys = [
+            "replaygain_album_gain",
+            "replaygain_album_peak",
+            "replaygain_track_gain",
+            "replaygain_track_peak",
+        ];
+        let expected = [
+            [
+                Some("-4.75"),
+                Some("0.94"),
+                Some("0.00 dB"),
+                Some("1.000000"),
+            ],
+            [None, None, None, None],
+            [None, None, None, None],
+            [
+                Some("+4.25 dB"),
+                Some("1.125000"),
+                Some("0.00 dB"),
+                Some("1.000000"),
+            ],
+            [Some("-4"), Some("0.9"), Some("-3"), Some("0.8")],
+            [None, None, None, None],
+            [None, None, None, Some("0.000000")],
+        ];
+        assert_eq!(tracks.len(), expected.len());
+        for (track, expected) in tracks.iter().zip(expected) {
+            assert_eq!(
+                keys.map(|key| track.tags.get(key).map(|values| values[0].as_str())),
+                expected
+            );
+            assert_eq!(track.key.range, TrackRange::new(0, Some(588))?);
+            assert!(track.cue.is_none());
         }
         Ok(())
     }
