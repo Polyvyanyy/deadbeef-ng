@@ -6,9 +6,10 @@ pub struct Flac {
     pub pcm: Vec<i32>,
 }
 
-const BLOCK: usize = 257;
+const SHORT_BLOCK: usize = 257;
+const LONG_BLOCK: usize = 263;
 const BLOCKS: usize = 31;
-pub const PCM_FRAMES: usize = BLOCK * BLOCKS;
+pub const PCM_FRAMES: usize = SHORT_BLOCK * BLOCKS + (LONG_BLOCK - SHORT_BLOCK) * (BLOCKS / 2);
 
 pub fn pcm_sample(frame: usize, channel: usize, bits: u8) -> i32 {
     // Neighboring high-amplitude samples differ in the lowest valid bit.
@@ -62,8 +63,8 @@ pub fn flac(rate: u32, bits: u8, seektable: bool) -> Flac {
     assert!(matches!(bits, 16 | 20 | 24 | 32));
     let mut bytes = b"fLaC".to_vec();
     bytes.extend_from_slice(&[if seektable { 0 } else { 0x80 }, 0, 0, 34]);
-    bytes.extend_from_slice(&(BLOCK as u16).to_be_bytes());
-    bytes.extend_from_slice(&(BLOCK as u16).to_be_bytes());
+    bytes.extend_from_slice(&(SHORT_BLOCK as u16).to_be_bytes());
+    bytes.extend_from_slice(&(LONG_BLOCK as u16).to_be_bytes());
     bytes.extend_from_slice(&[0; 6]); // Unknown minimum and maximum encoded sizes.
     let stream_info = (u64::from(rate) << 44)
         | (1 << 41) // Two independent channels.
@@ -74,12 +75,13 @@ pub fn flac(rate: u32, bits: u8, seektable: bool) -> Flac {
 
     let mut media = Vec::new();
     let mut seek_points = Vec::new();
+    let mut offset = 0;
     for block in 0..BLOCKS {
-        let offset = block * BLOCK;
+        let frames = [SHORT_BLOCK, LONG_BLOCK][block % 2];
         if block % 5 == 0 {
             seek_points.extend_from_slice(&(offset as u64).to_be_bytes());
             seek_points.extend_from_slice(&(media.len() as u64).to_be_bytes());
-            seek_points.extend_from_slice(&(BLOCK as u16).to_be_bytes());
+            seek_points.extend_from_slice(&(frames as u16).to_be_bytes());
         }
         let start = media.len();
         media.extend_from_slice(&[0xff, 0xf9, 0x70, 0x10]);
@@ -89,7 +91,7 @@ pub fn flac(rate: u32, bits: u8, seektable: bool) -> Flac {
             .unwrap()
             .encode_utf8(&mut scratch);
         media.extend_from_slice(encoded_number.as_bytes());
-        media.extend_from_slice(&((BLOCK - 1) as u16).to_be_bytes());
+        media.extend_from_slice(&((frames - 1) as u16).to_be_bytes());
         media.push(crc(&media[start..], 8, 0x07) as u8);
         let mut sink = Bits {
             bytes: &mut media,
@@ -97,13 +99,14 @@ pub fn flac(rate: u32, bits: u8, seektable: bool) -> Flac {
         };
         for channel in 0..2 {
             sink.append(0x02, 8); // Verbatim subframe with no wasted bits.
-            for frame in offset..offset + BLOCK {
+            for frame in offset..offset + frames {
                 let sample = pcm_sample(frame, channel, bits) >> (32 - bits);
                 sink.append(sample as u32, bits);
             }
         }
         let checksum = crc(&media[start..], 16, 0x8005);
         media.extend_from_slice(&checksum.to_be_bytes());
+        offset += frames;
     }
     if seektable {
         let length = (seek_points.len() as u32).to_be_bytes();

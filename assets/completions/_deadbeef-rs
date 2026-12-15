@@ -15,5 +15,7 @@ _arguments \
   '--status[show playback state]' \
   '--nowplaying-tf[format the current track]:format:' \
   '--volume[read or set volume]::volume:' \
+  '--seek[seek in the current track]:seconds:' \
+  '--raise[focus the running player]' \
   '--quit[close the running player]' \
   '*:audio file:_files'

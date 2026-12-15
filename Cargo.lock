@@ -585,9 +585,15 @@ name = "ddb-integration"
 version = "0.1.0"
 dependencies = [
  "ddb-audio",
+ "ddb-converter",
+ "ddb-cue",
+ "ddb-decoders",
  "ddb-dsd",
+ "ddb-dsp",
  "ddb-output-null",
  "ddb-plugin-api",
+ "ddb-rg",
+ "ddb-tags",
 ]
 
 [[package]]

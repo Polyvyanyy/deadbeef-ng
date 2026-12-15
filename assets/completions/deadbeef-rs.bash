@@ -8,12 +8,12 @@ _deadbeef_rs()
             mapfile -t COMPREPLY < <(compgen -W 'pipewire alsa null' -- "$current")
             return
             ;;
-        --nowplaying-tf|--volume)
+        --nowplaying-tf|--volume|--seek)
             return
             ;;
     esac
     if [[ $current == -* ]]; then
-        local options='--help --version --headless --output --queue --play --pause --play-pause --stop --next --prev --status --nowplaying-tf --volume --quit'
+        local options='--help --version --headless --output --queue --play --pause --play-pause --stop --next --prev --status --nowplaying-tf --volume --seek --raise --quit'
         mapfile -t COMPREPLY < <(compgen -W "$options" -- "$current")
     fi
 }

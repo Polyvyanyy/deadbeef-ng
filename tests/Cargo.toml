@@ -8,6 +8,12 @@ license.workspace = true
 
 [dev-dependencies]
 ddb-audio = { path = "../crates/ddb-audio" }
+ddb-converter = { path = "../crates/ddb-converter" }
+ddb-cue = { path = "../crates/ddb-cue" }
+ddb-decoders = { path = "../crates/ddb-decoders" }
 ddb-dsd = { path = "../crates/ddb-dsd" }
+ddb-dsp = { path = "../crates/ddb-dsp" }
 ddb-output-null = { path = "../crates/ddb-output-null" }
 ddb-plugin-api.workspace = true
+ddb-rg = { path = "../crates/ddb-rg" }
+ddb-tags = { path = "../crates/ddb-tags" }

@@ -46,7 +46,16 @@ Print the running player's playback state.
 Print information about the current track using a title-format expression.
 .TP
 .BI --volume " [level]"
-Read or set the volume of the running instance.
+Read or set the volume of the running instance. Give a percent, a signed
+percent offset, or a level with the suffix
+.BR dB .
+.TP
+.BI --seek " seconds"
+Seek to a position in the current track. Add a leading plus or minus for
+a relative seek.
+.TP
+.B --raise
+Focus the running player's window.
 .TP
 .B --quit
 Request a clean shutdown.
