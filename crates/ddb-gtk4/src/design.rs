@@ -2,6 +2,7 @@ use crate::{
     chrome,
     files::{ask, FileReply, FileRequest},
     layout::{Editor, Kind, Layout, Node, Preset},
+    live_visual::{Hub, PanelKind},
     model::PlaylistModel,
     playlist::{PlaylistPane, PlaylistSettings},
 };
@@ -26,6 +27,7 @@ struct View {
     editor: Rc<RefCell<Editor>>,
     player: Arc<dyn Control>,
     files: Option<Arc<dyn crate::files::FileControl>>,
+    live_visual: Option<Rc<Hub>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
@@ -379,6 +381,15 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 .build()
                 .upcast()
         }
+        Kind::Spectrum
+        | Kind::Spectrogram
+        | Kind::Oscilloscope
+        | Kind::Vectorscope
+        | Kind::Waveform
+        | Kind::LevelMeters => match (&view.live_visual, PanelKind::of(&node.kind)) {
+            (Some(hub), Some(kind)) => hub.add(kind),
+            _ => gtk::Label::new(Some("Live PCM analysis is unavailable.")).upcast(),
+        },
         _ => gtk::Label::builder()
             .label(node.kind.label())
             .hexpand(true)
@@ -440,6 +451,7 @@ pub fn surface(
         Kind::Oscilloscope,
         Kind::Spectrogram,
         Kind::Vectorscope,
+        Kind::LevelMeters,
     ];
     let leaf = gtk::DropDown::from_strings(&panels.iter().map(Kind::label).collect::<Vec<_>>());
     options.append(&gtk::Label::new(Some("Panel")));
@@ -455,6 +467,10 @@ pub fn surface(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
         )),
         player,
+        live_visual: files
+            .as_ref()
+            .and_then(|service| service.live_visual())
+            .map(Hub::new),
         files,
         window: window.downgrade(),
         model: model.clone(),
@@ -515,6 +531,9 @@ pub fn surface(
         }
         Some("library") => {
             choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Library)))
+        }
+        Some("audiophile") => {
+            choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Audiophile)))
         }
         _ => {}
     });

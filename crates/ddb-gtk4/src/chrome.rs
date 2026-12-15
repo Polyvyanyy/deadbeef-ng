@@ -234,6 +234,7 @@ pub fn menu(window: &gtk::ApplicationWindow, control: &Arc<dyn Control>) -> gtk:
         ("Classic", "classic"),
         ("Compact", "compact"),
         ("Media Library", "library"),
+        ("Audiophile", "audiophile"),
     ] {
         choose(&layout, label, "win.layout-preset", value);
     }

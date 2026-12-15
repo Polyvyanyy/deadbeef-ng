@@ -7,6 +7,7 @@ mod device_profile;
 pub mod files;
 mod flac_verification;
 pub mod layout;
+mod live_visual;
 mod library;
 pub mod model;
 pub mod playlist;
