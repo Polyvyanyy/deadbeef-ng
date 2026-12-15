@@ -1,6 +1,6 @@
 //! Embedded chapter metadata on the source's presentation timeline.
 
-use crate::mp4_trim::{children, first, get, Atom};
+use crate::mp4_trim::{children, get, Atom};
 use ddb_plugin_api::{Media, TrackRange};
 use std::{
     io::{self, ErrorKind, SeekFrom},
@@ -10,7 +10,8 @@ use std::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Chapter {
     pub title: String,
-    /// Exact source presentation time, relative to the first audible frame.
+    /// Source presentation time relative to the first audible frame,
+    /// represented to nanosecond precision.
     pub start: Duration,
     /// An explicit exclusive end, or the next chapter start / source end.
     pub end: Option<Duration>,
@@ -87,8 +88,9 @@ pub fn resolve_chapter_ranges(
 
 /// Read embedded chapters without decoding audio or running an external
 /// demuxer. The media cursor is restored. Movie-level MP4/M4B Nero chapters
-/// apply to every audio stream; QuickTime text chapters are distinct and
-/// currently return `Unsupported`. Ogg Vorbis and Opus use the comment
+/// apply to every audio stream. QuickTime text chapters are available for
+/// a single associated, untrimmed native MP4 ALAC timeline; other chapter
+/// tracks return `Unsupported`. Ogg Vorbis and Opus use the comment
 /// header from the requested logical stream, or the default audio stream
 /// in the first Ogg link. Matroska uses the default (or first) simple
 /// edition. Alternate timelines, nested, linked, and track-specific chapter
@@ -114,7 +116,7 @@ pub fn read_chapters(source: &mut dyn Media, stream: Option<u32>) -> io::Result<
             return crate::matroska_chapters::read(source, length);
         }
         if &prefix[4..] == b"ftyp" {
-            return mp4_chapters(source, length);
+            return mp4_chapters(source, length, stream);
         }
         Ok(Vec::new())
     })();
@@ -122,13 +124,13 @@ pub fn read_chapters(source: &mut dyn Media, stream: Option<u32>) -> io::Result<
     parsed
 }
 
-fn mp4_chapters(r: &mut dyn Media, length: u64) -> io::Result<Vec<Chapter>> {
-    let movie = Atom {
-        id: *b"root",
-        begin: 0,
-        end: length,
-    };
-    let movie = first(r, movie, b"moov")?.ok_or_else(|| malformed("missing MP4 movie box"))?;
+fn mp4_chapters(r: &mut dyn Media, length: u64, stream: Option<u32>) -> io::Result<Vec<Chapter>> {
+    let atoms = children(r, 0, length)?;
+    let movie = atoms
+        .iter()
+        .find(|a| &a.id == b"moov")
+        .copied()
+        .ok_or_else(|| malformed("missing MP4 movie box"))?;
     let mut chpl = None;
     for udta in children(r, movie.begin, movie.end)?
         .into_iter()
@@ -149,20 +151,7 @@ fn mp4_chapters(r: &mut dyn Media, length: u64) -> io::Result<Vec<Chapter>> {
             return Ok(chapters);
         }
     }
-    for track in children(r, movie.begin, movie.end)?
-        .into_iter()
-        .filter(|a| &a.id == b"trak")
-    {
-        if let Some(reference) = first(r, track, b"tref")? {
-            if first(r, reference, b"chap")?.is_some() {
-                return Err(io::Error::new(
-                    ErrorKind::Unsupported,
-                    "MP4 QuickTime chapter text tracks are not supported",
-                ));
-            }
-        }
-    }
-    Ok(Vec::new())
+    crate::quicktime_chapters::read(r, movie, &atoms, stream)
 }
 
 fn read_chpl(r: &mut dyn Media, table: Atom) -> io::Result<Vec<Chapter>> {

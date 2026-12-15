@@ -14,6 +14,7 @@ mod mp4_trim;
 mod musepack;
 mod musepack_sv7;
 mod ogg_chapters;
+mod quicktime_chapters;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use matroska_flac::MatroskaFlac;

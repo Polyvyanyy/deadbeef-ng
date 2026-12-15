@@ -573,3 +573,175 @@ fn vorbis_chapters_never_hide_a_second_logical_link() {
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     assert!(!error.to_string().is_empty());
 }
+
+#[test]
+#[ignore = "independent QuickTime chapter fixture and reference require ffmpeg/ffprobe"]
+fn quicktime_only_alac_chapters_match_probe_and_native_cold_seek() {
+    use ddb_decoders::{read_chapters, resolve_chapter_ranges};
+
+    let dir = Scratch::new("quicktime-chapters");
+    let source = dir.0.join("source.wav");
+    let metadata = dir.0.join("chapters.ffmeta");
+    let encoded = dir.0.join("quicktime-only.m4b");
+    let aac = dir.0.join("quicktime-only-aac.m4b");
+    let rate = 48_000;
+    let frames = 300_317;
+    let samples = waveform(rate, frames, 2);
+    wav24(&source, &samples, rate, 2);
+    fs::write(
+        &metadata,
+        concat!(
+            ";FFMETADATA1\n",
+            "[CHAPTER]\nTIMEBASE=1/48000\nSTART=0\nEND=59311\ntitle=Вступление\n",
+            "[CHAPTER]\nTIMEBASE=1/48000\nSTART=59311\nEND=190619\ntitle=Middle\n",
+            "[CHAPTER]\nTIMEBASE=1/48000\nSTART=190619\nEND=300317\ntitle=End\n",
+        ),
+    )
+    .unwrap();
+
+    for (codec, dest) in [("alac", &encoded), ("aac", &aac)] {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(&source)
+            .arg("-i")
+            .arg(&metadata)
+            .args(["-map", "0:a:0", "-map_chapters", "1", "-c:a", codec]);
+        if codec == "alac" {
+            ffmpeg.args(["-sample_fmt", "s32p", "-bits_per_raw_sample", "24"]);
+        }
+        let output = ffmpeg
+            .args([
+                "-movie_timescale",
+                "48000",
+                "-movflags",
+                "disable_chpl",
+                "-f",
+                "mp4",
+            ])
+            .arg(dest)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "chapter=start,end:chapter_tags=title",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&encoded)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let lines = String::from_utf8(probe.stdout).unwrap();
+    assert_eq!(
+        lines.lines().collect::<Vec<_>>(),
+        [
+            "0,59311,Вступление",
+            "59311,190619,Middle",
+            "190619,300317,End"
+        ]
+    );
+
+    let bytes = fs::read(&encoded).unwrap();
+    let media = |bytes| {
+        Box::new(Bytes {
+            data: Cursor::new(bytes),
+            dropped: None,
+        })
+    };
+    let source = || media(bytes.clone());
+    let mut reader = source();
+    reader.seek(SeekFrom::Start(11)).unwrap();
+    let chapters = read_chapters(reader.as_mut(), Some(0)).unwrap();
+    assert_eq!(reader.stream_position().unwrap(), 11);
+    assert_eq!(read_chapters(reader.as_mut(), None).unwrap(), chapters);
+    // Symphonia's stream ID is the zero-based track ordinal, not tkhd ID.
+    assert_eq!(
+        read_chapters(reader.as_mut(), Some(1)).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    let open = || PcmFactory.open_for_chapters(source(), Some(0)).unwrap();
+    let mut d = open();
+    assert_eq!(d.total_frames(), Some(u64::from(frames)));
+    assert_eq!(d.format().encoding, Encoding::S32 { valid_bits: 24 });
+    assert_eq!(d.format().rate, rate);
+    let ranges = resolve_chapter_ranges(&chapters, rate, d.total_frames()).unwrap();
+    let mut buffer = [0; 1601];
+    let mut joined = Vec::new();
+    for (chapter, (start, end, title)) in ranges.iter().zip([
+        (0usize, 59_311usize, "Вступление"),
+        (59_311, 190_619, "Middle"),
+        (190_619, 300_317, "End"),
+    ]) {
+        assert_eq!(
+            (
+                chapter.range.start,
+                chapter.range.end,
+                chapter.title.as_str()
+            ),
+            (start as u64, Some(end as u64), title)
+        );
+        let mut cold = open();
+        cold.seek(start as u64).unwrap();
+        assert_eq!(cold.position(), start as u64);
+        let mut at = start;
+        while at < end {
+            let count = (2 * (end - at)).min(buffer.len());
+            let n = cold.read(AudioMut::S32(&mut buffer[..count])).unwrap();
+            assert!(n > 0);
+            joined.extend_from_slice(&buffer[..n * 2]);
+            at += n;
+        }
+        assert_eq!(cold.position(), end as u64);
+        d.seek(end as u64).unwrap();
+        let want = (frames as usize - end).min(99);
+        let mut next = Vec::new();
+        while next.len() / 2 < want {
+            let capacity = 2 * want - next.len();
+            let n = d.read(AudioMut::S32(&mut buffer[..capacity])).unwrap();
+            assert!(n > 0);
+            next.extend_from_slice(&buffer[..n * 2]);
+        }
+        assert_eq!(
+            next,
+            samples[end * 2..(end + want) * 2]
+                .iter()
+                .map(|&v| v << 8)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(joined, samples.iter().map(|&v| v << 8).collect::<Vec<_>>());
+    assert_eq!(d.read(AudioMut::S32(&mut buffer)).unwrap(), 0);
+
+    let aac_source = || media(fs::read(&aac).unwrap());
+    assert_eq!(
+        read_chapters(aac_source().as_mut(), None)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert!(PcmFactory.open(aac_source(), None).is_ok());
+    let mut dangling = bytes.clone();
+    let reference = b"\0\0\0\x0cchap\0\0\0\x02";
+    let at = dangling
+        .windows(reference.len())
+        .position(|v| v == reference)
+        .unwrap();
+    dangling[at + 11] = 17;
+    assert_eq!(
+        read_chapters(media(dangling).as_mut(), Some(0))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+}
