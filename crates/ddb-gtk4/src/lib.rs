@@ -4,6 +4,7 @@
 mod chrome;
 mod design;
 mod device_profile;
+mod dsd_fir;
 pub mod files;
 mod flac_verification;
 pub mod layout;

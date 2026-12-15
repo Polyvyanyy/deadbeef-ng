@@ -1,6 +1,6 @@
 //! Persistent application preferences. Requests always go through the player.
 use crate::{
-    chrome, device_profile,
+    chrome, device_profile, dsd_fir,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
         PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
@@ -579,6 +579,7 @@ struct Form {
     profile_loading: Cell<bool>,
     dsd: gtk::DropDown,
     dsd_note: gtk::Label,
+    fir: Option<dsd_fir::FirPanel>,
     dop_confirm: gtk::CheckButton,
     playback: PlaybackPage,
     network: NetworkPage,
@@ -699,6 +700,9 @@ impl Form {
             self.dsd.set_selected(0);
         }
         let mode = self.dsd_mode();
+        if let Some(fir) = &self.fir {
+            fir.set_route(mode);
+        }
         let confirm = direct && backend == AudioBackend::PipeWire && mode == DsdSetting::Dop;
         if invalidate_confirmation || !confirm {
             self.dop_confirm.set_active(false);
@@ -724,7 +728,7 @@ impl Form {
                 Some(value.to_owned())
             },
             dsd,
-            dsd_pcm_fir: self.original.dsd_pcm_fir,
+            dsd_pcm_fir: dsd_fir::saved_value(self.fir.as_ref(), dsd, self.original.dsd_pcm_fir),
             pipewire_dop_confirmed: self.effective_backend() == AudioBackend::PipeWire
                 && dsd == DsdSetting::Dop
                 && explicit_dsd_device(AudioBackend::PipeWire, value)
@@ -929,6 +933,11 @@ fn build(
     grid.attach(&dsd_note, 1, 5, 1, 1);
     grid.attach(&dop_confirm, 1, 6, 1, 1);
     audio.append(&grid);
+    let fir = snapshot.dsd_pcm_fir_available.then(|| {
+        let panel = dsd_fir::FirPanel::new(snapshot.values.dsd_pcm_fir);
+        audio.append(&panel.widget);
+        panel
+    });
     audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     audio.append(&heading("Per-device profile"));
     audio.append(&note("Select PipeWire or ALSA and a stable device ID to edit a separate profile. Use a named PipeWire sink or ALSA hw:CARD=name,DEV=n."));
@@ -1005,6 +1014,7 @@ fn build(
         profile_loading: Cell::new(false),
         dsd: dsd.clone(),
         dsd_note,
+        fir,
         dop_confirm,
         playback,
         network,
