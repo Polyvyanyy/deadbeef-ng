@@ -47,6 +47,18 @@ struct Opened {
     period_frames: usize,
 }
 
+fn tail_ready_to_drain(tail_written: bool, elapsed: Duration) -> Result<bool, OutputError> {
+    if tail_written {
+        return Ok(true);
+    }
+    if elapsed >= CONTROL_TIMEOUT {
+        return Err(OutputError::Backend(
+            "ALSA did not write the final buffer before drain timeout".into(),
+        ));
+    }
+    Ok(false)
+}
+
 fn format_alsa(encoding: WireEncoding) -> Option<Format> {
     use WireEncoding::*;
     Some(match encoding {
@@ -225,9 +237,14 @@ fn run(
             delay.store(frames.max(0) as u64, Ordering::Relaxed);
         }
         if let Some((started, reply)) = draining.take() {
-            // Only drain data that this output already owns.
-            if cursor == valid || started.elapsed() >= CONTROL_TIMEOUT {
-                match pcm.drain() {
+            // The player can ask to drain as soon as the source rendered
+            // EOF. Finish partial writes before draining the hardware queue.
+            match tail_ready_to_drain(cursor == valid, started.elapsed()) {
+                Ok(false) => draining = Some((started, reply)),
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+                Ok(true) => match pcm.drain() {
                     Err(e) if e.errno() == libc::EAGAIN && started.elapsed() < CONTROL_TIMEOUT => {
                         draining = Some((started, reply));
                         thread::sleep(Duration::from_millis(DEVICE_WAIT_MS.into()));
@@ -239,9 +256,7 @@ fn run(
                         }
                         let _ = reply.send(result.map_err(device_error));
                     }
-                }
-            } else {
-                draining = Some((started, reply));
+                },
             }
         }
         if !active || (eof && cursor == valid) {
@@ -379,6 +394,17 @@ impl Drop for AlsaOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_tail_can_wait_but_must_not_drain_on_timeout() {
+        assert!(!tail_ready_to_drain(false, CONTROL_TIMEOUT - Duration::from_millis(1)).unwrap());
+        assert!(tail_ready_to_drain(true, CONTROL_TIMEOUT).unwrap());
+        let error = tail_ready_to_drain(false, CONTROL_TIMEOUT).unwrap_err();
+        assert!(matches!(
+            error,
+            OutputError::Backend(message) if message.contains("final buffer")
+        ));
+    }
 
     #[test]
     fn negotiated_alsa_null_accepts_high_rate_packed_samples() {

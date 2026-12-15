@@ -1102,6 +1102,12 @@ impl Playback {
             self.current.status = PlaybackStatus::Playing;
         }
         let (stats, heard) = session.producer.position(self.output.delay_frames())?;
+        if stats.complete {
+            // A device may continue to report its fixed graph latency after
+            // the source stops submitting frames. Its drain acknowledgment,
+            // not a guessed zero delay, confirms the final tail has played.
+            self.output.drain()?;
+        }
         let offset =
             u128::from(heard) * u128::from(session.source.rate) / u128::from(session.wire.rate);
         let offset = if session.tempo_ratio == 1.0 {
@@ -1109,7 +1115,7 @@ impl Playback {
         } else {
             (offset as f64 * session.tempo_ratio).floor() as u64
         };
-        let absolute = if stats.complete && heard >= stats.media_frames {
+        let absolute = if stats.complete {
             session.next
         } else {
             let mut source = session.baseline.saturating_add(offset);
@@ -1146,8 +1152,7 @@ impl Playback {
         self.current.position_frames = absolute.saturating_sub(range.start);
         self.current.length_frames = range.len();
         self.current.underrun_frames = stats.underrun_frames;
-        if stats.complete && heard >= stats.media_frames {
-            self.output.drain()?;
+        if stats.complete {
             self.output.stop()?;
             self.session = None;
             self.current.status = PlaybackStatus::Stopped;

@@ -32,6 +32,7 @@ use std::{
 };
 
 mod diagnostics;
+mod drain;
 mod routing_format;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -342,6 +343,8 @@ fn process(
     render: Option<&mut dyn Render>,
     format: WireFormat,
     error: &AtomicBool,
+    submitted_tail: &drain::TailSignal,
+    had_output: &mut bool,
 ) {
     // SAFETY: dequeue on the stream's process callback, queue exactly once in
     // the same callback, and use the mapping only between these two operations.
@@ -352,6 +355,7 @@ fn process(
         let b = pw_buffer.as_mut();
         b.size = 0;
         let frame_bytes = format.frame_bytes();
+        let mut eof = false;
         if let Some(buffer) = b.buffer.as_mut() {
             if buffer.n_datas == 1 {
                 if let Some(d) = buffer.datas.as_mut() {
@@ -377,6 +381,7 @@ fn process(
                                 {
                                     chunk.size = (report.output_frames * frame_bytes) as u32;
                                     b.size = report.output_frames as u64;
+                                    eof = report.eof;
                                 } else {
                                     error.store(true, Ordering::Release);
                                 }
@@ -388,7 +393,15 @@ fn process(
                 error.store(true, Ordering::Release);
             }
         }
-        stream.queue_raw_buffer(pw_buffer.as_ptr());
+        let has_output = b.size != 0;
+        if pw::sys::pw_stream_queue_buffer(stream.as_raw_ptr(), pw_buffer.as_ptr()) < 0 {
+            error.store(true, Ordering::Release);
+        } else {
+            *had_output |= has_output;
+            if eof {
+                submitted_tail.submitted(*had_output);
+            }
+        }
     }
 }
 
@@ -526,9 +539,11 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
     let clock = Arc::new(AtomicBool::new(!exact_rate));
     let check_clock = clock.clone();
     let check_path = evidence.clone();
+    let submitted_tail = Arc::new(drain::TailSignal::default());
+    let submitted_in_callback = submitted_tail.clone();
     let _process = stream
-        .add_local_listener_with_user_data(None::<Box<dyn Render>>)
-        .process(move |stream, source| {
+        .add_local_listener_with_user_data((None::<Box<dyn Render>>, false))
+        .process(move |stream, (source, had_output)| {
             if source.is_none() {
                 *source = render.pop().ok();
             }
@@ -540,7 +555,14 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
             } else {
                 None
             };
-            process(stream, src, format, &failed);
+            process(
+                stream,
+                src,
+                format,
+                &failed,
+                &submitted_in_callback,
+                had_output,
+            );
         })
         .register()
         .map_err(backend)?;
@@ -575,7 +597,7 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
         diagnostics::Monitor::new(&core, stream.node_id(), id, format, route, evidence.clone()).ok()
     });
     let _ = ready.send(Ok(()));
-    let mut drain = None::<(Instant, Reply)>;
+    let mut draining = None::<(Instant, Reply, bool)>;
     let mut active_at = None;
     loop {
         match control.try_recv() {
@@ -591,23 +613,39 @@ fn run(task: Task, ready: &Reply) -> Result<(), OutputError> {
                 let _ = reply.send(result);
             }
             Ok(Control::Drain(reply)) => {
-                drained.set(false);
-                match stream.flush(true) {
-                    Ok(()) => drain = Some((Instant::now(), reply)),
-                    Err(e) => {
-                        let _ = reply.send(Err(backend(e)));
-                    }
-                }
+                draining = Some((Instant::now(), reply, false));
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if let Some((start, reply)) = drain.take() {
-            if drained.get() {
-                let _ = reply.send(Ok(()));
-            } else if start.elapsed() >= IO_TIMEOUT {
-                let _ = reply.send(Err(backend("PipeWire drain timed out")));
-            } else {
-                drain = Some((start, reply));
+        if let Some((start, reply, flushed)) = draining.take() {
+            use drain::DrainStep;
+            match drain::step(
+                submitted_tail.observe(),
+                flushed,
+                drained.get(),
+                start.elapsed() >= IO_TIMEOUT,
+            ) {
+                DrainStep::Wait => draining = Some((start, reply, flushed)),
+                DrainStep::Flush => {
+                    drained.set(false);
+                    match stream.flush(true) {
+                        Ok(()) => draining = Some((start, reply, true)),
+                        Err(error) => {
+                            let _ = reply.send(Err(backend(error)));
+                        }
+                    }
+                }
+                DrainStep::Complete => {
+                    let _ = reply.send(Ok(()));
+                }
+                DrainStep::TailTimeout => {
+                    let _ = reply.send(Err(backend(
+                        "PipeWire did not queue the final buffer before drain timeout",
+                    )));
+                }
+                DrainStep::SinkTimeout => {
+                    let _ = reply.send(Err(backend("PipeWire drain timed out")));
+                }
             }
         }
         if let Some(error) = fault.take() {
