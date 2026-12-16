@@ -5,8 +5,9 @@ use crate::{
     dsp_preferences::DspPage,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
-        IncomingFilesSettings, PcmRateSetting, PluginSettingsPage, PreferencesSnapshot,
-        PreferencesValues, ReplayGainProcessingSetting, ReplayGainSourceSetting,
+        IncomingFilesSettings, OutputApplyStatus, PcmRateSetting, PluginSettingsPage,
+        PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
+        ReplayGainSourceSetting, SavedOutputOffer,
     },
     incoming_files_preferences::IncomingEditor,
     pcm_precision_preferences::PrecisionEditor,
@@ -1007,6 +1008,199 @@ impl Form {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutputOperation {
+    Idle,
+    SavingPreferences,
+    Applying,
+}
+
+fn output_description(backend: AudioBackend, device: Option<&str>) -> String {
+    let backend = backend_label(backend);
+    match device.filter(|id| !id.is_empty()) {
+        Some(device) => format!("{backend} · {device}"),
+        None => backend.to_owned(),
+    }
+}
+
+fn claim_output_offer(pending: &mut Option<SavedOutputOffer>) -> Option<SavedOutputOffer> {
+    pending.take_if(|offer| offer.can_apply)
+}
+
+struct SavedOutput {
+    service: Arc<dyn FileControl>,
+    current: gtk::Label,
+    pending: gtk::Label,
+    outcome: gtk::Label,
+    apply: gtk::Button,
+    save: glib::WeakRef<gtk::Button>,
+    offer: RefCell<Option<SavedOutputOffer>>,
+    sequence: Cell<u64>,
+    operation: Cell<OutputOperation>,
+}
+
+impl SavedOutput {
+    fn add(page: &gtk::Box, service: Arc<dyn FileControl>) -> Rc<Self> {
+        let current = note("Checking current output…");
+        current.set_widget_name("sound-current-output");
+        let pending = note("");
+        pending.set_widget_name("sound-saved-output");
+        pending.set_visible(false);
+        let outcome = note("");
+        outcome.set_widget_name("sound-output-apply-result");
+        outcome.set_visible(false);
+        let apply = gtk::Button::with_label("Apply Saved Output");
+        apply.set_halign(gtk::Align::Start);
+        apply.set_sensitive(false);
+        apply.set_visible(false);
+        page.append(&current);
+        page.append(&pending);
+        page.append(&apply);
+        page.append(&outcome);
+        let view = Rc::new(Self {
+            service,
+            current,
+            pending,
+            outcome,
+            apply,
+            save: glib::WeakRef::new(),
+            offer: RefCell::new(None),
+            sequence: Cell::new(0),
+            operation: Cell::new(OutputOperation::Idle),
+        });
+        let weak = Rc::downgrade(&view);
+        view.apply.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.apply();
+            }
+        });
+        view
+    }
+
+    fn result(&self, message: &str) {
+        self.outcome.set_label(message);
+        self.outcome.set_visible(!message.is_empty());
+    }
+
+    fn invalidate(&self) -> u64 {
+        let sequence = self.sequence.get().wrapping_add(1);
+        self.sequence.set(sequence);
+        self.offer.take();
+        self.pending.set_visible(false);
+        self.apply.set_sensitive(false);
+        self.apply.set_visible(false);
+        sequence
+    }
+
+    fn reflect(&self, status: OutputApplyStatus) {
+        self.current.set_label(&format!(
+            "Current output: {}",
+            output_description(status.current_backend, status.current_device.as_deref()),
+        ));
+        if let Some(offer) = &status.pending {
+            let description = output_description(offer.backend, Some(&offer.device));
+            let hint = if offer.can_apply {
+                "Apply this saved output without restarting. This does not start playback."
+            } else {
+                "Applying requires stopped playback and an available route. If playback is active or paused, close Preferences, press Stop, then reopen Sound."
+            };
+            self.pending
+                .set_label(&format!("Saved output: {description}. {hint}"));
+        }
+        self.pending.set_visible(status.pending.is_some());
+        self.apply.set_visible(status.pending.is_some());
+        self.apply
+            .set_sensitive(status.pending.as_ref().is_some_and(|offer| offer.can_apply));
+        self.offer.replace(status.pending);
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        let sequence = self.invalidate();
+        let weak = Rc::downgrade(self);
+        let service = self.service.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let reply = ask(service, FileRequest::PreferencesOutputStatus).await;
+            let Some(view) = weak.upgrade().filter(|view| {
+                view.sequence.get() == sequence && view.operation.get() == OutputOperation::Idle
+            }) else {
+                return;
+            };
+            if let Ok(FileReply::PreferencesOutputStatus(status)) = reply {
+                view.reflect(status);
+            } else {
+                view.current
+                    .set_label("The current output and live apply status could not be confirmed.");
+            }
+        });
+    }
+
+    fn begin_save(&self) -> bool {
+        if self.operation.get() != OutputOperation::Idle {
+            return false;
+        }
+        self.operation.set(OutputOperation::SavingPreferences);
+        self.invalidate();
+        self.result("");
+        true
+    }
+
+    fn save_finished(self: &Rc<Self>, saved: bool) {
+        self.operation.set(OutputOperation::Idle);
+        if saved {
+            self.refresh();
+        } else {
+            self.result("Reopen Sound to check which output settings are saved.");
+        }
+    }
+
+    fn apply(self: &Rc<Self>) {
+        if self.operation.get() != OutputOperation::Idle {
+            return;
+        }
+        let Some(offer) = claim_output_offer(&mut self.offer.borrow_mut()) else {
+            return;
+        };
+        self.operation.set(OutputOperation::Applying);
+        self.invalidate();
+        self.result("Applying saved output…");
+        if let Some(save) = self.save.upgrade() {
+            save.set_sensitive(false);
+        }
+        let weak = Rc::downgrade(self);
+        let service = self.service.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let reply = ask(service, FileRequest::ApplySavedOutput { ticket: offer.ticket }).await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.operation.set(OutputOperation::Idle);
+            if let Some(save) = view.save.upgrade() {
+                save.set_sensitive(true);
+            }
+            match reply {
+                Ok(FileReply::PreferencesOutputStatus(status)) => {
+                    let confirmed = status.current_backend == offer.backend
+                        && status.current_device.as_deref() == Some(offer.device.as_str());
+                    view.reflect(status);
+                    view.result(if confirmed {
+                        "Saved output applied."
+                    } else {
+                        "The requested output was not confirmed as current. See the reported output above."
+                    });
+                }
+                Err(reason) => {
+                    view.result(&format!("Could not apply the saved output: {reason}"));
+                    view.refresh();
+                }
+                Ok(_) => {
+                    view.result("The player did not confirm applying the saved output.");
+                    view.refresh();
+                }
+            }
+        });
+    }
+}
+
 fn build(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
@@ -1033,10 +1227,7 @@ fn build(
 
     let audio = page();
     audio.append(&heading("Sound output"));
-    audio.append(&note(&format!(
-        "Current output: {}. Output changes take effect after restarting DeaDBeeF.",
-        backend_label(snapshot.current_backend)
-    )));
+    let saved_output = SavedOutput::add(&audio, service.clone());
     let grid = gtk::Grid::builder()
         .column_spacing(16)
         .row_spacing(8)
@@ -1194,6 +1385,7 @@ fn build(
     let close = gtk::Button::with_label("Close");
     let save = gtk::Button::with_label("Save");
     save.add_css_class("suggested-action");
+    saved_output.save.set(Some(&save));
     let weak_save = save.downgrade();
     let weak_status = status.downgrade();
     let weak_controls = local_keys.footer.downgrade();
@@ -1331,6 +1523,7 @@ fn build(
     window.add_controller(escape);
     form.sync_dsd(false);
     form.devices();
+    saved_output.refresh();
     save.connect_clicked(move |button| {
         if form.dsp.loading() {
             form.status.set_label("Wait for impulse response validation before saving.");
@@ -1404,16 +1597,22 @@ fn build(
             form.status.set_label("Enter an HTTP proxy address before enabling the proxy.");
             return;
         }
+        if !saved_output.begin_save() {
+            return;
+        }
         let form = form.clone();
         let button = button.clone();
         let tabs = tabs.clone();
         let title_runtime = title_runtime.clone();
+        let saved_output = saved_output.clone();
         let titles = values.window_titles.clone();
         let saved_appearance = values.appearance;
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
-            match ask(form.service.clone(), FileRequest::PreferencesSave(Box::new(values))).await {
+            let reply = ask(form.service.clone(), FileRequest::PreferencesSave(Box::new(values))).await;
+            let saved = matches!(&reply, Ok(FileReply::Done | FileReply::PreferencesSaved(_)));
+            match reply {
                 Ok(reply @ (FileReply::Done | FileReply::PreferencesSaved(_))) => {
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
@@ -1433,6 +1632,7 @@ fn build(
                     .set_label("The player did not confirm the save."),
                 Err(message) => form.status.set_label(&message),
             }
+            saved_output.save_finished(saved);
             button.set_sensitive(true);
             tabs.set_sensitive(true);
         });
@@ -1503,6 +1703,29 @@ mod tests {
     #[derive(Default)]
     struct PrefService {
         saved: Mutex<Option<PreferencesValues>>,
+        output: Mutex<Option<OutputApplyStatus>>,
+        applied: Mutex<Vec<u64>>,
+    }
+
+    fn synthetic_offer(ticket: u64, device: &str, can_apply: bool) -> SavedOutputOffer {
+        SavedOutputOffer {
+            ticket,
+            backend: AudioBackend::PipeWire,
+            device: device.into(),
+            can_apply,
+        }
+    }
+
+    #[test]
+    fn only_authoritatively_enabled_pending_output_can_be_claimed() {
+        let original = synthetic_offer(101, "stopped-check-required", false);
+        let mut pending = Some(original.clone());
+        assert_eq!(claim_output_offer(&mut pending), None);
+        assert_eq!(pending, Some(original));
+        let ready = synthetic_offer(204, "saved-endpoint", true);
+        pending = Some(ready.clone());
+        assert_eq!(claim_output_offer(&mut pending), Some(ready));
+        assert_eq!(claim_output_offer(&mut pending), None);
     }
 
     impl FileControl for PrefService {
@@ -1525,9 +1748,38 @@ mod tests {
                     };
                     Ok(FileReply::PreferencesDevices(choices))
                 }
+                FileRequest::PreferencesOutputStatus => self
+                    .output
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(FileReply::PreferencesOutputStatus)
+                    .ok_or("fixture could not read the output route".into()),
                 FileRequest::PreferencesSave(values) => {
+                    if let Some(output) = self.output.lock().unwrap().as_mut() {
+                        output.pending = Some(synthetic_offer(204, "synthetic.saved-first", true));
+                    }
                     *self.saved.lock().unwrap() = Some(*values);
                     Ok(FileReply::Done)
+                }
+                FileRequest::ApplySavedOutput { ticket } => {
+                    self.applied.lock().unwrap().push(ticket);
+                    let mut output = self.output.lock().unwrap();
+                    let output = output.as_mut().expect("fixture output status");
+                    match ticket {
+                        204 => {
+                            output.pending =
+                                Some(synthetic_offer(777, "synthetic.saved-revised", true));
+                            Err("Saved output ticket is stale.".into())
+                        }
+                        777 => {
+                            output.current_backend = AudioBackend::PipeWire;
+                            output.current_device = Some("synthetic.saved-revised".into());
+                            output.pending = None;
+                            Ok(FileReply::PreferencesOutputStatus(output.clone()))
+                        }
+                        _ => Err("Unexpected or denied output ticket.".into()),
+                    }
                 }
                 _ => Err("unexpected file service request".into()),
             }
@@ -1655,6 +1907,11 @@ mod tests {
             prevent_sleep_while_playing: false,
         };
         let service = Arc::new(PrefService::default());
+        *service.output.lock().unwrap() = Some(OutputApplyStatus {
+            current_backend: AudioBackend::Null,
+            current_device: Some("null".into()),
+            pending: Some(synthetic_offer(101, "synthetic.waiting-stop", false)),
+        });
         let window = build(
             &parent,
             service.clone(),
@@ -1743,6 +2000,39 @@ mod tests {
         );
 
         let sound = notebook.nth_page(Some(0)).unwrap();
+        let sound_label = |name| {
+            descendants::<gtk::Label>(&sound)
+                .into_iter()
+                .find(|label| label.widget_name() == name)
+                .unwrap()
+        };
+        let actual_output = sound_label("sound-current-output");
+        let saved_device = sound_label("sound-saved-output");
+        let apply_report = sound_label("sound-output-apply-result");
+        let apply = button(&sound, "Apply Saved Output");
+        let wait = |ready: &dyn Fn() -> bool| {
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !ready() {
+                for _ in 0..16 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "saved output state was not acknowledged"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&|| apply.is_visible());
+        assert!(!apply.is_sensitive());
+        assert!(actual_output.label().contains("Null output"));
+        assert!(saved_device.label().contains("press Stop"));
+        apply.emit_clicked();
+
         let output = descendants::<gtk::Grid>(&sound).remove(0);
         let backend = output
             .child_at(1, 0)
@@ -2192,6 +2482,31 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         };
+        notebook.set_current_page(Some(0));
+        wait(&|| apply.is_sensitive() && saved_device.label().contains("synthetic.saved-first"));
+        assert!(actual_output.label().contains("Null output"));
+        // Editing the draft is neither an output request nor a new offer.
+        target.set_text("synthetic.unsaved-draft");
+        assert!(saved_device.label().contains("synthetic.saved-first"));
+        assert!(service.applied.lock().unwrap().is_empty());
+        assert!(descendants::<gtk::Label>(&footer)
+            .iter()
+            .any(|label| label.label() == "Saved."));
+        apply.emit_clicked();
+        apply.emit_clicked();
+        wait(&|| apply.is_sensitive() && saved_device.label().contains("synthetic.saved-revised"));
+        assert_eq!(*service.applied.lock().unwrap(), [204]);
+        assert!(apply_report.label().contains("ticket is stale"));
+        assert!(actual_output.label().contains("Null output"));
+        apply.emit_clicked();
+        wait(&|| !apply.is_visible() && actual_output.label().contains("synthetic.saved-revised"));
+        assert_eq!(*service.applied.lock().unwrap(), [204, 777]);
+        assert_eq!(apply_report.label(), "Saved output applied.");
+        assert_eq!(target.text(), "synthetic.unsaved-draft");
+        assert!(service.saved.lock().unwrap().is_none());
+        assert!(descendants::<gtk::Label>(&footer)
+            .iter()
+            .any(|label| label.label() == "Saved."));
         window.close();
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);

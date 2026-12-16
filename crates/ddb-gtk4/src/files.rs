@@ -76,6 +76,10 @@ pub enum FileRequest {
     PreferencesDevices {
         backend: AudioBackend,
     },
+    PreferencesOutputStatus,
+    ApplySavedOutput {
+        ticket: u64,
+    },
     PreferencesSave(Box<PreferencesValues>),
     HotkeysLoad,
     HotkeysApply(Vec<HotkeyBinding>),
@@ -383,6 +387,7 @@ pub enum FileReply {
     DspPresets(Vec<DspPresetInfo>),
     DspPresetApplied(DspSettings),
     PreferencesDevices(Vec<DeviceChoice>),
+    PreferencesOutputStatus(OutputApplyStatus),
     DeviceProfile {
         profile: DeviceProfile,
         dop_confirmed: bool,
@@ -650,6 +655,23 @@ pub enum AudioBackend {
     PipeWire,
     Alsa,
     Null,
+}
+
+/// Authoritative running audio route and an optional durable route to apply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutputApplyStatus {
+    pub current_backend: AudioBackend,
+    pub current_device: Option<String>,
+    pub pending: Option<SavedOutputOffer>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedOutputOffer {
+    pub ticket: u64,
+    pub backend: AudioBackend,
+    pub device: String,
+    /// False until the service permits an explicit apply of this offer.
+    pub can_apply: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
