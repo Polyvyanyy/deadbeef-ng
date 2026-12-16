@@ -270,7 +270,7 @@ fn run(
         preferences::runtime_audio_setup(selection, device.as_deref(), &prefs)?;
     let session_startup::SessionStartup {
         player,
-        save_path: state_path,
+        save_target: session_save_target,
         notice: session_notice,
     } = session_startup::SessionStartup::load(state_path);
     #[cfg(not(feature = "gtk4"))]
@@ -466,15 +466,35 @@ fn run(
             let _ = desktop.join();
         }
     }
-    if let Some(path) = state_path {
-        if let Err(err) = player.save_session(&path) {
-            eprintln!("deadbeef-rs: could not save playback session: {err}");
-        }
-    }
+    let saved = session_save_target
+        .as_ref()
+        .map_or(Ok(()), |target| target.save(&player));
     let _ = player.apply(Command::Shutdown);
     signal_hook::low_level::unregister(term);
     signal_hook::low_level::unregister(int);
-    result
+
+    #[cfg(target_os = "linux")]
+    {
+        // The ordinary exit path has already closed GTK. Surface a failed
+        // checkpoint as a failed process exit, retaining its typed cause.
+        // A later pre-close coordinator can instead consume this same result
+        // before exit. Do not try a different or refreshed writer here.
+        match (result, saved) {
+            (Ok(()), Err(err)) => Err(io::Error::other(err)),
+            (Err(err), Err(save_err)) => {
+                eprintln!("deadbeef-rs: {save_err}");
+                Err(err)
+            }
+            (result, Ok(())) => result,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Err(err) = saved {
+            eprintln!("deadbeef-rs: {err}");
+        }
+        result
+    }
 }
 
 fn serve(server: Server, player: &Player, stop: &AtomicBool, raise: &AtomicBool) {

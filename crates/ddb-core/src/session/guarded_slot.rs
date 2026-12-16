@@ -23,6 +23,113 @@ pub struct ExistingSessionSlot {
     observed: FileStamp,
 }
 
+/// Authority to initialize a demonstrably empty slot, never to replace a
+/// file. Keeps the nearest existing directory pinned across the session.
+pub struct FreshSessionSlot {
+    lexical: PathBuf,
+    anchor: PathBuf,
+    canonical_anchor: PathBuf,
+    directory: GuardedLocalDirectory,
+    tail: Vec<OsString>,
+}
+
+impl FreshSessionSlot {
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        let lexical = std::path::absolute(path)?;
+        let mut anchor = lexical.as_path();
+        let mut tail = Vec::new();
+        loop {
+            match fs::symlink_metadata(anchor) {
+                Ok(_) if tail.is_empty() => return Err(already_exists()),
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let part = anchor.file_name().ok_or_else(changed)?;
+                    tail.push(part.to_owned());
+                    anchor = anchor.parent().ok_or_else(changed)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        // A dangling/non-directory ancestor cannot grant a fresh slot.
+        let anchor = anchor.to_owned();
+        let canonical_anchor = fs::canonicalize(&anchor)?;
+        let directory = GuardedLocalDirectory::open_absolute(&canonical_anchor)?;
+        let slot = Self {
+            lexical,
+            anchor,
+            canonical_anchor,
+            directory,
+            tail,
+        };
+        Self::verify_directory(&slot.anchor, &slot.canonical_anchor, &slot.directory)?;
+        // Prove that the first missing component is still absent through the
+        // pinned parent. Seeing it appear during capture is ambiguous.
+        match fs::symlink_metadata(
+            slot.directory
+                .child_path(slot.tail.last().expect("missing component"))?,
+        ) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(slot),
+            Err(err) => Err(err),
+            Ok(_) => Err(already_exists()),
+        }
+    }
+
+    fn verify_directory(
+        lexical: &Path,
+        canonical: &Path,
+        directory: &GuardedLocalDirectory,
+    ) -> io::Result<()> {
+        if fs::canonicalize(lexical).map_err(|_| changed())? != canonical
+            || GuardedLocalDirectory::open_absolute(canonical)
+                .and_then(|named| named.identity())
+                .map_err(|_| changed())?
+                != directory.identity()?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(super) fn create(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        Self::verify_directory(&self.anchor, &self.canonical_anchor, &self.directory)?;
+        let mut opened: Option<GuardedLocalDirectory> = None;
+        let mut canonical = self.canonical_anchor.clone();
+        let (name, ancestors) = self.tail.split_first().expect("missing filename");
+        for part in ancestors.iter().rev() {
+            let parent = opened.as_ref().unwrap_or(&self.directory);
+            // Other state (e.g. an explicit manual bookmark) may have created
+            // ordinary directories in this profile during this same run.
+            // Never accept a symlink or follow a changed canonical anchor.
+            let next = match parent.open_child(part) {
+                Ok(next) => next,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => parent.create_child(part)?,
+                Err(err) => return Err(err),
+            };
+            canonical.push(part);
+            opened = Some(next);
+        }
+        let parent = opened.as_ref().unwrap_or(&self.directory);
+        let lexical_parent = self.lexical.parent().ok_or_else(changed)?;
+        Self::verify_directory(lexical_parent, &canonical, parent)?;
+        let destination = parent.child_path(name)?;
+        let mut stage = tempfile::NamedTempFile::new_in(destination.parent().ok_or_else(changed)?)?;
+        write(stage.as_file_mut())?;
+        stage.as_file().sync_all()?;
+        Self::verify_directory(lexical_parent, &canonical, parent)?;
+        // The kernel refuses even a broken symlink here. Only this path is
+        // allowed to publish a first-run checkpoint; it never clobbers.
+        stage.persist_noclobber(destination)?;
+        Ok(())
+    }
+}
+
+fn already_exists() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "a session path appeared after it was observed missing",
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileStamp {
     dev: u64,

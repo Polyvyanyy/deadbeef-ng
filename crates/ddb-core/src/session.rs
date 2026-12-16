@@ -14,7 +14,7 @@ use std::{
 #[path = "session/guarded_slot.rs"]
 mod guarded_slot;
 #[cfg(target_os = "linux")]
-pub use guarded_slot::ExistingSessionSlot;
+pub use guarded_slot::{ExistingSessionSlot, FreshSessionSlot};
 
 pub(super) const MAX_SESSION_TABS: usize = 10_000;
 const SESSION_LIMIT: u64 = 256 * 1024 * 1024;
@@ -126,6 +126,14 @@ impl Player {
         slot.verify()?;
         let session = self.session_checkpoint()?;
         slot.replace(|file| stream_session_json(file, &session, SESSION_LIMIT))
+    }
+
+    /// Publish an initial Linux checkpoint without overwriting a file that
+    /// appeared after startup. A captured fresh slot authorizes creation only.
+    #[cfg(target_os = "linux")]
+    pub fn save_fresh_session(&self, slot: &FreshSessionSlot) -> io::Result<()> {
+        let session = self.session_checkpoint()?;
+        slot.create(|file| stream_session_json(file, &session, SESSION_LIMIT))
     }
 
     fn session_checkpoint(&self) -> io::Result<Session> {
