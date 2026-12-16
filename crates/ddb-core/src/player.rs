@@ -34,6 +34,7 @@ use ddb_plugin_api::{Encoding, TagMap, TrackKey};
 use smart_tab::SmartTab;
 pub use smart_tab::{SmartTabSnapshot, SmartTabToken};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
@@ -489,6 +490,83 @@ struct StartedPlaybackFollow {
     available: bool,
 }
 
+/// The raw queue retains restorable edit records, but neither GTK nor
+/// interactive capacity should see unavailable occurrences.
+#[derive(Default)]
+struct LiveQueue {
+    raw: VecDeque<EntryId>,
+    tabs: Vec<(PlaylistId, Weak<[Entry]>)>,
+    membership: HashMap<EntryId, bool>,
+    entries: Arc<[EntryId]>,
+    indices: Vec<usize>,
+}
+
+impl LiveQueue {
+    fn update(&mut self, raw: &VecDeque<EntryId>, tabs: &BTreeMap<PlaylistId, Tab>) {
+        if raw.is_empty() {
+            if !self.raw.is_empty() {
+                *self = Self::default();
+            }
+            return;
+        }
+        let same_tabs = self.tabs.len() == tabs.len()
+            && tabs
+                .iter()
+                .zip(&self.tabs)
+                .all(|((id, tab), (old_id, old))| {
+                    id == old_id && std::ptr::eq(Arc::as_ptr(&tab.data.entries), old.as_ptr())
+                });
+        if self.raw == *raw && same_tabs {
+            return;
+        }
+
+        // A queue pop/reorder only changes indices. Do not walk the library
+        // again unless a new ID or a different playlist revision requires it.
+        let wanted: HashSet<_> = raw.iter().copied().collect();
+        if same_tabs {
+            self.membership.retain(|entry, _| wanted.contains(entry));
+        } else {
+            self.membership.clear();
+        }
+        let mut unknown: HashSet<_> = wanted
+            .into_iter()
+            .filter(|id| !self.membership.contains_key(id))
+            .collect();
+        if !unknown.is_empty() {
+            for entry in tabs.values().flat_map(|tab| tab.data.entries.iter()) {
+                if unknown.remove(&entry.id) {
+                    self.membership.insert(entry.id, true);
+                    if unknown.is_empty() {
+                        break;
+                    }
+                }
+            }
+            self.membership
+                .extend(unknown.into_iter().map(|id| (id, false)));
+        }
+        self.indices.clear();
+        let membership = &self.membership;
+        let indices = &mut self.indices;
+        self.entries = raw
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &entry)| {
+                if membership.get(&entry) == Some(&true) {
+                    indices.push(index);
+                    Some(entry)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.raw.clone_from(raw);
+        self.tabs = tabs
+            .iter()
+            .map(|(&id, tab)| (id, Arc::downgrade(&tab.data.entries)))
+            .collect();
+    }
+}
+
 struct State {
     tabs: BTreeMap<PlaylistId, Tab>,
     active: PlaylistId,
@@ -517,6 +595,7 @@ struct State {
     stop_after: StopAfter,
     stop_after_policy: StopAfterPolicy,
     queue: VecDeque<EntryId>,
+    live_queue: RefCell<LiveQueue>,
     queue_return: Option<EntryId>,
     from_queue: bool,
     stopped_at: Option<EntryId>,
@@ -567,6 +646,7 @@ impl State {
             stop_after: StopAfter::Off,
             stop_after_policy: StopAfterPolicy::default(),
             queue: VecDeque::new(),
+            live_queue: RefCell::default(),
             queue_return: None,
             from_queue: false,
             stopped_at: None,
@@ -794,7 +874,7 @@ impl State {
             || self.loop_mode != LoopMode::None
             || self.shuffle != ShuffleMode::None
             || self.stop_after != StopAfter::Off
-            || !self.queue.is_empty()
+            || self.with_live_queue(|queue| !queue.entries.is_empty())
             || self.from_queue
             || self.all_tabs
         {
@@ -839,6 +919,53 @@ impl State {
             .collect()
     }
 
+    fn with_live_queue<T>(&self, f: impl FnOnce(&LiveQueue) -> T) -> T {
+        let mut cache = self.live_queue.borrow_mut();
+        cache.update(&self.queue, &self.tabs);
+        f(&cache)
+    }
+
+    fn discard_unavailable_queue_prefix(&mut self) {
+        let skipped = self
+            .with_live_queue(|queue| queue.indices.first().copied())
+            .unwrap_or(self.queue.len());
+        if skipped != 0 {
+            self.queue.drain(..skipped);
+        }
+    }
+
+    fn prune_expired_queue_rows(&mut self) {
+        // Do not grow hidden slots indefinitely if the user repeatedly
+        // queues and removes rows, but never destroy an Undo/Redo restoration.
+        if self.queue.len() < MAX_INTERACTIVE_PLAYBACK_QUEUE * 2 {
+            return;
+        }
+        let live = self.with_live_queue(|queue| queue.entries.clone());
+        if live.len() == self.queue.len() {
+            return;
+        }
+        let mut reachable: HashSet<_> = live.iter().copied().collect();
+        let mut missing: HashSet<_> = self
+            .queue
+            .iter()
+            .copied()
+            .filter(|id| !reachable.contains(id))
+            .collect();
+        let archived = self.undo.iter().rev().chain(self.redo.iter().rev());
+        for row in archived
+            .flat_map(|edit| edit.before.values().chain(edit.after.values()))
+            .flat_map(|tab| tab.data.entries.iter())
+        {
+            if missing.remove(&row.id) {
+                reachable.insert(row.id);
+                if missing.is_empty() {
+                    return;
+                }
+            }
+        }
+        self.queue.retain(|id| reachable.contains(id));
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             version: self.version,
@@ -846,7 +973,7 @@ impl State {
             playback_follow_start: self.started_follow.map(|follow| follow.start),
             tabs: self.tabs.values().map(|tab| tab.data.clone()).collect(),
             active: Some(self.active),
-            queue: self.queue.iter().copied().collect(),
+            queue: self.with_live_queue(|queue| queue.entries.clone()),
             playing: self.playing.as_ref().map(|entry| entry.track.clone()),
             loop_mode: self.loop_mode,
             shuffle: self.shuffle,
@@ -1534,13 +1661,7 @@ impl State {
         let current = self.playhead.entry.or(stopped_at).or(retry);
 
         // Deleted queue rows should not keep Stop After Queue armed past its last track.
-        while self
-            .queue
-            .front()
-            .is_some_and(|id| self.entry(*id).is_none())
-        {
-            self.queue.pop_front();
-        }
+        self.discard_unavailable_queue_prefix();
         let queued = self.queue.front().copied();
         let successor = if self.from_queue {
             if self.shuffle == ShuffleMode::RandomTracks && queued.is_none() {
@@ -1701,6 +1822,7 @@ impl State {
                     } else if let Some((_, entry)) =
                         self.resume.and_then(|saved| self.entry(saved.entry))
                     {
+                        self.discard_unavailable_queue_prefix();
                         if self.queue.front().copied() == Some(entry.id) {
                             self.queue.pop_front();
                         }
@@ -2270,6 +2392,9 @@ impl Player {
         if !all_queue_entries_exist(entries, visible) {
             return Err(bad("unknown queue entry"));
         }
+        if !entries.is_empty() {
+            state.prune_expired_queue_rows();
+        }
         state.queue.extend(entries.iter().copied());
         state.changed();
         Ok(())
@@ -2277,7 +2402,8 @@ impl Player {
 
     pub fn remove_queue_position(&self, position: usize) -> bool {
         let mut state = self.lock();
-        let changed = state.queue.remove(position).is_some();
+        let raw = state.with_live_queue(|queue| queue.indices.get(position).copied());
+        let changed = raw.and_then(|index| state.queue.remove(index)).is_some();
         if changed {
             state.changed();
         }
@@ -3526,7 +3652,9 @@ impl Control for Player {
             return Err(bad("a queued row no longer belongs to this playlist"));
         }
         if edit != PlaybackQueueEdit::Remove
-            && visible.len() > MAX_INTERACTIVE_PLAYBACK_QUEUE.saturating_sub(state.queue.len())
+            && visible.len()
+                > MAX_INTERACTIVE_PLAYBACK_QUEUE
+                    .saturating_sub(state.with_live_queue(|queue| queue.entries.len()))
         {
             return Err(bad("playback queue capacity is 100 entries"));
         }
@@ -3555,6 +3683,7 @@ impl Control for Player {
                     .queue
                     .try_reserve(visible.len())
                     .map_err(io::Error::other)?;
+                state.prune_expired_queue_rows();
                 if edit == PlaybackQueueEdit::PlayNext {
                     for id in visible.iter().rev() {
                         state.queue.push_front(*id);
@@ -4552,6 +4681,126 @@ mod tests {
     }
 
     #[test]
+    fn queue_numbering_and_capacity_ignore_undoable_missing_occurrences() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let a = insert_named(&player, tab, &["a.flac"])[0];
+        let other = player.create_tab("Other")?;
+        let b = insert_named(&player, other, &["b.flac"])[0];
+        player.enqueue(&[a, b, a])?;
+
+        player.remove_entries(tab, &[a])?;
+        assert_eq!(player.snapshot().queue.as_ref(), &[b]);
+        player.apply(Command::Undo)?;
+        assert_eq!(player.snapshot().queue.as_ref(), &[a, b, a]);
+        player.apply(Command::Redo)?;
+        assert_eq!(player.snapshot().queue.as_ref(), &[b]);
+        assert!(player.remove_queue_position(0));
+        assert!(player.snapshot().queue.is_empty());
+        player.apply(Command::Undo)?;
+        assert_eq!(player.snapshot().queue.as_ref(), &[a, a]);
+
+        player.enqueue(&[a; MAX_INTERACTIVE_PLAYBACK_QUEUE])?;
+        player.remove_entries(tab, &[a])?;
+        let before = player.snapshot();
+        assert!(before.queue.is_empty());
+        assert_eq!(before.active, Some(other));
+        let revision = before
+            .tabs
+            .iter()
+            .find(|tab| tab.id == other)
+            .unwrap()
+            .revision;
+        assert_eq!(
+            player.edit_playback_queue(other, revision, &[b], PlaybackQueueEdit::PlayLater)?,
+            1
+        );
+        let queued = player.snapshot();
+        assert_eq!(queued.queue.as_ref(), &[b]);
+        assert_eq!(queued.playhead, before.playhead);
+        assert_eq!(queued.tabs, before.tabs);
+
+        let dir = tempfile::tempdir()?;
+        let session = dir.path().join("session.json");
+        player.save_session(&session)?;
+        assert_eq!(
+            Player::load_session(&session)?.snapshot().queue.as_ref(),
+            &[b]
+        );
+        player.apply(Command::Undo)?;
+        let restored = player.snapshot();
+        assert_eq!(restored.queue.len(), MAX_INTERACTIVE_PLAYBACK_QUEUE + 3);
+        assert!(restored.queue[..restored.queue.len() - 1]
+            .iter()
+            .all(|id| *id == a));
+        assert_eq!(restored.queue.last(), Some(&b));
+        Ok(())
+    }
+
+    #[test]
+    fn large_hidden_queue_prunes_only_expired_edits_and_reuses_the_live_projection(
+    ) -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let ids = insert_named(&player, tab, &["retired.flac", "undoable.flac"]);
+        let other = player.create_tab("Other")?;
+        let b = insert_named(&player, other, &["b.flac"])[0];
+        player.enqueue(&[ids[0]; MAX_INTERACTIVE_PLAYBACK_QUEUE + 1])?;
+        player.enqueue(&[ids[1]; MAX_INTERACTIVE_PLAYBACK_QUEUE])?;
+        player.remove_entries(tab, &[ids[0]])?;
+        for index in 0..UNDO_LIMIT {
+            player.rename_tab(other, format!("Other {index}"))?;
+        }
+        player.remove_entries(tab, &[ids[1]])?;
+        assert!(player.snapshot().queue.is_empty());
+        assert_eq!(
+            player.lock().queue.len(),
+            MAX_INTERACTIVE_PLAYBACK_QUEUE * 2 + 1
+        );
+
+        player.enqueue(&[b])?;
+        assert_eq!(
+            player.lock().queue.len(),
+            MAX_INTERACTIVE_PLAYBACK_QUEUE + 1
+        );
+        let before = player.snapshot();
+        assert_eq!(before.queue.as_ref(), &[b]);
+        assert!(Arc::ptr_eq(&before.queue, &player.snapshot().queue));
+
+        player.apply(Command::Undo)?;
+        let restored = player.snapshot();
+        assert_eq!(restored.queue.len(), MAX_INTERACTIVE_PLAYBACK_QUEUE + 1);
+        assert!(restored.queue[..MAX_INTERACTIVE_PLAYBACK_QUEUE]
+            .iter()
+            .all(|id| *id == ids[1]));
+        assert_eq!(restored.queue.last(), Some(&b));
+        player.apply(Command::Redo)?;
+        assert_eq!(player.snapshot().queue.as_ref(), &[b]);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_saved_resume_consumes_the_first_live_matching_queue_row() -> io::Result<()> {
+        let (player, tab, ids) = loaded();
+        player.enqueue(&[ids[0], ids[1], ids[2]])?;
+        player.remove_entries(tab, &[ids[0]])?;
+        player.lock().resume = Some(ResumePosition {
+            entry: ids[1],
+            position_frames: 88,
+            rate_hz: 44_100,
+            length_frames: None,
+            paused: false,
+        });
+        assert_eq!(player.snapshot().queue.as_ref(), &[ids[1], ids[2]]);
+        player.apply(Command::Play)?;
+        let resumed = player.snapshot();
+        assert_eq!(resumed.playhead.entry, Some(ids[1]));
+        assert_eq!(resumed.playhead.position_frames, 88);
+        assert_eq!(resumed.queue.as_ref(), &[ids[2]]);
+        Ok(())
+    }
+
+    #[test]
     fn bulk_queue_validation_visits_each_row_at_most_once() {
         const ROWS: u64 = 2048;
         let requested = (1..=ROWS).rev().map(EntryId).collect::<Vec<_>>();
@@ -4736,7 +4985,7 @@ mod tests {
         assert_eq!(cleared.active, prior.active);
         assert_eq!(cleared.playing, prior.playing);
         assert_eq!(cleared.playhead, prior.playhead);
-        assert_eq!(cleared.queue, prior.queue);
+        assert_eq!(cleared.queue.as_ref(), &[queued, queued]);
         assert_eq!(cleared.loop_mode, prior.loop_mode);
         assert_eq!(cleared.stop_after, prior.stop_after);
         assert_eq!(cleared.stop_after_policy, prior.stop_after_policy);
@@ -4835,7 +5084,12 @@ mod tests {
             assert_eq!(edited.active, prior.active);
             assert_eq!(edited.playhead, prior.playhead);
             assert_eq!(edited.playing, prior.playing);
-            assert_eq!(edited.queue, prior.queue);
+            let expected_queue = if disposition == RemoveMarked {
+                vec![queued, ids[2]]
+            } else {
+                prior.queue.to_vec()
+            };
+            assert_eq!(edited.queue.as_ref(), expected_queue.as_slice());
             assert_eq!(edited.stop_after, prior.stop_after);
             assert_eq!(player.playlist_path(tab), Some(original.clone()));
             assert!(player.playlist_dirty(tab)?);
@@ -6420,13 +6674,17 @@ mod tests {
 
     #[test]
     fn continuous_next_obeys_playback_control_policy() {
-        let (player, _, ids) = loaded();
+        let (player, tab, ids) = loaded();
         player.apply(Command::PlayEntry(ids[0])).unwrap();
         assert_eq!(player.continuous_next(ids[0]).unwrap().id, ids[1]);
         player.set_stop_after(StopAfter::Track);
         assert!(player.continuous_next(ids[0]).is_none());
         player.set_stop_after(StopAfter::Off);
         player.enqueue(&[ids[2]]).unwrap();
+        assert!(player.continuous_next(ids[0]).is_none());
+        player.remove_entries(tab, &[ids[2]]).unwrap();
+        assert_eq!(player.continuous_next(ids[0]).unwrap().id, ids[1]);
+        player.apply(Command::Undo).unwrap();
         assert!(player.continuous_next(ids[0]).is_none());
     }
 
