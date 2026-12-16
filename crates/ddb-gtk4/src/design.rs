@@ -5,6 +5,7 @@ use crate::{
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
     model::PlaylistModel,
+    playback_follow,
     playlist::{
         CurrentRowReveal, PlaybackTextPalette, PlaylistPane, PlaylistSettings, StartupSelection,
     },
@@ -56,6 +57,7 @@ struct View {
     startup_selection: RefCell<Option<Rc<StartupSelection>>>,
     jump_pending: Cell<bool>,
     jump_input: Cell<u64>,
+    playback_follow: Rc<playback_follow::Runtime>,
 }
 
 impl View {
@@ -795,7 +797,7 @@ pub(crate) fn surface(
     notice: &gtk::Label,
     text_palette: PlaybackTextPalette,
     visualization_palette: VisualizationPalette,
-) -> gtk::Box {
+) -> (gtk::Box, impl Fn(&Snapshot)) {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
     let editor_row = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -857,6 +859,8 @@ pub(crate) fn surface(
     let gain_batch = files.as_ref().map(|service| {
         crate::track_gain_batch::Actions::new(window, notice, player.clone(), service.clone())
     });
+    let follow = playback_follow::Settings::install(window, notice, files.clone());
+    let playback_follow = playback_follow::Runtime::new(follow, player.clone());
     let view = Rc::new(View {
         editor: Rc::new(RefCell::new(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
@@ -896,6 +900,7 @@ pub(crate) fn surface(
         startup_selection: RefCell::new(startup_selection),
         jump_pending: Cell::new(false),
         jump_input: Cell::new(0),
+        playback_follow,
     });
     let input = gtk::EventControllerLegacy::new();
     input.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -914,6 +919,7 @@ pub(crate) fn surface(
             }
             if let Some(view) = weak.upgrade() {
                 view.jump_input.set(view.jump_input.get().wrapping_add(1));
+                view.playback_follow.user_input();
             }
         }
         glib::Propagation::Proceed
@@ -1221,7 +1227,19 @@ pub(crate) fn surface(
             }
         });
     });
-    surface
+    let weak = Rc::downgrade(&view);
+    (surface, move |snapshot: &Snapshot| {
+        if let Some(view) = weak.upgrade().filter(|view| view.layout_ready.get()) {
+            view.playback_follow.reflect(snapshot, || {
+                view.search_targets
+                    .borrow()
+                    .iter()
+                    .filter_map(|target| target.list.upgrade())
+                    .filter(WidgetExt::is_mapped)
+                    .collect()
+            });
+        }
+    })
 }
 
 #[cfg(test)]

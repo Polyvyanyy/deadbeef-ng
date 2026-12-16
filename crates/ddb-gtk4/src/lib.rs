@@ -31,6 +31,7 @@ pub mod model;
 mod notification_preferences;
 mod pcm_precision_preferences;
 mod pcm_rate_preferences;
+mod playback_follow;
 pub mod playlist;
 mod playlist_clipboard;
 mod playlist_edit;
@@ -180,7 +181,7 @@ pub fn run_with_desktop_settings(
         panel.append(&transport.widget);
         let (tab_strip, tabs) = chrome::tabs();
         panel.append(&tab_strip);
-        panel.append(&design::surface(
+        let (layout, track_follow) = design::surface(
             &window,
             &model,
             control.clone(),
@@ -188,7 +189,8 @@ pub fn run_with_desktop_settings(
             &notice,
             appearance.into(),
             appearance.visualization_palette,
-        ));
+        );
+        panel.append(&layout);
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         status_bar.add_css_class("ddb-status");
         status_bar.append(&status);
@@ -229,6 +231,7 @@ pub fn run_with_desktop_settings(
             }
             let state = player.snapshot();
             window_titles.refresh(&window, &state);
+            track_follow(&state);
             if version == Some(state.version) {
                 return glib::ControlFlow::Continue;
             }

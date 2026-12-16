@@ -323,6 +323,13 @@ pub fn menu(
         choose(&shuffle, label, "win.shuffle", value);
     }
     playback.append_submenu(Some("Shuffle"), &shuffle);
+    section(
+        &playback,
+        &[
+            ("Scroll follows playback", "win.scroll-follows-playback"),
+            ("Cursor follows playback", "win.cursor-follows-playback"),
+        ],
+    );
     let stop_after = gio::Menu::new();
     for (label, value) in [
         ("Off", "off"),
