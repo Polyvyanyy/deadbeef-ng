@@ -1768,12 +1768,21 @@ impl State {
             }
             Command::Prev => {
                 let position = self.history_cursor.unwrap_or(self.recent.len());
-                if let Some(index) = position.checked_sub(1) {
-                    if let Some(history) = self.recent.get(index) {
-                        let entry = history.entry.clone();
-                        self.history_cursor = Some(index);
-                        self.play(entry, false);
-                    }
+                // A history record is evidence of past playback, not a live
+                // source. Never replay an old key from a removed/retargeted row.
+                let previous = self
+                    .recent
+                    .iter()
+                    .take(position)
+                    .enumerate()
+                    .rev()
+                    .find_map(|(index, history)| {
+                        self.entry_matching(history.entry.id, &history.entry.track.key)
+                            .map(|(_, entry)| (index, entry))
+                    });
+                if let Some((index, entry)) = previous {
+                    self.history_cursor = Some(index);
+                    self.play(entry, false);
                 }
             }
             Command::Seek { epoch, target } => {
@@ -5690,6 +5699,54 @@ mod tests {
         player.apply(Command::Prev)?;
         assert_eq!(current().entry, Some(ids[0]));
         assert_eq!(history(), [ids[0], ids[2]]);
+        Ok(())
+    }
+
+    #[test]
+    fn previous_skips_removed_and_retargeted_history_without_choosing_a_duplicate() -> io::Result<()>
+    {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let ids = insert_named(
+            &player,
+            tab,
+            &["A.flac", "B.flac", "C.flac", "D.flac", "B.flac"],
+        );
+        for &id in &ids[..4] {
+            play_audibly(&player, id)?;
+        }
+        player.enqueue(&[ids[4]])?;
+        player.remove_entries(tab, &[ids[1]])?;
+        {
+            let mut state = player.lock();
+            let mut track = state.entry(ids[2]).unwrap().1.track.as_ref().clone();
+            track.key.uri = "new-source.flac".into();
+            state
+                .tabs
+                .get_mut(&tab)
+                .unwrap()
+                .refresh_tracks(&BTreeMap::from([(ids[2], Arc::new(track))]));
+            state.changed();
+        }
+        let recorded = player.history();
+        let before = player.snapshot();
+        assert_eq!(before.playhead.entry, Some(ids[3]));
+        player.apply(Command::Prev)?;
+        let replay = player.snapshot();
+        assert_eq!(replay.playhead.entry, Some(ids[0]));
+        assert_eq!(replay.queue, before.queue);
+        assert_eq!(
+            player
+                .history()
+                .iter()
+                .map(|row| row.entry.id)
+                .collect::<Vec<_>>(),
+            recorded.iter().map(|row| row.entry.id).collect::<Vec<_>>(),
+        );
+        player.apply(Command::Prev)?;
+        let unchanged = player.snapshot();
+        assert_eq!(unchanged.playhead, replay.playhead);
+        assert_eq!(unchanged.queue, replay.queue);
         Ok(())
     }
 
