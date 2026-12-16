@@ -1366,6 +1366,7 @@ mod gtk_settings {
     pub(crate) struct SaveEffects {
         immediate: Vec<&'static str>,
         incoming: bool,
+        next_network_open: bool,
         resume: bool,
         next_widening: bool,
         forced_depth: bool,
@@ -1387,6 +1388,9 @@ mod gtk_settings {
             }
             if self.incoming {
                 append("Incoming files settings apply to future opens.");
+            }
+            if self.next_network_open {
+                append("Network settings apply to the next new connection. Existing streams are unchanged.");
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
@@ -2126,8 +2130,14 @@ mod gtk_settings {
                 .network_proxy_endpoint
                 .as_deref()
                 .filter(|v| !v.is_empty());
-            // Validation constructs only VFS options; opening a connection is a separate operation.
-            crate::network::validate(user_agent, values.network_proxy_enabled, proxy_endpoint)?;
+            // Prepare an owned client policy, not a connection. Publication
+            // stays after the serialized settings transaction saves to disk.
+            let network = crate::network::prepare_update(
+                &prefs,
+                user_agent,
+                values.network_proxy_enabled,
+                proxy_endpoint,
+            )?;
             #[cfg(feature = "dsd")]
             if values.dsd == DsdSetting::Auto {
                 save_dsd_pcm_fir(&mut prefs, values.dsd_pcm_fir)?;
@@ -2274,11 +2284,9 @@ mod gtk_settings {
                 "proxy_enabled",
                 values.network_proxy_enabled.into(),
             );
-            prefs.set(
-                Some("network"),
-                "proxy_endpoint",
-                proxy_endpoint.unwrap_or_default().into(),
-            );
+            if let Some(endpoint) = network.proxy_endpoint_update() {
+                prefs.set(Some("network"), "proxy_endpoint", endpoint.into());
+            }
             let source = match values.rg_source {
                 ReplayGainSourceSetting::PlaybackOrder => "playback_order",
                 ReplayGainSourceSetting::Track => "track",
@@ -2441,17 +2449,6 @@ mod gtk_settings {
                 effects.restart.push("automatic bookmarks");
             }
             if (
-                before.network_user_agent,
-                before.network_proxy_enabled,
-                before.network_proxy_endpoint,
-            ) != (
-                after.network_user_agent,
-                after.network_proxy_enabled,
-                after.network_proxy_endpoint,
-            ) {
-                effects.restart.push("network");
-            }
-            if (
                 before.library_enabled,
                 before.library_roots,
                 before.scan_library_on_startup,
@@ -2471,6 +2468,7 @@ mod gtk_settings {
             }
             // No inter-thread message on validation or disk-write failure.
             prefs.save(&self.path)?;
+            effects.next_network_open = network.publish();
             let proposed =
                 after_precision.filter(|policy| compatible && policy.override_precision.is_none());
             let published = self
@@ -3309,7 +3307,8 @@ mod gtk_settings {
             let footer = result.effects.footer(None);
             assert!(footer.contains("Applied now: window titles."));
             assert!(footer.contains("Incoming files settings apply to future opens."));
-            assert!(footer.contains("Restart the player to apply: network, PCM widening."));
+            assert!(footer.contains("Network settings apply to the next new connection. Existing streams are unchanged."));
+            assert!(footer.contains("Restart the player to apply: PCM widening."));
             assert!(!footer.contains("next eligible"));
             assert_eq!(
                 settings.save_report(edit, false)?.effects.footer(None),

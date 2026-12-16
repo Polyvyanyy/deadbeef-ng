@@ -57,11 +57,6 @@ fn configured(agent: Option<&str>, proxy: bool, endpoint: Option<&str>) -> io::R
         .with_http_proxy(if proxy { endpoint } else { None })
 }
 
-#[cfg(feature = "gtk4")]
-pub(crate) fn validate(agent: Option<&str>, proxy: bool, endpoint: Option<&str>) -> io::Result<()> {
-    configured(agent, proxy, endpoint).map(|_| ())
-}
-
 struct Stored<'a> {
     user_agent: Option<&'a str>,
     proxy_enabled: bool,
