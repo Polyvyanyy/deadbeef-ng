@@ -463,7 +463,7 @@ pub fn library_enabled(prefs: &Preferences) -> bool {
         .unwrap_or(true)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReplayPreferences {
     source: ReplaySource,
     processing: Option<ddb_audio::ReplayGainProcessing>,
@@ -471,7 +471,7 @@ pub struct ReplayPreferences {
     missing_preamp_db: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplaySource {
     PlaybackOrder,
     Track,
@@ -1212,18 +1212,172 @@ mod gtk_settings {
         Eligible(crate::dsp_live::Replacement),
     }
 
-    type LiveContext = [Option<std::collections::BTreeMap<String, serde_json::Value>>; 6];
+    type LiveFields = std::collections::BTreeMap<String, serde_json::Value>;
 
-    fn live_context(prefs: &Preferences) -> LiveContext {
-        [
-            "output",
-            "replaygain",
-            "device_profiles",
-            "dsd_pcm",
-            PCM_RATE_COMPONENT,
-            PCM_PRECISION_COMPONENT,
-        ]
-        .map(|component| prefs.components.get(component).cloned())
+    /// A semantic comparison key, not a new source of playback settings or
+    /// authorization to reopen/resolve a device. The running owner keeps its
+    /// actual pinned route; aliases, device names and grants stay literal.
+    #[derive(Debug, PartialEq)]
+    struct LiveContext {
+        backend: Output,
+        backend_choice: Option<Output>,
+        device_backend: Output,
+        device: Option<String>,
+        dsd: DsdMode,
+        legacy_dop_grant: Option<String>,
+        dither: ddb_audio::DitherMode,
+        replaygain: ReplayPreferences,
+        profiles: DeviceProfiles,
+        pcm_rate: PcmRatePolicy,
+        pcm_precision: PcmPrecisionPolicy,
+        #[cfg(feature = "dsd")]
+        dsd_to_pcm: Option<ddb_dsd::PcmPlaybackOptions>,
+        // Compare unmodelled/inactive values exactly. Reading a new or
+        // dormant field as "the same default" could mask a context change.
+        other: [LiveFields; 6],
+    }
+
+    fn live_context(prefs: &Preferences) -> io::Result<LiveContext> {
+        let field = |component, name| prefs.components.get(component).and_then(|m| m.get(name));
+        let text = |component, name| {
+            field(component, name)
+                .map(|value| {
+                    value.as_str().ok_or_else(|| {
+                        error(format!("Invalid live audio setting {component}.{name}"))
+                    })
+                })
+                .transpose()
+        };
+        let backend_choice = match text("output", "backend")? {
+            None | Some("auto") => None,
+            Some(name) => Some(parse_backend(name).ok_or_else(|| error("Unknown audio backend"))?),
+        };
+        let backend = output_kind(backend_choice)?;
+        let device_backend = match text("output", "device_backend")? {
+            None => backend,
+            Some(name) => {
+                parse_backend(name).ok_or_else(|| error("Unknown bound audio backend"))?
+            }
+        };
+        // Wrong JSON types may be tolerated by saved_options to open Sound
+        // preferences, but they cannot establish live edit authority.
+        let _ = text("output", "device")?;
+        let options = saved_options(prefs);
+        if options.device.as_deref().is_some_and(|name| {
+            name.len() > 255 || name.trim() != name || name.chars().any(char::is_control)
+        }) {
+            return Err(error("Invalid saved output device identifier"));
+        }
+        let legacy_dop_grant = text("output", "pipewire_dop_device")?.filter(|id| !id.is_empty());
+        if legacy_dop_grant.is_some_and(|id| !named_pipewire_sink(id) || id.starts_with("hw:")) {
+            return Err(error("Invalid saved canonical PipeWire DoP grant"));
+        }
+        // The runtime's tolerant defaults are suitable for opening the
+        // settings editor, not for admitting a live update against bad data.
+        for (component, name, accepted) in [
+            ("output", "dsd_mode", &["auto", "native", "dop"][..]),
+            ("output", "dither", &["off", "tpdf", "noise_shaped"][..]),
+            (
+                "replaygain",
+                "source",
+                &["playback_order", "track", "album"][..],
+            ),
+            (
+                "replaygain",
+                "processing",
+                &[
+                    "none",
+                    "gain",
+                    "prevent_clipping",
+                    "gain_and_prevent_clipping",
+                ][..],
+            ),
+        ] {
+            if text(component, name)?.is_some_and(|choice| !accepted.contains(&choice)) {
+                return Err(error(format!(
+                    "Unknown live audio setting {component}.{name}"
+                )));
+            }
+        }
+        for name in ["preamp_db", "missing_preamp_db"] {
+            if field("replaygain", name).is_some_and(|value| {
+                !value
+                    .as_f64()
+                    .is_some_and(|db| (-12.0..=12.0).contains(&db))
+            }) {
+                return Err(error(format!("Invalid saved ReplayGain {name}")));
+            }
+        }
+        let pcm_rate = pcm_rate_policy(prefs)?;
+        let pcm_precision = pcm_precision_policy(prefs)?;
+        let profiles = DeviceProfiles::from_preferences(prefs)?;
+        #[cfg(feature = "dsd")]
+        let dsd_to_pcm = dsd_pcm_fir(prefs)?;
+        #[cfg(feature = "dsd")]
+        let fir_fields: &[&str] = if dsd_to_pcm.is_some() {
+            &["mode", "divisor", "cutoff_hz", "gain_db"]
+        } else {
+            &["mode"]
+        };
+        #[cfg(not(feature = "dsd"))]
+        let fir_fields: &[&str] = &[];
+        let rate_fields: &[&str] = match pcm_rate {
+            PcmRatePolicy::Original => &["mode"],
+            PcmRatePolicy::Fixed(_) => &["mode", "fixed_hz"],
+            PcmRatePolicy::Family { .. } => {
+                &["mode", "fallback_hz", "hz_44100_family", "hz_48000_family"]
+            }
+        };
+        let fields: [(&str, &[&str]); 6] = [
+            (
+                "output",
+                &[
+                    "backend",
+                    "device_backend",
+                    "device",
+                    "dsd_mode",
+                    "pipewire_dop_device",
+                    "dither",
+                ],
+            ),
+            (
+                "replaygain",
+                &["source", "processing", "preamp_db", "missing_preamp_db"],
+            ),
+            ("device_profiles", &["entries_v1"]),
+            ("dsd_pcm", fir_fields),
+            (PCM_RATE_COMPONENT, rate_fields),
+            (
+                PCM_PRECISION_COMPONENT,
+                &["widen_8_to_16", "widen_16_to_24", "override"],
+            ),
+        ];
+        let other = fields.map(|(component, known)| {
+            prefs
+                .components
+                .get(component)
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !known.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        });
+        Ok(LiveContext {
+            backend,
+            backend_choice,
+            device_backend,
+            device: options.device,
+            dsd: options.dsd_mode,
+            legacy_dop_grant: legacy_dop_grant.map(str::to_owned),
+            dither: dither_mode(prefs),
+            replaygain: ReplayPreferences::load(prefs),
+            profiles,
+            pcm_rate,
+            pcm_precision,
+            #[cfg(feature = "dsd")]
+            dsd_to_pcm,
+            other,
+        })
     }
 
     pub struct Settings {
@@ -1329,7 +1483,13 @@ mod gtk_settings {
             prefs: &Preferences,
             no_cli_output: bool,
         ) -> Self {
-            self.live_startup_context = no_cli_output.then(|| live_context(prefs));
+            self.live_startup_context = if no_cli_output {
+                live_context(prefs)
+                    .ok()
+                    .filter(|live| live.backend == self.current)
+            } else {
+                None
+            };
             self
         }
 
@@ -1598,7 +1758,7 @@ mod gtk_settings {
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
             let before_rack = dsp_settings_snapshot(&prefs);
-            let prior_context = live_context(&prefs);
+            let prior_context = live_context(&prefs).ok();
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
             store_pcm_precision_policy(&mut prefs, configured_pcm_precision(values.pcm_precision));
             crate::incoming::Settings::from(values.incoming_files.clone()).store(&mut prefs)?;
@@ -1862,9 +2022,11 @@ mod gtk_settings {
                     values.prevent_sleep_while_playing.into(),
                 );
             }
-            let saved_context = live_context(&prefs);
-            let matches_startup = self.live_startup_context.as_ref() == Some(&saved_context)
-                && prior_context == saved_context;
+            let saved_context = live_context(&prefs).ok();
+            let matches_startup = saved_context.as_ref().is_some_and(|saved| {
+                self.live_startup_context.as_ref() == Some(saved)
+                    && prior_context.as_ref() == Some(saved)
+            });
             let live_attempt = if before_rack.rack == values.dsp.rack
                 && before_rack.bs2b == values.dsp.bs2b
                 && before_rack.fir_wav == values.dsp.fir_wav
@@ -2454,9 +2616,60 @@ mod gtk_settings {
             Ok(())
         }
 
-        #[cfg(feature = "null-output")]
+        #[cfg(any(feature = "pipewire", feature = "alsa", feature = "null-output"))]
         #[test]
-        fn live_rack_save_cannot_reuse_a_pre_restart_audio_context() -> io::Result<()> {
+        fn first_rack_only_save_canonicalizes_pristine_audio_defaults() -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let file = scratch.path().join("preferences.json");
+            let pristine = Preferences::default();
+            pristine.save(&file)?;
+            let actual_backend = output_kind(None)?;
+            let settings = Settings::new(file.clone(), actual_backend)
+                .with_dsp_startup_context(&pristine, true);
+
+            let mut draft = settings.load()?.values;
+            assert_eq!(draft.backend, AudioBackend::Auto);
+            assert_eq!(draft.device, None);
+            assert_eq!(draft.dsp.rack, DspRackSetting::Automatic);
+            draft.dsp.rack = DspRackSetting::Custom(vec![DspRackStage::GraphicEq]);
+            assert!(matches!(
+                settings.save_with_live_rack(draft, true)?,
+                SavedRack::Eligible(_)
+            ));
+            let saved = Preferences::load(&file)?;
+            assert_eq!(saved.components["output"]["backend"].as_str(), Some("auto"));
+            assert_eq!(saved.components["output"]["dither"].as_str(), Some("off"));
+            assert_eq!(
+                saved.components["replaygain"]["processing"].as_str(),
+                Some("none")
+            );
+            assert_eq!(live_context(&pristine)?, live_context(&saved)?);
+            let mut explicit_defaults = saved.clone();
+            explicit_defaults.set(Some(PCM_RATE_COMPONENT), "mode", "original".into());
+            explicit_defaults.set(Some(PCM_PRECISION_COMPONENT), "widen_8_to_16", false.into());
+            explicit_defaults.set(
+                Some(PCM_PRECISION_COMPONENT),
+                "widen_16_to_24",
+                false.into(),
+            );
+            assert_eq!(live_context(&pristine)?, live_context(&explicit_defaults)?);
+
+            let no_live =
+                Settings::new(file, actual_backend).with_dsp_startup_context(&saved, false);
+            let mut draft = no_live.load()?.values;
+            draft.dsp.rack = DspRackSetting::Custom(Vec::new());
+            assert!(matches!(
+                no_live.save_with_live_rack(draft, true)?,
+                SavedRack::RestartRequired
+            ));
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
+        fn assert_two_save_live_fence(
+            change: impl FnOnce(&mut PreferencesValues),
+            restarted_backend: Output,
+        ) -> io::Result<()> {
             let scratch = tempfile::tempdir()?;
             let file = scratch.path().join("preferences.json");
             let bootstrap = Settings::new(file.clone(), Output::Null);
@@ -2467,7 +2680,7 @@ mod gtk_settings {
             let settings =
                 Settings::new(file.clone(), Output::Null).with_dsp_startup_context(&startup, true);
             let mut updated = settings.load()?.values;
-            updated.pcm_rate = PcmRateSetting::Fixed(96_000);
+            change(&mut updated);
             assert!(matches!(
                 settings.save_with_live_rack(updated, true)?,
                 SavedRack::ClearPending
@@ -2479,7 +2692,7 @@ mod gtk_settings {
                 SavedRack::RestartRequired
             ));
 
-            let restarted = Settings::new(file.clone(), Output::Null)
+            let restarted = Settings::new(file.clone(), restarted_backend)
                 .with_dsp_startup_context(&Preferences::load(&file)?, true);
             let mut rack_only = restarted.load()?.values;
             rack_only.dsp.rack = DspRackSetting::Custom(Vec::new());
@@ -2487,6 +2700,99 @@ mod gtk_settings {
                 restarted.save_with_live_rack(rack_only, true)?,
                 SavedRack::Eligible(_)
             ));
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn live_rack_save_cannot_reuse_a_pre_restart_rate_or_precision() -> io::Result<()> {
+            assert_two_save_live_fence(
+                |v| v.pcm_rate = PcmRateSetting::Fixed(96_000),
+                Output::Null,
+            )?;
+            assert_two_save_live_fence(
+                |v| v.pcm_precision.override_precision = Some(PcmPrecisionOverride::S24),
+                Output::Null,
+            )
+        }
+
+        #[cfg(all(feature = "null-output", feature = "pipewire"))]
+        #[test]
+        fn live_rack_save_cannot_reuse_a_pre_restart_selected_output() -> io::Result<()> {
+            // A plain test name, not an ALSA alias. Preferences never query
+            // a graph or open a device for this fixture.
+            assert_two_save_live_fence(
+                |v| {
+                    v.backend = AudioBackend::PipeWire;
+                    v.device = Some("synthetic.named.sink".into());
+                },
+                Output::PipeWire,
+            )
+        }
+
+        #[cfg(any(feature = "pipewire", feature = "alsa", feature = "null-output"))]
+        #[test]
+        fn invalid_live_profile_or_pcm_value_cannot_masquerade_as_the_running_context(
+        ) -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let file = scratch.path().join("preferences.json");
+            let valid = Preferences::default();
+            let actual_backend = output_kind(None)?;
+            let settings =
+                Settings::new(file.clone(), actual_backend).with_dsp_startup_context(&valid, true);
+
+            let mut broken = valid.clone();
+            broken.set(
+                Some("device_profiles"),
+                "entries_v1",
+                "invalid records".into(),
+            );
+            assert!(live_context(&broken).is_err());
+            broken.save(&file)?;
+            let mut draft = settings.load()?.values;
+            draft.dsp.rack = DspRackSetting::Custom(vec![DspRackStage::GraphicEq]);
+            assert!(matches!(
+                settings.save_with_live_rack(draft, true)?,
+                SavedRack::RestartRequired
+            ));
+            let invalid_startup =
+                Settings::new(file.clone(), actual_backend).with_dsp_startup_context(&broken, true);
+            valid.save(&file)?;
+            let mut draft = invalid_startup.load()?.values;
+            draft.dsp.rack = DspRackSetting::Custom(Vec::new());
+            assert!(matches!(
+                invalid_startup.save_with_live_rack(draft, true)?,
+                SavedRack::RestartRequired
+            ));
+            let mut malformed = valid;
+            malformed.set(Some(PCM_PRECISION_COMPONENT), "override", "s8".into());
+            assert!(live_context(&malformed).is_err());
+            Ok(())
+        }
+
+        #[cfg(feature = "pipewire")]
+        #[test]
+        fn live_fingerprint_never_equates_an_alsa_alias_or_grant_with_a_named_sink(
+        ) -> io::Result<()> {
+            let mut prefs = Preferences::default();
+            prefs.set(Some("output"), "backend", "pipewire".into());
+            prefs.set(Some("output"), "device", "hw:CARD=Fixture,DEV=0".into());
+            let alias = live_context(&prefs)?;
+            prefs.set(Some("output"), "device", "fixture.named".into());
+            let named = live_context(&prefs)?;
+            assert_ne!(alias, named);
+            prefs.set(
+                Some("output"),
+                "pipewire_dop_device",
+                "fixture.named".into(),
+            );
+            assert_ne!(named, live_context(&prefs)?);
+            prefs.set(
+                Some("output"),
+                "pipewire_dop_device",
+                "hw:CARD=Fixture,DEV=0".into(),
+            );
+            assert!(live_context(&prefs).is_err());
             Ok(())
         }
 
