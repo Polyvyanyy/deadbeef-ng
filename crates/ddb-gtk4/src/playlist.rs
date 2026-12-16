@@ -3,7 +3,7 @@ use crate::model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot};
 use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
-    SessionFocus,
+    Control, PlaylistViewport, SessionFocus,
 };
 use ddb_plugin_api::{Entry, EntryId, Track};
 use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
@@ -16,6 +16,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -501,6 +502,7 @@ mod imp {
         pub(super) anchor: Cell<Option<EntryId>>,
         pub(super) fresh: Cell<bool>,
         pub(super) startup: RefCell<Option<StartupMark>>,
+        pub(super) startup_scrolled: Cell<bool>,
         pub(super) notice: glib::WeakRef<gtk::Label>,
         pub(super) bound: RefCell<Option<std::rc::Weak<RefCell<BoundRows>>>>,
         pub(super) materialized: Cell<u64>,
@@ -603,6 +605,7 @@ impl Projection {
         }
         selected.add(position);
         self.primary(target.entry, true);
+        self.imp().startup_scrolled.set(true);
         selection.set_selection(&selected, &gtk::Bitset::new_range(0, self.n_items()));
         // GTK 4.10 exposes the virtual list scroll action without materializing
         // all rows. Wait for the exact projected occurrence to be bound.
@@ -1262,6 +1265,7 @@ struct Live {
     grouping: Option<GroupFormats>,
     grouped: Cell<bool>,
     status: glib::WeakRef<gtk::Label>,
+    viewport: RefCell<Option<Rc<Viewport>>>,
 }
 
 impl Drop for Live {
@@ -1316,11 +1320,15 @@ impl Live {
         selection.unselect_all();
         selection.set_model(None::<&gio::ListModel>);
         self.model.replace(results);
+        imp.startup_scrolled.set(false);
         selection.set_model(Some(&self.model));
         selection.set_selection(&restored, &gtk::Bitset::new_range(0, self.model.n_items()));
         view.set_model(Some(&selection));
         imp.fresh.set(true);
         self.model.apply_startup_mark(&view, &selection);
+        if let Some(viewport) = self.viewport.borrow().as_ref() {
+            viewport.restore(self, &view);
+        }
     }
 
     fn launch(self: &Rc<Self>) {
@@ -1390,6 +1398,202 @@ impl Live {
     }
 }
 
+/// Capture only bound visible rows after real input. Search/view refreshes
+/// and programmatic startup scrolls must not overwrite a tab's saved anchor.
+struct Viewport {
+    player: Arc<dyn Control>,
+    scroll: glib::WeakRef<gtk::ScrolledWindow>,
+    input: Cell<u64>,
+    recent: Cell<Option<Instant>>,
+    dragging: Cell<bool>,
+    capture_pending: Cell<bool>,
+}
+
+impl Viewport {
+    fn install(player: Arc<dyn Control>, scroll: &gtk::ScrolledWindow, live: &Rc<Live>) {
+        let viewport = Rc::new(Self {
+            player,
+            scroll: scroll.downgrade(),
+            input: Cell::new(0),
+            recent: Cell::new(None),
+            dragging: Cell::new(false),
+            capture_pending: Cell::new(false),
+        });
+        let input = gtk::EventControllerLegacy::new();
+        input.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&viewport);
+        input.connect_event(move |_, event| {
+            use gtk::gdk::EventType;
+            if let Some(viewport) = weak.upgrade() {
+                match event.event_type() {
+                    EventType::ButtonPress | EventType::TouchBegin => viewport.dragging.set(true),
+                    EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel => {
+                        viewport.dragging.set(false);
+                    }
+                    EventType::MotionNotify if viewport.dragging.get() => {}
+                    EventType::TouchUpdate | EventType::Scroll | EventType::KeyPress => {}
+                    _ => return glib::Propagation::Proceed,
+                }
+                viewport.input.set(viewport.input.get().wrapping_add(1));
+                viewport.recent.set(Some(Instant::now()));
+            }
+            glib::Propagation::Proceed
+        });
+        scroll.add_controller(input);
+        let weak = Rc::downgrade(live);
+        scroll.vadjustment().connect_value_changed(move |_| {
+            if let Some(live) = weak.upgrade() {
+                if let Some(viewport) = live.viewport.borrow().as_ref() {
+                    viewport.capture(&live);
+                }
+            }
+        });
+        live.viewport.replace(Some(viewport));
+    }
+
+    fn capture(self: &Rc<Self>, live: &Rc<Live>) {
+        if !live.unfiltered_viewport()
+            || !(self.dragging.get()
+                || self
+                    .recent
+                    .get()
+                    .is_some_and(|age| age.elapsed() < Duration::from_millis(500)))
+        {
+            return;
+        }
+        let Some(view) = live.view.upgrade().filter(WidgetExt::is_mapped) else {
+            return;
+        };
+        if self.capture_pending.replace(true) {
+            return;
+        }
+        let data = live.model.results();
+        let (owner, viewport) = (Rc::downgrade(live), Rc::downgrade(self));
+        view.add_tick_callback(move |_, _| {
+            let (Some(live), Some(viewport)) = (owner.upgrade(), viewport.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            viewport.capture_pending.set(false);
+            if live.unfiltered_viewport() && Rc::ptr_eq(&data, &live.model.results()) {
+                if let (Some(tab), Some(revision), Some(scroll)) = (
+                    data.source.tab,
+                    data.source.revision,
+                    viewport.scroll.upgrade(),
+                ) {
+                    if let Some(anchor) = live.model.visible_viewport(&scroll, &data) {
+                        if viewport.player.playlist_viewport(tab, revision) != Some(anchor) {
+                            let _ =
+                                viewport
+                                    .player
+                                    .set_playlist_viewport(tab, revision, Some(anchor));
+                        }
+                    }
+                }
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn restore(self: &Rc<Self>, live: &Rc<Live>, view: &gtk::ListView) {
+        let data = live.model.results();
+        if !live.unfiltered_viewport() || live.model.imp().startup_scrolled.get() {
+            return;
+        }
+        let Some(saved) = data
+            .source
+            .tab
+            .zip(data.source.revision)
+            .and_then(|(tab, revision)| self.player.playlist_viewport(tab, revision))
+        else {
+            return;
+        };
+        let Some(&position) = data.positions.get(&saved.anchor) else {
+            return;
+        };
+        let user_input = self.input.get();
+        let (owner, viewport) = (Rc::downgrade(live), Rc::downgrade(self));
+        let mut frames = 0;
+        view.add_tick_callback(move |view, _| {
+            let (Some(live), Some(viewport)) = (owner.upgrade(), viewport.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            if viewport.input.get() != user_input
+                || !live.unfiltered_viewport()
+                || !Rc::ptr_eq(&data, &live.model.results())
+                || live.model.imp().startup_scrolled.get()
+            {
+                return glib::ControlFlow::Break;
+            }
+            if frames == 0 {
+                frames = 1;
+                let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
+                return glib::ControlFlow::Continue;
+            }
+            if let Some((scroll, bounds)) = viewport.scroll.upgrade().and_then(|scroll| {
+                let bounds = live
+                    .model
+                    .bound_widget(saved.anchor)?
+                    .compute_bounds(&scroll)?;
+                (bounds.height() > 0.0).then_some((scroll, bounds))
+            }) {
+                let adjustment = scroll.vadjustment();
+                let inset =
+                    f64::from(bounds.height()) * f64::from(saved.row_offset_per_mille) / 1000.0;
+                let offset = adjustment.value() + f64::from(bounds.y()) + inset;
+                let upper = (adjustment.upper() - adjustment.page_size()).max(adjustment.lower());
+                // No focus or selection change; index remains a GTK projection detail.
+                adjustment.set_value(offset.clamp(adjustment.lower(), upper));
+                return glib::ControlFlow::Break;
+            }
+            frames += 1;
+            if frames < 20 {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+}
+
+impl Live {
+    fn unfiltered_viewport(&self) -> bool {
+        self.model.imp().fresh.get()
+            && (!self.active.get() || self.query.borrow().trim().is_empty())
+    }
+}
+
+impl Projection {
+    fn visible_viewport(
+        &self,
+        scroll: &gtk::ScrolledWindow,
+        data: &Results,
+    ) -> Option<PlaylistViewport> {
+        let bound = self.imp().bound.borrow().as_ref()?.upgrade()?;
+        let rows = bound.borrow();
+        rows.0
+            .values()
+            .filter_map(|(id, weak)| {
+                let row = weak.upgrade()?.parent()?.parent()?;
+                let bounds = row.compute_bounds(scroll)?;
+                let position = *data.positions.get(id)?;
+                let y = bounds.y();
+                let h = bounds.height();
+                (h > 0.0 && y + h > 0.0 && y < scroll.height() as f32).then(|| {
+                    let row_offset_per_mille = (-y * 1000.0 / h).clamp(0.0, 999.0) as u16;
+                    (
+                        position,
+                        PlaylistViewport {
+                            anchor: *id,
+                            row_offset_per_mille,
+                        },
+                    )
+                })
+            })
+            .min_by_key(|(position, _)| *position)
+            .map(|(_, anchor)| anchor)
+    }
+}
+
 /// A concrete playlist panel with GTK widget handles for a window's focus actions.
 pub struct PlaylistPane {
     pub widget: gtk::Box,
@@ -1398,6 +1602,8 @@ pub struct PlaylistPane {
     pub search: gtk::SearchEntry,
     pub(crate) grouping: gtk::CheckButton,
     pub(crate) header: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    live: Rc<Live>,
 }
 
 impl PlaylistPane {
@@ -1482,6 +1688,7 @@ impl PlaylistPane {
                 .as_ref()
                 .map(GroupFormats::new)
                 .transpose()?,
+            viewport: RefCell::new(None),
         });
         let keyboard = gtk::EventControllerKey::new();
         keyboard.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1630,7 +1837,13 @@ impl PlaylistPane {
             search,
             grouping: group,
             header,
+            scroll,
+            live,
         })
+    }
+
+    pub(crate) fn remember_viewport(&self, player: Arc<dyn Control>) {
+        Viewport::install(player, &self.scroll, &self.live);
     }
 
     pub(crate) fn restore_startup_selection(

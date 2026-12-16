@@ -452,6 +452,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 },
             ) {
                 Ok(pane) => {
+                    pane.remember_viewport(view.player.clone());
                     let owner = Rc::downgrade(view);
                     let list = pane.view.downgrade();
                     let focus = gtk::EventControllerFocus::new();
