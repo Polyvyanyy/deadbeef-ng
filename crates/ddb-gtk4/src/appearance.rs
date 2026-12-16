@@ -1,6 +1,8 @@
 //! Appearance settings that affect the player, not the desktop theme.
 use crate::{
     files::{AppearanceSettings, PlaylistDensity},
+    live_visual::LivePaint,
+    playlist::PlaybackTextPalette,
     preferences::{heading, note, page},
 };
 use gtk::prelude::*;
@@ -12,16 +14,16 @@ pub(crate) mod playlist_detail;
 #[path = "appearance_tabs.rs"]
 pub(crate) mod tabs_palette;
 use palette::{
-    attach_bars, BarsSurface, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
+    BarsSurface, LiveBars, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
     PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
     SelectionColors, SelectionPaletteError, VisualizationColor, VisualizationPalette,
 };
-use playlist_detail::{attach_playlist_detail, PlaylistDetailEditor};
+use playlist_detail::PlaylistDetailEditor;
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
-use tabs_palette::{attach_tab_palette, TabPaletteEditor};
+use tabs_palette::{PlayingMarker, TabPalette, TabPaletteEditor};
 
 const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Compact,
@@ -29,34 +31,95 @@ const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Relaxed,
 ];
 
-pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
-    root.remove_css_class("ddb-compact");
-    root.remove_css_class("ddb-relaxed");
-    root.remove_css_class("ddb-alternating");
-    match settings.playlist_density {
-        PlaylistDensity::Compact => root.add_css_class("ddb-compact"),
-        PlaylistDensity::Normal => {}
-        PlaylistDensity::Relaxed => root.add_css_class("ddb-relaxed"),
+/// Apply only row geometry and theme shading to the existing player subtree.
+fn decorate_rows(root: &gtk::Box, settings: AppearanceSettings) {
+    for (class, enabled) in [
+        (
+            "ddb-compact",
+            settings.playlist_density == PlaylistDensity::Compact,
+        ),
+        (
+            "ddb-relaxed",
+            settings.playlist_density == PlaylistDensity::Relaxed,
+        ),
+        ("ddb-alternating", settings.alternating_rows),
+    ] {
+        if root.has_css_class(class) != enabled {
+            if enabled {
+                root.add_css_class(class);
+            } else {
+                root.remove_css_class(class);
+            }
+        }
     }
-    if settings.alternating_rows {
-        root.add_css_class("ddb-alternating");
+}
+
+/// A confirmed Preferences save restyles existing panes; it never owns a pane.
+#[derive(Clone)]
+pub(crate) struct Runtime {
+    root: gtk::glib::WeakRef<gtk::Box>,
+    colors: Weak<RefCell<Option<PlaylistPaletteScope>>>,
+    text: PlaybackTextPalette,
+    bars: LiveBars,
+    tabs: TabPalette,
+    visual: LivePaint,
+}
+
+impl Runtime {
+    pub(crate) fn text_palette(&self) -> PlaybackTextPalette {
+        self.text.clone()
     }
-    attach_bars(root, settings.bar_palette, BarsSurface::Transport);
-    attach_tab_palette(root, settings.tab_palette);
-    attach_playlist_detail(root, settings.playlist_detail_palette);
-    if matches!(
-        settings.selection_palette,
-        PlaylistSelectionPalette::Custom(_)
-    ) || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
-    {
-        let scope = PlaylistPaletteScope::new(root);
-        scope.apply(settings.selection_palette, settings.row_palette);
-        let owned_scope = RefCell::new(Some(scope));
-        root.connect_destroy(move |_| {
-            // Release the root-scoped provider without keeping the widget alive.
-            drop(owned_scope.borrow_mut().take());
-        });
+
+    pub(crate) fn bars(&self) -> LiveBars {
+        self.bars.clone()
     }
+
+    pub(crate) fn playing_tab_marker(&self) -> PlayingMarker {
+        self.tabs.playing_marker()
+    }
+
+    pub(crate) fn visual(&self) -> LivePaint {
+        self.visual.clone()
+    }
+
+    pub(crate) fn saved(&self, settings: AppearanceSettings) {
+        let (Some(root), Some(colors)) = (self.root.upgrade(), self.colors.upgrade()) else {
+            return;
+        };
+        decorate_rows(&root, settings);
+        self.bars.saved(settings.bar_palette);
+        self.tabs.saved(settings.tab_palette);
+        self.visual.saved(settings.visualization_palette);
+        if let Some(scope) = colors.borrow().as_ref() {
+            scope.apply((
+                settings.selection_palette,
+                settings.row_palette,
+                settings.playlist_detail_palette,
+            ));
+            // CSS does not override explicit Pango Title Formatting spans.
+            // Publish the same policy to already-bound and future row labels.
+            self.text.saved(settings);
+        }
+    }
+}
+
+pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) -> Runtime {
+    let colors = Rc::new(RefCell::new(Some(PlaylistPaletteScope::new(root))));
+    let runtime = Runtime {
+        root: root.downgrade(),
+        colors: Rc::downgrade(&colors),
+        text: PlaybackTextPalette::default(),
+        bars: LiveBars::new(settings.bar_palette),
+        tabs: TabPalette::mount(root),
+        visual: LivePaint::new(settings.visualization_palette),
+    };
+    root.connect_destroy(move |_| {
+        // Release the root-scoped provider without keeping the widget alive.
+        drop(colors.borrow_mut().take());
+    });
+    runtime.saved(settings);
+    runtime.bars.mount(root, BarsSurface::Transport);
+    runtime
 }
 
 pub(crate) struct AppearancePage {
@@ -95,7 +158,7 @@ impl AppearancePage {
         alternating_rows.set_active(saved.alternating_rows);
         widget.append(&alternating_rows);
         widget.append(&note(
-            "Save and restart DeaDBeeF to apply playlist spacing and shading. The player still follows your desktop's GTK theme.",
+            "Save to apply playlist spacing and theme shading to the open player. Custom even and odd row colors take precedence over theme shading.",
         ));
         let selection_palette = SelectionPaletteEditor::new(saved.selection_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -247,7 +310,7 @@ impl SelectionPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. Turn this off to use the GTK theme. Custom text and background must contrast clearly.",
+            "Save to apply. Turn this off to use the GTK theme. Custom text and background must contrast clearly.",
         ));
         Self {
             widget,
@@ -373,7 +436,7 @@ impl RowsPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. These colors affect only unselected track rows, not selection, group headers or tabs.",
+            "Save to apply. These colors affect only unselected track rows, not selection, group headers or tabs.",
         ));
         Self {
             widget,
@@ -485,7 +548,7 @@ impl BarsPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. These colors affect the seekbar, volume track, and graphic equalizer gain tracks. Knobs and focus outlines still follow the GTK theme.",
+            "Save to apply. These colors affect the seekbar, volume track, and graphic equalizer gain tracks. Knobs and focus outlines still follow the GTK theme.",
         ));
         Self {
             widget,
@@ -540,7 +603,7 @@ impl VisualizationPaletteEditor {
             crate::live_visual::DEFAULT_CHART_BACKGROUND,
         );
         widget.append(&note(
-            "Save and restart to apply. The base colors the main traces. The background also applies to the rolling spectrogram; its heat colors and the level meters do not change. If needed, the automatic color adjusts to keep a single custom color legible.",
+            "Save to apply. The base colors the main traces. The background also applies to the rolling spectrogram; its heat colors and the level meters do not change. If needed, the automatic color adjusts to keep a single custom color legible.",
         ));
         Self {
             widget,
@@ -724,9 +787,9 @@ mod tests {
             }
             scale
         };
-        let window_for = |surface, palette| {
+        let window_for = |surface, palette, shared: Option<&LiveBars>| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            let scales = match surface {
+            let (scales, runtime) = match surface {
                 BarsSurface::Transport => {
                     // The real toolbar uses an enabled, populated seek range,
                     // horizontal allocation and scales without value labels.
@@ -758,14 +821,14 @@ mod tests {
                     let unmarked = test_scale(gtk::Orientation::Horizontal, None);
                     transport.widget.append(&unmarked);
                     root.append(&transport.widget);
-                    decorate(
+                    let runtime = decorate(
                         &root,
                         AppearanceSettings {
                             bar_palette: palette,
                             ..Default::default()
                         },
                     );
-                    [seek, volume, unmarked]
+                    ([seek, volume, unmarked], Some(runtime))
                 }
                 BarsSurface::GraphicEqualizer => {
                     let marked = test_scale(gtk::Orientation::Vertical, Some(EQ_BAR_CLASS));
@@ -775,8 +838,11 @@ mod tests {
                     for scale in [&marked, &unmarked, &wrong_role] {
                         root.append(scale);
                     }
-                    attach_bars(&root, palette, surface);
-                    [marked, unmarked, wrong_role]
+                    shared
+                        .cloned()
+                        .unwrap_or_else(|| LiveBars::new(palette))
+                        .mount(&root, surface);
+                    ([marked, unmarked, wrong_role], None)
                 }
             };
             let window = gtk::ApplicationWindow::builder()
@@ -787,99 +853,166 @@ mod tests {
                 .build();
             crate::chrome::style(&window);
             window.present();
-            (window, scales)
+            (window, scales, runtime)
         };
 
-        let (player, transport) = window_for(BarsSurface::Transport, saved);
-        let (eq, eq_scales) = window_for(BarsSurface::GraphicEqualizer, saved);
-        let (theme, theme_scales) =
-            window_for(BarsSurface::Transport, PlaybackBarsPalette::ThemeDefault);
-        let (invalid_theme, invalid_scales) = window_for(
+        let (player, transport, live) = window_for(BarsSurface::Transport, saved, None);
+        let live = live.unwrap();
+        let bars = live.bars();
+        let (eq, eq_scales, _) = window_for(
+            BarsSurface::GraphicEqualizer,
+            PlaybackBarsPalette::ThemeDefault,
+            Some(&bars),
+        );
+        let (theme, theme_scales, _) = window_for(
+            BarsSurface::Transport,
+            PlaybackBarsPalette::ThemeDefault,
+            None,
+        );
+        let (invalid_theme, invalid_scales, _) = window_for(
             BarsSurface::GraphicEqualizer,
             PlaybackBarsPalette::InvalidSaved,
+            None,
         );
 
-        let rendered = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3]| {
-            let renderer = window.renderer()?;
-            let root = window.child()?;
-            if !root.is_mapped() || root.width() <= 0 || root.height() <= 0 {
-                return None;
-            }
-            // Snapshot the actual parent surface, then sample each allocated
-            // scale's own region. A cropped widget paintable is not a
-            // substitute for the toolbar's rendered layout and style context.
-            let viewport =
-                gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
-            let snapshot = gtk::Snapshot::new();
-            gtk::WidgetPaintable::new(Some(&root)).snapshot(
-                &snapshot,
-                f64::from(root.width()),
-                f64::from(root.height()),
-            );
-            let image = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
-            let mut downloader = gdk::TextureDownloader::new(&image);
-            downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
-            let (bytes, stride) = downloader.download_bytes();
-            let width = usize::try_from(image.width()).ok()?;
-            let height = usize::try_from(image.height()).ok()?;
-            let data: &[u8] = bytes.as_ref();
-            Some(scales.each_ref().map(|scale| {
-                if !scale.is_mapped() || !scale.has_origin() || !scale.is_sensitive() {
+        let rendered =
+            |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3], pair: [[u8; 4]; 2]| {
+                let renderer = window.renderer()?;
+                let root = window.child()?;
+                if !root.is_mapped() || root.width() <= 0 || root.height() <= 0 {
                     return None;
                 }
-                let bounds = scale.compute_bounds(&root)?;
-                let x0 = bounds.x().floor().max(0.0) as usize;
-                let x1 = ((bounds.x() + bounds.width()).ceil() as usize).min(width);
-                let y0 = bounds.y().floor().max(0.0) as usize;
-                let y1 = ((bounds.y() + bounds.height()).ceil() as usize).min(height);
-                if x0 >= x1 || y0 >= y1 {
-                    return None;
-                }
-                let mut colors = [false; 2];
-                for y in y0..y1 {
-                    let offset = y * stride;
-                    for pixel in data.get(offset + x0 * 4..offset + x1 * 4)?.chunks_exact(4) {
-                        colors[0] |= pixel == [0x20, 0xe9, 0x80, 0xff];
-                        colors[1] |= pixel == [0x2c, 0x07, 0x51, 0xff];
+                // Snapshot the actual parent surface, then sample each allocated
+                // scale's own region. A cropped widget paintable is not a
+                // substitute for the toolbar's rendered layout and style context.
+                let viewport =
+                    gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&root)).snapshot(
+                    &snapshot,
+                    f64::from(root.width()),
+                    f64::from(root.height()),
+                );
+                let image = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
+                let mut downloader = gdk::TextureDownloader::new(&image);
+                downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+                let (bytes, stride) = downloader.download_bytes();
+                let width = usize::try_from(image.width()).ok()?;
+                let height = usize::try_from(image.height()).ok()?;
+                let data: &[u8] = bytes.as_ref();
+                Some(scales.each_ref().map(|scale| {
+                    if !scale.is_mapped() || !scale.has_origin() || !scale.is_sensitive() {
+                        return None;
                     }
-                }
-                Some(colors)
-            }))
-        };
+                    let bounds = scale.compute_bounds(&root)?;
+                    let x0 = bounds.x().floor().max(0.0) as usize;
+                    let x1 = ((bounds.x() + bounds.width()).ceil() as usize).min(width);
+                    let y0 = bounds.y().floor().max(0.0) as usize;
+                    let y1 = ((bounds.y() + bounds.height()).ceil() as usize).min(height);
+                    if x0 >= x1 || y0 >= y1 {
+                        return None;
+                    }
+                    let mut colors = [false; 2];
+                    for y in y0..y1 {
+                        let offset = y * stride;
+                        for pixel in data.get(offset + x0 * 4..offset + x1 * 4)?.chunks_exact(4) {
+                            colors[0] |= pixel == pair[0];
+                            colors[1] |= pixel == pair[1];
+                        }
+                    }
+                    Some(colors)
+                }))
+            };
 
         let context = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let inspect = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3]| {
-            rendered(window, scales).unwrap_or([None; 3])
+        let inspect = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3], pair| {
+            rendered(window, scales, pair).unwrap_or([None; 3])
         };
-        let all = || {
+        let all = |pair| {
             [
-                inspect(&player, &transport),
-                inspect(&eq, &eq_scales),
-                inspect(&theme, &theme_scales),
-                inspect(&invalid_theme, &invalid_scales),
+                inspect(&player, &transport, pair),
+                inspect(&eq, &eq_scales, pair),
+                inspect(&theme, &theme_scales, pair),
+                inspect(&invalid_theme, &invalid_scales, pair),
             ]
         };
         let pass = Some([true, true]);
         let theme_only = Some([false, false]);
+        let themed = [[theme_only; 3]; 4];
         let expected = [
             [pass, pass, theme_only],
             [pass, theme_only, theme_only],
             [theme_only; 3],
             [theme_only; 3],
         ];
-        loop {
-            context.iteration(false);
-            let actual = all();
-            if actual == expected {
-                break;
+        let first = [[0x20, 0xe9, 0x80, 0xff], [0x2c, 0x07, 0x51, 0xff]];
+        let second = [[0xff, 0xd8, 0x47, 0xff], [0x20, 0x22, 0x70, 0xff]];
+        let wait = |check: &mut dyn FnMut() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !check() {
+                context.iteration(false);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "bar bitmap colors did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "bar bitmap colors: {actual:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        };
+        let scopes = |window: &gtk::ApplicationWindow| {
+            window
+                .child()
+                .unwrap()
+                .css_classes()
+                .into_iter()
+                .filter(|class| class.starts_with("ddb-bars-palette-"))
+                .collect::<Vec<_>>()
+        };
+        wait(&mut || all(first) == expected);
+        let transport_scope = scopes(&player);
+        let equalizer_scope = scopes(&eq);
+        assert_eq!(transport_scope.len(), 1);
+        assert_eq!(equalizer_scope.len(), 1);
+        assert_ne!(transport_scope, equalizer_scope);
+        let seek = &transport[0];
+        let gain = &eq_scales[0];
+        let seek_value = seek.value();
+        let gain_value = gain.value();
+        let seek_adjustment = seek.adjustment();
+        let gain_adjustment = gain.adjustment();
+
+        live.saved(AppearanceSettings {
+            bar_palette: PlaybackBarsPalette::parse_pair("#ffd847", "#202270").unwrap(),
+            ..Default::default()
+        });
+        wait(&mut || all(second) == expected && all(first) == themed);
+        assert_eq!(scopes(&player), transport_scope);
+        assert_eq!(scopes(&eq), equalizer_scope);
+
+        // A later window must mount the most recently saved palette, not
+        // the one captured at app startup or when existing windows opened.
+        let (late, late_scales, _) = window_for(
+            BarsSurface::GraphicEqualizer,
+            PlaybackBarsPalette::ThemeDefault,
+            Some(&bars),
+        );
+        wait(&mut || inspect(&late, &late_scales, second) == [pass, theme_only, theme_only]);
+        assert_ne!(scopes(&late), equalizer_scope);
+
+        live.saved(AppearanceSettings {
+            bar_palette: PlaybackBarsPalette::InvalidSaved,
+            ..Default::default()
+        });
+        wait(&mut || {
+            all(second) == themed && inspect(&late, &late_scales, second) == [theme_only; 3]
+        });
+        assert!(scopes(&player).is_empty() && scopes(&eq).is_empty() && scopes(&late).is_empty());
+        live.saved(AppearanceSettings::default()); // explicit GTK theme reset
+        assert_eq!(all(second), themed);
+        assert_eq!(seek.adjustment(), seek_adjustment);
+        assert_eq!(gain.adjustment(), gain_adjustment);
+        assert!((seek.value() - seek_value).abs() < f64::EPSILON);
+        assert!((gain.value() - gain_value).abs() < f64::EPSILON);
+        late.close();
         for window in [player, eq, theme, invalid_theme] {
             window.close();
         }
@@ -911,57 +1044,331 @@ mod tests {
                 }),
             })
             .collect();
-        let measure = |playlist_density, alternating_rows| {
-            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let source = PlaylistModel::default();
-            source.replace(rows.clone());
-            let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {}).unwrap();
-            root.append(&pane.widget);
-            decorate(
-                &root,
-                AppearanceSettings {
-                    playlist_density,
-                    alternating_rows,
-                    ..Default::default()
-                },
-            );
-            let window = gtk::ApplicationWindow::builder()
-                .application(&app)
-                .default_width(800)
-                .default_height(380)
-                .child(&root)
-                .build();
-            crate::chrome::style(&window);
-            window.present();
-            let view: &gtk::Widget = pane.view.upcast_ref();
-            let context = glib::MainContext::default();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let starts = loop {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let player_root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        player_root.set_hexpand(true);
+        let source = PlaylistModel::default();
+        source.replace(rows.clone());
+        let make_pane = || {
+            let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {
+                panic!("restyling must not activate a track");
+            })
+            .unwrap();
+            pane.widget.set_hexpand(true);
+            pane
+        };
+        let main = make_pane();
+        let design = make_pane();
+        let independent = make_pane();
+        player_root.append(&main.widget);
+        player_root.append(&design.widget);
+        root.append(&player_root);
+        root.append(&independent.widget);
+        let live = decorate(&player_root, AppearanceSettings::default());
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(920)
+            .default_height(380)
+            .child(&root)
+            .build();
+        crate::chrome::style(&window);
+        window.present();
+        let panes = [&main, &design, &independent];
+        let context = glib::MainContext::default();
+        let pitches = || {
+            panes.map(|pane| {
+                let view: &gtk::Widget = pane.view.upcast_ref();
                 let mut starts = Vec::new();
                 collect_positions(view, view, &mut starts);
-                if starts.len() == rows.len() {
-                    starts.sort_by(f32::total_cmp);
-                    break starts;
+                starts.sort_by(f32::total_cmp);
+                (starts.len() == rows.len()).then(|| (starts[5] - starts[0]) / 5.0)
+            })
+        };
+        let wait_for = |check: &dyn Fn([f32; 3]) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                for _ in 0..16 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
                 }
-                context.iteration(false);
+                if let [Some(a), Some(b), Some(c)] = pitches() {
+                    if check([a, b, c]) {
+                        break [a, b, c];
+                    }
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "playlist rows were not allocated"
+                    "row pitch: {:?}",
+                    pitches()
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-            assert_eq!(root.has_css_class("ddb-alternating"), alternating_rows);
-            let pitch = (starts[5] - starts[0]) / 5.0;
-            window.close();
-            pitch
+            }
         };
-        let compact = measure(PlaylistDensity::Compact, true);
-        let normal = measure(PlaylistDensity::Normal, false);
-        let relaxed = measure(PlaylistDensity::Relaxed, false);
-        assert!(
-            compact < normal && normal < relaxed,
-            "{compact}/{normal}/{relaxed}"
-        );
+
+        let normal = wait_for(&|_| true);
+        let models = panes.map(|pane| pane.view.model().unwrap());
+        let scrolls = panes.map(|pane| pane.view.vadjustment());
+        models[0].select_item(1, true);
+        models[1].select_item(4, true);
+        live.saved(AppearanceSettings {
+            playlist_density: PlaylistDensity::Compact,
+            alternating_rows: true,
+            ..Default::default()
+        });
+        wait_for(&|pitch| pitch[0] < normal[0] && pitch[1] < normal[1] && pitch[2] == normal[2]);
+        assert!(player_root.has_css_class("ddb-alternating"));
+        assert!(!root.has_css_class("ddb-alternating"));
+
+        live.saved(AppearanceSettings {
+            playlist_density: PlaylistDensity::Relaxed,
+            ..Default::default()
+        });
+        wait_for(&|pitch| pitch[0] > normal[0] && pitch[1] > normal[1] && pitch[2] == normal[2]);
+        assert!(!player_root.has_css_class("ddb-alternating"));
+        live.saved(AppearanceSettings::default());
+        wait_for(&|pitch| pitch == normal);
+
+        for (index, pane) in panes.into_iter().enumerate() {
+            assert_eq!(pane.view.model().as_ref(), Some(&models[index]));
+            assert_eq!(pane.view.vadjustment(), scrolls[index]);
+            assert_eq!(models[index].n_items() as usize, rows.len());
+        }
+        assert!(models[0].is_selected(1));
+        assert!(models[1].is_selected(4));
+        window.close();
+        check_live_tab_palette_in_overflow(&app);
+    }
+
+    fn check_live_tab_palette_in_overflow(app: &gtk::Application) {
+        use ddb_core::{Control, PlaybackStatus, Playhead, Snapshot, TabSnapshot};
+        use ddb_plugin_api::PlaylistId;
+        use tabs_palette::{PlaylistTabsPalette, PLAYING_TAB_CLASS};
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let live = decorate(&root, AppearanceSettings::default());
+        let mut marker = live.playing_tab_marker();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .default_width(420)
+            .default_height(170)
+            .child(&root)
+            .build();
+        crate::chrome::style(&window);
+        let control = Arc::new(ddb_core::Player::new());
+        let initial_core = control.snapshot();
+        let context = crate::tab_context::TabContext::new(&window, control.clone(), None);
+        let (strip, buttons) = crate::chrome::tabs(&context);
+        let (other_strip, other_buttons) = crate::chrome::tabs(&context);
+        root.append(&strip);
+        // A real tab strip outside the styled root, on the same GDK display.
+        let other_window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .default_width(340)
+            .default_height(85)
+            .child(&other_strip)
+            .build();
+        let button = |text: &str| {
+            let button = gtk::Button::with_label(text);
+            button.add_css_class("flat");
+            button.add_css_class("ddb-tab");
+            button.connect_clicked(|_| panic!("applying tab colors must not activate a button"));
+            button
+        };
+        let other = button("Independent tab");
+        other_buttons.append(&other);
+
+        let track = Arc::new(Track {
+            key: TrackKey {
+                uri: "/synthetic/tab-palette-twin.flac".into(),
+                stream: None,
+                range: TrackRange::default(),
+            },
+            sample_rate: Some(44_100),
+            tags: BTreeMap::new(),
+            cue: None,
+        });
+        let active = PlaylistId(4);
+        let playing = PlaylistId(5);
+        let playing_entry = EntryId(7);
+        let active_entry = EntryId(8);
+        let ids = [PlaylistId(1), PlaylistId(2), PlaylistId(3), active, playing];
+        let views = ids.map(|id| {
+            let tab = button(&format!(
+                "{} · a very long classic playlist tab label",
+                id.0
+            ));
+            if id == active {
+                tab.add_css_class("active");
+            }
+            buttons.append(&tab);
+            tab
+        });
+        let state = Snapshot {
+            version: 19,
+            active: Some(active),
+            playhead: Playhead {
+                status: PlaybackStatus::Playing,
+                entry: Some(playing_entry),
+                ..Default::default()
+            },
+            queue: Arc::from([active_entry]),
+            tabs: ids
+                .map(|id| {
+                    let entry = if id == playing {
+                        Some(playing_entry)
+                    } else if id == active {
+                        Some(active_entry)
+                    } else {
+                        None
+                    };
+                    TabSnapshot {
+                        id,
+                        revision: 41,
+                        title: "Identical title".into(),
+                        entries: entry
+                            .map(|id| {
+                                Arc::<[Entry]>::from([Entry {
+                                    id,
+                                    track: track.clone(),
+                                }])
+                            })
+                            .unwrap_or_else(|| Arc::from([])),
+                        selected: entry
+                            .map(|id| Arc::<[EntryId]>::from([id]))
+                            .unwrap_or_else(|| Arc::from([])),
+                    }
+                })
+                .into(),
+            ..Default::default()
+        };
+        let label = |button: &gtk::Button| button.child().and_downcast::<gtk::Label>().unwrap();
+        let active_label = label(&views[3]);
+        let playing_label = label(&views[4]);
+        let other_label = label(&other);
+        let scroll = strip
+            .first_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let adjustment = scroll.hadjustment();
+        let main = glib::MainContext::default();
+        let wait_for = |check: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !check() {
+                for _ in 0..16 {
+                    if !main.pending() {
+                        break;
+                    }
+                    main.iteration(false);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "tab style or overflow did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        other_window.present();
+        window.present();
+        wait_for(&|| {
+            adjustment.upper() > adjustment.page_size() + 20.0
+                && playing_label.is_mapped()
+                && other_label.is_mapped()
+        });
+        assert!(views[4].grab_focus());
+        adjustment.set_value(adjustment.upper() - adjustment.page_size());
+        wait_for(&|| {
+            playing_label.compute_bounds(&scroll).is_some_and(|rect| {
+                rect.x() >= 0.0 && rect.x() + rect.width() <= scroll.width() as f32 + 1.0
+            })
+        });
+        let before_scroll = adjustment.value();
+        assert!(before_scroll > 0.0);
+        let focused = gtk::prelude::GtkWindowExt::focus(&window);
+        assert_eq!(focused.as_ref(), Some(views[4].upcast_ref::<gtk::Widget>()));
+        let other_theme = WidgetExt::color(&other_label);
+        let theme_playing = WidgetExt::color(&playing_label);
+        let scope = || {
+            root.css_classes()
+                .into_iter()
+                .filter(|class| class.starts_with("ddb-tab-palette-"))
+                .collect::<Vec<_>>()
+        };
+        let read_color = |label: &gtk::Label, expected: PaletteColor| {
+            let expected = expected.gdk();
+            let color = WidgetExt::color(label);
+            (color.red() - expected.red()).abs() < 0.01
+                && (color.green() - expected.green()).abs() < 0.01
+                && (color.blue() - expected.blue()).abs() < 0.01
+        };
+        marker.refresh(&state, &buttons, ids, true);
+        assert!(!views[4].has_css_class(PLAYING_TAB_CLASS));
+
+        let apply = |playing_text: &str| {
+            live.saved(AppearanceSettings {
+                tab_palette: PlaylistTabsPalette::parse_group(
+                    "#201030",
+                    "#fff0c0",
+                    "#b0f0ff",
+                    "#201040",
+                    playing_text,
+                )
+                .unwrap(),
+                ..Default::default()
+            });
+        };
+        apply("#ffdf20");
+        // The snapshot is deliberately unchanged, as when changing colors
+        // while the current stream is paused or before the next Core event.
+        marker.refresh(&state, &buttons, ids, false);
+        wait_for(&|| {
+            read_color(&playing_label, PaletteColor::rgb(255, 223, 32))
+                && read_color(&active_label, PaletteColor::rgb(32, 16, 64))
+        });
+        assert!(views[4].has_css_class(PLAYING_TAB_CLASS));
+        assert!(!views[3].has_css_class(PLAYING_TAB_CLASS));
+        let original_scope = scope();
+        assert_eq!(original_scope.len(), 1);
+        assert_eq!(WidgetExt::color(&other_label), other_theme);
+
+        apply("");
+        marker.refresh(&state, &buttons, ids, false);
+        wait_for(&|| read_color(&playing_label, PaletteColor::rgb(176, 240, 255)));
+        assert!(views
+            .iter()
+            .all(|tab| !tab.has_css_class(PLAYING_TAB_CLASS)));
+        assert_eq!(scope(), original_scope);
+
+        // Save a custom playing token again, then explicit-theme reset while
+        // the same entry still owns the same hidden-at-start tab.
+        apply("#ffdf20");
+        marker.refresh(&state, &buttons, ids, false);
+        assert!(views[4].has_css_class(PLAYING_TAB_CLASS));
+        live.saved(AppearanceSettings::default());
+        marker.refresh(&state, &buttons, ids, false);
+        wait_for(&|| WidgetExt::color(&playing_label) == theme_playing);
+        assert!(scope().is_empty());
+        assert!(views
+            .iter()
+            .all(|tab| !tab.has_css_class(PLAYING_TAB_CLASS)));
+        live.saved(AppearanceSettings {
+            tab_palette: PlaylistTabsPalette::InvalidSaved,
+            ..Default::default()
+        });
+        marker.refresh(&state, &buttons, ids, false);
+        assert!(scope().is_empty());
+        let actual = std::iter::successors(buttons.first_child(), WidgetExt::next_sibling)
+            .map(|item| item.downcast::<gtk::Button>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, views);
+        assert_eq!(scroll.hadjustment(), adjustment);
+        assert!((adjustment.value() - before_scroll).abs() < 0.01);
+        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window), focused);
+        assert_eq!(control.snapshot().as_ref(), initial_core.as_ref());
+        assert_eq!(state.queue.as_ref(), &[active_entry]);
+        window.close();
+        other_window.close();
     }
 
     #[test]
@@ -1013,10 +1420,31 @@ mod tests {
         crate::chrome::style(&window);
 
         let styled_pair = PlaylistSelectionPalette::parse_pair("#ffe040", "#182a4d").unwrap();
+        let row_palette =
+            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35").unwrap();
+        let make_pane = |source: &PlaylistModel, runtime: &Runtime| {
+            let mut layout = PlaylistSettings {
+                grouping: None,
+                ..Default::default()
+            };
+            layout.columns.retain(|column| column.title == "Title");
+            layout.columns[0].format = "$rgb(230,20,40)%title%".into();
+            PlaylistPane::with_bookmarks(
+                source,
+                &layout,
+                None,
+                None,
+                None,
+                None,
+                runtime.text_palette(),
+                |_| panic!("restyling must not activate a track"),
+            )
+            .unwrap()
+        };
         let make_panel = |selection_palette, row_palette| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             root.set_hexpand(true);
-            decorate(
+            let runtime = decorate(
                 &root,
                 AppearanceSettings {
                     selection_palette,
@@ -1044,41 +1472,21 @@ mod tests {
                     })
                     .collect(),
             );
-            let mut layout = PlaylistSettings {
-                grouping: None,
-                ..Default::default()
-            };
-            layout.columns.retain(|column| column.title == "Title");
-            layout.columns[0].format = "$rgb(230,20,40)%title%".into();
-            let pane = PlaylistPane::with_bookmarks(
-                &source,
-                &layout,
-                None,
-                None,
-                None,
-                None,
-                AppearanceSettings {
-                    selection_palette,
-                    row_palette,
-                    ..Default::default()
-                }
-                .into(),
-                |_| {},
-            )
-            .unwrap();
+            let pane = make_pane(&source, &runtime);
             root.append(&pane.widget);
             outer.append(&root);
-            (root, pane, source)
+            (root, pane, source, runtime)
         };
-        let (custom, custom_pane, _) = make_panel(styled_pair, PlaylistRowsPalette::ThemeDefault);
-        let (themed, themed_pane, _) = make_panel(
+        let (custom, custom_pane, _, _) =
+            make_panel(styled_pair, PlaylistRowsPalette::ThemeDefault);
+        let (themed, themed_pane, _, _) = make_panel(
             PlaylistSelectionPalette::ThemeDefault,
             PlaylistRowsPalette::ThemeDefault,
         );
-        let (rows, rows_pane, rows_source) = make_panel(
-            PlaylistSelectionPalette::ThemeDefault,
-            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35").unwrap(),
-        );
+        let (rows, rows_pane, rows_source, live) =
+            make_panel(PlaylistSelectionPalette::ThemeDefault, row_palette);
+        let second_pane = make_pane(&rows_source, &live);
+        rows.append(&second_pane.widget);
         window.present();
 
         fn title(root: &gtk::Widget, text: &str) -> Option<gtk::Label> {
@@ -1182,6 +1590,86 @@ mod tests {
         assert_color(&current, PaletteColor::rgb(255, 235, 53));
         rows_source.reflect_playhead(&ddb_core::Playhead::default());
         assert_color(&current, PaletteColor::rgb(238, 238, 238));
+
+        // Runtime updates the same two panes and only their bound labels.
+        // Keep the painted cell, models, selections and adjustments across
+        // transitions, including an independent malformed selection palette.
+        use playlist_detail::{PlaylistDetailColor, PlaylistDetailPalette};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let second = loop {
+            if let Some(second) = title(second_pane.widget.upcast_ref(), "Alpha") {
+                break second;
+            }
+            ctx.iteration(false);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second pane did not map"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        };
+        let second_model = select(&second_pane.view);
+        let adjustment = rows_pane.view.vadjustment();
+        let second_adjustment = second_pane.view.vadjustment();
+        assert!(rows_model.select_item(1, true));
+        assert!(second_model.select_item(0, true));
+        await_style(&current, true);
+        await_style(&second, true);
+        let column = title(rows_pane.widget.upcast_ref(), "Title").unwrap();
+        let theme_column_color = WidgetExt::color(&column);
+        let scope_classes = || {
+            rows.css_classes()
+                .into_iter()
+                .filter(|class| class.starts_with("ddb-playlist-palette-"))
+                .collect::<Vec<_>>()
+        };
+        let scope = scope_classes();
+        assert_eq!(scope.len(), 1);
+        live.saved(AppearanceSettings {
+            selection_palette: styled_pair,
+            row_palette,
+            playlist_detail_palette: PlaylistDetailPalette {
+                group_text: PlaylistDetailColor::InvalidSaved,
+                column_text: PlaylistDetailColor::Custom(PaletteColor::rgb(18, 245, 151)),
+                cursor: PlaylistDetailColor::ThemeDefault,
+            },
+            ..Default::default()
+        });
+        await_style(&current, false);
+        await_style(&second, false);
+        assert_color(&current, PaletteColor::rgb(255, 224, 64));
+        assert_color(&second, PaletteColor::rgb(255, 224, 64));
+        assert_color(&column, PaletteColor::rgb(18, 245, 151));
+        assert_eq!(scope_classes(), scope);
+        assert!(!rows
+            .css_classes()
+            .iter()
+            .any(|class| class.starts_with("ddb-bars-palette-")));
+        assert!(has_explicit_style(&themed_selected));
+        assert!(has_explicit_style(&selected));
+
+        live.saved(AppearanceSettings {
+            selection_palette: PlaylistSelectionPalette::InvalidSaved,
+            ..Default::default()
+        });
+        await_style(&current, true);
+        await_style(&second, true);
+        assert!(has_explicit_style(&normal));
+        assert!(scope_classes().is_empty());
+        assert_eq!(WidgetExt::color(&column), theme_column_color);
+        assert_eq!(rows_pane.view.model().as_ref(), Some(&rows_model));
+        assert_eq!(second_pane.view.model().as_ref(), Some(&second_model));
+        assert_eq!(rows_pane.view.vadjustment(), adjustment);
+        assert_eq!(second_pane.view.vadjustment(), second_adjustment);
+        assert!(rows_model.is_selected(1) && second_model.is_selected(0));
+
+        // A subsequent explicit Custom save uses the existing unique provider.
+        live.saved(AppearanceSettings {
+            row_palette,
+            ..Default::default()
+        });
+        await_style(&normal, false);
+        assert_eq!(scope_classes(), scope);
+        assert!(has_explicit_style(&current) && has_explicit_style(&second));
         window.close();
     }
 }

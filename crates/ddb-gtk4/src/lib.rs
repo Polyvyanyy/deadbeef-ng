@@ -39,6 +39,7 @@ mod playlist_edit;
 mod plugins;
 mod preferences;
 mod relocate;
+mod runtime_notice;
 mod signal_path;
 mod smart_playlists;
 mod spectrogram;
@@ -171,7 +172,7 @@ pub fn run_with_session_notice(
         }
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.add_css_class("ddb-window");
-        appearance::decorate(&panel, appearance);
+        let appearance_runtime = appearance::decorate(&panel, appearance);
         let model = PlaylistModel::default();
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -195,6 +196,8 @@ pub fn run_with_session_notice(
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .hexpand(true)
             .build();
+        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let runtime_notice = runtime_notice::RuntimeNotice::new(&status_bar, &notice);
         let hotkeys = hotkeys::Runtime::new(shortcuts.clone());
         let window_titles = window_title::Runtime::default();
         let file_work = std::rc::Rc::new(files::WindowFileWork::default());
@@ -205,12 +208,13 @@ pub fn run_with_session_notice(
                 control.clone(),
                 files.clone(),
                 &notice,
+                &runtime_notice,
                 file_work.clone(),
             );
             if files.can_relocate_local() {
                 relocate::install(&window, files.clone());
             }
-            let equalizer = equalizer::install(&window, files.clone(), appearance.bar_palette);
+            let equalizer = equalizer::install(&window, files.clone(), appearance_runtime.bars());
             preferences::install(
                 &window,
                 files.clone(),
@@ -218,6 +222,7 @@ pub fn run_with_session_notice(
                 hotkeys.clone(),
                 window_titles.clone(),
                 equalizer,
+                appearance_runtime.clone(),
             );
             if files.can_migrate_legacy() {
                 migration::install(&window, files.clone(), window_titles.clone());
@@ -242,11 +247,11 @@ pub fn run_with_session_notice(
             control.clone(),
             files.clone(),
             &notice,
-            appearance.into(),
-            (appearance.visualization_palette, file_work),
+            appearance_runtime.text_palette(),
+            (appearance_runtime.visual(), file_work),
         );
         panel.append(&layout);
-        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        panel.append(runtime_notice.widget());
         status_bar.add_css_class("ddb-status");
         status_bar.append(&status);
         status_bar.append(&gtk::Label::new(Some("|")));
@@ -265,10 +270,7 @@ pub fn run_with_session_notice(
         let events = player.subscribe(64);
         let mut version = None;
         let mut previous_tabs = Vec::new();
-        let mut playing_tab = appearance
-            .tab_palette
-            .has_playing_color()
-            .then(appearance::tabs_palette::PlayingTab::default);
+        let mut playing_tab = appearance_runtime.playing_tab_marker();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let Some(window) = weak_window.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -284,13 +286,21 @@ pub fn run_with_session_notice(
             }
             for event in events.try_iter().take(64) {
                 if let Event::Failure { reason, .. } = event {
-                    notice.set_label(&reason);
+                    runtime_notice.report(&reason);
                 }
             }
             let state = player.snapshot();
             window_titles.refresh(&window, &state);
             track_follow(&state);
             if version == Some(state.version) {
+                // Palette policy can change after Save even with identical
+                // player state. Do not replace tabs or playlist models here.
+                playing_tab.refresh(
+                    &state,
+                    &tabs,
+                    previous_tabs.iter().map(|(id, _, _)| *id),
+                    false,
+                );
                 return glib::ControlFlow::Continue;
             }
             version = Some(state.version);
@@ -335,25 +345,12 @@ pub fn run_with_session_notice(
                     .map(|(id, label, active)| (id, label.to_owned(), active))
                     .collect();
             }
-            if let Some(playing_tab) = &mut playing_tab {
-                let before = playing_tab.current();
-                let owner = playing_tab.refresh(&state);
-                if !same || before != owner {
-                    // Keep existing buttons and their focus when only playback
-                    // changes. The marker does not activate or select any tab.
-                    let mut next = tabs.first_child();
-                    for (id, _, _) in &previous_tabs {
-                        let Some(tab) = next.take() else { break };
-                        next = tab.next_sibling();
-                        let class = appearance::tabs_palette::PLAYING_TAB_CLASS;
-                        if owner == Some(*id) {
-                            tab.add_css_class(class);
-                        } else {
-                            tab.remove_css_class(class);
-                        }
-                    }
-                }
-            }
+            playing_tab.refresh(
+                &state,
+                &tabs,
+                previous_tabs.iter().map(|(id, _, _)| *id),
+                !same,
+            );
             if let Some(tab) = state.tabs.iter().find(|t| Some(t.id) == state.active) {
                 model.replace_tab(tab);
             } else {

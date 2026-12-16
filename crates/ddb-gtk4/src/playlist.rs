@@ -875,34 +875,59 @@ fn render(label: &gtk::Label, formatted: Rendered, custom_text: bool) {
     label.set_attributes(Some(&spans));
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct PlaybackTextPalette {
-    selected: bool,
-    unselected: bool,
-}
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackTextPalette(Rc<TextPalette>);
+type PaletteObserver = Rc<dyn Fn()>;
 
-impl From<AppearanceSettings> for PlaybackTextPalette {
-    fn from(settings: AppearanceSettings) -> Self {
-        Self {
-            selected: matches!(
-                settings.selection_palette,
-                PlaylistSelectionPalette::Custom(_)
-            ),
-            unselected: matches!(settings.row_palette, PlaylistRowsPalette::Custom(_)),
-        }
-    }
+#[derive(Default)]
+struct TextPalette {
+    custom: Cell<(bool, bool)>,
+    observers: RefCell<Vec<std::rc::Weak<dyn Fn()>>>,
 }
 
 impl PlaybackTextPalette {
-    fn enabled(self) -> bool {
-        self.selected || self.unselected
+    pub(crate) fn saved(&self, settings: AppearanceSettings) {
+        let custom = (
+            matches!(
+                settings.selection_palette,
+                PlaylistSelectionPalette::Custom(_)
+            ),
+            matches!(settings.row_palette, PlaylistRowsPalette::Custom(_)),
+        );
+        if self.0.custom.replace(custom) == custom {
+            return;
+        }
+        let mut live = Vec::new();
+        self.0.observers.borrow_mut().retain(|observer| {
+            if let Some(observer) = observer.upgrade() {
+                live.push(observer);
+                true
+            } else {
+                false
+            }
+        });
+        for observer in live {
+            observer();
+        }
     }
 
-    fn custom_for(self, selected: bool) -> bool {
+    fn subscribe(&self, observer: &PaletteObserver) {
+        let mut observers = self.0.observers.borrow_mut();
+        observers.retain(|observer| observer.strong_count() > 0);
+        observers.push(Rc::downgrade(observer));
+    }
+
+    fn enabled(&self) -> bool {
+        let (selected, unselected) = self.0.custom.get();
+        selected || unselected
+    }
+
+    fn custom_for(&self, selected: bool) -> bool {
+        let (custom_selected, custom_unselected) = self.0.custom.get();
         if selected {
-            self.selected
+            custom_selected
         } else {
-            self.unselected
+            custom_unselected
         }
     }
 }
@@ -915,11 +940,10 @@ fn paint_track_text(
     index: usize,
     cells: &gtk::Box,
     programs: &[Option<Program>],
-    palette: PlaybackTextPalette,
+    palette: &PlaybackTextPalette,
 ) {
     let ctx = context(&row.source, index);
-    let custom_text =
-        palette.enabled() && palette.custom_for(item.is_selected()) && cells.is_sensitive();
+    let custom_text = palette.custom_for(item.is_selected()) && cells.is_sensitive();
     let mut child = cells.first_child();
     for program in programs {
         let Some(widget) = child.take() else {
@@ -935,7 +959,7 @@ fn paint_track_text(
 fn repaint_palette_text(
     item: &gtk::ListItem,
     programs: &[Option<Program>],
-    palette: PlaybackTextPalette,
+    palette: &PlaybackTextPalette,
 ) {
     let Some(stack) = item.child().and_downcast::<gtk::Stack>() else {
         return;
@@ -1669,7 +1693,7 @@ fn make_columns(
         })
         .collect::<Result<_, _>>()?;
     let compiled = Rc::new(compiled);
-    let palette_items: Option<BoundPaletteItems> = palette.enabled().then(Default::default);
+    let palette_items = BoundPaletteItems::default();
     let columns = columns.to_vec();
     let sizes = header.sizes.clone();
     let factory = gtk::SignalListItemFactory::new();
@@ -1756,7 +1780,8 @@ fn make_columns(
     let visible = bound.clone();
     let source = source.clone();
     let programs_for_bind = compiled.clone();
-    let palette_for_bind = palette_items.clone();
+    let items_for_bind = palette_items.clone();
+    let palette_for_bind = palette.clone();
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -1795,12 +1820,17 @@ fn make_columns(
                     .insert(stack.as_ptr() as usize, (entry.id, cells.downgrade()));
                 let (playback, queue) = source.row_marker(entry.id);
                 BoundRows::paint(&cells, playback, queue.as_deref());
-                if let Some(palette_items) = &palette_for_bind {
-                    palette_items
-                        .borrow_mut()
-                        .insert(stack.as_ptr() as usize, item.downgrade());
-                }
-                paint_track_text(item, &row, *index, &cells, &programs_for_bind, palette);
+                items_for_bind
+                    .borrow_mut()
+                    .insert(stack.as_ptr() as usize, item.downgrade());
+                paint_track_text(
+                    item,
+                    &row,
+                    *index,
+                    &cells,
+                    &programs_for_bind,
+                    &palette_for_bind,
+                );
             }
         }
     });
@@ -1813,9 +1843,7 @@ fn make_columns(
         {
             let key = stack.as_ptr() as usize;
             bound.borrow_mut().0.remove(&key);
-            if let Some(palette_items) = &palette_for_unbind {
-                palette_items.borrow_mut().remove(&key);
-            }
+            palette_for_unbind.borrow_mut().remove(&key);
             if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
                 BoundRows::paint(&cells, None, None);
                 if let Some(popup) = cells.last_child().and_downcast::<gtk::Popover>() {
@@ -1825,35 +1853,41 @@ fn make_columns(
         }
     });
     let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
-    if let Some(palette_items) = palette_items {
-        // Factory setup/bind, map and per-item notify are part of GTK's row
-        // lifecycle. Do not recurse into GTK there. After a selection event,
-        // wait for GTK to finish and consult only still-bound weak items.
-        let palette_items = Rc::downgrade(&palette_items);
-        let pending = Rc::new(Cell::new(false));
-        selection.connect_selection_changed(move |_, _, _| {
-            if pending.replace(true) {
+    // Factory binding and selection signals are part of GTK's row lifecycle.
+    // Defer both kinds of repaint and consult only still-bound weak items.
+    // Never walk the logical model to update text attributes.
+    let palette_items = Rc::downgrade(&palette_items);
+    let pending = Rc::new(Cell::new(false));
+    let palette_for_repaint = palette.clone();
+    let repaint: PaletteObserver = Rc::new(move || {
+        if pending.replace(true) {
+            return;
+        }
+        let pending = pending.clone();
+        let palette_items = palette_items.clone();
+        let compiled = compiled.clone();
+        let palette = palette_for_repaint.clone();
+        glib::idle_add_local_once(move || {
+            pending.set(false);
+            let Some(palette_items) = palette_items.upgrade() else {
                 return;
+            };
+            let items = palette_items
+                .borrow()
+                .values()
+                .filter_map(glib::WeakRef::upgrade)
+                .collect::<Vec<_>>();
+            for item in items {
+                repaint_palette_text(&item, &compiled, &palette);
             }
-            let pending = pending.clone();
-            let palette_items = palette_items.clone();
-            let compiled = compiled.clone();
-            glib::idle_add_local_once(move || {
-                pending.set(false);
-                let Some(palette_items) = palette_items.upgrade() else {
-                    return;
-                };
-                let items = palette_items
-                    .borrow()
-                    .values()
-                    .filter_map(glib::WeakRef::upgrade)
-                    .collect::<Vec<_>>();
-                for item in items {
-                    repaint_palette_text(&item, &compiled, palette);
-                }
-            });
         });
-    }
+    });
+    palette.subscribe(&repaint);
+    selection.connect_selection_changed(move |_, _, _| {
+        if palette.enabled() {
+            repaint();
+        }
+    });
     view.add_css_class("ddb-playlist");
     Ok((header, view))
 }

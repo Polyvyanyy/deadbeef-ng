@@ -1232,6 +1232,7 @@ fn build(
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
     equalizer: crate::equalizer::Launcher,
+    appearance_runtime: crate::appearance::Runtime,
 ) -> gtk::Window {
     let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
@@ -1653,6 +1654,7 @@ fn build(
         let saved_output = saved_output.clone();
         let titles = values.window_titles.clone();
         let saved_appearance = values.appearance;
+        let appearance_runtime = appearance_runtime.clone();
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
@@ -1663,6 +1665,7 @@ fn build(
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
                     form.appearance.acknowledge_palettes(saved_appearance);
+                    appearance_runtime.saved(saved_appearance);
                     if form.playback.incoming.has_warning() {
                         form.playback.incoming.clear_warning();
                     }
@@ -1693,6 +1696,7 @@ pub(crate) fn install(
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
     equalizer: crate::equalizer::Launcher,
+    appearance_runtime: crate::appearance::Runtime,
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
@@ -1714,12 +1718,21 @@ pub(crate) fn install(
         let hotkeys = hotkeys.clone();
         let title_runtime = title_runtime.clone();
         let equalizer = equalizer.clone();
+        let appearance_runtime = appearance_runtime.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(files.clone(), FileRequest::PreferencesLoad).await;
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(&owner, files, *snapshot, hotkeys, title_runtime, equalizer);
+                    let dialog = build(
+                        &owner,
+                        files,
+                        *snapshot,
+                        hotkeys,
+                        title_runtime,
+                        equalizer,
+                        appearance_runtime,
+                    );
                     current.replace(dialog.downgrade());
                     dialog.present();
                 }
@@ -1755,6 +1768,7 @@ mod tests {
         output: Mutex<Option<OutputApplyStatus>>,
         applied: Mutex<Vec<u64>>,
         release_apply: AtomicBool,
+        reject_save: AtomicBool,
     }
 
     fn synthetic_offer(ticket: u64, device: &str, can_apply: bool) -> SavedOutputOffer {
@@ -1806,6 +1820,9 @@ mod tests {
                     .map(FileReply::PreferencesOutputStatus)
                     .ok_or("fixture could not read the output route".into()),
                 FileRequest::PreferencesSave(values) => {
+                    if self.reject_save.load(Ordering::Acquire) {
+                        return Err("Synthetic preferences write failed".into());
+                    }
                     if let Some(output) = self.output.lock().unwrap().as_mut() {
                         output.pending = Some(synthetic_offer(204, "synthetic.saved-first", true));
                     }
@@ -1949,7 +1966,11 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
-        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let player_root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let parent = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .child(&player_root)
+            .build();
         let first = PathBuf::from("/synthetic/First Tunes");
         let second = PathBuf::from("/synthetic/More Tunes");
         let seed = PreferencesValues {
@@ -1990,6 +2011,7 @@ mod tests {
             current_device: Some("null".into()),
             pending: Some(synthetic_offer(101, "synthetic.waiting-stop", false)),
         });
+        let appearance_runtime = crate::appearance::decorate(&player_root, seed.appearance);
         let window = build(
             &parent,
             service.clone(),
@@ -2013,7 +2035,8 @@ mod tests {
             },
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
             crate::window_title::Runtime::default(),
-            crate::equalizer::install(&parent, service.clone(), Default::default()),
+            crate::equalizer::install(&parent, service.clone(), appearance_runtime.bars()),
+            appearance_runtime,
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
@@ -2418,6 +2441,41 @@ mod tests {
         let alternating = check_button(&appearance, "Shade alternating playlist rows");
         assert!(!alternating.is_active());
         alternating.set_active(true);
+        let selection_override = check_button(&appearance, "Override selected-row colors");
+        selection_override.set_active(true);
+        let playlist_palette_mounted = || {
+            player_root
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-playlist-palette-"))
+        };
+        let bar_override = check_button(&appearance, "Override bar colors");
+        bar_override.set_active(true);
+        let bars_palette_mounted = || {
+            player_root
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-bars-palette-"))
+        };
+        assert!(!playlist_palette_mounted());
+        let tab_override = check_button(&appearance, "Override playlist tab colors");
+        tab_override.set_active(true);
+        check_button(
+            &appearance,
+            "Use a different text color for a playing inactive tab",
+        )
+        .set_active(true);
+        let tab_palette_mounted = || {
+            player_root
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-tab-palette-"))
+        };
+        assert!(!bars_palette_mounted());
+        assert!(!tab_palette_mounted());
+
+        assert!(!player_root.has_css_class("ddb-relaxed"));
+        assert!(!player_root.has_css_class("ddb-alternating"));
 
         let library = notebook.nth_page(Some(5)).unwrap();
         let enable = check_button(&library, "Enable Media Library");
@@ -2477,15 +2535,49 @@ mod tests {
             .any(|label| { label.label().contains("Enter an HTTP proxy address") }));
         endpoint.set_text("http://192.0.2.1:3128");
 
+        assert!(!player_root.has_css_class("ddb-relaxed"));
+        assert!(!player_root.has_css_class("ddb-alternating"));
         assert!(service.saved.lock().unwrap().is_none());
-        button(window.upcast_ref(), "Save").emit_clicked();
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let save = button(window.upcast_ref(), "Save");
         let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        service.reject_save.store(true, Ordering::Release);
+        save.emit_clicked();
+        while !save.is_sensitive() {
+            context.iteration(false);
+            assert!(
+                Instant::now() < deadline,
+                "Failed Save was not acknowledged"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(descendants::<gtk::Label>(window.upcast_ref())
+            .iter()
+            .any(|label| { label.label() == "Synthetic preferences write failed" }));
+        assert!(!player_root.has_css_class("ddb-relaxed"));
+        assert!(!player_root.has_css_class("ddb-alternating"));
+        assert!(service.saved.lock().unwrap().is_none());
+        assert!(!playlist_palette_mounted());
+        assert!(!bars_palette_mounted());
+        assert!(!tab_palette_mounted());
+        service.reject_save.store(false, Ordering::Release);
+        save.emit_clicked();
+        let deadline = Instant::now() + Duration::from_secs(4);
         let expected = PreferencesValues {
             window_titles: Default::default(),
             appearance: crate::files::AppearanceSettings {
                 playlist_density: crate::files::PlaylistDensity::Relaxed,
                 alternating_rows: true,
+                selection_palette: crate::files::PlaylistSelectionPalette::parse_pair(
+                    "#ffffff", "#182a4d",
+                )
+                .unwrap(),
+                bar_palette: crate::files::PlaybackBarsPalette::parse_pair("#5fd9ac", "#1c2a34")
+                    .unwrap(),
+                tab_palette: crate::files::PlaylistTabsPalette::parse_group(
+                    "#1c2735", "#263a52", "#e2f0f6", "#fff9dc", "#ffda64",
+                )
+                .unwrap(),
                 ..Default::default()
             },
             backend: AudioBackend::Auto,
@@ -2550,13 +2642,21 @@ mod tests {
                 }
                 context.iteration(false);
             }
-            if let Some(values) = service.saved.lock().unwrap().take() {
+            if player_root.has_css_class("ddb-relaxed")
+                && player_root.has_css_class("ddb-alternating")
+            {
+                let values = service
+                    .saved
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("save acknowledged");
                 assert_eq!(values, expected);
                 break values;
             }
             assert!(
                 Instant::now() < deadline,
-                "Save request did not reach the service"
+                "Save acknowledgment did not update the existing player"
             );
             std::thread::sleep(Duration::from_millis(5));
         };
@@ -2626,7 +2726,17 @@ mod tests {
         );
         assert!(service.saved.lock().unwrap().is_none());
         profile.close();
-        window.close();
+        assert!(playlist_palette_mounted());
+        assert!(bars_palette_mounted());
+        assert!(tab_palette_mounted());
+        selection_override.set_active(false);
+        bar_override.set_active(false);
+        tab_override.set_active(false);
+        button(window.upcast_ref(), "Close").emit_clicked();
+        assert!(playlist_palette_mounted());
+        assert!(bars_palette_mounted());
+        assert!(tab_palette_mounted());
+        assert!(service.saved.lock().unwrap().is_none());
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);
         assert_eq!(reloaded.value().ok(), Some(expected.pcm_rate));

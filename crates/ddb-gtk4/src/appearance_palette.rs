@@ -1,7 +1,10 @@
 //! Opt-in player colors; persisted input never becomes CSS source text.
+use super::playlist_detail::{scoped_stylesheet as detail_stylesheet, PlaylistDetailPalette};
 use gtk::{gdk, glib, prelude::*};
 use std::{
+    cell::{Cell, RefCell},
     fmt,
+    rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -497,25 +500,104 @@ fn bar_rule(scale: &str, foreground: &str, background: &str) -> String {
     )
 }
 
-pub(crate) fn attach_bars(root: &gtk::Box, palette: PlaybackBarsPalette, surface: BarsSurface) {
-    if !matches!(palette, PlaybackBarsPalette::Custom(_)) {
-        return;
+/// One current palette per player. Each window acquires its own CSS scope,
+/// and the handle never owns either the transport or the optional EQ window.
+#[derive(Clone, Default)]
+pub(crate) struct LiveBars(Rc<BarState>);
+
+#[derive(Default)]
+struct BarState {
+    saved: Cell<PlaybackBarsPalette>,
+    scopes: RefCell<Vec<Weak<BarScope>>>,
+}
+
+impl LiveBars {
+    pub(crate) fn new(saved: PlaybackBarsPalette) -> Self {
+        let bars = Self::default();
+        bars.0.saved.set(saved);
+        bars
     }
-    let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let class = bars_selector(scope);
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(&bars_stylesheet(scope, palette, surface));
-    let display = WidgetExt::display(root);
-    root.add_css_class(&class);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-    );
-    root.connect_destroy(move |root| {
-        root.remove_css_class(&class);
-        gtk::style_context_remove_provider_for_display(&display, &provider);
-    });
+
+    pub(crate) fn mount(&self, root: &gtk::Box, surface: BarsSurface) {
+        let scope = Rc::new(BarScope::new(root, surface));
+        scope.apply(self.0.saved.get());
+        let mut scopes = self.0.scopes.borrow_mut();
+        scopes.retain(|scope| scope.strong_count() > 0);
+        scopes.push(Rc::downgrade(&scope));
+        drop(scopes);
+        let owner = RefCell::new(Some(scope));
+        root.connect_destroy(move |_| {
+            drop(owner.borrow_mut().take());
+        });
+    }
+
+    pub(super) fn saved(&self, palette: PlaybackBarsPalette) {
+        if self.0.saved.replace(palette) == palette {
+            return;
+        }
+        let mut mounted = Vec::new();
+        self.0.scopes.borrow_mut().retain(|scope| {
+            if let Some(scope) = scope.upgrade() {
+                mounted.push(scope);
+                true
+            } else {
+                false
+            }
+        });
+        for scope in mounted {
+            scope.apply(palette);
+        }
+    }
+}
+
+struct BarScope {
+    id: u64,
+    surface: BarsSurface,
+    root: glib::WeakRef<gtk::Box>,
+    provider: gtk::CssProvider,
+    display: gdk::Display,
+}
+
+impl BarScope {
+    fn new(root: &gtk::Box, surface: BarsSurface) -> Self {
+        let provider = gtk::CssProvider::new();
+        let display = WidgetExt::display(root);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        Self {
+            id: NEXT_SCOPE.fetch_add(1, Ordering::Relaxed),
+            surface,
+            root: root.downgrade(),
+            provider,
+            display,
+        }
+    }
+
+    fn apply(&self, palette: PlaybackBarsPalette) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let class = bars_selector(self.id);
+        let css = bars_stylesheet(self.id, palette, self.surface);
+        self.provider.load_from_data(&css);
+        if css.is_empty() {
+            root.remove_css_class(&class);
+        } else {
+            root.add_css_class(&class);
+        }
+    }
+}
+
+impl Drop for BarScope {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.upgrade() {
+            root.remove_css_class(&bars_selector(self.id));
+        }
+        gtk::style_context_remove_provider_for_display(&self.display, &self.provider);
+    }
 }
 
 fn selector(scope: u64) -> String {
@@ -564,17 +646,24 @@ fn normal_rows_stylesheet(scope: u64, palette: PlaylistRowsPalette) -> String {
     rules
 }
 
-/// Own this for the lifetime of the player panel. Scope is unique even when
-/// another player panel shares the display, and dropped providers are removed.
-pub(crate) struct PlaylistPaletteScope {
+pub(super) type PlaylistColors = (
+    PlaylistSelectionPalette,
+    PlaylistRowsPalette,
+    PlaylistDetailPalette,
+);
+
+/// One provider for the lifetime of the named player panel. Every generated
+/// rule is root-scoped, and dropping the owner removes the provider.
+pub(super) struct PlaylistPaletteScope {
     scope: u64,
     root: glib::WeakRef<gtk::Box>,
     display: gdk::Display,
     provider: gtk::CssProvider,
+    current: Cell<Option<PlaylistColors>>,
 }
 
 impl PlaylistPaletteScope {
-    pub(crate) fn new(root: &gtk::Box) -> Self {
+    pub(super) fn new(root: &gtk::Box) -> Self {
         let provider = gtk::CssProvider::new();
         let display = WidgetExt::display(root);
         gtk::style_context_add_provider_for_display(
@@ -587,16 +676,22 @@ impl PlaylistPaletteScope {
             root: root.downgrade(),
             display,
             provider,
+            current: Cell::default(),
         }
     }
 
-    pub(crate) fn apply(&self, selection: PlaylistSelectionPalette, rows: PlaylistRowsPalette) {
+    pub(super) fn apply(&self, colors: PlaylistColors) {
         let Some(root) = self.root.upgrade() else {
             return;
         };
+        if self.current.replace(Some(colors)) == Some(colors) {
+            return;
+        }
+        let (selection, rows, detail) = colors;
         let class = selector(self.scope);
         let mut css = stylesheet(self.scope, selection);
         css.push_str(&normal_rows_stylesheet(self.scope, rows));
+        css.push_str(&detail_stylesheet(&class, detail));
         self.provider.load_from_data(&css);
         if css.is_empty() {
             root.remove_css_class(&class);

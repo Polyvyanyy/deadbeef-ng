@@ -5,13 +5,7 @@ use super::{
 };
 use crate::preferences::{heading, note};
 use gtk::prelude::*;
-use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-static NEXT_DETAIL_SCOPE: AtomicU64 = AtomicU64::new(0);
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PlaylistDetailColor {
@@ -69,7 +63,7 @@ impl PlaylistDetailPalette {
     }
 }
 
-fn scoped_stylesheet(root_class: &str, palette: PlaylistDetailPalette) -> String {
+pub(super) fn scoped_stylesheet(root_class: &str, palette: PlaylistDetailPalette) -> String {
     let mut rules = String::new();
     if let Some(color) = palette.group_text.opaque() {
         rules.push_str(&format!(
@@ -93,30 +87,6 @@ fn scoped_stylesheet(root_class: &str, palette: PlaylistDetailPalette) -> String
         ));
     }
     rules
-}
-
-pub(super) fn attach_playlist_detail(root: &gtk::Box, palette: PlaylistDetailPalette) {
-    if [palette.group_text, palette.column_text, palette.cursor]
-        .into_iter()
-        .all(|color| color.opaque().is_none())
-    {
-        return;
-    }
-    let scope = NEXT_DETAIL_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let class = format!("ddb-playlist-detail-{scope}");
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(&scoped_stylesheet(&class, palette));
-    let display = WidgetExt::display(root);
-    root.add_css_class(&class);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-    );
-    root.connect_destroy(move |root| {
-        root.remove_css_class(&class);
-        gtk::style_context_remove_provider_for_display(&display, &provider);
-    });
 }
 
 pub(super) struct PlaylistDetailEditor {
@@ -149,7 +119,7 @@ impl PlaylistDetailEditor {
             PaletteColor::rgb(211, 141, 18),
         );
         widget.append(&note(
-            "Save and restart to apply. The keyboard cursor appears only on the focused playlist track. Choose colors that stand out against your GTK theme.",
+            "Save to apply. The keyboard cursor appears only on the focused playlist track. Choose colors that stand out against your GTK theme.",
         ));
         Self {
             widget,

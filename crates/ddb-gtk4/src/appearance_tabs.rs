@@ -8,8 +8,8 @@ use ddb_core::{PlaybackStatus, Snapshot};
 use ddb_plugin_api::{EntryId, PlaylistId};
 use gtk::prelude::*;
 use std::{
-    cell::Cell,
-    rc::Rc,
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -130,18 +130,18 @@ impl PlaylistTabsPalette {
 /// playback identity. Resolve an exact occurrence only when the entry or
 /// tab revisions change, not at every position update.
 #[derive(Default)]
-pub(crate) struct PlayingTab {
+struct PlayingTab {
     observed_entry: Option<EntryId>,
     tab_revisions: Vec<(PlaylistId, u64)>,
     owner: Option<PlaylistId>,
 }
 
 impl PlayingTab {
-    pub(crate) fn current(&self) -> Option<PlaylistId> {
+    fn current(&self) -> Option<PlaylistId> {
         self.owner
     }
 
-    pub(crate) fn refresh(&mut self, snapshot: &Snapshot) -> Option<PlaylistId> {
+    fn refresh(&mut self, snapshot: &Snapshot) -> Option<PlaylistId> {
         let Some(entry) = snapshot
             .playhead
             .entry
@@ -203,25 +203,139 @@ fn stylesheet(scope: u64, palette: PlaylistTabsPalette) -> String {
     rules
 }
 
-pub(super) fn attach_tab_palette(root: &gtk::Box, palette: PlaylistTabsPalette) {
-    if !matches!(palette, PlaylistTabsPalette::Custom(_)) {
-        return;
+#[derive(Clone)]
+pub(super) struct TabPalette(Weak<TabScope>);
+
+impl TabPalette {
+    pub(super) fn mount(root: &gtk::Box) -> Self {
+        let scope = Rc::new(TabScope::new(root));
+        let state = Self(Rc::downgrade(&scope));
+        let owner = RefCell::new(Some(scope));
+        root.connect_destroy(move |_| drop(owner.borrow_mut().take()));
+        state
     }
-    let scope = NEXT_TABS_SCOPE.fetch_add(1, Ordering::Relaxed);
-    let class = tab_scope(scope);
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(&stylesheet(scope, palette));
-    let display = WidgetExt::display(root);
-    root.add_css_class(&class);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-    );
-    root.connect_destroy(move |root| {
-        root.remove_css_class(&class);
-        gtk::style_context_remove_provider_for_display(&display, &provider);
-    });
+
+    pub(super) fn saved(&self, palette: PlaylistTabsPalette) {
+        if let Some(scope) = self.0.upgrade() {
+            scope.apply(palette);
+        }
+    }
+
+    pub(super) fn playing_marker(&self) -> PlayingMarker {
+        PlayingMarker {
+            palette: self.clone(),
+            tracker: None,
+            version: None,
+        }
+    }
+
+    fn has_playing_color(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|scope| scope.current.get().has_playing_color())
+    }
+}
+
+struct TabScope {
+    id: u64,
+    root: gtk::glib::WeakRef<gtk::Box>,
+    current: Cell<PlaylistTabsPalette>,
+    provider: gtk::CssProvider,
+    display: gtk::gdk::Display,
+}
+
+impl TabScope {
+    fn new(root: &gtk::Box) -> Self {
+        let provider = gtk::CssProvider::new();
+        let display = WidgetExt::display(root);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        Self {
+            id: NEXT_TABS_SCOPE.fetch_add(1, Ordering::Relaxed),
+            root: root.downgrade(),
+            current: Cell::default(),
+            provider,
+            display,
+        }
+    }
+
+    fn apply(&self, palette: PlaylistTabsPalette) {
+        if self.current.replace(palette) == palette {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let class = tab_scope(self.id);
+        let css = stylesheet(self.id, palette);
+        self.provider.load_from_data(&css);
+        if css.is_empty() {
+            root.remove_css_class(&class);
+        } else {
+            root.add_css_class(&class);
+        }
+    }
+}
+
+impl Drop for TabScope {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.upgrade() {
+            root.remove_css_class(&tab_scope(self.id));
+        }
+        gtk::style_context_remove_provider_for_display(&self.display, &self.provider);
+    }
+}
+
+/// Only paint classes on existing playlist tab buttons. The caller reconciles
+/// descriptors separately; a palette change must not rebuild that strip.
+pub(crate) struct PlayingMarker {
+    palette: TabPalette,
+    tracker: Option<PlayingTab>,
+    version: Option<u64>,
+}
+
+impl PlayingMarker {
+    pub(crate) fn refresh(
+        &mut self,
+        snapshot: &Snapshot,
+        buttons: &gtk::Box,
+        ids: impl IntoIterator<Item = PlaylistId>,
+        buttons_replaced: bool,
+    ) {
+        let enabled = self.palette.has_playing_color();
+        if self.version == Some(snapshot.version)
+            && self.tracker.is_some() == enabled
+            && !buttons_replaced
+        {
+            return;
+        }
+        self.version = Some(snapshot.version);
+        let before = self.tracker.as_ref().and_then(PlayingTab::current);
+        let owner = if enabled {
+            self.tracker
+                .get_or_insert_with(PlayingTab::default)
+                .refresh(snapshot)
+        } else {
+            self.tracker = None;
+            None
+        };
+        if before != owner || (buttons_replaced && owner.is_some()) {
+            let children = std::iter::successors(buttons.first_child(), WidgetExt::next_sibling);
+            for (id, button) in ids.into_iter().zip(children) {
+                let mark = owner == Some(id);
+                if button.has_css_class(PLAYING_TAB_CLASS) != mark {
+                    if mark {
+                        button.add_css_class(PLAYING_TAB_CLASS);
+                    } else {
+                        button.remove_css_class(PLAYING_TAB_CLASS);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct TabPaletteEditor {
@@ -330,7 +444,7 @@ impl TabPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. A selected playing tab keeps the selected colors. Focus outlines still follow the GTK theme.",
+            "Save to apply. A selected playing tab keeps the selected colors. Focus outlines still follow the GTK theme.",
         ));
         Self {
             widget,
@@ -429,6 +543,8 @@ mod tests {
         let css = stylesheet(19, colors);
         let prefix = ".ddb-tab-palette-19 .ddb-tabs";
         assert!(css.lines().all(|line| line.starts_with(prefix)));
+        assert!(css.contains(".ddb-tabs { background-color: #1a102d;"));
+        assert!(css.contains("background-color: #ffffff;"));
         assert!(css.contains("button.ddb-tab.active:not(:disabled) label { color: #202020; }"));
         assert!(css.contains(
             "button.ddb-tab.ddb-tab-playing:not(.active):not(:disabled) label { color: #ffee00; }"

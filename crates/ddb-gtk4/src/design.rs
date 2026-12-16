@@ -2,12 +2,10 @@ mod session_exit;
 
 use crate::{
     bookmarks, chrome,
-    files::{
-        ask, FileReply, FileRequest, LegacyReplayGainScope, VisualizationPalette, WindowFileWork,
-    },
+    files::{ask, FileReply, FileRequest, LegacyReplayGainScope, WindowFileWork},
     history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
-    live_visual::{Hub, PanelKind},
+    live_visual::{Hub, LivePaint, PanelKind},
     model::PlaylistModel,
     playback_follow,
     playlist::{
@@ -712,7 +710,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 view.abx.clone(),
                 view.gain_batch.clone(),
                 view.notice.upgrade().as_ref(),
-                view.text_palette,
+                view.text_palette.clone(),
                 move |entry| {
                     let _ = player.try_command(Command::PlayEntry(entry.id));
                 },
@@ -942,7 +940,7 @@ pub(crate) fn surface(
     files: Option<Arc<dyn crate::files::FileControl>>,
     notice: &gtk::Label,
     text_palette: PlaybackTextPalette,
-    (visualization_palette, file_work): (VisualizationPalette, Rc<WindowFileWork>),
+    (visual_paint, file_work): (LivePaint, Rc<WindowFileWork>),
 ) -> (gtk::Box, impl Fn(&Snapshot)) {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
@@ -1032,7 +1030,7 @@ pub(crate) fn surface(
         live_visual: files
             .as_ref()
             .and_then(|service| service.live_visual())
-            .map(|service| Hub::new(service, visualization_palette)),
+            .map(|service| Hub::new(service, visual_paint)),
         files,
         text_palette,
         window: window.downgrade(),

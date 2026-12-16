@@ -2833,8 +2833,41 @@ mod gtk_settings {
             if before_context != after_context && !compatible {
                 effects.restart.push("audio routing or processing");
             }
-            if before.appearance != after.appearance {
-                effects.restart.push("appearance");
+            let live_appearance = AppearanceSettings {
+                playlist_density: after.appearance.playlist_density,
+                alternating_rows: after.appearance.alternating_rows,
+                ..before.appearance
+            };
+            if live_appearance != before.appearance {
+                effects.immediate.push("playlist row spacing and shading");
+            }
+            let playlist_appearance = AppearanceSettings {
+                selection_palette: after.appearance.selection_palette,
+                row_palette: after.appearance.row_palette,
+                playlist_detail_palette: after.appearance.playlist_detail_palette,
+                ..live_appearance
+            };
+            if playlist_appearance != live_appearance {
+                effects.immediate.push("playlist colors");
+            }
+            let bars_appearance = AppearanceSettings {
+                bar_palette: after.appearance.bar_palette,
+                ..playlist_appearance
+            };
+            if bars_appearance != playlist_appearance {
+                effects
+                    .immediate
+                    .push("seek, volume and equalizer track colors");
+            }
+            let tabs_appearance = AppearanceSettings {
+                tab_palette: after.appearance.tab_palette,
+                ..bars_appearance
+            };
+            if tabs_appearance != bars_appearance {
+                effects.immediate.push("playlist tab colors");
+            }
+            if tabs_appearance.visualization_palette != after.appearance.visualization_palette {
+                effects.immediate.push("visualization colors");
             }
             if (
                 before.bookmark_autosave,
