@@ -67,6 +67,12 @@ pub(crate) fn append_sort(parent: &gio::Menu) {
         item.set_action_and_target_value(Some("win.sort-playlist"), Some(&key.to_variant()));
         options.append_item(&item);
     }
+    for (caption, action) in [
+        ("Date", "win.sort-playlist-date"),
+        ("Random", "win.sort-playlist-random"),
+    ] {
+        options.append(Some(caption), Some(action));
+    }
     parent.append_submenu(Some("Sort by"), &options);
 }
 
@@ -263,25 +269,41 @@ pub(crate) fn install(
             }
         });
     }
+    for (name, sort) in [
+        ("sort-playlist-date", PlaylistSort::Date),
+        ("sort-playlist-random", PlaylistSort::Random),
+    ] {
+        let notice = notice.downgrade();
+        let player = player.clone();
+        chrome::action(window, name, move || {
+            sort_current(player.as_ref(), &notice, sort.clone())
+        });
+    }
     let action = gio::SimpleAction::new("sort-playlist", Some(glib::VariantTy::STRING));
     let notice = notice.downgrade();
     action.connect_activate(move |_, value| {
-        let Some(sort) = value.and_then(|value| value.str()).and_then(sort) else {
-            return;
-        };
-        let Some(tab) = player.snapshot().active else {
-            return;
-        };
-        if player
-            .try_command(Command::SortPlaylist { tab, sort })
-            .is_err()
-        {
-            if let Some(notice) = notice.upgrade() {
-                notice.set_label("The playlist is busy; try sorting again.");
-            }
+        if let Some(sort) = value.and_then(|value| value.str()).and_then(sort) {
+            sort_current(player.as_ref(), &notice, sort);
         }
     });
     window.add_action(&action);
+}
+
+fn sort_current(player: &dyn Control, notice: &glib::WeakRef<gtk::Label>, sort: PlaylistSort) {
+    let state = player.snapshot();
+    let Some(tab) = state.tabs.iter().find(|tab| Some(tab.id) == state.active) else {
+        if let Some(notice) = notice.upgrade() {
+            notice.set_label("No active playlist.");
+        }
+        return;
+    };
+    let result = player.sort_playlist_matching(tab.id, tab.revision, sort);
+    if let Some(notice) = notice.upgrade() {
+        match result {
+            Ok(_) => notice.set_label(""),
+            Err(error) => notice.set_label(&format!("Could not sort this playlist: {error}")),
+        }
+    }
 }
 
 #[cfg(test)]

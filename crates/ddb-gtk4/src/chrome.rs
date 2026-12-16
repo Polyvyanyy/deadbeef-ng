@@ -149,6 +149,7 @@ pub fn menu(
             "tracks" => ShuffleMode::Tracks,
             "albums" => ShuffleMode::Albums,
             "folders" => ShuffleMode::Folders,
+            "random-tracks" => ShuffleMode::RandomTracks,
             _ => return,
         };
         if shuffle_player
@@ -204,6 +205,7 @@ pub fn menu(
     section(
         &file,
         &[
+            ("Open File(s)…", "win.open-media"),
             ("Add files…", "win.add-files"),
             ("Add folder…", "win.add-folder"),
             ("Open playlist…", "win.open-playlist"),
@@ -339,6 +341,7 @@ pub fn menu(
         ("Tracks", "tracks"),
         ("Albums", "albums"),
         ("Folders", "folders"),
+        ("Random Tracks", "random-tracks"),
     ] {
         choose(&shuffle, label, "win.shuffle", value);
     }
@@ -534,6 +537,7 @@ pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
                 ShuffleMode::Tracks => "tracks",
                 ShuffleMode::Albums => "albums",
                 ShuffleMode::Folders => "folders",
+                ShuffleMode::RandomTracks => "random-tracks",
             },
         ),
         ("stop-after", stop_after_key(snapshot.stop_after)),
