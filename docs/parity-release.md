@@ -1,7 +1,7 @@
 # First Linux parity release
 
 Reference: the pinned `deadbeef_old` revision `c371ed9bd`. The first release
-prioritizes Linux behavior already present there. The two reported regressions
+prioritizes Linux behavior already present there. The reported regressions
 below are explicit release requirements. An open issue or an unmerged PR does
 not by itself prove upstream behavior: cite the reference source, a merged
 change, or an observed reference interaction. Retain all other items in the
@@ -30,6 +30,7 @@ because the first release defers its item.
 | --- | --- |
 | Last song selected after restart | In a private profile, add two tabs with synthetic FLAC and equal-source occurrences. Play the second occurrence, stop or quit at a known state, and reopen. The exact surviving occurrence is visible, selected and brought into view in its tab without auto-starting by default. Check ordinary play, pause and explicit resume preferences separately. Keep a different saved active tab or explicit unrelated marks. No URI substitute for a missing row and no consumed queue. |
 | ALSA identity in PipeWire DSD | Resolve the configured ALSA hardware identity to the uniquely associated PipeWire playback sink when the registry can establish it. Revalidate the endpoint and carrier at stream open. Verify positive resolution, disabled/unavailable and ambiguous cases, and a graph identity change. Do not guess a default/other sink or silently convert explicit Native/DoP to PCM. DoP stays disabled without consent for the exact endpoint. |
+| Visible Track Spectrogram progress | On a synthetic track, the analysis action visibly enters its working state immediately without blocking playback controls. Show a pulsing progress bar when no exact progress value is available, not invented percentages. Verify it disappears on success, error, cancellation and closing a pending window; reopen the action and check that it still produces a result. |
 
 ## Evidence and publication order
 
@@ -42,8 +43,11 @@ because the first release defers its item.
    scenarios. Prepare and review changes without starting separate test runs.
    Start the common verification only after integrating 30 independent
    release changes. If the remaining release scope falls short of 30, decide
-   on the exact final partial batch before starting it. Do not add deferred
-   work just to reach the count. Keep earlier results as historical evidence.
+   on the exact final partial batch before starting it. The first parity
+   release has explicit approval to use that final partial batch. Do not
+   add deferred work just to reach the count. A diagnostic build or test
+   after a failed release candidate helps isolate the failure, but it does
+   not accept the next candidate or replace its common verification.
 3. Apply the [desktop acceptance gate](gtk4-acceptance.md) to every applicable
    release row. Compare the exact original and candidate with paired synthetic
    screenshots at matching geometry/theme/scale and perform the interactions.
