@@ -272,6 +272,9 @@ pub fn menu(
             ("Last Played…", "win.last-played"),
         ],
     );
+    if window.lookup_action("equalizer").is_some() {
+        section(&view, &[("Equalizer…", "win.equalizer")]);
+    }
     let layout = gio::Menu::new();
     for (label, value) in [
         ("Classic", "classic"),

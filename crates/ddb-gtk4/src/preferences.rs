@@ -967,6 +967,7 @@ fn build(
     snapshot: PreferencesSnapshot,
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
+    equalizer: crate::equalizer::Launcher,
 ) -> gtk::Window {
     let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
@@ -1076,6 +1077,15 @@ fn build(
     playback_page.append(&cue_settings);
     module_settings.append(&tabs, PluginSettingsPage::Playback, &playback_page);
     let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
+    let equalizer_button = gtk::Button::with_label("Open Graphic Equalizer…");
+    equalizer_button.set_halign(gtk::Align::Start);
+    let dsp_window = window.downgrade();
+    equalizer_button.connect_clicked(move |_| {
+        if let Some(window) = dsp_window.upgrade() {
+            equalizer.show(&window);
+        }
+    });
+    dsp.widget.prepend(&equalizer_button);
     module_settings.append(&tabs, PluginSettingsPage::Dsp, &dsp.widget);
 
     let notifications =
@@ -1331,6 +1341,7 @@ pub(crate) fn install(
     notice: &gtk::Label,
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
+    equalizer: crate::equalizer::Launcher,
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
@@ -1351,12 +1362,13 @@ pub(crate) fn install(
         let files = service.clone();
         let hotkeys = hotkeys.clone();
         let title_runtime = title_runtime.clone();
+        let equalizer = equalizer.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(files.clone(), FileRequest::PreferencesLoad).await;
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(&owner, files, snapshot, hotkeys, title_runtime);
+                    let dialog = build(&owner, files, snapshot, hotkeys, title_runtime, equalizer);
                     current.replace(dialog.downgrade());
                     dialog.present();
                 }
@@ -1539,6 +1551,7 @@ mod tests {
             },
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
             crate::window_title::Runtime::default(),
+            crate::equalizer::install(&parent, service.clone()),
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())

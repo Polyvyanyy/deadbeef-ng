@@ -47,6 +47,16 @@ pub enum FileRequest {
         mime: String,
         bytes: Arc<[u8]>,
     },
+    /// Load the durable global graphic equalizer without changing playback.
+    GlobalEqualizerLoad,
+    GlobalEqualizerSave(ddb_core::track_eq::GlobalSuperEq),
+    /// Inspect a local preset; this request does not replace settings.
+    GlobalEqualizerImport(PathBuf),
+    /// Save a native preset to a new local path without modifying settings.
+    GlobalEqualizerExport {
+        path: PathBuf,
+        preset: ddb_core::track_eq::SuperEqPreset,
+    },
     /// Inspect a local WAV impulse response without saving or activating it.
     DspInspectFir(PathBuf),
     DeviceProfileLoad {
@@ -211,6 +221,9 @@ pub enum FileReply {
     ClipboardPasted {
         rows: usize,
     },
+    GlobalEqualizer(ddb_core::track_eq::GlobalSuperEq),
+    GlobalEqualizerSaved(EqualizerDelivery),
+    GlobalEqualizerPreset(ddb_core::track_eq::SuperEqPreset),
     DspFir(DspFirInfo),
     PreferencesDevices(Vec<DeviceChoice>),
     DeviceProfile {
@@ -444,6 +457,14 @@ pub struct DspSettings {
     pub bs2b: Bs2bSetting,
     pub fir_wav: Option<PathBuf>,
     pub dither: DitherSetting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqualizerDelivery {
+    Staged,
+    Bypassed,
+    NextStream,
+    Pending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

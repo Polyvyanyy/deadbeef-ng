@@ -15,6 +15,7 @@ mod design;
 mod device_profile;
 mod dsd_fir;
 mod dsp_preferences;
+mod equalizer;
 pub mod files;
 mod flac_verification;
 mod header_sort;
@@ -141,12 +142,14 @@ pub fn run_with_desktop_settings(
         if let Some(files) = &files {
             window_titles.load(files.clone());
             files::install(&window, control.clone(), files.clone(), &notice);
+            let equalizer = equalizer::install(&window, files.clone());
             preferences::install(
                 &window,
                 files.clone(),
                 &notice,
                 hotkeys.clone(),
                 window_titles.clone(),
+                equalizer,
             );
             if files.can_migrate_legacy() {
                 migration::install(&window, files.clone(), window_titles.clone());
