@@ -31,6 +31,8 @@ pub enum ShuffleMode {
     Tracks,
     Albums,
     Folders,
+    /// A fresh draw on each transition; only an immediate same-row repeat is avoided.
+    RandomTracks,
 }
 
 /// A codec positively identified by the native source decoder, not a
@@ -94,6 +96,10 @@ pub enum PlaylistSort {
         expression: String,
         direction: SortDirection,
     },
+    /// Sort ascending by full legacy date (year/DATE), with missing values first.
+    Date,
+    /// Persist a one-time random permutation without changing playback shuffle.
+    Random,
     /// Restore the playlist's saved manual order and turn off autosort.
     OriginalOrder,
 }

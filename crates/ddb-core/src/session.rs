@@ -317,6 +317,7 @@ impl Player {
             1 => ShuffleMode::Tracks,
             2 => ShuffleMode::Albums,
             3 => ShuffleMode::Folders,
+            4 => ShuffleMode::RandomTracks,
             _ => ShuffleMode::None,
         };
         state.loop_mode = match session.repeat {

@@ -332,6 +332,74 @@ fn sort_parts(s: &str) -> Vec<Part> {
     result
 }
 
+// The legacy Date menu compares a numeric prefix by value and the
+// remaining text without regard to case, rather than parsing a display year.
+struct DateSortKey {
+    text: String,
+    prefix_len: usize,
+}
+
+impl DateSortKey {
+    fn for_track(track: &Track) -> io::Result<Self> {
+        let values = ["year", "date"].iter().find_map(|name| {
+            track.tags.get(name).filter(|values| {
+                values.len() > 1 || values.first().is_some_and(|value| !value.is_empty())
+            })
+        });
+        let text = if let Some(values) = values {
+            let total = values.iter().try_fold(0usize, |sum, value| {
+                sum.checked_add(value.len())?.checked_add(2)
+            });
+            if total.is_none_or(|total| total > 65_536) {
+                return Err(bad("playlist date sort key exceeds limit"));
+            }
+            values.join(", ").to_lowercase()
+        } else {
+            String::new()
+        };
+        let prefix_len = text.bytes().take_while(u8::is_ascii_digit).count();
+        Ok(Self { text, prefix_len })
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.prefix_len == 0 || other.prefix_len == 0 {
+            return self.text.cmp(&other.text);
+        }
+        let (a, a_tail) = self.text.split_at(self.prefix_len);
+        let (b, b_tail) = other.text.split_at(other.prefix_len);
+        let a = a.trim_start_matches('0');
+        let b = b.trim_start_matches('0');
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.cmp(b))
+            .then_with(|| a_tail.cmp(b_tail))
+    }
+}
+
+fn random_seed(salt: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_secs().rotate_left(31) ^ u64::from(now.subsec_nanos()) ^ salt).max(1)
+}
+
+// Xorshift has a nonzero state cycle. Subtracting one and rejecting the
+// high remainder gives an unbiased index without floating point/out-of-bounds.
+fn random_below(state: &mut u64, upper: usize) -> usize {
+    debug_assert!(upper > 0);
+    let upper = upper as u64;
+    let limit = u64::MAX - u64::MAX % upper;
+    loop {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let value = state.wrapping_sub(1);
+        if value < limit {
+            return (value % upper) as usize;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Edit {
     before: BTreeMap<PlaylistId, Tab>,
@@ -424,6 +492,8 @@ struct State {
     loop_mode: LoopMode,
     order: Vec<EntryId>,
     random: u64,
+    random_tracks: u64,
+    random_sort: u64,
     all_tabs: bool,
     stop_after: StopAfter,
     stop_after_policy: StopAfterPolicy,
@@ -472,6 +542,8 @@ impl State {
             loop_mode: LoopMode::None,
             order: Vec::new(),
             random: 0x7129_67ba_f04e_7ab1,
+            random_tracks: random_seed(0x892d_c055_179b_77bd),
+            random_sort: random_seed(0xbcd7_6a11_493a_2289),
             all_tabs: false,
             stop_after: StopAfter::Off,
             stop_after_policy: StopAfterPolicy::default(),
@@ -985,6 +1057,9 @@ impl State {
 
     fn sort_playlist(&mut self, id: PlaylistId, sort: &PlaylistSort) -> io::Result<bool> {
         let old = self.editable(id)?.clone();
+        if old.sort.is_some() && *sort != PlaylistSort::OriginalOrder {
+            return Err(bad("disable automatic sorting before sorting once"));
+        }
         let rows: Vec<_> = match sort {
             PlaylistSort::TitleFormat {
                 expression,
@@ -992,9 +1067,6 @@ impl State {
             } => {
                 if expression.trim().is_empty() {
                     return Err(bad("empty playlist sort expression"));
-                }
-                if old.sort.is_some() {
-                    return Err(bad("disable automatic sorting before sorting once"));
                 }
                 let expression = crate::tf::Program::compile(expression)?;
                 let mut rows: Vec<_> = old
@@ -1022,6 +1094,24 @@ impl State {
                     .collect::<io::Result<_>>()?;
                 rows.sort_by(|(a, _), (b, _)| a.cmp(b));
                 rows.into_iter().map(|(_, row)| row).collect()
+            }
+            PlaylistSort::Date => {
+                let mut rows = old
+                    .data
+                    .entries
+                    .iter()
+                    .map(|row| Ok((DateSortKey::for_track(&row.track)?, row.clone())))
+                    .collect::<io::Result<Vec<_>>>()?;
+                rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+                rows.into_iter().map(|(_, row)| row).collect()
+            }
+            PlaylistSort::Random => {
+                let mut rows = old.data.entries.to_vec();
+                for i in (1..rows.len()).rev() {
+                    let selected = random_below(&mut self.random_sort, i + 1);
+                    rows.swap(i, selected);
+                }
+                rows
             }
             PlaylistSort::OriginalOrder => {
                 let order: BTreeMap<_, _> = old
@@ -1273,6 +1363,8 @@ impl State {
                 .into_iter()
                 .map(|i| entries[i].id)
                 .collect(),
+            // RandomTracks uses a fresh draw, never a replayed permutation.
+            ShuffleMode::RandomTracks => Vec::new(),
             other => {
                 let mut groups = Vec::<Vec<EntryId>>::new();
                 let mut indices = BTreeMap::new();
@@ -1312,7 +1404,61 @@ impl State {
         remaining.iter().copied().find(|id| eligible.contains(id))
     }
 
+    fn random_candidates<'a>(
+        &'a self,
+        playing_tab: PlaylistId,
+        album: Option<&'a str>,
+    ) -> impl Iterator<Item = EntryId> + 'a {
+        self.tabs
+            .iter()
+            .filter(move |(id, _)| self.all_tabs || **id == playing_tab)
+            .flat_map(|(_, tab)| tab.data.entries.iter())
+            .filter(move |row| {
+                !self.failed.contains(&row.id)
+                    && album
+                        .is_none_or(|group| self.group(&row.track, ShuffleMode::Albums) == group)
+            })
+            .map(|row| row.id)
+    }
+
+    fn random_track(&mut self, current: Option<EntryId>, album: Option<&str>) -> Option<EntryId> {
+        self.random_track_in_scope(current, current, album)
+    }
+
+    fn random_track_in_scope(
+        &mut self,
+        scope_entry: Option<EntryId>,
+        current: Option<EntryId>,
+        album: Option<&str>,
+    ) -> Option<EntryId> {
+        let playing_tab = scope_entry
+            .and_then(|id| self.entry(id))
+            .map_or(self.active, |(tab, _)| tab);
+        let alternatives = self
+            .random_candidates(playing_tab, album)
+            .filter(|id| Some(*id) != current)
+            .count();
+        if alternatives == 0 {
+            // One eligible row may replay. Do not resurrect stale or failed IDs.
+            return self.random_candidates(playing_tab, album).next();
+        }
+        let draw = random_below(&mut self.random_tracks, alternatives);
+        self.random_candidates(playing_tab, album)
+            .filter(|id| Some(*id) != current)
+            .nth(draw)
+    }
+
     fn successor(&mut self, current: Option<EntryId>, natural_end: bool) -> Option<EntryId> {
+        if self.shuffle == ShuffleMode::RandomTracks {
+            if natural_end && self.loop_mode == LoopMode::Track {
+                return current;
+            }
+            let album = (natural_end && self.loop_mode == LoopMode::Album)
+                .then(|| current.and_then(|id| self.entry(id)))
+                .flatten()
+                .map(|(_, row)| self.group(&row.track, ShuffleMode::Albums));
+            return self.random_track(current, album.as_deref());
+        }
         self.refresh_order(current);
         let pos = current.and_then(|id| self.order.iter().position(|x| *x == id));
         if natural_end && self.loop_mode == LoopMode::Track {
@@ -1378,7 +1524,13 @@ impl State {
         }
         let queued = self.queue.front().copied();
         let successor = if self.from_queue {
-            self.queue_return
+            if self.shuffle == ShuffleMode::RandomTracks && queued.is_none() {
+                // Keep the originating playlist but draw at queue exhaustion,
+                // excluding the actually played last queued occurrence.
+                self.random_track_in_scope(self.queue_return.or(current), current, None)
+            } else {
+                self.queue_return
+            }
         } else {
             self.successor(current, natural_end)
         };
@@ -1465,6 +1617,17 @@ impl State {
                 self.play(entry, true);
                 return;
             }
+        }
+        if self.shuffle == ShuffleMode::RandomTracks {
+            if let Some((_, entry)) = self
+                .random_track(Some(current), None)
+                .and_then(|id| self.entry(id))
+            {
+                self.play(entry, true);
+            } else {
+                self.stop();
+            }
+            return;
         }
         self.refresh_order(Some(current));
         let first = self
@@ -1570,6 +1733,20 @@ impl State {
                 self.stop();
             }
             Command::Next => self.advance(false),
+            Command::Prev if self.shuffle == ShuffleMode::RandomTracks => {
+                // Unlike Next, legacy random Previous leaves the queued
+                // occurrences waiting. It makes a new draw, not a history jump.
+                let current = self.playhead.entry.or(self.stopped_at);
+                if let Some((_, entry)) = self
+                    .random_track(current, None)
+                    .and_then(|id| self.entry(id))
+                {
+                    self.from_queue = false;
+                    self.queue_return = None;
+                    self.resume = None;
+                    self.play(entry, true);
+                }
+            }
             Command::Prev => {
                 let position = self.history_cursor.unwrap_or(self.recent.len());
                 if let Some(index) = position.checked_sub(1) {
@@ -6210,6 +6387,155 @@ mod tests {
             assert!(player.report_error(head.epoch, "unavailable"));
         }
         assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn legacy_random_tracks_draws_with_replacement_and_keeps_queue_priority() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let [a, b] = insert_named(&player, tab, &["same.flac", "same.flac"])
+            .try_into()
+            .unwrap();
+        let other = player.create_tab("Other")?;
+        let foreign = insert_named(&player, other, &["other.flac"])[0];
+        player.apply(Command::PlayEntry(a))?;
+        player.apply(Command::SetShuffle(ShuffleMode::RandomTracks))?;
+        player.lock().random_tracks = 1;
+        player.enqueue(&[foreign, b])?;
+        player.apply(Command::Prev)?;
+        assert_eq!(player.snapshot().playhead.entry, Some(b));
+        assert_eq!(player.snapshot().queue.as_ref(), &[foreign, b]);
+        player.apply(Command::Next)?;
+        assert_eq!(player.snapshot().playhead.entry, Some(foreign));
+        player.apply(Command::Next)?;
+        assert_eq!(player.snapshot().playhead.entry, Some(b));
+        assert!(player.snapshot().queue.is_empty());
+
+        // With repeat disabled, keep drawing, never the same live occurrence
+        // twice in a row even though both rows name the same URI.
+        for next in [a, b, a, b] {
+            assert!(player.report_ended(player.snapshot().playhead.epoch));
+            assert_eq!(player.snapshot().playhead.entry, Some(next));
+        }
+        assert_eq!(player.snapshot().loop_mode, LoopMode::None);
+        player.apply(Command::SetLoop(LoopMode::Track))?;
+        let head = player.snapshot().playhead;
+        assert!(player.report_ended(head.epoch));
+        assert_eq!(player.snapshot().playhead.entry, Some(b));
+
+        // Two unsupported entries must stop rather than retry forever.
+        assert!(player.report_error(player.snapshot().playhead.epoch, "unavailable"));
+        assert_eq!(player.snapshot().playhead.entry, Some(a));
+        assert!(player.report_error(player.snapshot().playhead.epoch, "unavailable"));
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+
+        // Additive v1 ID 4 must round-trip without remapping Albums/Folders.
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        player.save_session(&file)?;
+        let bytes = std::fs::read(&file)?;
+        let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(doc["shuffle"].as_u64(), Some(4));
+        assert_eq!(
+            Player::load_session(&file)?.snapshot().shuffle,
+            ShuffleMode::RandomTracks
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_date_and_random_sorts_preserve_exact_playlist_transport_and_undo() -> io::Result<()> {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = control.snapshot().active.unwrap();
+        let tracks = [
+            ("later-month.flac", Some(("date", "2024-2"))),
+            ("dupe.flac", Some(("year", "2024-10"))),
+            ("missing.flac", None),
+            ("dupe.flac", Some(("year", "2024-10"))),
+            ("short-prefix.flac", Some(("date", "9"))),
+        ]
+        .into_iter()
+        .map(|(uri, value)| {
+            let mut track = ddb_playlist::uri_track(uri);
+            if let Some((key, value)) = value {
+                track.tags.insert(key.into(), vec![value.into()]);
+            }
+            track
+        })
+        .collect();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks,
+        })?;
+        let other = player.create_tab("Other")?;
+        let foreign = insert_named(&player, other, &["untouched.flac"])[0];
+        let order = |p: &Player| {
+            p.snapshot().tabs[0]
+                .entries
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let ids = order(&player);
+        player.apply(Command::PlayEntry(ids[3]))?;
+        player.enqueue(&[ids[1], foreign])?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[3], ids[1]],
+        })?;
+        let initial = control.snapshot();
+        let rev =
+            control.sort_playlist_matching(tab, initial.tabs[0].revision, PlaylistSort::Date)?;
+        let date = order(&player);
+        assert_eq!(date, [ids[2], ids[4], ids[1], ids[3], ids[0]]);
+        assert_eq!(
+            control.sort_playlist_matching(tab, rev, PlaylistSort::Date)?,
+            rev
+        );
+        assert!(control
+            .sort_playlist_matching(tab, initial.tabs[0].revision, PlaylistSort::Random)
+            .is_err());
+        assert_eq!(order(&player), date);
+
+        player.lock().random_sort = 1;
+        control.sort_playlist_matching(tab, rev, PlaylistSort::Random)?;
+        let permutation = order(&player);
+        assert_ne!(permutation, date);
+        assert_eq!(
+            permutation.iter().copied().collect::<BTreeSet<_>>(),
+            ids.iter().copied().collect()
+        );
+        let after = control.snapshot();
+        assert_eq!(
+            after.tabs[0]
+                .selected
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([ids[1], ids[3]])
+        );
+        assert_eq!(after.tabs[1], initial.tabs[1]);
+        assert_eq!(after.playhead, initial.playhead);
+        assert_eq!(after.queue, initial.queue);
+        assert_eq!(after.shuffle, initial.shuffle);
+
+        player.apply(Command::Undo)?;
+        assert_eq!(order(&player), date);
+        player.apply(Command::Undo)?;
+        assert_eq!(order(&player), ids);
+        player.apply(Command::Redo)?;
+        player.apply(Command::Redo)?;
+        assert_eq!(order(&player), permutation);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        player.save_session(&file)?;
+        let restored = Player::load_session(&file)?;
+        assert_eq!(order(&restored), permutation);
+        restored.restore_manual_order(tab)?;
+        assert_eq!(order(&restored), ids);
+        Ok(())
     }
 
     #[test]

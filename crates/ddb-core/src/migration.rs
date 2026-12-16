@@ -314,6 +314,7 @@ fn parse_config(text: &str, staged: &mut Preview) {
         shuffle: read_value(&values, warnings, "playback.order", |value| match value {
             "0" => Some(ShuffleMode::None),
             "1" => Some(ShuffleMode::Tracks),
+            "2" => Some(ShuffleMode::RandomTracks),
             "3" => Some(ShuffleMode::Albums),
             _ => None,
         }),
@@ -618,6 +619,19 @@ mod tests {
                 Warning::PreviewOnly(PreviewOnly::Columns),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recognizes_the_legacy_random_tracks_mode_distinct_from_shuffle_tracks() -> io::Result<()> {
+        let staged = preview(Sources {
+            config: Some(
+                b"playback.order 2
+",
+            ),
+            ..Sources::default()
+        })?;
+        assert_eq!(staged.preferences.shuffle, Some(ShuffleMode::RandomTracks));
         Ok(())
     }
 
