@@ -402,9 +402,10 @@ fn import_tags(track: &mut Track, source: &SourceFacts, remaining: &mut usize) {
     {
         return;
     }
+    let existing = &track.tags;
     let missing_fields = || {
-        source.tags.iter().filter(|(key, _)| {
-            !matches!(key.as_str(), "duration" | "duration_ms") && !track.tags.contains_key(*key)
+        source.tags.iter().filter(move |(key, _)| {
+            !matches!(key.as_str(), "duration" | "duration_ms") && !existing.contains_key(*key)
         })
     };
     let add_duration = source.duration_millis > 0
@@ -657,8 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn m3u_hydrates_local_occurrences_without_overwriting_extinf_or_touching_media(
-    ) -> io::Result<()> {
+    fn m3u_hydrates_exact_local_rows_without_overwriting_extinf() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let exports = root.join("exports");
