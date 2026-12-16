@@ -1,6 +1,6 @@
 use crate::{
     bookmarks, chrome,
-    files::{ask, FileReply, FileRequest},
+    files::{ask, FileReply, FileRequest, VisualizationPalette},
     history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
@@ -662,6 +662,7 @@ pub(crate) fn surface(
     files: Option<Arc<dyn crate::files::FileControl>>,
     notice: &gtk::Label,
     text_palette: PlaybackTextPalette,
+    visualization_palette: VisualizationPalette,
 ) -> gtk::Box {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
@@ -761,7 +762,7 @@ pub(crate) fn surface(
         live_visual: files
             .as_ref()
             .and_then(|service| service.live_visual())
-            .map(Hub::new),
+            .map(|service| Hub::new(service, visualization_palette)),
         files,
         text_palette,
         window: window.downgrade(),

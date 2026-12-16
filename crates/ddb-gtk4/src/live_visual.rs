@@ -1,5 +1,6 @@
 //! Mapped GTK panels subscribe to bounded observations of submitted PCM.
 use crate::{
+    appearance::palette::{contrast_ratio, PaletteColor, VisualizationPalette},
     files::{LiveVisualControl, LiveVisualData, LiveVisualState, LiveVisualViews},
     layout::Kind,
 };
@@ -16,12 +17,84 @@ const REFRESH: Duration = Duration::from_millis(50);
 const HISTORY_SECONDS: u32 = 6;
 const HISTORY_SLICES: usize = 128;
 const HISTORY_BINS: usize = 128;
-const COLORS: [(f64, f64, f64); 4] = [
-    (0.28, 0.85, 0.90),
-    (0.98, 0.68, 0.34),
-    (0.72, 0.64, 0.97),
-    (0.61, 0.89, 0.53),
+pub(crate) const DEFAULT_CHART_BACKGROUND: PaletteColor = PaletteColor::rgb(12, 14, 23);
+pub(crate) const DEFAULT_TRACE_COLOR: PaletteColor = PaletteColor::rgb(71, 217, 230);
+const TRACE_COLORS: [PaletteColor; 4] = [
+    DEFAULT_TRACE_COLOR,
+    PaletteColor::rgb(250, 173, 87),
+    PaletteColor::rgb(184, 163, 247),
+    PaletteColor::rgb(156, 227, 135),
 ];
+const METER_COLORS: [(f64, f64, f64); 2] = [(0.28, 0.85, 0.90), (0.98, 0.68, 0.34)];
+const DEFAULT_BORDER: PaletteColor = PaletteColor::rgb(82, 89, 102);
+
+#[derive(Clone, Copy)]
+struct VisualPaint {
+    background: PaletteColor,
+    border: PaletteColor,
+    traces: [PaletteColor; 4],
+    rolling_background: PaletteColor,
+    rolling_border: PaletteColor,
+}
+
+impl VisualPaint {
+    fn new(preferences: VisualizationPalette) -> Self {
+        let preferences = preferences.validate().unwrap_or_default();
+        let custom_trace = preferences.base.custom();
+        let custom_background = preferences.background.custom();
+        let mut background = custom_background.unwrap_or(DEFAULT_CHART_BACKGROUND);
+        let mut traces = TRACE_COLORS;
+        traces[0] = custom_trace.unwrap_or(DEFAULT_TRACE_COLOR);
+        if custom_trace.is_some()
+            && custom_background.is_none()
+            && contrast_ratio(traces[0], background) < 3.0
+        {
+            background = opposite(traces[0]);
+        }
+        for color in &mut traces {
+            *color = legible_trace(*color, background);
+        }
+        // The rolling spectrogram uses a fixed heat scale, not a trace.
+        let rolling_background = custom_background.unwrap_or(DEFAULT_CHART_BACKGROUND);
+        let border = |color| {
+            if color == DEFAULT_CHART_BACKGROUND {
+                DEFAULT_BORDER
+            } else {
+                opposite(color)
+            }
+        };
+        Self {
+            background,
+            border: border(background),
+            traces,
+            rolling_background,
+            rolling_border: border(rolling_background),
+        }
+    }
+}
+
+fn legible_trace(trace: PaletteColor, background: PaletteColor) -> PaletteColor {
+    let opposite = opposite(background);
+    (0..8)
+        .map(|step| trace.blend_eighths(opposite, step))
+        .find(|&color| contrast_ratio(color, background) >= 3.0)
+        .unwrap_or(opposite)
+}
+
+fn opposite(color: PaletteColor) -> PaletteColor {
+    let white = PaletteColor::rgb(255, 255, 255);
+    let black = PaletteColor::rgb(0, 0, 0);
+    if contrast_ratio(white, color) >= contrast_ratio(black, color) {
+        white
+    } else {
+        black
+    }
+}
+
+fn paint_color(cr: &cairo::Context, color: PaletteColor) {
+    let [r, g, b] = color.cairo_rgb();
+    cr.set_source_rgb(r, g, b);
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PanelKind {
@@ -185,6 +258,7 @@ impl History {
 
 struct Panel {
     kind: PanelKind,
+    paint: VisualPaint,
     canvas: glib::WeakRef<gtk::DrawingArea>,
     caption: glib::WeakRef<gtk::Label>,
     latest: RefCell<Option<Arc<LiveVisualState>>>,
@@ -252,7 +326,7 @@ impl Panel {
         if self.kind == PanelKind::Levels {
             return levels(cr, w, h, drawing.color(), data);
         }
-        let Some(mut chart) = Chart::new(w, h, drawing.color()) else {
+        let Some(mut chart) = Chart::new(w, h, drawing.color(), self.paint, self.kind) else {
             return Ok(());
         };
         if self.kind == PanelKind::Vectorscope {
@@ -277,15 +351,17 @@ impl Panel {
 
 pub(crate) struct Hub {
     control: Arc<dyn LiveVisualControl>,
+    paint: VisualPaint,
     interest: Cell<LiveVisualViews>,
     panels: RefCell<Vec<Weak<Panel>>>,
     tick: Cell<Option<glib::SourceId>>,
 }
 
 impl Hub {
-    pub(crate) fn new(control: Arc<dyn LiveVisualControl>) -> Rc<Self> {
+    pub(crate) fn new(control: Arc<dyn LiveVisualControl>, palette: VisualizationPalette) -> Rc<Self> {
         Rc::new(Self {
             control,
+            paint: VisualPaint::new(palette),
             interest: Cell::new(LiveVisualViews::default()),
             panels: RefCell::new(Vec::new()),
             tick: Cell::new(None),
@@ -336,6 +412,7 @@ impl Hub {
         root.append(&drawing);
         let panel = Rc::new(Panel {
             kind,
+            paint: self.paint,
             canvas: drawing.downgrade(),
             caption: caption.downgrade(),
             latest: RefCell::new(None),
@@ -415,16 +492,20 @@ struct Chart {
     width: f64,
     height: f64,
     foreground: gtk::gdk::RGBA,
+    paint: VisualPaint,
+    rolling: bool,
 }
 
 impl Chart {
-    fn new(w: i32, h: i32, foreground: gtk::gdk::RGBA) -> Option<Self> {
+    fn new(w: i32, h: i32, foreground: gtk::gdk::RGBA, paint: VisualPaint, kind: PanelKind) -> Option<Self> {
         let chart = Self {
             left: 44.0,
             top: 6.0,
             width: f64::from(w) - 59.0,
             height: f64::from(h) - 29.0,
             foreground,
+            paint,
+            rolling: kind == PanelKind::Spectrogram,
         };
         (chart.width >= 62.0 && chart.height >= 20.0).then_some(chart)
     }
@@ -437,10 +518,15 @@ impl Chart {
     }
 
     fn background(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
-        cr.set_source_rgb(0.047, 0.055, 0.09);
+        let (background, border) = if self.rolling {
+            (self.paint.rolling_background, self.paint.rolling_border)
+        } else {
+            (self.paint.background, self.paint.border)
+        };
+        paint_color(cr, background);
         cr.rectangle(self.left, self.top, self.width, self.height);
         cr.fill()?;
-        cr.set_source_rgb(0.32, 0.35, 0.40);
+        paint_color(cr, border);
         cr.set_line_width(1.0);
         cr.rectangle(self.left, self.top, self.width, self.height);
         cr.stroke()
@@ -507,9 +593,8 @@ fn frequency(rate: u32, fraction: f64) -> String {
     }
 }
 
-fn trace_color(cr: &cairo::Context, lane: usize) {
-    let (r, g, b) = COLORS[lane % COLORS.len()];
-    cr.set_source_rgb(r, g, b);
+fn trace_color(cr: &cairo::Context, chart: &Chart, lane: usize) {
+    paint_color(cr, chart.paint.traces[lane % chart.paint.traces.len()]);
     cr.set_line_width(1.0);
 }
 
@@ -520,7 +605,7 @@ fn spectrum(cr: &cairo::Context, chart: &Chart, data: &LiveVisualData) -> Result
     let bands = (chart.width.round() as usize).clamp(1, 1024);
     let len = spec.amplitudes.len();
     chart.clip(cr)?;
-    trace_color(cr, 0);
+    trace_color(cr, chart, 0);
     for pixel in 0..bands {
         let a = pixel * len / bands;
         let end = ((pixel + 1) * len / bands).max(a + 1).min(len);
@@ -636,7 +721,7 @@ fn scope(
     };
     chart.clip(cr)?;
     if vectors {
-        trace_color(cr, 0);
+        trace_color(cr, chart, 0);
         for (i, pair) in scope.interleaved_samples.chunks_exact(2).enumerate() {
             let x = chart.x(norm(pair[0]));
             let y = chart.y(norm(pair[1]));
@@ -649,7 +734,7 @@ fn scope(
         cr.stroke()?;
     } else {
         for lane in 0..channels.min(8) {
-            trace_color(cr, lane);
+            trace_color(cr, chart, lane);
             for (i, frame) in scope.interleaved_samples.chunks_exact(channels).enumerate() {
                 let x = chart.x(i as f64 / frames.saturating_sub(1).max(1) as f64);
                 let y = chart.y(norm(frame[lane]));
@@ -694,7 +779,7 @@ fn waveform(cr: &cairo::Context, chart: &Chart, data: &LiveVisualData) -> Result
         .fold(1.0, f32::max);
     let norm = |sample: f32| 0.5 * (1.0 + f64::from(sample) / f64::from(bound));
     chart.clip(cr)?;
-    trace_color(cr, 0);
+    trace_color(cr, chart, 0);
     for (i, column) in wave.columns.iter().enumerate() {
         if column.min.is_finite() && column.max.is_finite() {
             let x = chart.x((i as f64 + 0.5) / len as f64);
@@ -727,7 +812,9 @@ fn bar(
     cr.rectangle(x, y, w, h);
     cr.fill()?;
     if let Some(value) = fill {
-        trace_color(cr, color);
+        // Peak and VU fills retain distinct, fixed measurement colors.
+        let (r, g, b) = METER_COLORS[color];
+        cr.set_source_rgb(r, g, b);
         cr.rectangle(x, y, w * f64::from(value.clamp(0.0, 1.0)), h);
         cr.fill()?;
     }
@@ -831,6 +918,71 @@ mod tests {
     }
 
     #[test]
+    fn visualization_primary_and_backdrop_keep_the_exact_saved_rgb() {
+        use crate::files::{LiveOscilloscope, LiveWaveform, LiveWaveformColumn};
+        let mut pcm = data(1, 0, 4800);
+        pcm.oscilloscope = Some(LiveOscilloscope {
+            first_output_frame: 0,
+            interleaved_samples: [-0.9, 0.1, 0.6, 0.8, 0.7, -0.2, -0.7, -0.6].into(),
+        });
+        pcm.waveform = Some(LiveWaveform {
+            first_output_frame: 0,
+            frames_per_column: 1,
+            columns: [LiveWaveformColumn { min: -0.8, max: 0.7 }; 6].into(),
+        });
+        let colors = VisualizationPalette::parse_saved("#f5d64a", "#1c0836");
+        let theme = gtk::gdk::RGBA::new(0.2, 0.2, 0.2, 1.0);
+        let exact_base = 0xfff5d64a;
+        let exact_background = 0xff1c0836;
+        let count_rgb = |kind, colors, rgba: u32| {
+            let chart = Chart::new(320, 160, theme, VisualPaint::new(colors), kind).unwrap();
+            let mut bitmap = cairo::ImageSurface::create(cairo::Format::ARgb32, 320, 160).unwrap();
+            {
+                let cr = cairo::Context::new(&bitmap).unwrap();
+                cr.set_antialias(cairo::Antialias::None);
+                chart.background(&cr).unwrap();
+                match kind {
+                    PanelKind::Spectrum => spectrum(&cr, &chart, &pcm).unwrap(),
+                    PanelKind::Oscilloscope => scope(&cr, &chart, &pcm, false).unwrap(),
+                    PanelKind::Vectorscope => scope(&cr, &chart, &pcm, true).unwrap(),
+                    PanelKind::Waveform => waveform(&cr, &chart, &pcm).unwrap(),
+                    PanelKind::Spectrogram => {
+                        let mut history = History::default();
+                        history.push(&pcm);
+                        spectrogram(&cr, &chart, &history, pcm.format.rate).unwrap();
+                    }
+                    PanelKind::Levels => unreachable!("meters do not use chart colors"),
+                }
+            }
+            let packed = rgba.to_ne_bytes();
+            let pixels = bitmap.data().unwrap();
+            pixels.chunks_exact(4).filter(|pixel| *pixel == packed).count()
+        };
+        for kind in [PanelKind::Spectrum, PanelKind::Oscilloscope, PanelKind::Vectorscope, PanelKind::Waveform] {
+            assert!(count_rgb(kind, colors, exact_base) > 4, "{kind:?}");
+            assert!(count_rgb(kind, colors, exact_background) > 500, "{kind:?}");
+            assert_eq!(count_rgb(kind, VisualizationPalette::default(), exact_base), 0, "{kind:?}");
+        }
+        assert_eq!(count_rgb(PanelKind::Spectrogram, colors, exact_base), 0);
+        assert!(count_rgb(PanelKind::Spectrogram, colors, exact_background) > 500);
+    }
+
+    #[test]
+    fn one_custom_visualization_role_does_not_replace_the_other_stored_role() {
+        let dark = PaletteColor::rgb(4, 5, 12);
+        let light = PaletteColor::rgb(246, 238, 237);
+        let base_only = VisualPaint::new(VisualizationPalette::parse_saved("#04050c", ""));
+        assert_eq!(base_only.traces[0], dark);
+        assert!(contrast_ratio(base_only.traces[0], base_only.background) >= 3.0);
+        assert_eq!(base_only.rolling_background, DEFAULT_CHART_BACKGROUND);
+        let background_only = VisualPaint::new(VisualizationPalette::parse_saved("", "#f6eeed"));
+        assert_eq!(background_only.background, light);
+        assert_eq!(background_only.rolling_background, light);
+        assert!(background_only.traces.iter().all(|&trace| contrast_ratio(trace, light) >= 3.0));
+        assert_ne!(background_only.traces[0], background_only.traces[1]);
+    }
+
+    #[test]
     fn both_visual_kinds_share_the_same_measured_interest() {
         let mut interests = LiveVisualViews::default();
         PanelKind::Spectrum.add_interest(&mut interests);
@@ -891,7 +1043,7 @@ mod tests {
         }
 
         let service = Arc::new(TestLens::default());
-        let hub = Hub::new(service.clone());
+        let hub = Hub::new(service.clone(), VisualizationPalette::default());
         let notebook = gtk::Notebook::new();
         let spectrum = hub.add(PanelKind::Spectrum);
         let meters = hub.add(PanelKind::Levels);

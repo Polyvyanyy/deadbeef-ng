@@ -74,6 +74,18 @@ impl PaletteColor {
         }
     }
 
+    pub(crate) fn cairo_rgb(self) -> [f64; 3] {
+        let [r, g, b, _] = self.0;
+        [r, g, b].map(|channel| f64::from(channel) / 255.0)
+    }
+
+    pub(crate) fn blend_eighths(self, toward: Self, step: u8) -> Self {
+        let step = u16::from(step.min(8));
+        let [r, g, b, _] = self.0;
+        let shade = |from, to| ((u16::from(from) * (8 - step) + u16::from(to) * step + 4) / 8) as u8;
+        Self::rgb(shade(r, toward.0[0]), shade(g, toward.0[1]), shade(b, toward.0[2]))
+    }
+
     pub(crate) fn gdk(self) -> gdk::RGBA {
         let [r, g, b, a] = self.0.map(|channel| f32::from(channel) / 255.0);
         gdk::RGBA::new(r, g, b, a)
@@ -113,6 +125,8 @@ pub enum SelectionPaletteError {
     IncompleteBars,
     TransparentBars,
     LowContrastBars,
+    TransparentVisualization,
+    LowContrastVisualization,
 }
 
 impl fmt::Display for SelectionPaletteError {
@@ -128,6 +142,8 @@ impl fmt::Display for SelectionPaletteError {
             Self::IncompleteBars => "Choose both bar colors, or use the GTK theme.",
             Self::TransparentBars => "Bar colors must be opaque.",
             Self::LowContrastBars => "Bar fill and track need at least 3:1 contrast.",
+            Self::TransparentVisualization => "Visualization colors must be opaque.",
+            Self::LowContrastVisualization => "Custom visualization base and background need at least 3:1 contrast.",
         })
     }
 }
@@ -197,7 +213,7 @@ fn readable_pair(foreground: PaletteColor, background: PaletteColor) -> bool {
     contrast_ratio(foreground, background) >= 4.5
 }
 
-fn contrast_ratio(foreground: PaletteColor, background: PaletteColor) -> f64 {
+pub(crate) fn contrast_ratio(foreground: PaletteColor, background: PaletteColor) -> f64 {
     let a = foreground.luminance();
     let b = background.luminance();
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
@@ -332,6 +348,70 @@ impl PlaybackBarsPalette {
             }
             _ => Err(SelectionPaletteError::IncompleteBars),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VisualizationColor {
+    #[default]
+    ThemeDefault,
+    /// Render the default for this role while retaining the original stored field.
+    InvalidSaved,
+    Custom(PaletteColor),
+}
+
+impl VisualizationColor {
+    pub fn parse_saved(text: &str) -> Self {
+        match PaletteColor::parse_optional(text) {
+            Ok(None) => Self::ThemeDefault,
+            Ok(Some(color)) if color.0[3] == u8::MAX => Self::Custom(color),
+            _ => Self::InvalidSaved,
+        }
+    }
+
+    pub const fn custom(self) -> Option<PaletteColor> {
+        match self {
+            Self::Custom(color) => Some(color),
+            Self::ThemeDefault | Self::InvalidSaved => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VisualizationPalette {
+    pub base: VisualizationColor,
+    pub background: VisualizationColor,
+}
+
+impl VisualizationPalette {
+    pub fn parse_saved(base: &str, background: &str) -> Self {
+        let selection = Self {
+            base: VisualizationColor::parse_saved(base),
+            background: VisualizationColor::parse_saved(background),
+        };
+        if selection.validate().is_err() {
+            // Two valid individual colors can make an unusable persisted pair.
+            // Keep both original values until the corresponding explicit choices.
+            Self {
+                base: VisualizationColor::InvalidSaved,
+                background: VisualizationColor::InvalidSaved,
+            }
+        } else {
+            selection
+        }
+    }
+
+    pub fn validate(self) -> Result<Self, SelectionPaletteError> {
+        let (base, background) = (self.base.custom(), self.background.custom());
+        if base.into_iter().chain(background).any(|color| color.0[3] != u8::MAX) {
+            return Err(SelectionPaletteError::TransparentVisualization);
+        }
+        if let (Some(base), Some(background)) = (base, background) {
+            if contrast_ratio(base, background) < 3.0 {
+                return Err(SelectionPaletteError::LowContrastVisualization);
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -557,6 +637,37 @@ mod tests {
         assert!(stylesheet(7, PlaylistSelectionPalette::ThemeDefault).is_empty());
         assert!(stylesheet(7, PlaylistSelectionPalette::InvalidSaved).is_empty());
     }
+    #[test]
+    fn visualization_colors_are_independent_and_opaque() {
+        use VisualizationColor::{Custom, InvalidSaved, ThemeDefault};
+        let base = PaletteColor::rgb(245, 214, 74);
+        let background = PaletteColor::rgb(28, 8, 54);
+        assert_eq!(
+            VisualizationPalette::parse_saved("#f5d64a", ""),
+            VisualizationPalette { base: Custom(base), background: ThemeDefault }
+        );
+        assert_eq!(
+            VisualizationPalette::parse_saved("", "#1c0836"),
+            VisualizationPalette { base: ThemeDefault, background: Custom(background) }
+        );
+        assert_eq!(
+            VisualizationPalette::parse_saved("#f5d64a", "#1c083699"),
+            VisualizationPalette { base: Custom(base), background: InvalidSaved }
+        );
+        assert_eq!(
+            VisualizationPalette::parse_saved("darkorange", "#1c0836"),
+            VisualizationPalette { base: InvalidSaved, background: Custom(background) }
+        );
+        assert_eq!(
+            VisualizationPalette::parse_saved("#1c0836", "#1b0836"),
+            VisualizationPalette { base: InvalidSaved, background: InvalidSaved }
+        );
+        assert_eq!(
+            VisualizationPalette { base: Custom(background), background: Custom(background) }.validate(),
+            Err(SelectionPaletteError::LowContrastVisualization)
+        );
+    }
+
     #[test]
     fn bars_require_a_readable_opaque_pair_in_either_direction() {
         assert_eq!(PlaybackBarsPalette::parse_pair("", ""), Ok(PlaybackBarsPalette::ThemeDefault));

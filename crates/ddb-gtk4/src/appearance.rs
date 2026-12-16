@@ -10,7 +10,7 @@ pub(crate) mod palette;
 use palette::{
     attach_bars, BarsSurface, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
     PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
-    SelectionColors, SelectionPaletteError,
+    SelectionColors, SelectionPaletteError, VisualizationColor, VisualizationPalette,
 };
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
@@ -53,6 +53,7 @@ pub(crate) struct AppearancePage {
     selection_palette: SelectionPaletteEditor,
     rows_palette: RowsPaletteEditor,
     bars_palette: BarsPaletteEditor,
+    visualization: VisualizationPaletteEditor,
 }
 
 impl AppearancePage {
@@ -90,6 +91,9 @@ impl AppearancePage {
         let bars_palette = BarsPaletteEditor::new(saved.bar_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         widget.append(&bars_palette.widget);
+        let visualization = VisualizationPaletteEditor::new(saved.visualization_palette);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        widget.append(&visualization.widget);
         Self {
             widget,
             density,
@@ -97,6 +101,7 @@ impl AppearancePage {
             selection_palette,
             rows_palette,
             bars_palette,
+            visualization,
         }
     }
 
@@ -110,6 +115,7 @@ impl AppearancePage {
             selection_palette: self.selection_palette.value()?,
             row_palette: self.rows_palette.value()?,
             bar_palette: self.bars_palette.value()?,
+            visualization_palette: self.visualization.value()?,
         })
     }
 
@@ -126,6 +132,7 @@ impl AppearancePage {
             self.bars_palette.invalid_saved.set(false);
             self.bars_palette.warning.set_visible(false);
         }
+        self.visualization.acknowledge(saved.visualization_palette);
     }
 }
 
@@ -455,6 +462,122 @@ impl BarsPaletteEditor {
             PaletteColor::from_gdk(&self.background.rgba())?,
         )
         .map(PlaybackBarsPalette::Custom)
+    }
+}
+
+struct VisualizationPaletteEditor {
+    widget: gtk::Box,
+    base: VisualizationChoice,
+    background: VisualizationChoice,
+}
+
+impl VisualizationPaletteEditor {
+    fn new(saved: VisualizationPalette) -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        widget.append(&heading("Visualization colors"));
+        let base = VisualizationChoice::new(
+            &widget, "Visualization base color", "Use a custom base color",
+            "Saved base color is invalid. Use the default base or choose a new color.",
+            saved.base, crate::live_visual::DEFAULT_TRACE_COLOR,
+        );
+        let background = VisualizationChoice::new(
+            &widget, "Visualization background", "Use a custom background",
+            "Saved background is invalid. Use the default background or choose a new color.",
+            saved.background, crate::live_visual::DEFAULT_CHART_BACKGROUND,
+        );
+        widget.append(&note(
+            "Save and restart to apply. The base colors the main traces. The background also applies to the rolling spectrogram; its heat colors and the level meters do not change. If needed, the automatic color adjusts to keep a single custom color legible.",
+        ));
+        Self { widget, base, background }
+    }
+
+    fn value(&self) -> Result<VisualizationPalette, SelectionPaletteError> {
+        VisualizationPalette {
+            base: self.base.value()?,
+            background: self.background.value()?,
+        }.validate()
+    }
+
+    fn acknowledge(&self, saved: VisualizationPalette) {
+        self.base.acknowledge(saved.base);
+        self.background.acknowledge(saved.background);
+    }
+}
+
+struct VisualizationChoice {
+    custom: gtk::CheckButton,
+    picker: gtk::ColorDialogButton,
+    invalid_saved: Rc<Cell<bool>>,
+    warning: gtk::Label,
+}
+
+impl VisualizationChoice {
+    fn new(
+        parent: &gtk::Box,
+        title: &str,
+        label: &str,
+        warning: &str,
+        saved: VisualizationColor,
+        default_color: PaletteColor,
+    ) -> Self {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let custom = gtk::CheckButton::with_label(label);
+        let picker = color_picker(title, saved.custom().unwrap_or(default_color));
+        picker.update_property(&[gtk::accessible::Property::Label(title)]);
+        custom.set_active(saved.custom().is_some());
+        picker.set_sensitive(custom.is_active());
+        let reset = gtk::Button::with_label("Use default");
+        let reset_label = format!("Use the default for {title}");
+        reset.update_property(&[gtk::accessible::Property::Label(&reset_label)]);
+        row.append(&custom);
+        row.append(&picker);
+        row.append(&reset);
+        parent.append(&row);
+
+        let invalid_saved = Rc::new(Cell::new(saved == VisualizationColor::InvalidSaved));
+        let warning = note(warning);
+        warning.remove_css_class("dim-label");
+        warning.add_css_class("warning");
+        warning.set_visible(invalid_saved.get());
+        parent.append(&warning);
+
+        let weak_picker = picker.downgrade();
+        custom.connect_toggled(move |toggle| {
+            if let Some(picker) = weak_picker.upgrade() {
+                picker.set_sensitive(toggle.is_active());
+            }
+        });
+        let weak_custom = custom.downgrade();
+        let weak_warning = warning.downgrade();
+        let invalid_for_reset = invalid_saved.clone();
+        reset.connect_clicked(move |_| {
+            invalid_for_reset.set(false);
+            if let Some(custom) = weak_custom.upgrade() {
+                custom.set_active(false);
+            }
+            if let Some(warning) = weak_warning.upgrade() {
+                warning.set_visible(false);
+            }
+        });
+        Self { custom, picker, invalid_saved, warning }
+    }
+
+    fn value(&self) -> Result<VisualizationColor, SelectionPaletteError> {
+        if self.custom.is_active() {
+            return PaletteColor::from_gdk(&self.picker.rgba()).map(VisualizationColor::Custom);
+        }
+        Ok(if self.invalid_saved.get() {
+            VisualizationColor::InvalidSaved
+        } else {
+            VisualizationColor::ThemeDefault
+        })
+    }
+
+    fn acknowledge(&self, saved: VisualizationColor) {
+        if saved != VisualizationColor::InvalidSaved {
+            self.invalid_saved.set(false);
+            self.warning.set_visible(false);
+        }
     }
 }
 
