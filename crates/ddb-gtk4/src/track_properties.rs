@@ -486,6 +486,16 @@ fn dialog(
         .default_width(710)
         .default_height(545)
         .build();
+    let write_in_flight = Rc::new(Cell::new(false));
+    // Check before the close handlers that release the other panes.
+    let close_guard = write_in_flight.clone();
+    window.connect_close_request(move |_| {
+        if close_guard.get() {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let selected = snapshot.entries.len();
     let write_ticket = reviewed_ticket(&snapshot);
@@ -626,6 +636,8 @@ fn dialog(
                 feedback.set_label("No changes to save.");
                 return;
             };
+            write_in_flight.set(true);
+            close.set_sensitive(false);
             button.set_sensitive(false);
             tabs.set_sensitive(false);
             feedback.set_label("Saving tags…");
@@ -634,8 +646,13 @@ fn dialog(
             let tabs = tabs.clone();
             let window = owner.clone();
             let notice = notice.clone();
+            let close = close.clone();
+            let write_in_flight = write_in_flight.clone();
             glib::MainContext::default().spawn_local(async move {
-                match write_feedback(ask(service, request).await, selected) {
+                let result = write_feedback(ask(service, request).await, selected);
+                write_in_flight.set(false);
+                close.set_sensitive(true);
+                match result {
                     WriteFeedback::Complete(message) => {
                         if let Some(notice) = notice.upgrade() {
                             notice.set_label(message);
