@@ -1,6 +1,6 @@
 //! Optimistic authority for an already loaded local session. The final name
 //! check and atomic rename are not a compare-and-swap with an external writer.
-use super::{read_session_bytes, SESSION_LIMIT};
+use super::{finish_session_publish, read_session_bytes, SESSION_LIMIT};
 use ddb_vfs::GuardedLocalDirectory;
 use rustix::fs::{self as linux_fs, Mode, OFlags};
 use std::{
@@ -91,14 +91,11 @@ impl FreshSessionSlot {
         Ok(())
     }
 
-    pub(super) fn create(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-        self.create_checked(write, || Ok(()))
-    }
-
     pub(super) fn create_checked<T>(
         &self,
         write: impl FnOnce(&mut File) -> io::Result<()>,
         check: impl FnOnce() -> io::Result<T>,
+        committed: impl FnOnce(T),
     ) -> io::Result<()> {
         Self::verify_directory(&self.anchor, &self.canonical_anchor, &self.directory)?;
         let mut opened: Option<GuardedLocalDirectory> = None;
@@ -128,10 +125,7 @@ impl FreshSessionSlot {
         // The kernel refuses even a broken symlink here. Only this path is
         // allowed to publish a first-run checkpoint; it never clobbers.
         let guard = check()?;
-        let installed = stage.persist_noclobber(destination);
-        drop(guard);
-        installed?;
-        Ok(())
+        finish_session_publish(stage.persist_noclobber(destination), guard, committed)
     }
 }
 
@@ -243,17 +237,19 @@ impl ExistingSessionSlot {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn replace(
         &self,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.replace_checked(write, || Ok(()))
+        self.replace_checked(write, || Ok(()), |()| ())
     }
 
     pub(super) fn replace_checked<T>(
         &self,
         write: impl FnOnce(&mut File) -> io::Result<()>,
         check: impl FnOnce() -> io::Result<T>,
+        committed: impl FnOnce(T),
     ) -> io::Result<()> {
         self.verify()?;
         if self.observed.links != 1 || self.observed.mode & 0o222 == 0 {
@@ -298,10 +294,7 @@ impl ExistingSessionSlot {
         // The check may take the Core state lock. All traversal, extended
         // metadata checks, serialization and sync have already completed.
         let guard = check()?;
-        let installed = stage.persist(destination);
-        drop(guard);
-        installed?;
-        Ok(())
+        finish_session_publish(stage.persist(destination), guard, committed)
     }
 
     fn authorize_replacement(&self) -> io::Result<Option<Vec<u8>>> {

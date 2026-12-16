@@ -531,6 +531,8 @@ struct State {
     undo: VecDeque<Edit>,
     redo: VecDeque<Edit>,
     closed: bool,
+    exit_cleanup_pending: bool,
+    session_identity: Arc<()>,
     subscribers: Vec<SyncSender<Event>>,
 }
 
@@ -581,6 +583,8 @@ impl State {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             closed: false,
+            exit_cleanup_pending: false,
+            session_identity: Arc::new(()),
             subscribers: Vec::new(),
         }
     }
@@ -749,6 +753,7 @@ impl State {
     }
 
     fn editable(&self, id: PlaylistId) -> io::Result<&Tab> {
+        Player::ensure_open(self)?;
         let tab = self
             .tabs
             .get(&id)
@@ -812,6 +817,10 @@ impl State {
 
     fn seek_generation(&self) -> u64 {
         self.latest_seek.map_or(0, |(generation, _)| generation)
+    }
+
+    fn accept_audio_report(&self, epoch: u64) -> bool {
+        !self.closed && self.playhead.epoch == epoch && self.playhead.entry.is_some()
     }
 
     fn current_cue_intent(&self, plan: &CrossFileCuePrelude) -> bool {
@@ -1988,9 +1997,22 @@ impl Player {
         Ok(())
     }
 
+    /// A sealed normal exit denies both single Core commands and split App
+    /// writes. App callers check this while owning their file-operation barrier.
+    pub fn session_mutations_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     pub fn apply(&self, command: Command) -> io::Result<()> {
         let mut state = self.lock();
-        Self::ensure_open(&state)?;
+        // The same process owner may perform the terminal teardown once,
+        // after the exact saved (or explicitly discarded) session is sealed.
+        // It is not a new user command; try_command still refuses all input.
+        if state.exit_cleanup_pending && matches!(command, Command::Shutdown) {
+            state.exit_cleanup_pending = false;
+        } else {
+            Self::ensure_open(&state)?;
+        }
         if state.apply(command)? {
             state.changed();
         }
@@ -2019,6 +2041,7 @@ impl Player {
 
     pub fn create_tab(&self, title: impl Into<String>) -> io::Result<PlaylistId> {
         let mut state = self.lock();
+        Self::ensure_open(&state)?;
         let id = PlaylistId(state.id()?);
         state.tabs.insert(id, Tab::new(id, title.into()));
         state.active = id;
@@ -2055,6 +2078,7 @@ impl Player {
         id: PlaylistId,
         discard_unsaved: bool,
     ) -> io::Result<()> {
+        Self::ensure_open(state)?;
         let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
         if tab.smart.is_some()
             && state
@@ -2178,6 +2202,7 @@ impl Player {
     fn open_playlist_path(&self, path: PathBuf) -> io::Result<PlaylistId> {
         {
             let mut state = self.lock();
+            Self::ensure_open(&state)?;
             if let Some(id) = Self::activate_bound_playlist(&mut state, &path) {
                 return Ok(id);
             }
@@ -2192,6 +2217,7 @@ impl Player {
         tracks: Vec<Track>,
         file_version: Option<ddb_playlist::PlaylistFileVersion>,
     ) -> io::Result<PlaylistId> {
+        Self::ensure_open(state)?;
         if let Some(id) = Self::activate_bound_playlist(state, &path) {
             return Ok(id);
         }
@@ -2254,6 +2280,7 @@ impl Player {
     /// A requested ID that no longer exists rejects the entire batch.
     pub fn enqueue(&self, entries: &[EntryId]) -> io::Result<()> {
         let mut state = self.lock();
+        Self::ensure_open(&state)?;
         let visible = state
             .tabs
             .values()
@@ -2268,6 +2295,9 @@ impl Player {
 
     pub fn remove_queue_position(&self, position: usize) -> bool {
         let mut state = self.lock();
+        if state.closed {
+            return false;
+        }
         let changed = state.queue.remove(position).is_some();
         if changed {
             state.changed();
@@ -2278,7 +2308,7 @@ impl Player {
     /// Select a stop-after mode without changing playback or its reset policy.
     pub fn set_stop_after(&self, mode: StopAfter) {
         let mut state = self.lock();
-        if state.stop_after != mode {
+        if !state.closed && state.stop_after != mode {
             state.stop_after = mode;
             state.changed();
         }
@@ -2288,7 +2318,7 @@ impl Player {
     /// This runtime policy is not stored in the playback session.
     pub fn set_stop_after_policy(&self, policy: StopAfterPolicy) {
         let mut state = self.lock();
-        if state.stop_after_policy != policy {
+        if !state.closed && state.stop_after_policy != policy {
             state.stop_after_policy = policy;
             state.changed();
         }
@@ -2296,6 +2326,9 @@ impl Player {
 
     pub fn set_all_tabs(&self, enabled: bool) {
         let mut state = self.lock();
+        if state.closed {
+            return;
+        }
         state.all_tabs = enabled;
         state.order.clear();
         state.changed();
@@ -2340,6 +2373,7 @@ impl Player {
         before: Option<EntryId>,
     ) -> io::Result<()> {
         let mut state = self.lock();
+        Self::ensure_open(&state)?;
         let source = state
             .tabs
             .get(&source)
@@ -2418,6 +2452,7 @@ impl Player {
         skip_duplicates: bool,
     ) -> io::Result<()> {
         let mut state = self.lock();
+        Self::ensure_open(&state)?;
         let tab = state
             .tabs
             .get_mut(&id)
@@ -2866,7 +2901,7 @@ impl Player {
 
     pub fn update_playhead(&self, epoch: u64, update: impl FnOnce(&mut Playhead)) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch {
+        if state.closed || state.playhead.epoch != epoch {
             return false;
         }
         let entry = state.playhead.entry;
@@ -2887,7 +2922,7 @@ impl Player {
 
     pub fn report_error(&self, epoch: u64, reason: impl Into<String>) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
+        if !state.accept_audio_report(epoch) {
             return false;
         }
         let Some(current) = state.playhead.entry else {
@@ -2914,7 +2949,7 @@ impl Player {
     /// epoch or an already stopped player is left untouched.
     pub fn report_terminal_error(&self, epoch: u64, reason: impl Into<String>) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch {
+        if !state.accept_audio_report(epoch) {
             return false;
         }
         let Some(current) = state.playhead.entry else {
@@ -3066,8 +3101,7 @@ impl Player {
     /// Unchanged observations are accepted without notifying subscribers.
     pub fn report_signal_path(&self, path: SignalPath) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != path.epoch
-            || state.playhead.entry.is_none()
+        if !state.accept_audio_report(path.epoch)
             || path.source.is_some_and(|format| format.validate().is_err())
             || path
                 .wire
@@ -3128,11 +3162,7 @@ impl Player {
             }
         };
         let mut state = self.lock();
-        if state.playhead.epoch != epoch
-            || state.playhead.entry.is_none()
-            || format.validate().is_err()
-            || !encoding_matches
-        {
+        if !state.accept_audio_report(epoch) || format.validate().is_err() || !encoding_matches {
             return false;
         }
         let mut changed = state.playhead.source_format != Some(format)
@@ -3158,8 +3188,7 @@ impl Player {
     /// This does not change the source format or the playhead's time base.
     pub fn report_wire_format(&self, epoch: u64, format: Option<WireFormat>) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch
-            || state.playhead.entry.is_none()
+        if !state.accept_audio_report(epoch)
             || format.is_some_and(|wire| wire.rate == 0 || wire.channels == 0)
         {
             return false;
@@ -3196,7 +3225,7 @@ impl Player {
         seekable: bool,
     ) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch || state.playhead.entry.is_none() || rate_hz == 0 {
+        if !state.accept_audio_report(epoch) || rate_hz == 0 {
             return false;
         }
         state.failed.clear();
@@ -3242,7 +3271,7 @@ impl Player {
 
     fn report_position_inner(&self, epoch: u64, frames: u64, progressed: bool) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
+        if !state.accept_audio_report(epoch) {
             return false;
         }
         let position = state
@@ -3268,7 +3297,7 @@ impl Player {
 
     pub fn report_ended(&self, epoch: u64) -> bool {
         let mut state = self.lock();
-        if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
+        if !state.accept_audio_report(epoch) {
             return false;
         }
         state.finish_current();

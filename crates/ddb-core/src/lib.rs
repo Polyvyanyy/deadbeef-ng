@@ -618,9 +618,9 @@ mod player;
 mod recent_history;
 pub mod tf;
 
-pub use player::session::SessionCheckpointStale;
 #[cfg(target_os = "linux")]
 pub use player::session::{ExistingSessionSlot, FreshSessionSlot};
+pub use player::session::{SessionCheckpointStale, SessionExitReview};
 pub use player::{
     CrossFileCueCompletion, HistoryEntry, IncomingPlaylist, IncomingPlaylistApplied,
     IncomingPlaylistMode, IncomingPlaylistTarget, LocalRelocationPlan, LocalRelocationRow,

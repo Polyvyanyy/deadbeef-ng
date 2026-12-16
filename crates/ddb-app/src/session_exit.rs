@@ -1,23 +1,29 @@
 //! One owner for the final checkpoint. GTK must run attempts off-thread and
-//! keep the application open during I/O. A written checkpoint is not a
-//! producer seal; this module does not itself authorize closing the window.
+//! keep the application open during I/O. The App caller holds its file
+//! operation barrier; Core authorizes exit only after atomically sealing
+//! further mutations or explicitly discarding the same reviewed state.
 use crate::session_startup::{Notice, SessionSaveError, SessionSaveTarget};
-use ddb_core::Player;
+use ddb_core::{Player, SessionExitReview};
 use std::{
     io,
     sync::{Condvar, Mutex, MutexGuard},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FailureId(u64);
+pub(crate) struct FailureId(pub(crate) u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ExitPermit(pub(crate) u64);
 
 #[derive(Debug)]
 pub(crate) enum ExitAttempt {
     InFlight,
     Rejected,
-    /// Successful checkpoint at the checked Core/FS publication boundary.
-    /// Not a promise that IPC, MPRIS, audio or background editors are closed.
-    Saved,
+    /// The checkpoint was published and mutations sealed (or the exact
+    /// confirmed state was discarded). Acknowledge this permit before close.
+    ExitAuthorized {
+        permit: ExitPermit,
+    },
     NoWrite {
         failure: FailureId,
         notice: Notice,
@@ -36,15 +42,21 @@ enum Phase {
     Ready,
     Staying,
     Working,
-    Failure { id: FailureId, retryable: bool },
-    Saved,
-    Discarded,
+    Failure {
+        id: FailureId,
+        retryable: bool,
+    },
+    Authorized {
+        permit: ExitPermit,
+        acknowledged: bool,
+    },
     FinishedUnattended,
 }
 
 struct State {
     next_id: u64,
     phase: Phase,
+    review: Option<SessionExitReview>,
 }
 
 pub(crate) struct SessionExit {
@@ -62,6 +74,7 @@ impl SessionExit {
             state: Mutex::new(State {
                 next_id: 0,
                 phase: Phase::Ready,
+                review: None,
             }),
             finished: Condvar::new(),
         }
@@ -76,19 +89,21 @@ impl SessionExit {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    /// Run on a blocking worker, not the GTK main context.
+    /// Run on a blocking worker while holding the App file-operation barrier,
+    /// not on the GTK main context. The barrier must be held until this returns.
     pub(crate) fn try_save(&self, player: &Player) -> ExitAttempt {
         self.attempt(player, None)
     }
 
     /// Only the still-displayed failure can authorize a retry. There is
     /// no retry for a deliberately disabled startup or a replaced target.
+    /// The caller owns the same file-operation barrier as for the first attempt.
     pub(crate) fn retry(&self, player: &Player, failure: FailureId) -> ExitAttempt {
         self.attempt(player, Some(failure))
     }
 
     fn attempt(&self, player: &Player, retry: Option<FailureId>) -> ExitAttempt {
-        let id = {
+        let (id, prior_review) = {
             let mut state = self.lock();
             match (state.phase, retry) {
                 (Phase::Working, _) => return ExitAttempt::InFlight,
@@ -107,8 +122,9 @@ impl SessionExit {
             };
             state.next_id = next;
             state.phase = Phase::Working;
-            FailureId(next)
+            (FailureId(next), state.review.take())
         };
+        drop(prior_review);
 
         let (reply, retryable) = match self
             .target
@@ -122,7 +138,12 @@ impl SessionExit {
                 },
                 false,
             ),
-            Some(Ok(())) => (ExitAttempt::Saved, false),
+            Some(Ok(())) => (
+                ExitAttempt::ExitAuthorized {
+                    permit: ExitPermit(id.0),
+                },
+                false,
+            ),
             Some(Err(SessionSaveError::Stale)) => (ExitAttempt::Stale { failure: id }, true),
             #[cfg(target_os = "linux")]
             Some(Err(error @ SessionSaveError::TargetChanged(_))) => {
@@ -131,32 +152,124 @@ impl SessionExit {
             Some(Err(error)) => (ExitAttempt::Failed { failure: id, error }, true),
         };
 
-        self.lock().phase = if matches!(reply, ExitAttempt::Saved) {
-            Phase::Saved
-        } else {
-            Phase::Failure { id, retryable }
+        self.complete(player, id, reply, retryable)
+    }
+
+    fn complete(
+        &self,
+        player: &Player,
+        id: FailureId,
+        reply: ExitAttempt,
+        retryable: bool,
+    ) -> ExitAttempt {
+        let phase = match &reply {
+            ExitAttempt::ExitAuthorized { permit } => Phase::Authorized {
+                permit: *permit,
+                acknowledged: false,
+            },
+            _ => Phase::Failure { id, retryable },
         };
+        let review = if matches!(phase, Phase::Failure { .. }) {
+            Some(player.session_exit_review())
+        } else {
+            None
+        };
+        let mut state = self.lock();
+        state.review = review;
+        state.phase = phase;
+        drop(state);
         self.finished.notify_all();
         reply
     }
 
     pub(crate) fn stay(&self, failure: FailureId) -> bool {
-        self.answer(failure, Phase::Staying)
-    }
-
-    /// The frontend is responsible for an explicit affirmative confirmation.
-    /// A stale dialog, success, pending attempt or exit request alone cannot
-    /// discard this session.
-    pub(crate) fn confirm_discard(&self, failure: FailureId) -> bool {
-        self.answer(failure, Phase::Discarded)
-    }
-
-    fn answer(&self, failure: FailureId, next: Phase) -> bool {
         let mut state = self.lock();
         if !matches!(state.phase, Phase::Failure { id, .. } if id == failure) {
             return false;
         }
-        state.phase = next;
+        state.phase = Phase::Staying;
+        let review = state.review.take();
+        drop(state);
+        drop(review);
+        true
+    }
+
+    /// Call off GTK with the App file-operation barrier after an explicit
+    /// affirmative confirmation. Changes after the displayed failure make
+    /// that confirmation stale; never implicitly discard a newer checkpoint.
+    pub(crate) fn confirm_discard(&self, player: &Player, failure: FailureId) -> ExitAttempt {
+        let (review, retryable) = {
+            let mut state = self.lock();
+            if state.phase == Phase::Working {
+                return ExitAttempt::InFlight;
+            }
+            let Phase::Failure { id, retryable } = state.phase else {
+                return ExitAttempt::Rejected;
+            };
+            if id != failure {
+                return ExitAttempt::Rejected;
+            }
+            let Some(review) = state.review.take() else {
+                return ExitAttempt::Rejected;
+            };
+            state.phase = Phase::Working;
+            (review, retryable)
+        };
+
+        let sealed = player.seal_discarded_session_exit(&review).is_ok();
+        drop(review);
+        if sealed {
+            return self.complete(
+                player,
+                failure,
+                ExitAttempt::ExitAuthorized {
+                    permit: ExitPermit(failure.0),
+                },
+                false,
+            );
+        }
+
+        let new_failure = {
+            let mut state = self.lock();
+            let Some(next) = state.next_id.checked_add(1) else {
+                state.phase = Phase::Staying;
+                drop(state);
+                self.finished.notify_all();
+                return ExitAttempt::Rejected;
+            };
+            state.next_id = next;
+            FailureId(next)
+        };
+        self.complete(
+            player,
+            new_failure,
+            ExitAttempt::Stale {
+                failure: new_failure,
+            },
+            retryable,
+        )
+    }
+
+    pub(crate) fn can_retry(&self, failure: FailureId) -> bool {
+        matches!(self.lock().phase, Phase::Failure { id, retryable: true } if id == failure)
+    }
+
+    /// A success and the actual request to close are separate. A permit from
+    /// a cancelled or already acknowledged window must not close it again.
+    pub(crate) fn acknowledge(&self, permit: ExitPermit) -> bool {
+        let mut state = self.lock();
+        if state.phase
+            != (Phase::Authorized {
+                permit,
+                acknowledged: false,
+            })
+        {
+            return false;
+        }
+        state.phase = Phase::Authorized {
+            permit,
+            acknowledged: true,
+        };
         true
     }
 
@@ -174,7 +287,7 @@ impl SessionExit {
         }
         match state.phase {
             Phase::Ready => state.phase = Phase::FinishedUnattended,
-            Phase::Saved | Phase::Discarded => return Ok(()),
+            Phase::Authorized { .. } => return Ok(()),
             Phase::FinishedUnattended => {
                 return Err(io::Error::other("session exit was already finalized"));
             }
@@ -219,10 +332,49 @@ mod tests {
             panic!("another explicit Quit must show the no-write decision again");
         };
         assert_ne!(first, second);
-        assert!(!exit.confirm_discard(first));
-        assert!(exit.confirm_discard(second));
-        assert!(!exit.confirm_discard(second));
+        assert!(matches!(
+            exit.confirm_discard(&player, first),
+            ExitAttempt::Rejected
+        ));
+        let ExitAttempt::ExitAuthorized { permit } = exit.confirm_discard(&player, second) else {
+            panic!("the explicitly confirmed exact review should close admission");
+        };
+        assert!(matches!(
+            exit.confirm_discard(&player, second),
+            ExitAttempt::Rejected
+        ));
+        assert!(player.session_mutations_closed());
+        assert!(exit.acknowledge(permit));
+        assert!(!exit.acknowledge(permit));
         assert!(exit.finish_unattended(&player).is_ok());
+    }
+
+    #[test]
+    fn edits_after_the_failure_require_a_new_explicit_discard() -> io::Result<()> {
+        let player = Player::new();
+        let exit = SessionExit::new(None, Some(Notice::Unreadable));
+        let ExitAttempt::NoWrite {
+            failure: earlier, ..
+        } = exit.try_save(&player)
+        else {
+            panic!("expected a write-disabled session review");
+        };
+        player.create_tab("newer work")?;
+        let ExitAttempt::Stale { failure: current } = exit.confirm_discard(&player, earlier) else {
+            panic!("can't discard newer work under a previous confirmation");
+        };
+        assert_ne!(earlier, current);
+        assert!(!exit.can_retry(current));
+        assert!(!player.session_mutations_closed());
+        assert!(matches!(
+            exit.confirm_discard(&player, earlier),
+            ExitAttempt::Rejected
+        ));
+        assert!(matches!(
+            exit.confirm_discard(&player, current),
+            ExitAttempt::ExitAuthorized { .. }
+        ));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -236,7 +388,11 @@ mod tests {
             notice,
         } = SessionStartup::load(Some(path.clone()));
         let exit = SessionExit::new(save_target, notice);
-        assert!(matches!(exit.try_save(&player), ExitAttempt::Saved));
+        let ExitAttempt::ExitAuthorized { permit } = exit.try_save(&player) else {
+            panic!("a published checkpoint must seal the player");
+        };
+        assert!(player.session_mutations_closed());
+        assert!(exit.acknowledge(permit));
         std::fs::write(&path, b"updated after the first checkpoint")?;
         exit.finish_unattended(&player)?;
         assert_eq!(std::fs::read(path)?, b"updated after the first checkpoint");

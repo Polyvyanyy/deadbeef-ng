@@ -1,5 +1,5 @@
-//! Immutable session image and exact in-process witness. Does not freeze
-//! producers and does not itself give the UI permission to close.
+//! Immutable session image and exact in-process witness. The final short
+//! publication lock also seals admission after a successful normal Quit.
 use super::*;
 
 #[derive(Debug)]
@@ -13,7 +13,12 @@ impl std::fmt::Display for SessionCheckpointStale {
 
 impl std::error::Error for SessionCheckpointStale {}
 
+/// Opaque exact state at the time of an exit decision. It cannot authorize
+/// discard after significant edits, or in a different player instance.
+pub struct SessionExitReview(SessionCapture);
+
 pub(super) struct SessionCapture {
+    player: Arc<()>,
     tabs: BTreeMap<PlaylistId, Tab>,
     active: PlaylistId,
     queue: VecDeque<EntryId>,
@@ -29,6 +34,7 @@ pub(super) struct SessionCapture {
 impl SessionCapture {
     pub(super) fn capture(state: &State) -> Self {
         Self {
+            player: state.session_identity.clone(),
             tabs: state.tabs.clone(),
             active: state.active,
             queue: state.queue.clone(),
@@ -60,7 +66,8 @@ impl SessionCapture {
     fn matches(&self, state: &State) -> bool {
         // Natural position progress does not change the save intent. A true
         // transport transition, accepted seek, readiness or EOF is different.
-        self.active == state.active
+        Arc::ptr_eq(&self.player, &state.session_identity)
+            && self.active == state.active
             && self.queue == state.queue
             && self.shuffle == state.shuffle
             && self.repeat == state.loop_mode
@@ -206,37 +213,58 @@ fn same_tab(a: &Tab, b: &Tab) -> bool {
         }
 }
 
+fn seal_session_exit(mut state: MutexGuard<'_, State>) {
+    state.closed = true;
+    state.exit_cleanup_pending = true;
+}
+
 impl Player {
-    /// A successful write proves the exact Core checkpoint at publication,
-    /// not that future producer mutations or outside filesystem writes stopped.
+    /// Capture the state displayed by a failed normal-exit confirmation.
+    /// The caller must run this off the GUI context on the same App barrier.
+    pub fn session_exit_review(&self) -> SessionExitReview {
+        SessionExitReview(SessionCapture::capture(&self.lock()))
+    }
+
+    /// Seal the exact reviewed state without performing any write. Only the
+    /// caller owning the App barrier and affirmative Discard may call this.
+    pub fn seal_discarded_session_exit(&self, review: &SessionExitReview) -> io::Result<()> {
+        seal_session_exit(review.0.check(self)?);
+        Ok(())
+    }
+
+    /// A successful write seals the exact checkpoint under its publish lock.
+    /// External filesystem validation is optimistic, not a filesystem CAS.
     #[cfg(target_os = "linux")]
     pub fn save_existing_session_checked(&self, slot: &ExistingSessionSlot) -> io::Result<()> {
-        let capture = SessionCapture::capture(&self.lock());
+        let capture = self.capture_open_session()?;
         let session = capture.encode()?;
         slot.replace_checked(
             |file| stream_session_json(file, &session, SESSION_LIMIT),
             || capture.check(self),
+            seal_session_exit,
         )
     }
 
     #[cfg(target_os = "linux")]
     pub fn save_fresh_session_checked(&self, slot: &FreshSessionSlot) -> io::Result<()> {
-        let capture = SessionCapture::capture(&self.lock());
+        let capture = self.capture_open_session()?;
         let session = capture.encode()?;
         slot.create_checked(
             |file| stream_session_json(file, &session, SESSION_LIMIT),
             || capture.check(self),
+            seal_session_exit,
         )
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn save_session_checked(&self, path: &Path) -> io::Result<()> {
-        let capture = SessionCapture::capture(&self.lock());
+        let capture = self.capture_open_session()?;
         let session = capture.encode()?;
         write_atomic_checked(
             path,
             |file| stream_session_json(file, &session, SESSION_LIMIT),
             || capture.check(self),
+            seal_session_exit,
         )
     }
 }
@@ -296,6 +324,96 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn discarded_review_is_bound_to_the_original_player() -> io::Result<()> {
+        let player = Player::new();
+        let other = Player::new();
+        let review = player.session_exit_review();
+        assert!(other.seal_discarded_session_exit(&review).is_err());
+        assert!(!other.session_mutations_closed());
+        player.seal_discarded_session_exit(&review)?;
+        assert!(player.session_mutations_closed());
+        assert!(player.seal_discarded_session_exit(&review).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn published_checkpoint_blocks_bypass_producers_and_retains_resume_until_cleanup(
+    ) -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = dir.path().join("session.json");
+        let foreign = dir.path().join("bound.json");
+        fs::write(
+            &foreign,
+            ddb_playlist::Format::Json.export(
+                &[ddb_playlist::uri_track("/fixture/bound.flac")],
+                "",
+                false,
+            )?,
+        )?;
+        let player = Player::new();
+        let bound = player.open_playlist(&foreign)?;
+        let (tab, id) = insert(&player)?;
+        assert_eq!(tab, bound);
+        player.apply(Command::PlayEntry(id))?;
+        player.enqueue(&[id])?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 44_100, Some(99_999), true));
+        assert!(player.report_position(epoch, 741));
+        let before = player.snapshot();
+        let history = player.recent_history(16);
+        let slot = FreshSessionSlot::capture(&session)?;
+
+        player.save_fresh_session_checked(&slot)?;
+        assert!(player.session_mutations_closed());
+        for error in [
+            player.create_tab("late").map(|_| ()),
+            player.rename_tab(tab, "late".into()),
+            player.close_tab(tab, true),
+            player.open_playlist(&foreign).map(|_| ()),
+            player.enqueue(&[id]),
+            player.set_playlist_rules(tab, true, true),
+            player.remove_entries(tab, &[id]),
+            player.copy_entries(tab, tab, &[id], None),
+            player.set_autosort(tab, Some("%title%"), true),
+        ] {
+            assert_eq!(error.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(before.queue.as_ref(), &[id]);
+        assert!(!player.remove_queue_position(0));
+        let all_tabs = player.lock().all_tabs;
+        player.set_all_tabs(!all_tabs);
+        assert_eq!(player.lock().all_tabs, all_tabs);
+        assert!(!player.report_ready(epoch, 96_000, None, true));
+        assert!(!player.report_position(epoch, 942));
+        assert!(!player.report_rebased_position(epoch, 100));
+        assert!(!player.report_ended(epoch));
+        assert!(!player.report_error(epoch, "late"));
+        assert!(!player.report_terminal_error(epoch, "late"));
+        assert!(!player.update_playhead(epoch, |_| panic!("sealed report must not run")));
+        assert_eq!(player.try_command(Command::Next), Err(BusyOrClosed::Closed));
+        assert_eq!(player.snapshot().playhead, before.playhead);
+        assert_eq!(player.snapshot().queue.as_ref(), before.queue.as_ref());
+        assert_eq!(player.recent_history(16).len(), history.len());
+
+        let saved = fs::read(&session)?;
+        let restored = Player::load_session(&session)?;
+        assert!(restored.resume_paused()?);
+        assert_eq!(restored.snapshot().playhead.entry, Some(id));
+        assert_eq!(restored.snapshot().playhead.position_frames, 741);
+
+        player.apply(Command::Shutdown)?;
+        assert!(player.apply(Command::Shutdown).is_err());
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(
+            player.save_session(&session).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(fs::read(session)?, saved);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn edit_during_staging_refuses_publication_and_keeps_original_file() -> io::Result<()> {
@@ -313,6 +431,7 @@ mod tests {
                 Ok(())
             },
             || capture.check(&player),
+            seal_session_exit,
         );
         assert!(matches!(
             result,
@@ -320,6 +439,7 @@ mod tests {
         ));
         assert_eq!(fs::read(path)?, bytes);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert!(!player.session_mutations_closed());
         Ok(())
     }
 }

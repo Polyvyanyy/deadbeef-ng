@@ -13,7 +13,7 @@ use std::{
 #[path = "session/close_checkpoint.rs"]
 mod close_checkpoint;
 use close_checkpoint::SessionCapture;
-pub use close_checkpoint::SessionCheckpointStale;
+pub use close_checkpoint::{SessionCheckpointStale, SessionExitReview};
 
 #[cfg(target_os = "linux")]
 #[path = "session/guarded_slot.rs"]
@@ -119,7 +119,12 @@ fn unpack_tracks(value: &serde_json::Value) -> io::Result<Vec<Track>> {
 impl Player {
     pub fn save_session(&self, path: &Path) -> io::Result<()> {
         let session = self.session_checkpoint()?;
-        write_limited_session_json(path, &session, SESSION_LIMIT)
+        write_atomic_checked(
+            path,
+            |file| stream_session_json(file, &session, SESSION_LIMIT),
+            || self.try_admit_session_write(),
+            drop,
+        )
     }
 
     /// Save the existing file authorized at load, not a freshly resolved
@@ -130,7 +135,11 @@ impl Player {
     pub fn save_existing_session_guarded(&self, slot: &ExistingSessionSlot) -> io::Result<()> {
         slot.verify()?;
         let session = self.session_checkpoint()?;
-        slot.replace(|file| stream_session_json(file, &session, SESSION_LIMIT))
+        slot.replace_checked(
+            |file| stream_session_json(file, &session, SESSION_LIMIT),
+            || self.try_admit_session_write(),
+            drop,
+        )
     }
 
     /// Publish an initial Linux checkpoint without overwriting a file that
@@ -138,12 +147,31 @@ impl Player {
     #[cfg(target_os = "linux")]
     pub fn save_fresh_session(&self, slot: &FreshSessionSlot) -> io::Result<()> {
         let session = self.session_checkpoint()?;
-        slot.create(|file| stream_session_json(file, &session, SESSION_LIMIT))
+        slot.create_checked(
+            |file| stream_session_json(file, &session, SESSION_LIMIT),
+            || self.try_admit_session_write(),
+            drop,
+        )
     }
 
     fn session_checkpoint(&self) -> io::Result<Session> {
-        let capture = SessionCapture::capture(&self.lock());
-        capture.encode()
+        self.capture_open_session()?.encode()
+    }
+
+    fn capture_open_session(&self) -> io::Result<SessionCapture> {
+        let state = self.lock();
+        Self::ensure_open(&state)?;
+        Ok(SessionCapture::capture(&state))
+    }
+
+    fn try_admit_session_write(&self) -> io::Result<MutexGuard<'_, State>> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Err(io::Error::other(SessionCheckpointStale)),
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        Self::ensure_open(&state)?;
+        Ok(state)
     }
 
     /// Restore session and per-tab save targets, never start output on load.
@@ -380,6 +408,7 @@ impl Write for SessionWriter<'_> {
     }
 }
 
+#[cfg(test)]
 fn write_limited_session_json(path: &Path, value: &impl Serialize, limit: u64) -> io::Result<()> {
     // Never replace a usable session with one the loader will reject, even
     // if ordinary marks now occupy a larger share of the existing budget.
@@ -406,13 +435,14 @@ pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_atomic_checked(path, write, || Ok(()))
+    write_atomic_checked(path, write, || Ok(()), |()| ())
 }
 
 fn write_atomic_checked<T>(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<T>,
+    committed: impl FnOnce(T),
 ) -> io::Result<()> {
     let path = if path.exists() {
         fs::canonicalize(path)?
@@ -430,10 +460,25 @@ fn write_atomic_checked<T>(
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     let guard = check()?;
-    let published = temp.persist(path);
-    drop(guard);
-    published?;
-    Ok(())
+    finish_session_publish(temp.persist(path), guard, committed)
+}
+
+fn finish_session_publish<T>(
+    published: Result<fs::File, tempfile::PersistError>,
+    guard: T,
+    committed: impl FnOnce(T),
+) -> io::Result<()> {
+    match published {
+        Ok(installed) => {
+            committed(guard);
+            drop(installed);
+            Ok(())
+        }
+        Err(err) => {
+            drop(guard);
+            Err(err.into())
+        }
+    }
 }
 
 fn read_session_bytes(reader: impl Read) -> io::Result<Vec<u8>> {
