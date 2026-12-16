@@ -3199,6 +3199,47 @@ impl Player {
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() || rate_hz == 0 {
             return false;
         }
+        Self::accept_ready(&mut state, rate_hz, length_frames, seekable);
+        true
+    }
+
+    /// Acknowledge readiness for a new seekable plan that may apply deferred
+    /// preferences. The caller has already checked the source and output.
+    /// Unlike generic readiness, a same-epoch Pause (even after Play returned
+    /// it to Buffering), seek, saved resume, or changed exact occurrence must
+    /// not consume the new plan. Rejection leaves Core unchanged.
+    pub fn report_fresh_plan_ready(
+        &self,
+        epoch: u64,
+        entry: EntryId,
+        key: &TrackKey,
+        rate_hz: u32,
+        length_frames: Option<u64>,
+    ) -> bool {
+        let mut state = self.lock();
+        if state.closed
+            || state.playhead.epoch != epoch
+            || state.playhead.entry != Some(entry)
+            || state.playhead.status != PlaybackStatus::Buffering
+            || state.paused_pending
+            || state.restoring_saved
+            || state.playhead.seekable
+            || state.playhead.position_frames != 0
+            || state.latest_seek.is_some()
+            || rate_hz == 0
+            || !state
+                .playing
+                .as_ref()
+                .is_some_and(|row| row.id == entry && &row.track.key == key)
+            || state.entry_matching(entry, key).is_none()
+        {
+            return false;
+        }
+        Self::accept_ready(&mut state, rate_hz, length_frames, true);
+        true
+    }
+
+    fn accept_ready(state: &mut State, rate_hz: u32, length_frames: Option<u64>, seekable: bool) {
         state.failed.clear();
         state.restoring_saved = false;
         if state.playhead.status == PlaybackStatus::Buffering || state.paused_pending {
@@ -3226,7 +3267,6 @@ impl Player {
             state.playhead.status = PlaybackStatus::Playing;
         }
         state.changed();
-        true
     }
 
     pub fn report_position(&self, epoch: u64, frames: u64) -> bool {
@@ -4990,6 +5030,120 @@ mod tests {
         assert_eq!(player.snapshot(), prior);
         player.apply(Command::Redo)?;
         assert_eq!(player.snapshot().tabs[0].entries, initially);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_plan_ready_does_not_consume_pause_in_the_same_epoch() -> io::Result<()> {
+        let (player, _, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        player.enqueue(&[ids[2], ids[1]])?;
+        let before_open_ready = player.snapshot();
+        let epoch = before_open_ready.playhead.epoch;
+        let key = &before_open_ready.playing.as_ref().unwrap().key;
+        assert_eq!(before_open_ready.playhead.status, PlaybackStatus::Buffering);
+
+        // Deterministically place Pause after a plausible worker pre-check
+        // and before the Core acknowledgement takes its lock.
+        player.apply(Command::Pause)?;
+        let paused = player.snapshot();
+        let events = player.subscribe(8);
+        assert_eq!(paused.playhead.epoch, epoch);
+        assert_eq!(paused.playhead.status, PlaybackStatus::Paused);
+        assert!(!player.report_fresh_plan_ready(epoch, ids[0], key, 48_000, Some(96_000)));
+        assert_eq!(player.snapshot(), paused);
+        assert!(events.try_recv().is_err());
+
+        // Play changes the visible state back to Buffering but does not
+        // erase the pending Pause marker from this unready transport.
+        player.apply(Command::Play)?;
+        let toggled = player.snapshot();
+        assert_eq!(toggled.playhead.epoch, epoch);
+        assert_eq!(toggled.playhead.status, PlaybackStatus::Buffering);
+        assert!(!player.report_fresh_plan_ready(epoch, ids[0], key, 48_000, Some(96_000)));
+        assert_eq!(player.snapshot(), toggled);
+
+        // Generic readiness still permits the normal fallback decoder to
+        // become seekable without making a paused plan start playing.
+        player.apply(Command::Pause)?;
+        assert!(player.report_ready(epoch, 44_100, Some(88_200), true));
+        let generic = player.snapshot();
+        assert_eq!(generic.playhead.status, PlaybackStatus::Paused);
+        assert_eq!(generic.playhead.rate_hz, 44_100);
+        assert!(generic.playhead.seekable);
+        assert_eq!(generic.queue.as_ref(), &[ids[2], ids[1]]);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_plan_ready_checks_exact_live_occurrence_key_and_initial_cursor() -> io::Result<()> {
+        let (player, tab, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        player.enqueue(&[ids[2]])?;
+        let buffering = player.snapshot();
+        let epoch = buffering.playhead.epoch;
+        let source = buffering.playing.as_ref().unwrap();
+        let key = &source.key;
+        assert_eq!(&buffering.tabs[0].entries[2].track.key, key);
+
+        assert!(!player.report_fresh_plan_ready(epoch, ids[2], key, 48_000, None));
+        assert!(!player.report_fresh_plan_ready(
+            epoch,
+            ids[0],
+            &buffering.tabs[0].entries[1].track.key,
+            48_000,
+            None,
+        ));
+        assert!(!player.report_fresh_plan_ready(epoch, ids[0], key, 0, None));
+        assert!(!player.report_fresh_plan_ready(epoch.wrapping_add(1), ids[0], key, 48_000, None));
+        assert_eq!(player.snapshot(), buffering);
+
+        assert!(player.report_rebased_position(epoch, 12));
+        let shifted = player.snapshot();
+        assert!(!player.report_fresh_plan_ready(epoch, ids[0], key, 48_000, None));
+        assert_eq!(player.snapshot(), shifted);
+        assert!(player.report_rebased_position(epoch, 0));
+
+        // The already loaded row still has the old key, while a playlist
+        // refresh kept the same occurrence ID but replaced its range.
+        {
+            let mut state = player.lock();
+            let mut replacement = source.as_ref().clone();
+            replacement.key.range.start += 1;
+            state
+                .tabs
+                .get_mut(&tab)
+                .unwrap()
+                .refresh_tracks(&BTreeMap::from([(ids[0], Arc::new(replacement))]));
+            state.changed();
+        }
+        let changed_key = player.snapshot();
+        assert_eq!(&changed_key.playing.as_ref().unwrap().key, key);
+        assert!(!player.report_fresh_plan_ready(epoch, ids[0], key, 48_000, None));
+        assert_eq!(player.snapshot(), changed_key);
+
+        player.apply(Command::PlayEntry(ids[2]))?;
+        let fresh = player.snapshot();
+        let fresh_epoch = fresh.playhead.epoch;
+        let events = player.subscribe(8);
+        assert!(player.report_fresh_plan_ready(fresh_epoch, ids[2], key, 48_000, Some(96_000)));
+        let ready = player.snapshot();
+        assert_eq!(ready.playhead.status, PlaybackStatus::Playing);
+        assert_eq!(ready.playhead.rate_hz, 48_000);
+        assert_eq!(ready.playhead.length_frames, Some(96_000));
+        assert!(ready.playhead.seekable);
+        assert_eq!(ready.queue, fresh.queue);
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Changed {
+                version: ready.version
+            })
+        );
+        player.apply(Command::Seek {
+            epoch: fresh_epoch,
+            target: SeekTarget::AbsoluteFrames(0),
+        })?;
+        assert!(!player.report_fresh_plan_ready(fresh_epoch, ids[2], key, 48_000, None));
         Ok(())
     }
 
