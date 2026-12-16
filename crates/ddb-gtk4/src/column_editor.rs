@@ -1,7 +1,8 @@
 use crate::{
     layout::ColumnChange,
     playlist::{
-        Alignment, Column, ARTIST_ALBUM_FORMAT, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT, MAX_COLUMNS,
+        Alignment, Column, ARTIST_ALBUM_FORMAT, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT,
+        MAX_COLUMNS,
     },
 };
 use gtk::{gdk, glib, prelude::*};
