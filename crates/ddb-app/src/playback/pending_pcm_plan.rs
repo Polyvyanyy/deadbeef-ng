@@ -245,6 +245,79 @@ impl Control {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "null-output")]
+    #[test]
+    fn saved_format_pair_is_published_only_for_the_exact_running_context() -> io::Result<()> {
+        use crate::preferences::Settings;
+        use ddb_cli::Output;
+        use ddb_core::config::Preferences;
+        use ddb_gtk4::files::{DitherSetting, PcmPrecisionOverride, PcmRateSetting};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preferences.json");
+        let mut startup = Preferences::default();
+        startup.set(Some("output"), "backend", "null".into());
+        startup.save(&path)?;
+        let initial = PcmFormatRequest {
+            rate: PcmRatePolicy::Original,
+            precision: PcmPrecisionPolicy::default(),
+        };
+        let (sender, _) = channel(initial);
+        let settings = Settings::new(path.clone(), Output::Null)
+            .with_dsp_startup_context(&startup, true)
+            .with_next_pcm_plan(Some(sender.clone()), true);
+
+        let mut draft = settings.load()?.values;
+        draft.pcm_rate = PcmRateSetting::Fixed(96_000);
+        draft.pcm_precision.override_precision = Some(PcmPrecisionOverride::S24);
+        let saved = settings.save_report(draft.clone(), false)?;
+        assert!(saved
+            .effects
+            .footer(None)
+            .contains("next eligible new PCM stream"));
+        let target = sender.0.lock().unwrap().target;
+        assert_eq!(target.rate, PcmRatePolicy::Fixed(96_000));
+        assert_eq!(
+            target.precision.override_precision,
+            Some(ddb_audio::PcmPrecision::S24)
+        );
+
+        let mut invalid = draft.clone();
+        invalid.pcm_rate = PcmRateSetting::Fixed(0);
+        assert!(settings.save_report(invalid, false).is_err());
+        assert_eq!(sender.0.lock().unwrap().target, target);
+
+        // An intervening non-PCM intent cannot forward a staged format
+        // to a different context. The exact startup context can requeue it.
+        let mut foreign_context = draft.clone();
+        foreign_context.dsp.dither = DitherSetting::Tpdf;
+        let foreign = settings.save_report(foreign_context, false)?;
+        assert!(!foreign
+            .effects
+            .footer(None)
+            .contains("next eligible new PCM stream"));
+        assert_eq!(sender.0.lock().unwrap().target, initial);
+        let restored = settings.save_report(draft.clone(), false)?;
+        assert!(restored
+            .effects
+            .footer(None)
+            .contains("next eligible new PCM stream"));
+        assert_eq!(sender.0.lock().unwrap().target, target);
+
+        let (restricted, _) = channel(initial);
+        let cli_settings = Settings::new(path, Output::Null)
+            .with_dsp_startup_context(&startup, false)
+            .with_next_pcm_plan(Some(restricted.clone()), false);
+        draft.pcm_rate = PcmRateSetting::Fixed(48_000);
+        assert!(!cli_settings
+            .save_report(draft, false)?
+            .effects
+            .footer(None)
+            .contains("next eligible new PCM stream"));
+        assert_eq!(restricted.0.lock().unwrap().target, initial);
+        Ok(())
+    }
+
     fn original() -> PcmFormatRequest {
         PcmFormatRequest {
             rate: PcmRatePolicy::Original,

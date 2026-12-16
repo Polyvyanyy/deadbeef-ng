@@ -2441,7 +2441,7 @@ mod gtk_settings {
             };
             let after = self.snapshot(&prefs, false).values;
             let after_precision = pcm_precision_policy(&prefs).ok();
-            let live_key = if self.next_pcm_plan.is_some() {
+            let live_key: fn(&LiveContext) -> LiveContext = if self.next_pcm_plan.is_some() {
                 LiveContext::without_pcm_format
             } else {
                 LiveContext::without_widening
@@ -2533,7 +2533,7 @@ mod gtk_settings {
                 let changed_format =
                     prior_context.as_ref().map(format) != saved_context.as_ref().map(format);
                 let published = mailbox.publish(proposed);
-                if proposed.is_some() && matches!(published, Ok(Publication::Deferred)) {
+                if proposed.is_some() && matches!(published.as_ref(), Ok(Publication::Deferred)) {
                     effects.forced_depth = changed_widening
                         && after_precision.is_some_and(|p| p.override_precision.is_some());
                     effects.next_widening = changed_widening && !effects.forced_depth;
