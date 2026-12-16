@@ -499,6 +499,58 @@ mod tests {
     }
 
     #[test]
+    fn relocation_history_keeps_same_source_tags_and_the_latest_saved_binding() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let from = root.join("old");
+        let to = root.join("new");
+        fs::create_dir(&to)?;
+        fs::write(to.join("a.flac"), FLAC)?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let stable = root.join("untouched/dsf.dsf");
+        insert(&player, tab, &[from.join("a.flac"), stable])?;
+        let saved = root.join("playlist.json");
+        player.save_playlist(tab, Some(&saved), false, false)?;
+        let plan = player.preview_local_relocation(all(&player), &from, &to)?;
+        assert_eq!(player.apply_local_relocation(&plan)?, 1);
+
+        let snapshot = player.snapshot();
+        let row = &snapshot.tabs[0].entries[1];
+        let tags = TagMap::from([("title".into(), vec!["same file's new tags".into()])]);
+        assert_eq!(
+            player.refresh_tags_for_entries_checked(
+                tab,
+                snapshot.tabs[0].revision,
+                &[(row.id, row.track.clone(), tags.clone())],
+            )?,
+            1
+        );
+        player.apply(Command::Undo)?;
+        let undone = player.snapshot();
+        assert_eq!(
+            undone.tabs[0].entries[0].track.key.uri,
+            from.join("a.flac").to_str().unwrap()
+        );
+        assert_eq!(undone.tabs[0].entries[1].track.tags, tags);
+        assert!(player.playlist_dirty(tab)?);
+
+        // A Save at the same playlist pathname now records the new URI
+        // baseline. Undo and Redo must not restore the older save binding.
+        player.apply(Command::Redo)?;
+        player.save_playlist(tab, None, false, false)?;
+        let bytes = fs::read(&saved)?;
+        assert!(!player.playlist_dirty(tab)?);
+        player.apply(Command::Undo)?;
+        assert!(player.playlist_dirty(tab)?);
+        player.apply(Command::Redo)?;
+        assert!(!player.playlist_dirty(tab)?);
+        assert_eq!(player.snapshot().tabs[0].entries[1].track.tags, tags);
+        assert_eq!(fs::read(&saved)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn refuses_missing_wrong_replaced_and_stale_destinations_without_partial_edits(
     ) -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
