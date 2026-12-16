@@ -300,6 +300,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::AnalyzeTrackGainBatch { .. }
                 | FileRequest::PreviewLegacyReplayGain { .. }
                 | FileRequest::LibraryRevision
+                | FileRequest::LibraryRescan
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
                 | FileRequest::SmartPlaylistApply { .. }
@@ -961,6 +962,25 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         self.live_dsp.is_some()
                             && target.status == ddb_core::PlaybackStatus::Playing,
                     )?;
+                    #[cfg(feature = "medialib")]
+                    let saved = {
+                        let mut saved = saved;
+                        if let Some((roots, follow_links)) =
+                            saved.effects.library_scan_configuration.take()
+                        {
+                            if let Some(library) = &self.library {
+                                saved.effects.library_refresh_notice =
+                                    match library.apply_saved_scan_configuration(roots, follow_links) {
+                                        Ok(true) => Some("Media Library rescan requested.".into()),
+                                        Ok(false) => None,
+                                        Err(error) => Some(format!(
+                                            "Media Library settings were saved, but refresh was not scheduled: {error}"
+                                        )),
+                                    };
+                            }
+                        }
+                        saved
+                    };
                     p.set_stop_after_policy(stop_after);
                     #[cfg(feature = "sleep-inhibition")]
                     if let Some(enabled) = &self.sleep_enabled {
@@ -1164,7 +1184,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("media library is unavailable"))?;
                     return Ok(FileReply::LibraryGroups(
-                        library.groups(albums, &filter, offset),
+                        library.groups(albums, &filter, offset)?,
                     ));
                 }
                 #[cfg(feature = "medialib")]

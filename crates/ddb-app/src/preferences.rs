@@ -1366,6 +1366,12 @@ mod gtk_settings {
     pub(crate) struct SaveEffects {
         immediate: Vec<&'static str>,
         incoming: bool,
+        #[cfg(feature = "medialib")]
+        pub(crate) library_scan_configuration: Option<(Vec<PathBuf>, bool)>,
+        #[cfg(feature = "medialib")]
+        pub(crate) library_refresh_notice: Option<String>,
+        #[cfg(feature = "medialib")]
+        library_startup_scan_changed: bool,
         resume: bool,
         next_widening: bool,
         forced_depth: bool,
@@ -1387,6 +1393,15 @@ mod gtk_settings {
             }
             if self.incoming {
                 append("Incoming files settings apply to future opens.");
+            }
+            #[cfg(feature = "medialib")]
+            {
+                if let Some(notice) = &self.library_refresh_notice {
+                    append(notice);
+                }
+                if self.library_startup_scan_changed {
+                    append("The automatic startup scan preference is saved for a future launch.");
+                }
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
@@ -2451,18 +2466,22 @@ mod gtk_settings {
             ) {
                 effects.restart.push("network");
             }
-            if (
-                before.library_enabled,
-                before.library_roots,
-                before.scan_library_on_startup,
-                before.follow_library_links,
-            ) != (
-                after.library_enabled,
-                after.library_roots,
-                after.scan_library_on_startup,
-                after.follow_library_links,
-            ) {
-                effects.restart.push("media library");
+            #[cfg(feature = "medialib")]
+            {
+                let activation_changed = before.library_enabled != after.library_enabled;
+                if activation_changed {
+                    effects.restart.push("media library enablement");
+                }
+                effects.library_startup_scan_changed =
+                    before.scan_library_on_startup != after.scan_library_on_startup;
+                if after.library_enabled
+                    && (activation_changed
+                        || before.library_roots != after.library_roots
+                        || before.follow_library_links != after.follow_library_links)
+                {
+                    effects.library_scan_configuration =
+                        Some((after.library_roots.clone(), after.follow_library_links));
+                }
             }
             if (before.notifications, before.notification_templates)
                 != (after.notifications, after.notification_templates)
