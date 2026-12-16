@@ -918,9 +918,24 @@ impl Form {
         };
         // Changing the list selection to reflect typed text must never rewrite
         // the explicit ID back to System default.
+        if self.devices.selected() != selected {
+            self.updating.set(true);
+            self.devices.set_selected(selected);
+            self.updating.set(false);
+        }
+    }
+
+    fn set_device_from_picker(&self, id: &str) {
+        if self.device.text().as_str() == id {
+            return;
+        }
+        // GTK replaces Entry text by deleting then inserting. While applying
+        // a dropdown choice, don't let an intermediate text signal change
+        // the dropdown back to Default and re-emit its selected notification.
         self.updating.set(true);
-        self.devices.set_selected(selected);
+        self.device.set_text(id);
         self.updating.set(false);
+        self.sync_dsd(true);
     }
 
     fn devices(self: &Rc<Self>) {
@@ -941,7 +956,7 @@ impl Form {
             let Some(form) = weak.upgrade() else {
                 return;
             };
-            if form.sequence.get() != generation {
+            if form.sequence.get() != generation || form.backend() != backend {
                 return;
             }
             form.updating.set(true);
@@ -1239,8 +1254,10 @@ fn build(
         }
     });
     let weak = Rc::downgrade(&form);
-    device.connect_changed(move |_| {
-        if let Some(form) = weak.upgrade() {
+    // Observe the final property value, not the intermediate Editable
+    // changed emissions from removal and insertion in set_text().
+    device.connect_notify_local(Some("text"), move |_, _| {
+        if let Some(form) = weak.upgrade().filter(|form| !form.updating.get()) {
             form.sync_device_picker();
             form.sync_dsd(true);
         }
@@ -1259,17 +1276,21 @@ fn build(
         if form.updating.get() {
             return;
         }
-        match picker.selected() {
-            DEFAULT_DEVICE => form.device.set_text(""),
+        let id = match picker.selected() {
+            DEFAULT_DEVICE => Some(String::new()),
             MANUAL_DEVICE => {
                 form.device.grab_focus();
+                None
             }
-            n if n >= NAMED_DEVICES && n != gtk::INVALID_LIST_POSITION => {
-                if let Some(choice) = form.listed.borrow().get((n - NAMED_DEVICES) as usize) {
-                    form.device.set_text(&choice.id);
-                }
-            }
-            _ => {}
+            n if n >= NAMED_DEVICES && n != gtk::INVALID_LIST_POSITION => form
+                .listed
+                .borrow()
+                .get((n - NAMED_DEVICES) as usize)
+                .map(|choice| choice.id.clone()),
+            _ => None,
+        };
+        if let Some(id) = id {
+            form.set_device_from_picker(&id);
         }
     });
 
@@ -1484,7 +1505,23 @@ mod tests {
     impl FileControl for PrefService {
         fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
             match request {
-                FileRequest::PreferencesDevices { .. } => Ok(FileReply::PreferencesDevices(vec![])),
+                FileRequest::PreferencesDevices { backend } => {
+                    let choices = if backend == AudioBackend::PipeWire {
+                        [
+                            ("alsa_output.synthetic.picker", "Synthetic Pro Audio"),
+                            ("hw:CARD=SyntheticPicker,DEV=0", "Synthetic ALSA ID"),
+                        ]
+                        .into_iter()
+                        .map(|(id, label)| DeviceChoice {
+                            id: id.into(),
+                            label: label.into(),
+                        })
+                        .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(FileReply::PreferencesDevices(choices))
+                }
                 FileRequest::PreferencesSave(values) => {
                     *self.saved.lock().unwrap() = Some(*values);
                     Ok(FileReply::Done)
@@ -1725,6 +1762,47 @@ mod tests {
         assert_eq!(mode.selected(), 0);
         backend.set_selected(1);
         assert!(!mode.is_sensitive(), "a backend alone is not a device");
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !listed_devices.is_sensitive() {
+            context.iteration(false);
+            assert!(
+                Instant::now() < deadline,
+                "synthetic device list did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first_named = "alsa_output.synthetic.picker";
+        let second_named = "hw:CARD=SyntheticPicker,DEV=0";
+        listed_devices.set_selected(NAMED_DEVICES);
+        assert_eq!(target.text(), first_named);
+        mode.set_selected(2);
+        verified.set_active(true);
+        for (index, id) in [
+            (NAMED_DEVICES + 1, second_named),
+            (NAMED_DEVICES, first_named),
+        ]
+        .into_iter()
+        .cycle()
+        .take(20)
+        {
+            // b6 re-reads the picker during the empty intermediate Entry text.
+            // A regression here can prevent this synchronous GTK call returning.
+            listed_devices.set_selected(index);
+            assert_eq!(listed_devices.selected(), index);
+            assert_eq!(target.text(), id);
+            assert_eq!(
+                mode.selected(),
+                2,
+                "valid draft route must not transiently reset"
+            );
+            assert!(verified.is_visible() && !verified.is_active());
+        }
+        assert!(service.saved.lock().unwrap().is_none());
+        listed_devices.set_selected(DEFAULT_DEVICE);
+        assert!(target.text().is_empty());
+        assert!(!mode.is_sensitive() && !verified.is_active());
+        assert_eq!(mode.selected(), 0);
         target.set_text("@DEFAULT_AUDIO_SINK@");
         assert!(
             !mode.is_sensitive(),
