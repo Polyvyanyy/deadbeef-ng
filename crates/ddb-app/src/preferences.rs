@@ -1090,6 +1090,67 @@ mod gtk_settings {
         Ok(())
     }
 
+    const TAB_PALETTE: &str = "tab_palette";
+
+    fn tab_palette(prefs: &Preferences) -> ddb_gtk4::files::PlaylistTabsPalette {
+        use ddb_gtk4::files::PlaylistTabsPalette as Palette;
+        let Some(saved) = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(TAB_PALETTE))
+        else {
+            return Palette::ThemeDefault;
+        };
+        let Some(group) = saved.as_array().filter(|values| values.len() == 5) else {
+            return Palette::InvalidSaved;
+        };
+        let [Some(bg), Some(selected_bg), Some(fg), Some(selected_fg), Some(playing_fg)] = [
+            group[0].as_str(),
+            group[1].as_str(),
+            group[2].as_str(),
+            group[3].as_str(),
+            group[4].as_str(),
+        ] else {
+            return Palette::InvalidSaved;
+        };
+        match Palette::parse_group(bg, selected_bg, fg, selected_fg, playing_fg) {
+            Ok(palette @ Palette::Custom(_)) => palette,
+            _ => Palette::InvalidSaved,
+        }
+    }
+
+    fn store_tab_palette(
+        prefs: &mut Preferences,
+        palette: ddb_gtk4::files::PlaylistTabsPalette,
+    ) -> io::Result<()> {
+        use ddb_gtk4::files::PlaylistTabsPalette as Palette;
+        match palette {
+            Palette::ThemeDefault => {
+                if let Some(appearance) = prefs.components.get_mut("appearance") {
+                    appearance.remove(TAB_PALETTE);
+                }
+            }
+            Palette::InvalidSaved if tab_palette(prefs) == Palette::InvalidSaved => {}
+            Palette::InvalidSaved => return Err(error("Reload changed playlist tab colors")),
+            Palette::Custom(colors) => prefs.set(
+                Some("appearance"),
+                TAB_PALETTE,
+                vec![
+                    colors.background().canonical_hex(),
+                    colors.selected_background().canonical_hex(),
+                    colors.foreground().canonical_hex(),
+                    colors.selected_foreground().canonical_hex(),
+                    colors
+                        .playing_foreground()
+                        .map(|value| value.canonical_hex())
+                        .unwrap_or_default(),
+                ]
+                .into(),
+            ),
+        }
+        Ok(())
+    }
+
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
         let playlist_density = settings
@@ -1110,6 +1171,7 @@ mod gtk_settings {
             row_palette: row_palette(prefs),
             bar_palette: bar_palette(prefs),
             visualization_palette: visualization_palette(prefs),
+            tab_palette: tab_palette(prefs),
         }
     }
 
@@ -1150,11 +1212,18 @@ mod gtk_settings {
         Eligible(crate::dsp_live::Replacement),
     }
 
-    type LiveContext = [Option<std::collections::BTreeMap<String, serde_json::Value>>; 4];
+    type LiveContext = [Option<std::collections::BTreeMap<String, serde_json::Value>>; 6];
 
     fn live_context(prefs: &Preferences) -> LiveContext {
-        ["output", "replaygain", "device_profiles", "dsd_pcm"]
-            .map(|component| prefs.components.get(component).cloned())
+        [
+            "output",
+            "replaygain",
+            "device_profiles",
+            "dsd_pcm",
+            PCM_RATE_COMPONENT,
+            PCM_PRECISION_COMPONENT,
+        ]
+        .map(|component| prefs.components.get(component).cloned())
     }
 
     pub struct Settings {
@@ -1658,6 +1727,7 @@ mod gtk_settings {
             store_row_palette(&mut prefs, values.appearance.row_palette)?;
             store_bar_palette(&mut prefs, values.appearance.bar_palette)?;
             store_visualization_palette(&mut prefs, values.appearance.visualization_palette)?;
+            store_tab_palette(&mut prefs, values.appearance.tab_palette)?;
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),

@@ -451,7 +451,8 @@ mod tests {
         let filter = "shared caption";
         let (_, tracks) = library.folder_tracks(&root, &folder, "", revision, 0)?;
         assert_eq!(tracks.len(), 2, "direct tracks only");
-        assert_eq!(tracks[0].title, tracks[1].title);
+        assert_eq!(tracks[0].title, "10. Shared caption");
+        assert_eq!(tracks[1].title, "2. Shared caption");
         assert_ne!(tracks[0].key, tracks[1].key);
         let (_, more) = library.folder_tracks(&root, &folder, filter, revision, 1)?;
         assert_eq!(more, tracks[1..]);
