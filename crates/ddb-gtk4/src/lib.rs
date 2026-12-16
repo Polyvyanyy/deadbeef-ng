@@ -108,6 +108,54 @@ pub fn run_with_desktop_settings(
     appearance: files::AppearanceSettings,
     shortcuts: Vec<hotkeys::HotkeyBinding>,
 ) -> glib::ExitCode {
+    run_with_session_notice(control, stop, raise, files, appearance, shortcuts, None)
+}
+
+/// Why this run cannot automatically save a session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionStartupNotice {
+    Unreadable,
+    LocationUnavailable,
+}
+
+fn session_notice_banner(notice: SessionStartupNotice) -> gtk::Box {
+    let text = match notice {
+        SessionStartupNotice::Unreadable => {
+            "The saved session could not be opened. Session autosave is disabled for this run. The saved session will not be replaced."
+        }
+        SessionStartupNotice::LocationUnavailable => {
+            "The session location is unavailable. Session autosave is disabled for this run."
+        }
+    };
+    let banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    banner.add_css_class("warning");
+    banner.set_margin_start(8);
+    banner.set_margin_end(8);
+    banner.set_margin_top(4);
+    banner.set_margin_bottom(4);
+    let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    icon.set_valign(gtk::Align::Start);
+    let label = gtk::Label::new(Some(&format!(
+        "{text} To keep a playlist, use File → Save playlist as…"
+    )));
+    label.set_wrap(true);
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    banner.append(&icon);
+    banner.append(&label);
+    banner
+}
+
+/// Run the desktop with a persistent warning for a temporary startup session.
+pub fn run_with_session_notice(
+    control: Arc<dyn Control>,
+    stop: Arc<AtomicBool>,
+    raise: Arc<AtomicBool>,
+    files: Option<Arc<dyn files::FileControl>>,
+    appearance: files::AppearanceSettings,
+    shortcuts: Vec<hotkeys::HotkeyBinding>,
+    session_notice: Option<SessionStartupNotice>,
+) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
         eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
         return glib::ExitCode::FAILURE;
@@ -172,6 +220,9 @@ pub fn run_with_desktop_settings(
             }
         }
         panel.append(&chrome::menu(&window, &control, files.as_deref()));
+        if let Some(notice) = session_notice {
+            panel.append(&session_notice_banner(notice));
+        }
         hotkeys.install(&window, control.clone());
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);

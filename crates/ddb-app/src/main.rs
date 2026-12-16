@@ -47,6 +47,7 @@ mod relocation;
 mod remote;
 #[cfg(feature = "gtk4")]
 mod replaygain_write;
+mod session_startup;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
 #[cfg(feature = "sleep-inhibition")]
@@ -267,17 +268,13 @@ fn run(
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
     let (selected, audio_options, device_profile, output_binding) =
         preferences::runtime_audio_setup(selection, device.as_deref(), &prefs)?;
-    let (player, state_path) = match state_path {
-        Some(path) => match Player::load_session(&path) {
-            Ok(player) => (player, Some(path)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (Player::new(), Some(path)),
-            Err(err) => {
-                eprintln!("deadbeef-rs: session wasn't loaded: {err}");
-                (Player::new(), None)
-            }
-        },
-        None => (Player::new(), None),
-    };
+    let session_startup::SessionStartup {
+        player,
+        save_path: state_path,
+        notice: session_notice,
+    } = session_startup::SessionStartup::load(state_path);
+    #[cfg(not(feature = "gtk4"))]
+    let _ = session_notice;
     let player = Arc::new(player);
     player.set_stop_after_policy(preferences::stop_after_policy(&prefs));
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
@@ -416,13 +413,21 @@ fn run(
                 front
             };
             let front = Arc::new(front);
-            let code = ddb_gtk4::run_with_desktop_settings(
+            let code = ddb_gtk4::run_with_session_notice(
                 player.clone(),
                 stop.clone(),
                 raise,
                 Some(front),
                 preferences::appearance_settings(&prefs),
                 preferences::shortcut_settings(&prefs).bindings,
+                session_notice.map(|notice| match notice {
+                    session_startup::Notice::Unreadable => {
+                        ddb_gtk4::SessionStartupNotice::Unreadable
+                    }
+                    session_startup::Notice::LocationUnavailable => {
+                        ddb_gtk4::SessionStartupNotice::LocationUnavailable
+                    }
+                }),
             );
             if code.value() == 0 {
                 Ok(())
