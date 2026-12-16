@@ -9,6 +9,7 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct PlaylistSnapshot {
     pub tab: Option<PlaylistId>,
+    pub revision: Option<u64>,
     pub entries: Arc<[Entry]>,
     pub name: Arc<str>,
 }
@@ -92,12 +93,18 @@ impl PlaylistModel {
     }
 
     pub(crate) fn replace_tab(&self, tab: &TabSnapshot) {
-        self.replace_source(Some(tab.id), tab.entries.clone(), &tab.title);
+        self.replace_source(
+            Some((tab.id, tab.revision)),
+            tab.entries.clone(),
+            &tab.title,
+        );
     }
 
-    fn replace_source(&self, tab: Option<PlaylistId>, rows: Arc<[Entry]>, name: &str) {
+    fn replace_source(&self, identity: Option<(PlaylistId, u64)>, rows: Arc<[Entry]>, name: &str) {
+        let (tab, revision) = identity.unzip();
         let mut source = self.imp().source.borrow_mut();
         if tab == source.tab
+            && revision == source.revision
             && (Arc::ptr_eq(&rows, &source.entries) || rows.is_empty() && source.entries.is_empty())
             && &*source.name == name
         {
@@ -106,6 +113,7 @@ impl PlaylistModel {
         let len = source.entries.len().try_into().unwrap_or(u32::MAX);
         *source = PlaylistSnapshot {
             tab,
+            revision,
             entries: rows,
             name: name.into(),
         };

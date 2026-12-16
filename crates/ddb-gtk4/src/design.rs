@@ -499,6 +499,13 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                             Ok(())
                         },
                     );
+                    crate::header_sort::install(
+                        &pane,
+                        &settings.columns,
+                        &view.model,
+                        view.player.clone(),
+                        view.notice.upgrade().as_ref(),
+                    );
                     if let Some(clipboard) = &view.clipboard {
                         let weak = Rc::downgrade(view);
                         let list = pane.view.downgrade();

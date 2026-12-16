@@ -45,6 +45,8 @@ fn is_default_grouped(value: &bool) -> bool {
 pub struct Column {
     pub title: String,
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_format: Option<String>,
     /// This column displays a playback icon instead of evaluating a title format.
     #[serde(default)]
     pub playback_marker: bool,
@@ -73,6 +75,7 @@ impl Default for PlaylistSettings {
         let column = |title: &str, format: &str, right_aligned, expand| Column {
             title: title.into(),
             format: format.into(),
+            sort_format: None,
             playback_marker: false,
             right_aligned,
             center_aligned: false,
@@ -202,6 +205,23 @@ impl Column {
         Ok(changed)
     }
 
+    pub(crate) fn with_sort_format(mut self, value: &str) -> Result<Self, &'static str> {
+        self.sort_format = (!value.trim().is_empty()).then(|| value.to_owned());
+        self.validate_content()?;
+        Ok(self)
+    }
+
+    pub(crate) fn sort_expression(&self) -> Option<&str> {
+        (!self.is_playback_marker())
+            .then(|| {
+                self.sort_format
+                    .as_deref()
+                    .filter(|source| !source.trim().is_empty())
+                    .unwrap_or(&self.format)
+            })
+            .filter(|source| !source.trim().is_empty())
+    }
+
     fn validate_content(&self) -> Result<(), &'static str> {
         if self.title.trim().is_empty() {
             return Err("Enter a column title.");
@@ -214,6 +234,9 @@ impl Column {
         }
         if !self.is_playback_marker() {
             compile(&self.format)?;
+            if let Some(format) = &self.sort_format {
+                compile(format).map_err(|_| "Invalid or overlong column sort format.")?;
+            }
         }
         Ok(())
     }
@@ -1596,6 +1619,14 @@ impl PlaylistPane {
         projection.apply_startup_mark(view, &selection);
     }
 
+    pub(crate) fn projects_snapshot(view: &gtk::ListView, source: &PlaylistSnapshot) -> bool {
+        let Some((_, projection)) = Self::visible_selection(view, &source.entries) else {
+            return false;
+        };
+        let data = projection.results();
+        source.tab == data.source.tab && source.revision == data.source.revision
+    }
+
     fn visible_selection(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
@@ -1834,6 +1865,7 @@ mod tests {
     fn groups_by_key_and_uses_majority_label_without_merging_separated_runs() {
         let source = PlaylistSnapshot {
             tab: None,
+            revision: None,
             name: "Testing".into(),
             entries: vec![
                 row(1, "Studio", "2010", Some(1500)),
@@ -1913,7 +1945,146 @@ mod tests {
             .edited("Title", "%title%", Alignment::Left)
             .is_err());
         assert_eq!(edit("Spacer", "").unwrap().format, "");
+        assert_eq!(title.sort_expression(), Some("%title%"));
+        let override_key = title.clone().with_sort_format("%album%").unwrap();
+        assert_eq!(override_key.sort_expression(), Some("%album%"));
+        assert_eq!(override_key.format, "%title%");
+        assert!(override_key.clone().with_sort_format("%album").is_err());
+        assert_eq!(
+            override_key
+                .with_sort_format(" ")
+                .unwrap()
+                .sort_expression(),
+            Some("%title%")
+        );
+        assert_eq!(settings.columns[0].sort_expression(), None);
+
         assert!(edit("Title", &"x".repeat(COLUMN_FORMAT_LIMIT)).is_ok());
+    }
+
+    #[test]
+    fn header_sort_receipt_tracks_published_order_and_preserves_exact_marks() {
+        use ddb_core::{Command, Control, Player};
+
+        if std::env::var("DDB_TEST_HEADER_SORT_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        player
+            .apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: [
+                    row(1, "Gamma", "2010", None),
+                    row(2, "Alpha", "2010", None),
+                    row(1, "Gamma", "2010", None),
+                    row(3, "Beta", "2010", None),
+                ]
+                .into_iter()
+                .map(|entry| (*entry.track).clone())
+                .collect(),
+            })
+            .unwrap();
+        let snapshot = || {
+            player
+                .snapshot()
+                .tabs
+                .iter()
+                .find(|item| item.id == tab)
+                .unwrap()
+                .clone()
+        };
+        let first = snapshot();
+        let ids: Vec<_> = first.entries.iter().map(|entry| entry.id).collect();
+        let ids_after = |order: [usize; 4]| order.map(|index| ids[index]);
+        let ordered = |order| {
+            snapshot()
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .eq(ids_after(order))
+        };
+        let source = PlaylistModel::default();
+        let mut settings = PlaylistSettings::classic();
+        settings.columns[3].format = "%filename%".into();
+        settings.columns[3].sort_format = Some("%album%".into());
+        let pane =
+            PlaylistPane::new(&source, &settings, |_| panic!("sorting is not playback")).unwrap();
+        let notice = gtk::Label::new(None);
+        crate::header_sort::install(
+            &pane,
+            &settings.columns,
+            &source,
+            player.clone(),
+            Some(&notice),
+        );
+        let window = gtk::Window::builder()
+            .default_width(950)
+            .default_height(450)
+            .child(&pane.widget)
+            .build();
+        window.present();
+        source.replace_tab(&first);
+        await_gtk(|| PlaylistPane::projects_snapshot(&pane.view, &source.snapshot()));
+
+        let view = &pane.view;
+        let selection = view.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        let projection = selection.model().and_downcast::<Projection>().unwrap();
+        selection.select_item(2, true);
+        projection.primary(ids[2], true);
+        let mut heading = pane.header.first_child().unwrap();
+        for _ in 0..3 {
+            heading = heading.next_sibling().unwrap();
+        }
+        let heading = heading.downcast::<gtk::Label>().unwrap();
+        let controllers = heading.observe_controllers();
+        let gesture = (0..controllers.n_items())
+            .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureClick>())
+            .unwrap();
+        let click = || {
+            gesture.emit_by_name::<()>("pressed", &[&1_i32, &10_f64, &8_f64]);
+            gesture.emit_by_name::<()>("released", &[&1_i32, &10_f64, &8_f64]);
+        };
+
+        click();
+        await_gtk(|| ordered([0, 2, 3, 1]));
+        assert_eq!(
+            heading.label(),
+            "Title",
+            "do not show the new order on its old projection"
+        );
+        let descending = snapshot();
+        source.replace_tab(&descending);
+        await_gtk(|| heading.label().ends_with('↓'));
+        assert_eq!(
+            PlaylistPane::property_selection(view, &descending.entries),
+            Ok(vec![ids[2]])
+        );
+        assert_eq!(
+            PlaylistPane::selected_entry(view, &descending.entries)
+                .unwrap()
+                .id,
+            ids[2]
+        );
+        click();
+        await_gtk(|| ordered([1, 3, 0, 2]));
+        let ascending = snapshot();
+        source.replace_tab(&ascending);
+        await_gtk(|| heading.label().ends_with('↑'));
+
+        player.apply(Command::Undo).unwrap();
+        source.replace_tab(&snapshot());
+        await_gtk(|| heading.label() == "Title");
+        let revision = snapshot().revision;
+        pane.search_bar.set_search_mode(true);
+        pane.search.set_text("alpha");
+        click();
+        assert!(notice.label().contains("Clear the playlist search"));
+        assert_eq!(snapshot().revision, revision);
+        assert!(projection.imp().materialized.get() < 128);
+        window.close();
     }
 
     #[test]
@@ -2217,6 +2388,7 @@ mod tests {
     fn cancelled_search_never_publishes_a_partial_result() {
         let source = PlaylistSnapshot {
             tab: None,
+            revision: None,
             name: "".into(),
             entries: vec![row(1, "Studio", "2010", None); 512].into(),
         };

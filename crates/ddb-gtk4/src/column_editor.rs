@@ -161,7 +161,7 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
         .destroy_with_parent(true)
         .modal(true)
         .default_width(480)
-        .default_height(277)
+        .default_height(328)
         .build();
     let cancel = gtk::Button::with_mnemonic("_Cancel");
     let confirm = gtk::Button::with_mnemonic("_Save");
@@ -196,6 +196,13 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
             }
         }
     });
+    let sort_format = gtk::Entry::builder()
+        .text(current.sort_format.as_deref().unwrap_or_default())
+        .placeholder_text("Use display format")
+        .hexpand(true)
+        .activates_default(true)
+        .max_length((COLUMN_FORMAT_LIMIT + 1) as i32)
+        .build();
     let alignment = gtk::DropDown::from_strings(&["Left", "Right", "Center"]);
     alignment.set_selected(match current.alignment() {
         Alignment::Left => 0,
@@ -215,18 +222,24 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
     field(&grid, 0, "_Title:", &title);
     field(&grid, 1, "T_ype:", &kind);
     field(&grid, 2, "_Format:", &format);
-    field(&grid, 3, "_Alignment:", &alignment);
+    field(&grid, 3, "_Sort format:", &sort_format);
+    field(&grid, 4, "_Alignment:", &alignment);
     let details = gtk::Label::builder().wrap(true).xalign(0.0).build();
-    grid.attach(&details, 0, 4, 2, 1);
+    grid.attach(&details, 0, 5, 2, 1);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     actions.append(&cancel);
     actions.append(&confirm);
-    grid.attach(&actions, 0, 5, 2, 1);
+    grid.attach(&actions, 0, 6, 2, 1);
     dialog.set_child(Some(&grid));
 
     let read = {
-        let refs = (title.downgrade(), format.downgrade(), alignment.downgrade());
+        let refs = (
+            title.downgrade(),
+            format.downgrade(),
+            alignment.downgrade(),
+            sort_format.downgrade(),
+        );
         let current = current.clone();
         Rc::new(move || {
             let title = refs.0.upgrade().ok_or("The editor has closed.")?;
@@ -238,7 +251,10 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
                 2 => Alignment::Center,
                 _ => return Err("Choose a column alignment."),
             };
-            current.edited(&title.text(), &format.text(), align)
+            let sort_format = refs.3.upgrade().ok_or("The editor has closed.")?;
+            current
+                .edited(&title.text(), &format.text(), align)?
+                .with_sort_format(&sort_format.text())
         })
     };
     let update = {
@@ -263,7 +279,7 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
         })
     };
     update();
-    for entry in [&title, &format] {
+    for entry in [&title, &format, &sort_format] {
         let refresh = update.clone();
         entry.connect_changed(move |_| refresh());
     }

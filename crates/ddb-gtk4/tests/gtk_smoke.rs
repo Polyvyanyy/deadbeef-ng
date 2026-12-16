@@ -102,6 +102,7 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
         Column {
             title: "Computed title".into(),
             format: "$rgb(64,80,128)$if(%album%,%title%' by '%artist%,%filename%)".into(),
+            sort_format: None,
             playback_marker: false,
             expand: true,
             right_aligned: false,

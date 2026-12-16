@@ -17,6 +17,7 @@ mod dsd_fir;
 mod dsp_preferences;
 pub mod files;
 mod flac_verification;
+mod header_sort;
 mod history;
 mod hotkey_preferences;
 pub mod hotkeys;

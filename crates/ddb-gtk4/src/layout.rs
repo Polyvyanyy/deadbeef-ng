@@ -555,6 +555,8 @@ mod tests {
         let column = &before.columns[3];
         let replacement = column
             .edited("Credits", "%artist%", Alignment::Center)
+            .unwrap()
+            .with_sort_format("%album%")
             .unwrap();
         assert!(editor
             .replace_column(1, 3, column, replacement.clone())
@@ -575,6 +577,7 @@ mod tests {
         assert_eq!(after.columns[3].width_chars, column.width_chars);
         assert_eq!(after.columns[3].expand, column.expand);
         assert_eq!(after.columns[3].alignment(), Alignment::Center);
+        assert_eq!(after.columns[3].sort_expression(), Some("%album%"));
         assert_eq!(after.columns[4].alignment(), Alignment::Right);
         assert!(editor.undo());
         assert_eq!(editor.layout(), &classic);
