@@ -2718,6 +2718,25 @@ impl Control for Player {
         Arc::new(self.lock().snapshot())
     }
 
+    fn sort_playlist_matching(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        sort: PlaylistSort,
+    ) -> io::Result<u64> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if state.active != tab || state.editable(tab)?.data.revision != expected_revision {
+            return Err(bad(
+                "the active playlist changed; sort its current rows again",
+            ));
+        }
+        if state.sort_playlist(tab, &sort)? {
+            state.changed();
+        }
+        Ok(state.editable(tab)?.data.revision)
+    }
+
     fn original_order(&self, tab: &TabSnapshot) -> Option<OriginalOrder> {
         Player::original_order(self, tab)
     }
@@ -2744,6 +2763,54 @@ impl Control for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_header_sort_accepts_only_the_active_revision_and_reports_noops() -> io::Result<()> {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = control.snapshot().active.unwrap();
+        let ids = insert_named(&player, tab, &["Z.flac", "A.flac"]);
+        let sort = || PlaylistSort::TitleFormat {
+            expression: "%title%".into(),
+            direction: SortDirection::Ascending,
+        };
+        let initial = control.snapshot();
+        let revision = control.sort_playlist_matching(tab, initial.tabs[0].revision, sort())?;
+        let after = control.snapshot();
+        assert_eq!(revision, after.tabs[0].revision);
+        assert_ne!(revision, initial.tabs[0].revision);
+        assert_eq!(after.tabs[0].entries[0].id, ids[1]);
+        assert_eq!(
+            control.sort_playlist_matching(tab, revision, sort())?,
+            revision
+        );
+        assert_eq!(control.snapshot(), after);
+        assert!(control
+            .sort_playlist_matching(tab, initial.tabs[0].revision, sort())
+            .is_err());
+        assert_eq!(control.snapshot(), after);
+
+        let other = player.create_tab("Other tab")?;
+        player.apply(Command::Select {
+            tab: other,
+            entries: vec![],
+        })?;
+        let inactive = control.snapshot();
+        assert!(control
+            .sort_playlist_matching(tab, revision, PlaylistSort::OriginalOrder)
+            .is_err());
+        assert_eq!(control.snapshot(), inactive);
+        player.apply(Command::Select {
+            tab,
+            entries: vec![],
+        })?;
+        let revision =
+            control.sort_playlist_matching(tab, revision, PlaylistSort::OriginalOrder)?;
+        let original = control.snapshot();
+        assert_eq!(original.tabs[0].revision, revision);
+        assert_eq!(original.tabs[0].entries[0].id, ids[0]);
+        Ok(())
+    }
 
     fn loaded() -> (Player, PlaylistId, Vec<EntryId>) {
         let player = Player::new();

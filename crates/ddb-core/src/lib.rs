@@ -344,12 +344,25 @@ pub trait Control: Send + Sync {
     fn startup_focus(&self) -> Option<SessionFocus> {
         None
     }
-    /// A bounded, newest-first log from existing in-memory state only.
+    /// Sort the same active playlist revision the caller displayed and
+    /// return the accepted revision, including a successful no-op.
+    fn sort_playlist_matching(
+        &self,
+        _tab: PlaylistId,
+        _expected_revision: u64,
+        _sort: PlaylistSort,
+    ) -> std::io::Result<u64> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "checked playlist sorting is unavailable",
+        ))
+    }
     /// Fetch one immutable baseline for this exact row snapshot, not per row.
     /// A stale snapshot or a dynamic playlist has no manual baseline to read.
     fn original_order(&self, _tab: &TabSnapshot) -> Option<OriginalOrder> {
         None
     }
+    /// A bounded, newest-first log from existing in-memory state only.
     fn recent_history(&self, _limit: usize) -> Arc<[RecentTrack]> {
         Arc::from([])
     }
