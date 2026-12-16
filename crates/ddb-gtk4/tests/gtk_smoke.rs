@@ -258,12 +258,26 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     assert_eq!(&*activations.borrow(), &[EntryId(9)]);
     assert_eq!(source.n_items(), 3);
 
-    let mode = pane
+    let search_row = pane
         .search_bar
         .child()
-        .and_then(|row| row.last_child())
-        .and_downcast::<gtk::DropDown>()
-        .unwrap();
+        .and_downcast::<gtk::Box>()
+        .expect("the playlist search bar contains its controls");
+    let mut pickers = std::iter::successors(search_row.first_child(), |child| child.next_sibling())
+        .filter_map(|child| child.downcast::<gtk::DropDown>().ok());
+    let mode = pickers
+        .next()
+        .expect("the search row contains a mode picker");
+    assert!(pickers.next().is_none(), "the search mode picker is unique");
+    let modes = mode
+        .model()
+        .and_downcast::<gtk::StringList>()
+        .expect("the search mode picker exposes its labels");
+    let expected = ["Text", "Fuzzy", "Wildcards", "Regular expression"];
+    assert_eq!(modes.n_items() as usize, expected.len());
+    for (index, name) in expected.into_iter().enumerate() {
+        assert_eq!(modes.string(index as u32).as_deref(), Some(name));
+    }
     mode.set_selected(1);
     pane.search.set_text("Finl");
     await_gtk(|| model.n_items() == 2 && has_label(&view, "Final by C"));
