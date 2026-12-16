@@ -251,6 +251,7 @@ pub enum FileRequest {
     },
     LibraryAdd(PathBuf),
     LibraryRescan,
+    LibraryRuntimeStatus,
     LibraryRevision,
     LibraryPresetViewLoad,
     LibraryPresetViewSave(LibraryViewPreset),
@@ -489,7 +490,26 @@ pub enum FileReply {
         tracks: Vec<LibraryFolderTrack>,
     },
     LibraryArtwork(Option<LibraryArtwork>),
+    LibraryRuntimeStatus(LibraryRuntimeStatus),
     LibraryRevision(u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryRuntimeMode {
+    Disabled,
+    Stopping,
+    NeedsScan,
+    Scanning,
+    Ready,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryRuntimeStatus {
+    pub generation: u64,
+    pub mode: LibraryRuntimeMode,
+    /// Ready, or the still-usable committed index during a same-scope scan.
+    pub revision: Option<u64>,
 }
 
 /// One exact playlist row, including stream/range identity for local CUE tracks.
