@@ -654,8 +654,17 @@ impl TitleEntries {
             field
         };
         let playing = entry("Playing or paused", &settings.playing, "%artist% - %title%");
-        let stopped = entry("Stopped", &settings.stopped, "DeaDBeeF - %_playlist_name%");
-        page.append(&note("Use Title Formatting. Stopped titles can use the active playlist name and count, but not track tags or the playback clock. Leave either field empty to show DeaDBeeF. Changes apply when you save."));
+        let display_name = crate::DISPLAY_NAME;
+        let stopped = entry(
+            "Stopped",
+            &settings.stopped,
+            &format!("{display_name} - %_playlist_name%"),
+        );
+        page.append(&note(&format!(
+            "Use Title Formatting. Stopped titles can use the active playlist name and count, \
+             but not track tags or the playback clock. Leave either field empty to show \
+             {display_name}. Changes apply when you save."
+        )));
         Self { playing, stopped }
     }
 

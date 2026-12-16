@@ -60,6 +60,7 @@ use std::{
 };
 
 pub const APPLICATION_ID: &str = "io.github.deadbeef_rs";
+pub(crate) const DISPLAY_NAME: &str = "DeadBeeF-rs";
 
 pub fn initialize() -> Result<(), glib::BoolError> {
     gtk::init()
@@ -125,7 +126,7 @@ pub fn run_with_desktop_settings(
         let model = PlaylistModel::default();
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title(window_title::DEFAULT)
+            .title(DISPLAY_NAME)
             .default_width(1142)
             .default_height(560)
             .child(&panel)

@@ -1,5 +1,8 @@
 //! Bounded Title Formatting for the main window's two transport contexts.
-use crate::files::{ask, FileControl, FileReply, FileRequest};
+use crate::{
+    files::{ask, FileControl, FileReply, FileRequest},
+    DISPLAY_NAME,
+};
 use ddb_core::{
     tf::{Context, ContextInput, Diagnostic, Program},
     PlaybackStatus, Snapshot,
@@ -10,7 +13,6 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub const MAX_EXPRESSION_BYTES: usize = 1024;
 const MAX_RENDER_CHARS: usize = 256;
-pub(crate) const DEFAULT: &str = "DeaDBeeF";
 
 /// An empty expression uses the application name for that context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -184,7 +186,7 @@ impl Titles {
         let active = track.is_some();
         let program = if active { &self.playing } else { &self.stopped };
         let Some(program) = program else {
-            return DEFAULT.to_owned();
+            return DISPLAY_NAME.to_owned();
         };
         let tab = snapshot
             .tabs
@@ -209,7 +211,7 @@ impl Titles {
             playback_bitrate: active.then_some(head.source_file_kbps).flatten(),
             ..Context::default()
         };
-        render(program, &context).unwrap_or_else(|_| DEFAULT.to_owned())
+        render(program, &context).unwrap_or_else(|_| DISPLAY_NAME.to_owned())
     }
 }
 
@@ -222,7 +224,7 @@ fn render(program: &Program, context: &Context<'_>) -> std::io::Result<String> {
         .take(MAX_RENDER_CHARS)
         .collect();
     let text = text.trim();
-    Ok(if text.is_empty() { DEFAULT } else { text }.to_owned())
+    Ok(if text.is_empty() { DISPLAY_NAME } else { text }.to_owned())
 }
 
 #[derive(Clone, Default)]
@@ -374,12 +376,12 @@ mod tests {
             stopped: "Saved stopped".into(),
         });
         snapshot.playhead.status = PlaybackStatus::Playing;
-        assert_eq!(state.render(&snapshot), DEFAULT);
+        assert_eq!(state.render(&snapshot), "DeadBeeF-rs");
         state.replace(&TitleFormats {
             playing: "$unsupported()".into(),
             stopped: "Still valid".into(),
         });
-        assert_eq!(state.render(&snapshot), DEFAULT);
+        assert_eq!(state.render(&snapshot), "DeadBeeF-rs");
         snapshot.playhead.status = PlaybackStatus::Stopped;
         assert_eq!(state.render(&snapshot), "Still valid");
         state.replace_selected(
@@ -392,5 +394,24 @@ mod tests {
         assert_eq!(state.render(&snapshot), "Still valid");
         snapshot.playhead.status = PlaybackStatus::Playing;
         assert_eq!(state.render(&snapshot), "Imported");
+
+        let legacy = TitleFormats {
+            playing: "DeaDBeeF".into(),
+            stopped: "DeaDBeeF".into(),
+        };
+        for status in [
+            PlaybackStatus::Stopped,
+            PlaybackStatus::Playing,
+            PlaybackStatus::Paused,
+        ] {
+            snapshot.playhead.status = status;
+            state.replace(&TitleFormats::default());
+            assert_eq!(state.render(&snapshot), "DeadBeeF-rs");
+            state.replace(&legacy);
+            assert_eq!(state.render(&snapshot), "DeaDBeeF");
+        }
+        for mode in [WindowTitleMode::Playing, WindowTitleMode::Stopped] {
+            assert_eq!(mode.migration_example("DeaDBeeF"), Ok("DeaDBeeF".into()));
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Menu, transport, tabs, and status around the configurable central layout.
-use crate::playlist::TrackLength;
+use crate::{playlist::TrackLength, DISPLAY_NAME};
 use ddb_core::{
     Command, Control, LoopMode, PlaybackStatus, Playhead, SeekTarget, ShuffleMode, Snapshot,
     StopAfter,
@@ -186,7 +186,7 @@ pub fn menu(
         let about = gtk::AboutDialog::builder()
             .transient_for(&window)
             .modal(true)
-            .program_name("DeaDBeeF")
+            .program_name(DISPLAY_NAME)
             .version(env!("CARGO_PKG_VERSION"))
             .comments("A modular music player for Linux")
             .build();
@@ -380,7 +380,10 @@ pub fn menu(
     );
     playback.append_submenu(Some("Bookmarks"), &bookmarks);
     let help = gio::Menu::new();
-    help.append(Some("About DeaDBeeF"), Some("win.about-player"));
+    help.append(
+        Some(&format!("About {DISPLAY_NAME}")),
+        Some("win.about-player"),
+    );
     let menus = gio::Menu::new();
     for (label, menu) in [
         ("File", file),
