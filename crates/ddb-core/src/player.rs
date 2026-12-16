@@ -1711,6 +1711,52 @@ impl OriginalOrder {
     }
 }
 
+struct PlaylistOpenScope {
+    tab: PlaylistId,
+    revision: u64,
+    rows: Arc<[Entry]>,
+    binding: Option<Arc<()>>,
+    locked: bool,
+    smart: bool,
+    view_authority: u64,
+}
+
+impl PlaylistOpenScope {
+    fn capture(state: &State) -> io::Result<Self> {
+        let tab = state
+            .tabs
+            .get(&state.active)
+            .ok_or_else(|| bad("no active playlist"))?;
+        Ok(Self {
+            tab: state.active,
+            revision: tab.data.revision,
+            rows: tab.data.entries.clone(),
+            binding: tab.origin.as_ref().map(|origin| origin.binding.clone()),
+            locked: tab.locked,
+            smart: tab.smart.is_some(),
+            view_authority: state.view_authority,
+        })
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        if self.tab != state.active || self.view_authority != state.view_authority {
+            return false;
+        }
+        state.tabs.get(&self.tab).is_some_and(|tab| {
+            let same_binding = match (&self.binding, &tab.origin) {
+                (Some(binding), Some(origin)) => Arc::ptr_eq(binding, &origin.binding),
+                (None, None) => true,
+                _ => false,
+            };
+            same_binding
+                && tab.data.revision == self.revision
+                && Arc::ptr_eq(&tab.data.entries, &self.rows)
+                && tab.locked == self.locked
+                && tab.smart.is_some() == self.smart
+        })
+    }
+}
+
 pub struct Player {
     state: Mutex<State>,
 }
@@ -1834,28 +1880,92 @@ impl Player {
     }
 
     pub fn open_playlist(&self, path: &Path) -> io::Result<PlaylistId> {
+        self.open_playlist_path(std::fs::canonicalize(path)?)
+    }
+
+    /// Read a fresh M3U/M3U8 and fill absent media metadata before publishing
+    /// its rows. The callback runs without the player lock; it must use
+    /// bounded, read-only inspection and leave track identities untouched.
+    /// Existing bindings and other playlist formats keep their ordinary
+    /// open behavior and do not invoke the callback.
+    pub fn open_playlist_with_metadata<F>(&self, path: &Path, hydrate: F) -> io::Result<PlaylistId>
+    where
+        F: FnOnce(&mut [Track]) -> io::Result<()>,
+    {
         let path = std::fs::canonicalize(path)?;
-        let reuse = |state: &State| {
-            state.tabs.iter().find_map(|(id, tab)| {
-                tab.origin
-                    .as_ref()
-                    .filter(|origin| origin.path == path)
-                    .map(|_| *id)
-            })
+        let format = path
+            .to_str()
+            .and_then(|name| PlaylistFormat::from_name(name).ok());
+        if !matches!(format, Some(PlaylistFormat::M3u | PlaylistFormat::M3u8)) {
+            return self.open_playlist_path(path);
+        }
+        let scope = {
+            let mut state = self.lock();
+            Self::ensure_open(&state)?;
+            if let Some(id) = Self::activate_bound_playlist(&mut state, &path) {
+                return Ok(id);
+            }
+            PlaylistOpenScope::capture(&state)?
         };
+        let mut tracks = ddb_playlist::load(&path)?;
+        let mut inspected = tracks.clone();
+        hydrate(&mut inspected)?;
+        for (track, enriched) in tracks.iter_mut().zip(inspected) {
+            if track.key != enriched.key || track.cue != enriched.cue {
+                return Err(bad(
+                    "metadata inspection changed the playlist source or order",
+                ));
+            }
+            track.sample_rate = track
+                .sample_rate
+                .or(enriched.sample_rate.filter(|&rate| rate > 0));
+            let has_duration =
+                track.tags.contains_key("duration") || track.tags.contains_key("duration_ms");
+            for (field, values) in enriched.tags {
+                if has_duration && matches!(field.as_str(), "duration" | "duration_ms") {
+                    continue;
+                }
+                track.tags.entry(field).or_insert(values);
+            }
+        }
+
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if !scope.matches(&state) {
+            return Err(bad("the active playlist changed; open the playlist again"));
+        }
+        Self::publish_opened_playlist(&mut state, path, tracks)
+    }
+
+    fn activate_bound_playlist(state: &mut State, path: &Path) -> Option<PlaylistId> {
+        let id = state.tabs.iter().find_map(|(id, tab)| {
+            tab.origin
+                .as_ref()
+                .filter(|origin| origin.path == path)
+                .map(|_| *id)
+        })?;
+        state.active = id;
+        state.changed();
+        Some(id)
+    }
+
+    fn open_playlist_path(&self, path: PathBuf) -> io::Result<PlaylistId> {
         {
             let mut state = self.lock();
-            if let Some(id) = reuse(&state) {
-                state.active = id;
-                state.changed();
+            if let Some(id) = Self::activate_bound_playlist(&mut state, &path) {
                 return Ok(id);
             }
         }
         let tracks = ddb_playlist::load(&path)?;
-        let mut state = self.lock();
-        if let Some(id) = reuse(&state) {
-            state.active = id;
-            state.changed();
+        Self::publish_opened_playlist(&mut self.lock(), path, tracks)
+    }
+
+    fn publish_opened_playlist(
+        state: &mut State,
+        path: PathBuf,
+        tracks: Vec<Track>,
+    ) -> io::Result<PlaylistId> {
+        if let Some(id) = Self::activate_bound_playlist(state, &path) {
             return Ok(id);
         }
         let id = match state.tabs.get(&state.active) {
@@ -6573,6 +6683,140 @@ mod tests {
             0
         );
         assert_eq!(player.snapshot(), after);
+        Ok(())
+    }
+
+    #[test]
+    fn m3u_metadata_is_published_once_and_keeps_relative_duplicate_occurrences() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(dir.path())?;
+        let exports = root.join("exports");
+        std::fs::create_dir(&exports)?;
+        let path = exports.join("relative.m3u8");
+        let input = b"#EXTM3U\n#EXTINF:44,Explicit - Saved title\n../music/a.flac\n../music/b.dsf\n../music/a.flac\n";
+        std::fs::write(&path, input)?;
+        let blank = exports.join("already-bound.m3u");
+        std::fs::write(&blank, b"#EXTM3U\n")?;
+        let player = Player::new();
+        let previous = player.open_playlist(&blank)?;
+        let before = player.snapshot();
+        let tab = player.open_playlist_with_metadata(&path, |tracks| {
+            // The source callback is not called under the state mutex, and no
+            // partial playlist has been published by the time it can run.
+            assert_eq!(player.snapshot(), before);
+            assert_eq!(tracks.len(), 3);
+            assert_eq!(tracks[0].key, tracks[2].key);
+            assert_eq!(
+                tracks[0].key.uri,
+                exports.join("../music/a.flac").to_str().unwrap()
+            );
+            for (index, track) in tracks.iter_mut().enumerate() {
+                track.sample_rate = Some(if index == 1 { 2_822_400 } else { 44_100 });
+                track.tags.insert("title".into(), vec!["On disk".into()]);
+                track
+                    .tags
+                    .insert("artist".into(), vec!["Media tags".into()]);
+                track.tags.insert("duration".into(), vec!["14".into()]);
+                track
+                    .tags
+                    .insert("duration_ms".into(), vec!["14000".into()]);
+            }
+            Ok(())
+        })?;
+        assert_ne!(tab, previous, "an empty tab with a binding is not reusable");
+        let after = player.snapshot();
+        assert_eq!(after.active, Some(tab));
+        assert_eq!(after.version, before.version + 1);
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.queue, before.queue);
+        assert_eq!(after.tabs[0], before.tabs[0]);
+        let rows = &after.tabs[1].entries;
+        assert_eq!(rows.len(), 3);
+        assert_ne!(rows[0].id, rows[2].id);
+        assert_eq!(rows[0].track.key, rows[2].track.key);
+        assert_eq!(rows[0].track.tags["title"], ["Saved title"]);
+        assert_eq!(rows[0].track.tags["artist"], ["Explicit"]);
+        assert_eq!(rows[0].track.tags["duration"], ["44"]);
+        assert!(!rows[0].track.tags.contains_key("duration_ms"));
+        assert_eq!(rows[1].track.sample_rate, Some(2_822_400));
+        assert_eq!(rows[2].track.tags["title"], ["On disk"]);
+        assert_eq!(rows[2].track.tags["duration_ms"], ["14000"]);
+        assert_eq!(player.playlist_path(tab).as_deref(), Some(path.as_path()));
+        assert!(!player.playlist_dirty(tab)?);
+        assert_eq!(std::fs::read(&path)?.as_slice(), input);
+
+        // An already opened document is reactivated rather than rescanned
+        // or given different row identities.
+        assert_eq!(
+            player.open_playlist_with_metadata(&path, |_| {
+                Err(io::Error::other(
+                    "bound playlist must not be hydrated again",
+                ))
+            })?,
+            tab
+        );
+        assert_eq!(player.snapshot().tabs[1], after.tabs[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn m3u_metadata_cannot_retarget_a_later_view_or_replace_identity() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("two.m3u");
+        std::fs::write(&path, b"a.flac\nb.flac\n")?;
+        let player = Player::new();
+        let before = player.snapshot();
+        assert!(player
+            .open_playlist_with_metadata(&path, |tracks| {
+                tracks.swap(0, 1);
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(player.snapshot(), before);
+        assert!(player
+            .open_playlist_with_metadata(&path, |_| Err(io::Error::other("media probe failed")))
+            .is_err());
+        assert_eq!(player.snapshot(), before);
+
+        // Returning to the original tab is still a newer view choice.
+        let prior = before.active.unwrap();
+        assert!(player
+            .open_playlist_with_metadata(&path, |_| {
+                player.create_tab("Explicit tab choice")?;
+                player.apply(Command::Select {
+                    tab: prior,
+                    entries: vec![],
+                })
+            })
+            .is_err());
+        let changed = player.snapshot();
+        assert_eq!(changed.active, Some(prior));
+        assert_eq!(changed.tabs.len(), 2);
+        assert!(changed.tabs.iter().all(|tab| tab.entries.is_empty()));
+        assert!(changed
+            .tabs
+            .iter()
+            .all(|tab| player.playlist_path(tab.id).is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn other_playlist_formats_keep_the_existing_open_path() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("one.pls");
+        std::fs::write(
+            &path,
+            b"[playlist]\nFile1=a.flac\nNumberOfEntries=1\nVersion=2\n",
+        )?;
+        let player = Player::new();
+        let tab = player.open_playlist_with_metadata(&path, |_| {
+            Err(io::Error::other("non-M3U must not invoke media enrichment"))
+        })?;
+        let snapshot = player.snapshot();
+        assert_eq!(snapshot.active, Some(tab));
+        assert_eq!(snapshot.tabs[0].entries.len(), 1);
+        assert_eq!(snapshot.tabs[0].entries[0].track.sample_rate, None);
+        assert!(!player.playlist_dirty(tab)?);
         Ok(())
     }
 
