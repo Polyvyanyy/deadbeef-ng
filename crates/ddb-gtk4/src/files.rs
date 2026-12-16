@@ -190,6 +190,13 @@ pub enum FileRequest {
         revision: Option<u64>,
         offset: usize,
     },
+    LibraryFolderTracks {
+        root: PathBuf,
+        path: PathBuf,
+        filter: String,
+        revision: u64,
+        offset: usize,
+    },
     LibraryGroups {
         albums: bool,
         filter: String,
@@ -322,6 +329,10 @@ pub enum FileReply {
     LibraryPresetChildren {
         revision: u64,
         nodes: Vec<LibraryPresetNode>,
+    },
+    LibraryFolderTracks {
+        revision: u64,
+        tracks: Vec<LibraryFolderTrack>,
     },
     LibraryArtwork(Option<LibraryArtwork>),
     LibraryRevision(u64),
@@ -878,6 +889,12 @@ pub struct LibraryPresetNode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryFolderTrack {
+    pub key: TrackKey,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LibraryGroupKey {
     Preset {
         view: LibraryViewPreset,
@@ -886,6 +903,11 @@ pub enum LibraryGroupKey {
     Folder {
         root: PathBuf,
         path: PathBuf,
+    },
+    FolderTrack {
+        root: PathBuf,
+        path: PathBuf,
+        track: TrackKey,
     },
     Album {
         artist: Option<String>,

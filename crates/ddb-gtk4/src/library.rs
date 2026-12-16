@@ -1,10 +1,10 @@
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, LibraryGroup, LibraryGroupKey, LibraryPresetKey,
-    LibraryPresetNode, LibrarySelection, LibraryViewPreset,
+    ask, FileControl, FileReply, FileRequest, LibraryFolderTrack, LibraryGroup, LibraryGroupKey,
+    LibraryPresetKey, LibraryPresetNode, LibrarySelection, LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     rc::{Rc, Weak},
@@ -58,16 +58,9 @@ impl Folder {
 fn group_at(model: &gio::ListModel, position: u32) -> Option<LibraryGroupKey> {
     let item = model.item(position)?;
     if let Some(row) = item.downcast_ref::<gtk::TreeListRow>() {
-        return row
-            .item()
-            .and_downcast::<glib::BoxedAnyObject>()
-            .map(|item| {
-                let folder = item.borrow::<Folder>();
-                LibraryGroupKey::Folder {
-                    root: folder.root.clone(),
-                    path: folder.scope.clone(),
-                }
-            });
+        let item = row.item().and_downcast::<glib::BoxedAnyObject>()?;
+        let key = item.borrow::<FolderRow>().selection();
+        return key;
     }
     item.downcast_ref::<glib::BoxedAnyObject>()
         .map(|item| item.borrow::<LibraryGroup>().key.clone())
@@ -81,7 +74,7 @@ fn group_label(group: &LibraryGroup) -> String {
             title.as_deref().unwrap_or("Unknown Album"),
             group.track_count
         ),
-        LibraryGroupKey::Folder { path, .. } => {
+        LibraryGroupKey::Folder { path, .. } | LibraryGroupKey::FolderTrack { path, .. } => {
             format!("{} ({})", path.display(), group.track_count)
         }
         LibraryGroupKey::Preset { node, .. } => match node {
@@ -97,34 +90,290 @@ fn group_label(group: &LibraryGroup) -> String {
     }
 }
 
+enum FolderRow {
+    Folder(Rc<FolderNode>),
+    Track(Rc<FolderScope>, LibraryFolderTrack),
+    More(Weak<FolderNode>, &'static str),
+    Message(&'static str),
+}
+
+struct FolderScope {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+impl FolderRow {
+    fn selection(&self) -> Option<LibraryGroupKey> {
+        match self {
+            Self::Folder(folder) => Some(LibraryGroupKey::Folder {
+                root: folder.data.root.clone(),
+                path: folder.data.scope.clone(),
+            }),
+            Self::Track(scope, track) => Some(LibraryGroupKey::FolderTrack {
+                root: scope.root.clone(),
+                path: scope.path.clone(),
+                track: track.key.clone(),
+            }),
+            Self::More(..) | Self::Message(_) => None,
+        }
+    }
+}
+
+struct FolderNode {
+    data: Folder,
+    branch: OnceCell<FolderBranch>,
+}
+
+impl FolderNode {
+    fn branch(&self) -> &FolderBranch {
+        self.branch.get_or_init(|| {
+            let store = folder_store(&self.data);
+            let folder_count = store.n_items();
+            store.append(&glib::BoxedAnyObject::new(FolderRow::Message(
+                "Expand to load tracks",
+            )));
+            FolderBranch {
+                store,
+                folder_count,
+                page: Cell::new(FolderPage::First),
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FolderPage {
+    First,
+    Loading(u32),
+    More(u32),
+    Retry(u32),
+    Done(u32),
+}
+
+impl FolderPage {
+    fn offset(self) -> u32 {
+        match self {
+            Self::First => 0,
+            Self::Loading(offset)
+            | Self::More(offset)
+            | Self::Retry(offset)
+            | Self::Done(offset) => offset,
+        }
+    }
+
+    fn begin(self) -> Option<Self> {
+        match self {
+            Self::First | Self::More(_) | Self::Retry(_) => Some(Self::Loading(self.offset())),
+            _ => None,
+        }
+    }
+
+    fn complete(self, folders: u32, count: usize) -> Option<Self> {
+        let Self::Loading(offset) = self else {
+            return None;
+        };
+        if count > PAGE {
+            return None;
+        }
+        let loaded = offset.checked_add(count as u32)?;
+        // Leave room for the optional Load more / Retry row in the GTK store.
+        folders.checked_add(loaded)?.checked_add(1)?;
+        Some(if count == PAGE {
+            Self::More(loaded)
+        } else {
+            Self::Done(loaded)
+        })
+    }
+}
+
+struct FolderBranch {
+    store: gio::ListStore,
+    folder_count: u32,
+    page: Cell<FolderPage>,
+}
+
+impl FolderBranch {
+    fn tail(&self, row: Option<FolderRow>) {
+        let index = self.folder_count + self.page.get().offset();
+        if self.store.n_items() > index {
+            self.store.remove(index);
+        }
+        if let Some(row) = row {
+            self.store.append(&glib::BoxedAnyObject::new(row));
+        }
+    }
+
+    fn accept(&self, folder: &Rc<FolderNode>, tracks: Vec<LibraryFolderTrack>) -> bool {
+        let page = self.page.get();
+        let Some(next) = page.complete(self.folder_count, tracks.len()) else {
+            return false;
+        };
+        self.tail(None);
+        let scope = Rc::new(FolderScope {
+            root: folder.data.root.clone(),
+            path: folder.data.scope.clone(),
+        });
+        let rows: Vec<_> = tracks
+            .into_iter()
+            .map(|track| glib::BoxedAnyObject::new(FolderRow::Track(scope.clone(), track)))
+            .collect();
+        self.store
+            .splice(self.folder_count + page.offset(), 0, &rows);
+        self.page.set(next);
+        if matches!(next, FolderPage::More(_)) {
+            self.tail(Some(FolderRow::More(Rc::downgrade(folder), "Load more…")));
+        }
+        true
+    }
+
+    fn retry(&self, folder: &Rc<FolderNode>) {
+        self.page.set(FolderPage::Retry(self.page.get().offset()));
+        self.tail(Some(FolderRow::More(
+            Rc::downgrade(folder),
+            "Retry loading…",
+        )));
+    }
+}
+
+#[derive(Clone)]
+struct FolderQuery {
+    panel: Weak<Panel>,
+    generation: u64,
+    revision: u64,
+    filter: String,
+}
+
+impl FolderQuery {
+    fn current(&self) -> Option<Rc<Panel>> {
+        self.panel.upgrade().filter(|panel| {
+            !panel.albums
+                && panel.preset.get() == LibraryViewPreset::Folders
+                && panel.generation.get() == self.generation
+                && panel.rendered_revision.get() == Some(self.revision)
+                && panel
+                    .search
+                    .upgrade()
+                    .is_some_and(|search| search.text() == self.filter)
+        })
+    }
+
+    fn request(&self, folder: Rc<FolderNode>) {
+        let Some(panel) = self.current() else {
+            return;
+        };
+        let branch = folder.branch();
+        let Some(loading) = branch.page.get().begin() else {
+            return;
+        };
+        branch.page.set(loading);
+        branch.tail(Some(FolderRow::Message("Loading…")));
+        let request = FileRequest::LibraryFolderTracks {
+            root: folder.data.root.clone(),
+            path: folder.data.scope.clone(),
+            filter: self.filter.clone(),
+            revision: self.revision,
+            offset: loading.offset() as usize,
+        };
+        let service = panel.service.clone();
+        let query = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let reply = ask(service, request).await;
+            let Some(panel) = query.current() else {
+                return;
+            };
+            let branch = folder.branch();
+            let error = match reply {
+                Ok(FileReply::LibraryFolderTracks { revision, .. })
+                    if revision != query.revision =>
+                {
+                    panel.refresh();
+                    return;
+                }
+                Ok(FileReply::LibraryFolderTracks { tracks, .. }) => {
+                    if branch.accept(&folder, tracks) {
+                        panel.notice("");
+                        return;
+                    }
+                    "The library did not return a valid track page.".into()
+                }
+                Ok(_) => "The library did not return a track page.".into(),
+                Err(error) => error,
+            };
+            branch.retry(&folder);
+            panel.notice(&error);
+        });
+    }
+
+    fn load_more(&self, row: glib::BoxedAnyObject) {
+        let folder = match &*row.borrow::<FolderRow>() {
+            FolderRow::More(folder, _) => folder.upgrade(),
+            _ => None,
+        };
+        if let Some(folder) = folder {
+            self.request(folder);
+        }
+    }
+}
+
 fn folder_store(folder: &Folder) -> gio::ListStore {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for child in folder.children.values() {
-        store.append(&glib::BoxedAnyObject::new(child.clone()));
+        let folder = FolderNode {
+            data: child.clone(),
+            branch: OnceCell::new(),
+        };
+        store.append(&glib::BoxedAnyObject::new(FolderRow::Folder(Rc::new(
+            folder,
+        ))));
     }
     store
 }
 
-fn folder_view(groups: Vec<LibraryGroup>, selection: &gtk::SingleSelection) -> gtk::Widget {
+fn folder_view(
+    groups: Vec<LibraryGroup>,
+    selection: &gtk::SingleSelection,
+    query: FolderQuery,
+) -> gtk::Widget {
     let mut root = Folder::default();
     for group in groups {
         root.insert(group);
     }
     let model = gtk::TreeListModel::new(folder_store(&root), false, false, |item| {
-        let entry = item.downcast_ref::<glib::BoxedAnyObject>()?;
-        let folder = entry.borrow::<Folder>();
-        (!folder.children.is_empty()).then(|| folder_store(&folder).upcast())
+        let item = item.downcast_ref::<glib::BoxedAnyObject>()?;
+        if let FolderRow::Folder(folder) = &*item.borrow::<FolderRow>() {
+            return Some(folder.branch().store.clone().upcast());
+        }
+        None
     });
     selection.set_model(Some(&model));
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            let row = gtk::TreeExpander::new();
-            row.set_child(Some(&gtk::Label::builder().xalign(0.0).build()));
-            item.set_child(Some(&row));
-        }
+    let owner = query.clone();
+    factory.connect_setup(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let expander = gtk::TreeExpander::new();
+        let stack = gtk::Stack::new();
+        let label = gtk::Label::builder().xalign(0.0).build();
+        let more = gtk::Button::with_label("Load more…");
+        more.set_halign(gtk::Align::Start);
+        stack.add_named(&label, Some("label"));
+        stack.add_named(&more, Some("more"));
+        expander.set_child(Some(&stack));
+        item.set_child(Some(&expander));
+        let weak = item.downgrade();
+        let owner = owner.clone();
+        more.connect_clicked(move |_| {
+            if let Some(row) = weak.upgrade().and_then(|item| row_item(item.item())) {
+                owner.load_more(row);
+            }
+        });
     });
-    factory.connect_bind(|_, item| {
+
+    let handlers = Rc::new(RefCell::new(HashMap::new()));
+    let bound = handlers.clone();
+    let owner = query.clone();
+    factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
@@ -134,24 +383,70 @@ fn folder_view(groups: Vec<LibraryGroup>, selection: &gtk::SingleSelection) -> g
         ) else {
             return;
         };
-        expander.set_list_row(Some(&row));
-        if let (Some(folder), Some(label)) = (
+        let (Some(boxed), Some(stack)) = (
             row.item().and_downcast::<glib::BoxedAnyObject>(),
-            expander.child().and_downcast::<gtk::Label>(),
-        ) {
-            label.set_label(&folder.borrow::<Folder>().name);
+            expander.child().and_downcast::<gtk::Stack>(),
+        ) else {
+            return;
+        };
+        expander.set_list_row(Some(&row));
+        let value = boxed.borrow::<FolderRow>();
+        item.set_selectable(matches!(
+            &*value,
+            FolderRow::Folder(_) | FolderRow::Track(..)
+        ));
+        item.set_activatable(!matches!(&*value, FolderRow::Message(_)));
+        let label: &str = match &*value {
+            FolderRow::Folder(folder) => {
+                let owner = owner.clone();
+                let target = folder.clone();
+                let expanded = move |row: &gtk::TreeListRow| {
+                    if row.is_expanded() && target.branch().page.get() == FolderPage::First {
+                        owner.request(target.clone());
+                    }
+                };
+                expanded(&row);
+                let handler = row.connect_expanded_notify(expanded);
+                bound
+                    .borrow_mut()
+                    .insert(item.as_ptr() as usize, (row.downgrade(), handler));
+                &folder.data.name
+            }
+            FolderRow::Track(_, track) => &track.title,
+            FolderRow::Message(text) => text,
+            FolderRow::More(_, title) => {
+                if let Some(button) = stack.child_by_name("more").and_downcast::<gtk::Button>() {
+                    button.set_label(title);
+                }
+                stack.set_visible_child_name("more");
+                return;
+            }
+        };
+        if let Some(widget) = stack.child_by_name("label").and_downcast::<gtk::Label>() {
+            widget.set_label(label);
         }
+        stack.set_visible_child_name("label");
     });
-    factory.connect_unbind(|_, item| {
-        if let Some(expander) = item
-            .downcast_ref::<gtk::ListItem>()
-            .and_then(|item| item.child())
-            .and_downcast::<gtk::TreeExpander>()
-        {
+    factory.connect_unbind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some((row, handler)) = handlers.borrow_mut().remove(&(item.as_ptr() as usize)) {
+            if let Some(row) = row.upgrade() {
+                row.disconnect(handler);
+            }
+        }
+        if let Some(expander) = item.child().and_downcast::<gtk::TreeExpander>() {
             expander.set_list_row(None::<&gtk::TreeListRow>);
         }
     });
-    gtk::ListView::new(Some(selection.clone()), Some(factory)).upcast()
+    let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    view.connect_activate(move |_, position| {
+        if let Some(row) = row_item(model.item(position)) {
+            query.load_more(row);
+        }
+    });
+    view.upcast()
 }
 
 fn cover_grid(
@@ -875,7 +1170,16 @@ impl Panel {
                             filter.clone(),
                         )
                     } else {
-                        folder_view(page.groups, &selection)
+                        folder_view(
+                            page.groups,
+                            &selection,
+                            FolderQuery {
+                                panel: Rc::downgrade(&this),
+                                generation,
+                                revision: page.revision,
+                                filter: filter.clone(),
+                            },
+                        )
                     };
                     // Selection and activation are bound to the same displayed query.
                     let revision = page.revision;
@@ -1095,6 +1399,79 @@ mod tests {
         assert_eq!(music.name, "albums");
         assert_eq!(music.scope, root_path);
         assert_eq!(music.children[&root_path.join("artist")].children.len(), 2);
+    }
+
+    #[test]
+    fn folder_track_pages_start_at_zero_and_do_not_count_subfolders() {
+        let first = FolderPage::First.begin().unwrap();
+        assert_eq!(first, FolderPage::Loading(0));
+        assert_eq!(first.begin(), None);
+        assert_eq!(first.complete(3, PAGE + 1), None);
+        assert_eq!(first.complete(3, PAGE), Some(FolderPage::More(512)));
+        assert_eq!(
+            FolderPage::More(512).begin(),
+            Some(FolderPage::Loading(512))
+        );
+        assert_eq!(
+            FolderPage::Retry(512).begin(),
+            Some(FolderPage::Loading(512))
+        );
+        assert_eq!(
+            FolderPage::Loading(512).complete(3, 2),
+            Some(FolderPage::Done(514)),
+        );
+        assert_eq!(FolderPage::Done(514).begin(), None);
+        assert_eq!(
+            FolderPage::Loading(512).complete(3, 0),
+            Some(FolderPage::Done(512))
+        );
+        assert_eq!(FolderPage::Loading(u32::MAX - 1).complete(3, 0), None);
+    }
+
+    #[test]
+    fn folder_track_selection_preserves_scope_stream_and_range() {
+        use ddb_plugin_api::{TrackKey, TrackRange};
+        let root = PathBuf::from("/synthetic/music");
+        let path = root.join("image");
+        let scope = Rc::new(FolderScope {
+            root: root.clone(),
+            path: path.clone(),
+        });
+        let first = TrackKey {
+            uri: "file:///synthetic/music/image/gapless.flac".into(),
+            stream: Some(3),
+            range: TrackRange {
+                start: 0,
+                end: Some(96_000),
+            },
+        };
+        let second = TrackKey {
+            range: TrackRange {
+                start: 96_000,
+                end: Some(192_000),
+            },
+            ..first.clone()
+        };
+        let select = |key| {
+            FolderRow::Track(
+                scope.clone(),
+                LibraryFolderTrack {
+                    key,
+                    title: "Same title".into(),
+                },
+            )
+            .selection()
+        };
+        assert_eq!(
+            select(second.clone()),
+            Some(LibraryGroupKey::FolderTrack {
+                root,
+                path,
+                track: second.clone(),
+            }),
+        );
+        assert_ne!(select(first), select(second));
+        assert_eq!(FolderRow::More(Weak::new(), "Load more…").selection(), None);
     }
 
     #[test]
