@@ -1,4 +1,6 @@
 //! Lazy playlist columns and cancellable search projections.
+#[path = "playlist_selection.rs"]
+mod playlist_selection;
 use crate::{
     files::{AppearanceSettings, PlaylistRowsPalette, PlaylistSelectionPalette},
     model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
@@ -7,8 +9,9 @@ use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
     Control, PlaylistViewport, SessionFocus, MAX_EXPLICIT_PLAYLIST_MARKS,
+    MAX_PLAYLIST_SELECTION_MARKS,
 };
-use ddb_plugin_api::{Entry, EntryId, Track};
+use ddb_plugin_api::{Entry, EntryId, PlaylistId, Track};
 use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -504,6 +507,7 @@ mod imp {
     pub struct Projection {
         pub(super) results: RefCell<Rc<Results>>,
         pub(super) live_objects: RefCell<HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>>,
+        pub(super) marks: playlist_selection::Marks,
         pub(super) primary: Cell<Option<EntryId>>,
         pub(super) anchor: Cell<Option<EntryId>>,
         pub(super) fresh: Cell<bool>,
@@ -519,7 +523,7 @@ mod imp {
     impl ObjectSubclass for Projection {
         const NAME: &'static str = "DdbPlaylistProjection";
         type Type = super::Projection;
-        type Interfaces = (gio::ListModel,);
+        type Interfaces = (gio::ListModel, gtk::SelectionModel);
     }
     impl ObjectImpl for Projection {}
     impl gio::subclass::prelude::ListModelImpl for Projection {
@@ -563,13 +567,14 @@ mod imp {
 
 glib::wrapper! {
     #[doc(hidden)]
-    pub struct Projection(ObjectSubclass<imp::Projection>) @implements gio::ListModel;
+    pub struct Projection(ObjectSubclass<imp::Projection>) @implements gio::ListModel, gtk::SelectionModel;
 }
 
 impl Projection {
-    fn replace(&self, results: Results) {
+    fn replace(&self, results: Results, marks: Option<gtk::Bitset>) {
         let old = self.n_items();
         self.imp().results.replace(Rc::new(results));
+        self.imp().marks.replace_generation(marks);
         // This emits a full replacement. Previously held items still carry
         // their original snapshot; the new generation has its own identity.
         self.imp().live_objects.borrow_mut().clear();
@@ -591,7 +596,7 @@ impl Projection {
         }
     }
 
-    fn apply_startup_mark(&self, view: &gtk::ListView, selection: &gtk::MultiSelection) {
+    fn apply_startup_mark(&self, view: &gtk::ListView) {
         let data = self.results();
         if !self.imp().fresh.get() || data.source.tab.is_none() {
             return;
@@ -602,8 +607,8 @@ impl Projection {
         let target = startup.selection.target;
         if startup.selection.is_cancelled()
             || data.source.tab != Some(target.tab)
-            || startup.marks.len() > MAX_PROPERTIES_SELECTION
-            || startup.marks.len() == MAX_PROPERTIES_SELECTION
+            || startup.marks.len() > MAX_PLAYLIST_SELECTION_MARKS
+            || startup.marks.len() == MAX_PLAYLIST_SELECTION_MARKS
                 && !startup.marks.contains(&target.entry)
             || self.imp().primary.get().is_some()
         {
@@ -612,7 +617,7 @@ impl Projection {
         let Some(&position) = data.positions.get(&target.entry) else {
             return;
         };
-        let restored = selection.selection();
+        let restored = self.selection();
         if !restored.is_empty() && !restored.contains(position) {
             return;
         }
@@ -626,7 +631,7 @@ impl Projection {
         self.primary(target.entry, true);
         self.imp().startup_scrolled.set(true);
         let marks_muted = self.imp().writing_marks_muted.replace(true);
-        selection.set_selection(&selected, &gtk::Bitset::new_range(0, self.n_items()));
+        self.apply_marks(selected, false);
         self.imp().writing_marks_muted.set(marks_muted);
         // GTK 4.10 exposes the virtual list scroll action without materializing
         // all rows. Wait for the exact projected occurrence to be bound.
@@ -670,13 +675,34 @@ impl Projection {
 
     fn explain(&self, text: &str) {
         if let Some(notice) = self.imp().notice.upgrade() {
-            if !text.is_empty() || notice.text() == SELECTION_LIMIT_NOTICE {
+            if !text.is_empty()
+                || matches!(
+                    notice.text().as_str(),
+                    MARKS_LIMIT_NOTICE | MARKS_STALE_NOTICE | TOOL_SELECTION_NOTICE
+                )
+            {
                 notice.set_label(text);
             }
         }
     }
 
-    fn range(&self, selection: &gtk::MultiSelection, target: u32, additive: bool) -> bool {
+    fn selection_rejection(&self) -> String {
+        self.imp().notice.upgrade().map_or_else(
+            || MARKS_STALE_NOTICE.to_owned(),
+            |notice| {
+                if notice.text().as_str() == MARKS_LIMIT_NOTICE {
+                    MARKS_LIMIT_NOTICE.to_owned()
+                } else {
+                    MARKS_STALE_NOTICE.to_owned()
+                }
+            },
+        )
+    }
+
+    fn range(&self, target: u32, additive: bool) -> bool {
+        if !self.imp().fresh.get() {
+            return false;
+        }
         let data = self.results();
         let Some(entry) = data.entry(target) else {
             return false;
@@ -685,63 +711,30 @@ impl Projection {
             .imp()
             .anchor
             .get()
-            .or(self.imp().primary.get())
+            .or_else(|| self.imp().primary.get())
+            .filter(|id| data.positions.contains_key(id))
             .unwrap_or(entry.id);
-        let origin = data.positions.get(&anchor).copied().unwrap_or(target);
-        let start = data
-            .tracks
-            .partition_point(|&position| position < origin.min(target));
-        let end = data
-            .tracks
-            .partition_point(|&position| position <= origin.max(target));
-        if end - start > MAX_PROPERTIES_SELECTION {
-            self.explain(SELECTION_LIMIT_NOTICE);
-            return false;
+        let origin = data.positions[&anchor];
+        let left = origin.min(target);
+        let count = origin.max(target) - left + 1;
+        let marks = gtk::Bitset::new_range(left, count);
+        if additive {
+            marks.union(&self.selection());
         }
-        let marks = if additive {
-            selection.selection().copy()
-        } else {
-            gtk::Bitset::new_empty()
-        };
-        for &position in &data.tracks[start..end] {
-            marks.add(position);
-        }
-        if marks.size() > MAX_PROPERTIES_SELECTION as u64 {
-            self.explain(SELECTION_LIMIT_NOTICE);
+        if !self.apply_marks(marks, true) {
             return false;
         }
         self.imp().anchor.set(Some(anchor));
         self.primary(entry.id, false);
-        selection.set_selection(&marks, &gtk::Bitset::new_range(0, self.n_items()));
         self.explain("");
         true
     }
 
-    fn select_all_bounded(&self, selection: &gtk::MultiSelection) -> bool {
-        if !self.imp().fresh.get() {
-            return false;
-        }
-        let data = self.results();
-        if data.tracks.len() > MAX_PROPERTIES_SELECTION {
-            self.explain(SELECTION_LIMIT_NOTICE);
-            return false;
-        }
-        let marks = gtk::Bitset::new_empty();
-        for &position in &data.tracks {
-            marks.add(position);
-        }
-        selection.set_selection(&marks, &gtk::Bitset::new_range(0, self.n_items()));
-        self.explain("");
-        true
+    fn select_all_tracks(&self) -> bool {
+        self.imp().fresh.get() && self.select_all()
     }
 
-    fn move_range(
-        &self,
-        selection: &gtk::MultiSelection,
-        list: &gtk::ListView,
-        nav: gtk::gdk::Key,
-        additive: bool,
-    ) {
+    fn move_range(&self, list: &gtk::ListView, nav: gtk::gdk::Key, additive: bool) {
         let data = self.results();
         let current = self.imp().primary.get().or_else(|| self.focused_row(list));
         let current = current
@@ -756,7 +749,7 @@ impl Projection {
             .map_or(300.0, |adjustment| adjustment.page_size())
             / 25.0)
             .round()
-            .clamp(1.0, MAX_PROPERTIES_SELECTION as f64) as usize;
+            .max(1.0) as usize;
         let target = match nav {
             gtk::gdk::Key::Up => start.saturating_sub(1),
             gtk::gdk::Key::Down => start.saturating_add(1).min(last),
@@ -767,11 +760,16 @@ impl Projection {
             _ => start,
         };
         if let Some(&position) = data.tracks.get(target) {
-            if self.range(selection, position, additive) {
+            if self.range(position, additive) {
                 if let Some(entry) = data.entry(position) {
-                    if let Some(row) = self.bound_widget(entry.id) {
-                        row.grab_focus();
+                    if self
+                        .bound_widget(entry.id)
+                        .is_some_and(|row| row.grab_focus())
+                    {
+                        return;
                     }
+                    let _ =
+                        list.activate_action("list.scroll-to-item", Some(&position.to_variant()));
                 }
             }
         }
@@ -843,7 +841,10 @@ pub(crate) struct PlaybackTextPalette {
 impl From<AppearanceSettings> for PlaybackTextPalette {
     fn from(settings: AppearanceSettings) -> Self {
         Self {
-            selected: matches!(settings.selection_palette, PlaylistSelectionPalette::Custom(_)),
+            selected: matches!(
+                settings.selection_palette,
+                PlaylistSelectionPalette::Custom(_)
+            ),
             unselected: matches!(settings.row_palette, PlaylistRowsPalette::Custom(_)),
         }
     }
@@ -855,7 +856,11 @@ impl PlaybackTextPalette {
     }
 
     fn custom_for(self, selected: bool) -> bool {
-        if selected { self.selected } else { self.unselected }
+        if selected {
+            self.selected
+        } else {
+            self.unselected
+        }
     }
 }
 
@@ -870,9 +875,8 @@ fn paint_track_text(
     palette: PlaybackTextPalette,
 ) {
     let ctx = context(&row.source, index);
-    let custom_text = palette.enabled()
-        && palette.custom_for(item.is_selected())
-        && cells.is_sensitive();
+    let custom_text =
+        palette.enabled() && palette.custom_for(item.is_selected()) && cells.is_sensitive();
     let mut child = cells.first_child();
     for program in programs {
         let Some(widget) = child.take() else {
@@ -880,11 +884,7 @@ fn paint_track_text(
         };
         child = widget.next_sibling();
         if let (Some(program), Some(label)) = (program, widget.downcast_ref::<gtk::Label>()) {
-            render(
-                label,
-                program.render(&ctx).unwrap_or_default(),
-                custom_text,
-            );
+            render(label, program.render(&ctx).unwrap_or_default(), custom_text);
         }
     }
 }
@@ -980,7 +980,7 @@ impl BoundRows {
 fn row_context(
     cells: &gtk::Box,
     item: &gtk::ListItem,
-    selection: glib::WeakRef<gtk::MultiSelection>,
+    selection: glib::WeakRef<Projection>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
     abx: Option<Rc<crate::abx::Actions>>,
     gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
@@ -1033,7 +1033,7 @@ fn row_context(
             if !selection.is_selected(item.position()) {
                 return None;
             }
-            let projection = selection.model().and_downcast::<Projection>()?;
+            let projection = &selection;
             if !projection.imp().fresh.get() {
                 return None;
             }
@@ -1049,7 +1049,7 @@ fn row_context(
             if !selection.is_selected(item.position()) {
                 return None;
             }
-            let projection = selection.model().and_downcast::<Projection>()?;
+            let projection = &selection;
             if !projection.imp().fresh.get() {
                 return None;
             }
@@ -1066,12 +1066,10 @@ fn row_context(
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
         if let Some(selection) = selection.upgrade() {
-            if let Some(projection) = selection.model().and_downcast::<Projection>() {
-                if !projection.imp().fresh.get() {
-                    return;
-                }
-                projection.primary(entry.id, true);
+            if !selection.imp().fresh.get() {
+                return;
             }
+            selection.primary(entry.id, true);
             if !selection.is_selected(item.position()) {
                 selection.select_item(item.position(), true);
             }
@@ -1079,7 +1077,7 @@ fn row_context(
         let conversion = can_convert
             .then(|| {
                 let selection = selection.upgrade()?;
-                let projection = selection.model().and_downcast::<Projection>()?;
+                let projection = &selection;
                 let data = projection.results();
                 if !selection.is_selected(item.position())
                     || data
@@ -1088,7 +1086,7 @@ fn row_context(
                 {
                     return None;
                 }
-                PlaylistPane::projected_conversion_marks(&selection, &data)
+                Some(PlaylistPane::projected_conversion_marks(&selection, &data))
             })
             .flatten();
         let popup = gtk::Popover::new();
@@ -1121,10 +1119,20 @@ fn row_context(
             item.set_has_frame(false);
             let anchor = cells.downgrade();
             let popup = popup.downgrade();
-            let marks = marks.to_variant();
+            let projection = selection.clone();
+            let marks = marks.map(|marks| marks.to_variant());
             item.connect_clicked(move |_| {
-                if let Some(anchor) = anchor.upgrade() {
-                    let _ = anchor.activate_action("win.convert-marked", Some(&marks));
+                match &marks {
+                    Ok(marks) => {
+                        if let Some(anchor) = anchor.upgrade() {
+                            let _ = anchor.activate_action("win.convert-marked", Some(marks));
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(projection) = projection.upgrade() {
+                            projection.explain(message);
+                        }
+                    }
                 }
                 if let Some(popup) = popup.upgrade() {
                     popup.popdown();
@@ -1188,7 +1196,7 @@ fn paint_row_parity(cells: &gtk::Box, position: u32) {
 #[allow(clippy::too_many_arguments)]
 fn make_columns(
     columns: &[Column],
-    selection: &gtk::MultiSelection,
+    selection: &Projection,
     source: &PlaylistModel,
     bound: Rc<RefCell<BoundRows>>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
@@ -1272,9 +1280,7 @@ fn make_columns(
             else {
                 return;
             };
-            let Some(model) = selection.model().and_downcast::<Projection>() else {
-                return;
-            };
+            let model = &selection;
             if !model.imp().fresh.get() {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 return;
@@ -1287,15 +1293,7 @@ fn make_columns(
             let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
-                model.range(&selection, position, ctrl);
-                return;
-            }
-            if ctrl
-                && !selection.is_selected(position)
-                && selection.selection().size() >= MAX_PROPERTIES_SELECTION as u64
-            {
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-                model.explain(SELECTION_LIMIT_NOTICE);
+                model.range(position, ctrl);
                 return;
             }
             // GTK still performs ordinary click/Ctrl-click and double-click activation.
@@ -1354,7 +1352,9 @@ fn make_columns(
                         .map(|(_, marker)| marker),
                 );
                 if let Some(palette_items) = &palette_for_bind {
-                    palette_items.borrow_mut().insert(stack.as_ptr() as usize, item.downgrade());
+                    palette_items
+                        .borrow_mut()
+                        .insert(stack.as_ptr() as usize, item.downgrade());
                 }
                 paint_track_text(item, &row, *index, &cells, &programs_for_bind, palette);
             }
@@ -1423,13 +1423,15 @@ pub(crate) enum SelectionEdit {
     Invert,
 }
 
-const SELECTION_LIMIT_NOTICE: &str = "Select at most 128 tracks at a time.";
+const TOOL_SELECTION_NOTICE: &str = "This tool accepts at most 128 marked tracks.";
+const MARKS_LIMIT_NOTICE: &str =
+    "Playlist marks exceed the supported limit or could not be allocated.";
+const MARKS_STALE_NOTICE: &str = "Playlist changed before selection could be saved.";
 
 struct Live {
     source: PlaylistModel,
     model: Projection,
     view: glib::WeakRef<gtk::ListView>,
-    selection: glib::WeakRef<gtk::MultiSelection>,
     generation: Arc<AtomicU64>,
     running: Cell<bool>,
     ready: Cell<Option<u64>>,
@@ -1453,82 +1455,63 @@ impl Drop for Live {
     }
 }
 
+fn checked_tab<'a>(
+    state: &'a ddb_core::Snapshot,
+    tab: PlaylistId,
+    revision: u64,
+    entries: &Arc<[Entry]>,
+) -> Option<&'a ddb_core::TabSnapshot> {
+    (state.active == Some(tab)).then_some(())?;
+    state.tabs.iter().find(|slot| {
+        slot.id == tab && slot.revision == revision && Arc::ptr_eq(&slot.entries, entries)
+    })
+}
+
 impl Live {
     fn saved_marks(&self, data: &Results) -> Option<Arc<[EntryId]>> {
-        let connection = self.marks_player.borrow();
-        let player = connection.as_ref()?;
+        let player = self.marks_player.borrow().as_ref().cloned()?;
         let state = player.snapshot();
         let (tab, revision) = data.source.tab.zip(data.source.revision)?;
-        (state.active == Some(tab)).then_some(())?;
-        state
-            .tabs
-            .iter()
-            .find(|saved| saved.id == tab && saved.revision == revision)
-            .map(|saved| saved.selected.clone())
+        checked_tab(&state, tab, revision, &data.source.entries).map(|saved| saved.selected.clone())
     }
 
-    fn reset_visible_marks(&self, selection: &gtk::MultiSelection, shown: &Results) {
-        let Some(saved) = self
-            .saved_marks(shown)
-            .filter(|saved| saved.len() <= MAX_EXPLICIT_PLAYLIST_MARKS)
-        else {
-            return;
+    fn accept_marks(&self, proposed: &gtk::Bitset) -> bool {
+        let player = self.marks_player.borrow().clone();
+        let Some(player) = player else {
+            // Unconnected previews and isolated tests use the same native model.
+            return true;
         };
-        let marks = gtk::Bitset::new_empty();
-        for position in saved.iter().filter_map(|id| shown.positions.get(id)) {
-            marks.add(*position);
-        }
-        let prior = self.model.imp().writing_marks_muted.replace(true);
-        selection.set_selection(&marks, &gtk::Bitset::new_range(0, self.model.n_items()));
-        self.model.imp().writing_marks_muted.set(prior);
-    }
-
-    fn record_marks(&self, selection: &gtk::MultiSelection) {
-        let imp = self.model.imp();
-        if imp.writing_marks_muted.get()
-            || !imp.fresh.get()
-            || self.view.upgrade().is_none_or(|view| !view.is_mapped())
+        if !self.model.imp().fresh.get() || self.view.upgrade().is_none_or(|view| !view.is_mapped())
         {
-            return;
+            return false;
         }
         let shown = self.model.results();
         let Some((tab, revision)) = shown.source.tab.zip(shown.source.revision) else {
-            return;
+            return false;
         };
-        let Some(expected) = self.saved_marks(&shown) else {
-            return;
+        let state = player.snapshot();
+        let Some(saved) = checked_tab(&state, tab, revision, &shown.source.entries) else {
+            self.model.explain(MARKS_STALE_NOTICE);
+            return false;
         };
-        let Ok(visible) =
-            PlaylistPane::bounded_selected(selection, &shown, MAX_EXPLICIT_PLAYLIST_MARKS)
-        else {
-            // Preserve the last accepted marks rather than serialize a partial selection.
-            self.reset_visible_marks(selection, &shown);
-            self.model.explain(SELECTION_LIMIT_NOTICE);
-            return;
+        let Ok(new_marks) = playlist_selection::merge_hidden(
+            &shown,
+            proposed,
+            &saved.selected,
+            MAX_PLAYLIST_SELECTION_MARKS,
+        ) else {
+            self.model.explain(MARKS_LIMIT_NOTICE);
+            return false;
         };
-        // A filter changes visibility, not membership in the user's selection.
-        let mut marks: Vec<_> = expected
-            .iter()
-            .copied()
-            .filter(|id| !shown.positions.contains_key(id))
-            .take(MAX_EXPLICIT_PLAYLIST_MARKS + 1)
-            .collect();
-        marks.extend(visible);
-        if marks.len() > MAX_EXPLICIT_PLAYLIST_MARKS {
-            self.reset_visible_marks(selection, &shown);
-            self.model.explain(SELECTION_LIMIT_NOTICE);
-            return;
+        if player
+            .replace_playlist_marks(tab, revision, &saved.selected, &new_marks)
+            .is_err()
+        {
+            self.model.explain(MARKS_STALE_NOTICE);
+            return false;
         }
-        let rejected = self.marks_player.borrow().as_ref().is_some_and(|player| {
-            player
-                .replace_playlist_marks(tab, revision, &expected, &marks)
-                .is_err()
-        });
-        if rejected {
-            self.reset_visible_marks(selection, &shown);
-            self.model
-                .explain("Playlist changed before selection could be saved.");
-        }
+        self.model.explain("");
+        true
     }
 
     fn refresh(self: &Rc<Self>) {
@@ -1543,15 +1526,15 @@ impl Live {
     }
 
     fn publish(self: &Rc<Self>, results: Results) {
-        let (Some(view), Some(selection)) = (self.view.upgrade(), self.selection.upgrade()) else {
+        let Some(view) = self.view.upgrade() else {
             return;
         };
         let imp = self.model.imp();
         let old = self.model.results();
         let same_tab = old.same_tab(&results);
-        let marks = selection.selection();
+        let marks = self.model.selection();
         let restored = gtk::Bitset::new_empty();
-        if same_tab && marks.size() <= MAX_PROPERTIES_SELECTION as u64 {
+        if same_tab {
             if let Some((iter, first)) = gtk::BitsetIter::init_first(&marks) {
                 for position in std::iter::once(first).chain(iter) {
                     if let Some(target) = old
@@ -1563,20 +1546,14 @@ impl Live {
                 }
             }
         }
-        if let Some(saved) = self
-            .saved_marks(&results)
-            .filter(|saved| saved.len() <= MAX_EXPLICIT_PLAYLIST_MARKS)
-        {
-            // Keep the current pane's visible marks across reprojection;
-            // hydrate a newly shown tab, or marks previously hidden by search.
+        if let Some(saved) = self.saved_marks(&results) {
+            // Preserve this pane's marks that survived reprojection. Hydrate
+            // newly visible saved occurrence IDs, not the neighboring duplicate.
             for id in saved
                 .iter()
                 .filter(|id| !same_tab || !old.positions.contains_key(id))
             {
                 if let Some(&position) = results.positions.get(id) {
-                    if restored.size() >= MAX_EXPLICIT_PLAYLIST_MARKS as u64 {
-                        break;
-                    }
                     restored.add(position);
                 }
             }
@@ -1590,20 +1567,16 @@ impl Live {
                 reference.set(None);
             }
         }
-        // GTK otherwise tries to recover the previous viewport. Disconnect
-        // the view before swapping the projected rows, and restore <=128 marks.
+        // Detach GTK's viewport before the complete list replacement. New
+        // positions and their selected state are installed before items-changed.
         let marks_muted = imp.writing_marks_muted.replace(true);
         view.set_model(None::<&gtk::SelectionModel>);
-        selection.unselect_all();
-        selection.set_model(None::<&gio::ListModel>);
-        self.model.replace(results);
+        self.model.replace(results, Some(restored));
         imp.startup_scrolled.set(false);
-        selection.set_model(Some(&self.model));
-        selection.set_selection(&restored, &gtk::Bitset::new_range(0, self.model.n_items()));
-        view.set_model(Some(&selection));
+        view.set_model(Some(&self.model));
         imp.writing_marks_muted.set(marks_muted);
         imp.fresh.set(true);
-        self.model.apply_startup_mark(&view, &selection);
+        self.model.apply_startup_mark(&view);
         if let Some(viewport) = self.viewport.borrow().as_ref() {
             viewport.restore(self, &view);
         }
@@ -1986,12 +1959,11 @@ impl PlaylistPane {
         settings.validate()?;
         let model: Projection = glib::Object::new();
         model.imp().notice.set(notice);
-        let selection = gtk::MultiSelection::new(Some(model.clone()));
         let bound = Rc::new(RefCell::new(BoundRows::default()));
         model.imp().bound.replace(Some(Rc::downgrade(&bound)));
         let (header, view) = make_columns(
             &settings.columns,
-            &selection,
+            &model,
             source,
             bound.clone(),
             bookmarks,
@@ -2036,7 +2008,6 @@ impl PlaylistPane {
             source: source.clone(),
             model: model.clone(),
             view: view.downgrade(),
-            selection: selection.downgrade(),
             status: status.downgrade(),
             generation: Arc::new(AtomicU64::new(0)),
             running: Cell::new(false),
@@ -2055,40 +2026,23 @@ impl PlaylistPane {
             marks_player: RefCell::new(None),
         });
         let weak = Rc::downgrade(&live);
-        selection.connect_selection_changed(move |selection, _, _| {
-            if let Some(live) = weak.upgrade() {
-                live.record_marks(selection);
-            }
+        model.install_mark_commit(move |proposed| {
+            weak.upgrade()
+                .is_some_and(|live| live.accept_marks(proposed))
         });
         let keyboard = gtk::EventControllerKey::new();
         keyboard.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak_model = model.downgrade();
         let weak_view = view.downgrade();
-        let weak_selection = selection.downgrade();
         keyboard.connect_key_pressed(move |_, key, _, modifiers| {
             use gtk::gdk::{Key, ModifierType as Mod};
-            let (Some(model), Some(view), Some(selection)) = (
-                weak_model.upgrade(),
-                weak_view.upgrade(),
-                weak_selection.upgrade(),
-            ) else {
+            let (Some(model), Some(view)) = (weak_model.upgrade(), weak_view.upgrade()) else {
                 return glib::Propagation::Proceed;
             };
             let mods = modifiers & gtk::accelerator_get_default_mod_mask();
             let ctrl = mods.contains(Mod::CONTROL_MASK);
             if mods == Mod::CONTROL_MASK && key.to_lower() == Key::a {
-                model.select_all_bounded(&selection);
-                return glib::Propagation::Stop;
-            }
-            if mods == Mod::CONTROL_MASK
-                && key == Key::space
-                && selection.selection().size() >= MAX_PROPERTIES_SELECTION as u64
-                && model
-                    .focused_row(&view)
-                    .and_then(|id| model.results().positions.get(&id).copied())
-                    .is_some_and(|position| !selection.is_selected(position))
-            {
-                model.explain(SELECTION_LIMIT_NOTICE);
+                model.select_all_tracks();
                 return glib::Propagation::Stop;
             }
             if mods.contains(Mod::SHIFT_MASK)
@@ -2105,7 +2059,7 @@ impl PlaylistPane {
                 )
             {
                 if model.imp().fresh.get() {
-                    model.move_range(&selection, &view, key, ctrl);
+                    model.move_range(&view, key, ctrl);
                 }
                 return glib::Propagation::Stop;
             }
@@ -2231,17 +2185,14 @@ impl PlaylistPane {
         startup: Rc<StartupSelection>,
         marks: Arc<[EntryId]>,
     ) {
-        let Some(selection) = view.model().and_downcast::<gtk::MultiSelection>() else {
-            return;
-        };
-        let Some(projection) = selection.model().and_downcast::<Projection>() else {
+        let Some(projection) = view.model().and_downcast::<Projection>() else {
             return;
         };
         projection.imp().startup.replace(Some(StartupMark {
             selection: startup,
             marks,
         }));
-        projection.apply_startup_mark(view, &selection);
+        projection.apply_startup_mark(view);
     }
 
     pub(crate) fn reveal_current(
@@ -2250,7 +2201,7 @@ impl PlaylistPane {
         entry: EntryId,
         still_current: impl Fn() -> bool + 'static,
     ) -> CurrentRowReveal {
-        let Some((selection, projection)) = Self::visible_selection(view, &tab.entries) else {
+        let Some(projection) = Self::visible_selection(view, &tab.entries) else {
             return CurrentRowReveal::WaitingForProjection;
         };
         let data = projection.results();
@@ -2268,7 +2219,7 @@ impl PlaylistPane {
             // Keep the filter intact and never persist this visual deselection.
             let imp = projection.imp();
             let muted = imp.writing_marks_muted.replace(true);
-            selection.unselect_all();
+            projection.unselect_all();
             imp.primary.set(None);
             imp.anchor.set(None);
             imp.writing_marks_muted.set(muted);
@@ -2277,7 +2228,7 @@ impl PlaylistPane {
         projection.primary(entry, true);
         let imp = projection.imp();
         let muted = imp.writing_marks_muted.replace(true);
-        selection.select_item(position, true);
+        projection.select_item(position, true);
         imp.writing_marks_muted.set(muted);
         // The explicit reveal takes precedence over a pending saved viewport.
         imp.startup_scrolled.set(true);
@@ -2315,7 +2266,7 @@ impl PlaylistPane {
     }
 
     pub(crate) fn projects_snapshot(view: &gtk::ListView, source: &PlaylistSnapshot) -> bool {
-        let Some((_, projection)) = Self::visible_selection(view, &source.entries) else {
+        let Some(projection) = Self::visible_selection(view, &source.entries) else {
             return false;
         };
         let data = projection.results();
@@ -2325,9 +2276,8 @@ impl PlaylistPane {
     fn visible_selection(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
-    ) -> Option<(gtk::MultiSelection, Projection)> {
-        let selection = view.model().and_downcast::<gtk::MultiSelection>()?;
-        let projection = selection.model().and_downcast::<Projection>()?;
+    ) -> Option<Projection> {
+        let projection = view.model().and_downcast::<Projection>()?;
         if !projection.imp().fresh.get()
             || !Arc::ptr_eq(
                 active_entries,
@@ -2336,7 +2286,7 @@ impl PlaylistPane {
         {
             return None;
         }
-        Some((selection, projection))
+        Some(projection)
     }
 
     /// Apply a mark-only action to the same projected rows the menu was
@@ -2346,92 +2296,60 @@ impl PlaylistPane {
         active_entries: &Arc<[Entry]>,
         edit: SelectionEdit,
     ) -> Result<(), String> {
-        let (selection, projection) = Self::visible_selection(view, active_entries)
+        let projection = Self::visible_selection(view, active_entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
-        match edit {
-            SelectionEdit::All => {
-                if projection.select_all_bounded(&selection) {
-                    Ok(())
-                } else {
-                    Err(SELECTION_LIMIT_NOTICE.to_owned())
-                }
-            }
-            SelectionEdit::None => {
-                selection.unselect_all();
-                projection.explain("");
-                Ok(())
-            }
+        let accepted = match edit {
+            SelectionEdit::All => projection.select_all_tracks(),
+            SelectionEdit::None => projection.unselect_all(),
             SelectionEdit::Invert => {
-                let data = projection.results();
-                let current = selection.selection();
-                // A bounded current selection cannot leave at most 128
-                // marks after inversion if the visible population exceeds
-                // 256. Refuse large cases without visiting individual rows.
-                if data.tracks.len() > 2 * MAX_PROPERTIES_SELECTION {
-                    return Err(SELECTION_LIMIT_NOTICE.to_owned());
-                }
-                let marks = gtk::Bitset::new_empty();
-                for &position in &data.tracks {
-                    if !current.contains(position) {
-                        marks.add(position);
-                    }
-                }
-                if marks.size() > MAX_PROPERTIES_SELECTION as u64 {
-                    return Err(SELECTION_LIMIT_NOTICE.to_owned());
-                }
-                selection.set_selection(&marks, &gtk::Bitset::new_range(0, projection.n_items()));
-                projection.explain("");
-                Ok(())
+                let marks = projection.selectable_positions();
+                marks.subtract(&projection.selection());
+                projection.apply_marks(marks, true)
             }
+        };
+        if accepted {
+            projection.explain("");
+            Ok(())
+        } else {
+            Err(projection.selection_rejection())
         }
     }
 
     fn bounded_selected(
-        selection: &gtk::MultiSelection,
+        selection: &Projection,
         data: &Results,
         limit: usize,
     ) -> Result<Vec<EntryId>, ()> {
-        let marks = selection.selection();
-        let mut found = Vec::new();
-        if let Some((iter, first)) = gtk::BitsetIter::init_first(&marks) {
-            for (seen, position) in std::iter::once(first).chain(iter).enumerate() {
-                // A visual range may also contain group headers. Bound the
-                // traversal even for abnormal models with many marked headers.
-                if seen >= 2 * limit + 2 {
-                    return Err(());
-                }
-                if let Some(entry) = data.entry(position) {
-                    if found.len() == limit {
-                        return Err(());
-                    }
-                    found.push(entry.id);
-                }
-            }
-        }
-        Ok(found)
+        playlist_selection::ids(data, &selection.selection(), limit)
     }
 
     fn projected_conversion_marks(
-        selection: &gtk::MultiSelection,
+        selection: &Projection,
         data: &Results,
-    ) -> Option<crate::converter::MarkedRows> {
-        // Do not silently narrow an oversized set to the context row.
+    ) -> Result<crate::converter::MarkedRows, String> {
+        let (Some(tab), Some(revision)) = (data.source.tab, data.source.revision) else {
+            return Err("Wait for the current playlist revision to finish updating.".into());
+        };
         let ids = Self::bounded_selected(selection, data, crate::converter::MAX_ROWS)
-            .unwrap_or_default()
+            .map_err(|()| {
+                format!(
+                    "The converter accepts at most {} marked tracks.",
+                    crate::converter::MAX_ROWS
+                )
+            })?
             .into_iter()
             .map(|id| id.0)
             .collect();
-        Some((data.source.tab?.0, data.source.revision?, ids))
+        Ok((tab.0, revision, ids))
     }
 
     pub(crate) fn conversion_selection(
         view: &gtk::ListView,
         tab: &ddb_core::TabSnapshot,
     ) -> Result<Vec<Entry>, String> {
-        let (selection, projection) = Self::visible_selection(view, &tab.entries)
+        let projection = Self::visible_selection(view, &tab.entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
-        let marks = Self::projected_conversion_marks(&selection, &projection.results())
-            .ok_or("Wait for the current playlist revision to finish updating.")?;
+        let marks = Self::projected_conversion_marks(&projection, &projection.results())?;
         crate::converter::resolve_marks(tab, marks)
     }
 
@@ -2439,21 +2357,21 @@ impl PlaylistPane {
         view: &gtk::ListView,
         tab: &ddb_core::TabSnapshot,
     ) -> Result<crate::files::TrackGainBatchTarget, String> {
-        let (selection, projection) = Self::visible_selection(view, &tab.entries)
+        let projection = Self::visible_selection(view, &tab.entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
         let data = projection.results();
         if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
             return Err("Wait for the current playlist revision to finish updating.".into());
         }
-        Self::projected_gain_batch(&selection, &data)
+        Self::projected_gain_batch(&projection, &data)
     }
 
     fn projected_gain_batch(
-        selection: &gtk::MultiSelection,
+        selection: &Projection,
         data: &Results,
     ) -> Result<crate::files::TrackGainBatchTarget, String> {
         let ids = Self::bounded_selected(selection, data, MAX_PROPERTIES_SELECTION)
-            .map_err(|()| SELECTION_LIMIT_NOTICE.to_owned())?;
+            .map_err(|()| TOOL_SELECTION_NOTICE.to_owned())?;
         Self::gain_batch_for_ids(data, ids)
     }
 
@@ -2509,7 +2427,7 @@ impl PlaylistPane {
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Option<Entry> {
-        let (selection, projection) = Self::visible_selection(view, active_entries)?;
+        let projection = Self::visible_selection(view, active_entries)?;
         let data = projection.results();
         let primary = projection
             .imp()
@@ -2520,7 +2438,7 @@ impl PlaylistPane {
         if let Some(entry) = primary {
             return Some(entry.clone());
         }
-        let marks = selection.selection();
+        let marks = projection.selection();
         let (iter, first) = gtk::BitsetIter::init_first(&marks)?;
         std::iter::once(first)
             .chain(iter)
@@ -2533,9 +2451,9 @@ impl PlaylistPane {
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Option<Option<Entry>> {
-        let (selection, projection) = Self::visible_selection(view, active_entries)?;
+        let projection = Self::visible_selection(view, active_entries)?;
         let data = projection.results();
-        let entry = Self::bounded_selected(&selection, &data, 1)
+        let entry = Self::bounded_selected(&projection, &data, 1)
             .ok()
             .and_then(|ids| ids.first().and_then(|id| data.positions.get(id)).copied())
             .and_then(|position| data.entry(position).cloned());
@@ -2543,7 +2461,7 @@ impl PlaylistPane {
     }
 
     fn projected_comparison_targets(
-        selection: &gtk::MultiSelection,
+        selection: &Projection,
         data: &Results,
     ) -> Result<Vec<crate::files::TrackActionTarget>, String> {
         let ids = Self::bounded_selected(selection, data, 2).map_err(|()| {
@@ -2573,20 +2491,23 @@ impl PlaylistPane {
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Result<Vec<crate::files::TrackActionTarget>, String> {
-        let (selection, projection) = Self::visible_selection(view, active_entries)
+        let projection = Self::visible_selection(view, active_entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
-        Self::projected_comparison_targets(&selection, &projection.results())
+        Self::projected_comparison_targets(&projection, &projection.results())
     }
 
     pub(crate) fn marked_for_edit(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Result<Vec<EntryId>, String> {
-        let (selection, projection) = Self::visible_selection(view, active_entries)
+        let projection = Self::visible_selection(view, active_entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
-        let marked =
-            Self::bounded_selected(&selection, &projection.results(), MAX_PROPERTIES_SELECTION)
-                .map_err(|()| SELECTION_LIMIT_NOTICE.to_owned())?;
+        let marked = Self::bounded_selected(
+            &projection,
+            &projection.results(),
+            MAX_PLAYLIST_SELECTION_MARKS,
+        )
+        .map_err(|()| MARKS_LIMIT_NOTICE.to_owned())?;
         if marked.is_empty() {
             return Err("Mark one or more visible playlist tracks first.".to_owned());
         }
@@ -2597,10 +2518,10 @@ impl PlaylistPane {
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
     ) -> Result<Vec<EntryId>, String> {
-        let (selection, projection) = Self::visible_selection(view, active_entries)
+        let projection = Self::visible_selection(view, active_entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
         let data = projection.results();
-        let selected = Self::bounded_selected(&selection, &data, MAX_PROPERTIES_SELECTION)
+        let selected = Self::bounded_selected(&projection, &data, MAX_PROPERTIES_SELECTION)
             .map_err(|()| {
                 format!("Select at most {MAX_PROPERTIES_SELECTION} tracks for Track Properties.")
             })?;
@@ -2613,8 +2534,6 @@ impl PlaylistPane {
     pub fn materialized_rows(&self) -> u64 {
         self.view
             .model()
-            .and_then(|model| model.downcast::<gtk::MultiSelection>().ok())
-            .and_then(|selection| selection.model())
             .and_then(|model| model.downcast::<Projection>().ok())
             .map_or(0, |projection| projection.imp().materialized.get())
     }
@@ -2650,6 +2569,10 @@ mod tests {
 
     #[test]
     fn projected_gobjects_keep_identity_per_live_position_and_generation() {
+        if std::env::var("DDB_TEST_PROJECTION_IDENTITY_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().expect("run in private Xvfb");
         let original = row(1, "Studio", "2010", None);
         let duplicate = Entry {
             id: EntryId(2),
@@ -2665,14 +2588,17 @@ mod tests {
             name: "Synthetic".into(),
         };
         let projection: Projection = glib::Object::new();
-        projection.replace(project(source.clone(), None, None, || false).unwrap());
+        projection.replace(project(source.clone(), None, None, || false).unwrap(), None);
         assert_eq!(projection.n_items(), 640);
         assert_eq!(projection.imp().materialized.get(), 0);
         let first = projection.item(0).unwrap();
         let second = projection.item(1).unwrap();
         assert_eq!(projection.item(0).as_ref(), Some(&first));
         assert_eq!(projection.item(1).as_ref(), Some(&second));
-        assert_ne!(first, second, "duplicate URI occurrences share no GTK identity");
+        assert_ne!(
+            first, second,
+            "duplicate URI occurrences share no GTK identity"
+        );
         assert_eq!(projection.imp().materialized.get(), 2);
         for position in 2..projection.n_items() {
             assert!(projection.item(position).is_some());
@@ -2686,10 +2612,16 @@ mod tests {
         let mut reordered = replacement.entries.to_vec();
         reordered.swap(0, 1);
         replacement.entries = reordered.into();
-        projection.replace(project(replacement, None, None, || false).unwrap());
+        projection.replace(project(replacement, None, None, || false).unwrap(), None);
         let new_first = projection.item(0).unwrap();
-        let new_row = new_first.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow::<CellRow>();
-        let old_row = first.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow::<CellRow>();
+        let new_row = new_first
+            .downcast_ref::<glib::BoxedAnyObject>()
+            .unwrap()
+            .borrow::<CellRow>();
+        let old_row = first
+            .downcast_ref::<glib::BoxedAnyObject>()
+            .unwrap()
+            .borrow::<CellRow>();
         assert_ne!(new_first, first);
         assert_eq!(projection.item(0).as_ref(), Some(&new_first));
         assert_eq!(new_row.source.entries[0].id, EntryId(2));
@@ -2894,8 +2826,8 @@ mod tests {
         await_gtk(|| PlaylistPane::projects_snapshot(&pane.view, &source.snapshot()));
 
         let view = &pane.view;
-        let selection = view.model().and_downcast::<gtk::MultiSelection>().unwrap();
-        let projection = selection.model().and_downcast::<Projection>().unwrap();
+        let selection = view.model().and_downcast::<Projection>().unwrap();
+        let projection = selection.clone();
         selection.select_item(2, true);
         projection.primary(ids[2], true);
         let mut heading = pane.header.first_child().unwrap();
@@ -2973,12 +2905,8 @@ mod tests {
             .child(&pane.widget)
             .build();
         window.present();
-        let selection = pane
-            .view
-            .model()
-            .and_downcast::<gtk::MultiSelection>()
-            .unwrap();
-        let projection = selection.model().and_downcast::<Projection>().unwrap();
+        let selection = pane.view.model().and_downcast::<Projection>().unwrap();
+        let projection = selection.clone();
         let mut entries: Vec<_> = (1..=10_000)
             .map(|id| row(id, "Studio", "2010", None))
             .collect();
@@ -3140,11 +3068,7 @@ mod tests {
         right.search_bar.set_search_mode(true);
         right.search.set_text("album:Encore");
         await_gtk(|| right.live.model.imp().fresh.get() && right.live.model.results().matched == 1);
-        let select = right
-            .view
-            .model()
-            .and_downcast::<gtk::MultiSelection>()
-            .unwrap();
+        let select = right.view.model().and_downcast::<Projection>().unwrap();
         select.select_item(right.live.model.results().positions[&EntryId(4)], true);
         assert_eq!(
             PlaylistPane::reveal_current(&right.view, &tab, target, || true),
@@ -3172,7 +3096,7 @@ mod tests {
         assert!(left
             .view
             .model()
-            .and_downcast::<gtk::MultiSelection>()
+            .and_downcast::<Projection>()
             .unwrap()
             .selection()
             .is_empty());
@@ -3200,12 +3124,8 @@ mod tests {
             .child(&pane.widget)
             .build();
         window.present();
-        let selection = pane
-            .view
-            .model()
-            .and_downcast::<gtk::MultiSelection>()
-            .unwrap();
-        let model = || selection.model().and_downcast::<Projection>().unwrap();
+        let selection = pane.view.model().and_downcast::<Projection>().unwrap();
+        let model = || selection.clone();
         let mut records = vec![
             row(10, "Studio", "2010", None),
             row(11, "Live", "2020", None),
@@ -3221,9 +3141,7 @@ mod tests {
             selected: Arc::from([]),
         };
         let is_current = |tab: &TabSnapshot| {
-            let Some(projection) = selection.model().and_downcast::<Projection>() else {
-                return false;
-            };
+            let projection = &selection;
             projection.imp().fresh.get()
                 && Arc::ptr_eq(&projection.results().source.entries, &tab.entries)
         };
@@ -3304,8 +3222,8 @@ mod tests {
         assert!(selection.selection().is_empty());
         assert!(PlaylistPane::selected_entry(&pane.view, &tab.entries).is_none());
 
-        // GtkMultiSelection materializes one item per newly marked row.
-        // Both input paths reject oversized work *before* passing it to GTK.
+        // 100k rows are selected by marks only. Viewport widgets may repaint
+        // but creating selection must not request any additional row objects.
         pane.grouping.set_active(false);
         let shared = row(1, "", "", None).track;
         tab.entries = (1_000..101_000)
@@ -3321,34 +3239,238 @@ mod tests {
         selection.select_item(0, true);
         model().primary(EntryId(1000), true);
         let before = pane.materialized_rows();
-        assert!(!model().select_all_bounded(&selection));
-        assert!(
-            PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::All).is_err()
+        assert!(model().select_all_tracks());
+        assert_eq!(selection.selection().size(), 100_000);
+        assert_eq!(
+            PlaylistPane::marked_for_edit(&pane.view, &tab.entries)
+                .unwrap()
+                .len(),
+            100_000
         );
-        assert!(
-            PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::Invert)
-                .is_err()
-        );
-        assert!(!model().range(&selection, 99_999, false));
-        assert!(!model().range(&selection, 99_999, true));
+        assert!(PlaylistPane::property_selection(&pane.view, &tab.entries).is_err());
+        assert!(PlaylistPane::conversion_selection(&pane.view, &tab).is_err());
+        assert!(PlaylistPane::comparison_targets(&pane.view, &tab.entries).is_err());
         assert_eq!(pane.materialized_rows(), before);
-        assert_eq!(selection.selection().size(), 1);
-        assert!(selection.is_selected(0));
+        PlaylistPane::adjust_selection(&pane.view, &tab.entries, SelectionEdit::Invert).unwrap();
+        assert!(selection.selection().is_empty());
+        assert!(model().range(99_999, false));
+        assert_eq!(selection.selection().size(), 100_000);
+        assert!(selection.is_selected(0) && selection.is_selected(99_999));
+        assert_eq!(pane.materialized_rows(), before);
 
-        assert!(model().range(&selection, 127, false));
-        assert_eq!(selection.selection().size(), 128);
-        assert!(pane.materialized_rows() - before <= 128);
+        assert!(model().range(128, false));
+        assert_eq!(selection.selection().size(), 129);
+        assert_eq!(pane.materialized_rows(), before);
         let before_reorder = pane.materialized_rows();
         tab.entries = tab.entries.iter().rev().cloned().collect::<Vec<_>>().into();
         tab.revision += 1;
         source.replace_tab(&tab);
         await_gtk(|| is_current(&tab));
-        assert_eq!(selection.selection().size(), 128);
+        assert_eq!(selection.selection().size(), 129);
         let new = model().results();
         assert!(selection.is_selected(new.positions[&EntryId(1000)]));
-        assert!(selection.is_selected(new.positions[&EntryId(1127)]));
-        assert!(!selection.is_selected(new.positions[&EntryId(1128)]));
+        assert!(selection.is_selected(new.positions[&EntryId(1128)]));
+        assert!(!selection.is_selected(new.positions[&EntryId(1129)]));
         assert!(pane.materialized_rows() - before_reorder < 1000);
+        window.close();
+    }
+
+    #[test]
+    fn virtual_selection_updates_native_state_without_instantiating_100k_items() {
+        if std::env::var("DDB_TEST_VIRTUAL_SELECTION_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().expect("run in private Xvfb");
+        let shared = row(1, "Studio", "2010", None).track;
+        let source = PlaylistSnapshot {
+            tab: None,
+            revision: None,
+            name: "Synthetic".into(),
+            entries: (1..=100_000)
+                .map(|id| Entry {
+                    id: EntryId(id),
+                    track: shared.clone(),
+                })
+                .collect(),
+        };
+        let grouping =
+            GroupFormats::new(PlaylistSettings::default().grouping.as_ref().unwrap()).unwrap();
+        let projection: Projection = glib::Object::new();
+        projection.replace(
+            project(source, None, Some(grouping), || false).unwrap(),
+            None,
+        );
+        assert_eq!(projection.n_items(), 100_001);
+        assert_eq!(projection.imp().materialized.get(), 0);
+        let observed = Rc::new(RefCell::new(Vec::<(u32, u32)>::new()));
+        let copy = observed.clone();
+        projection.connect_selection_changed(move |model, start, len| {
+            // The public signal sees the new selection, with no model borrow held.
+            assert!(!model.is_selected(0), "heading must never be selected");
+            copy.borrow_mut().push((start, len));
+        });
+        assert!(projection.select_all());
+        assert_eq!(projection.selection().size(), 100_000);
+        assert_eq!(observed.borrow().as_slice(), &[(1, 100_000)]);
+        let current = projection.selection_in_range(87_012, 42);
+        assert_eq!(current.size(), 42);
+        current.remove_all();
+        assert_eq!(
+            projection.selection().size(),
+            100_000,
+            "returned bitmap is an independent copy"
+        );
+        assert!(!projection.select_item(0, true));
+        assert!(projection.unselect_range(0, 100_001));
+        assert_eq!(projection.selection().size(), 0);
+        assert!(projection.select_range(0, 130, true));
+        assert_eq!(projection.selection().size(), 129);
+        assert!(projection.is_selected(1));
+        assert!(!projection.is_selected(130));
+        assert_eq!(projection.imp().materialized.get(), 0);
+        assert_eq!(
+            observed.borrow().as_slice(),
+            &[(1, 100_000), (1, 100_000), (1, 129)]
+        );
+    }
+
+    #[test]
+    fn virtual_filtered_panes_commit_exact_core_marks_and_refuse_stale_revisions() {
+        use ddb_core::{Command, PlaybackStatus, Player};
+
+        if std::env::var("DDB_TEST_VIRTUAL_SELECTION_CORE_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().expect("run in private Xvfb");
+        let player = Arc::new(Player::new());
+        let tab_id = player.snapshot().active.unwrap();
+        let visible_track = row(1, "Studio", "2010", None).track;
+        let hidden_track = row(2, "Live", "2010", None).track;
+        player
+            .apply(Command::Insert {
+                tab: tab_id,
+                at: None,
+                tracks: (0..140)
+                    .map(|index| {
+                        let track = if index % 20 == 0 {
+                            &hidden_track
+                        } else {
+                            &visible_track
+                        };
+                        track.as_ref().clone()
+                    })
+                    .collect(),
+            })
+            .unwrap();
+        let snapshot_tab = || {
+            player
+                .snapshot()
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .unwrap()
+                .clone()
+        };
+        let initial = snapshot_tab();
+        let hidden = initial.entries[0].id;
+        let first_visible = initial.entries[1].id;
+        player
+            .replace_playlist_marks(tab_id, initial.revision, &[], &[hidden, first_visible])
+            .unwrap();
+        let initial = snapshot_tab();
+        let expected_all: Vec<_> = initial
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| index % 20 != 0 || entry.id == hidden)
+            .map(|(_, entry)| entry.id)
+            .collect();
+
+        let source = PlaylistModel::default();
+        let left = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {
+            panic!("marks must not play")
+        })
+        .unwrap();
+        let right = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {
+            panic!("marks must not play")
+        })
+        .unwrap();
+        left.remember_marks(player.clone());
+        right.remember_marks(player.clone());
+        let panes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        left.widget.set_hexpand(true);
+        right.widget.set_hexpand(true);
+        panes.append(&left.widget);
+        panes.append(&right.widget);
+        let window = gtk::Window::builder()
+            .default_width(1060)
+            .default_height(430)
+            .child(&panes)
+            .build();
+        window.present();
+        source.replace_tab(&initial);
+        await_gtk(|| {
+            [&left, &right].into_iter().all(|pane| {
+                pane.view.is_mapped()
+                    && PlaylistPane::property_selection(&pane.view, &initial.entries)
+                        == Ok(vec![hidden, first_visible])
+            })
+        });
+        left.search_bar.set_search_mode(true);
+        left.search.set_text("album:Studio");
+        await_gtk(|| {
+            let model = &left.live.model;
+            model.imp().fresh.get() && model.results().matched == 133
+        });
+        assert_eq!(left.live.model.selection().size(), 1);
+        let before = left.materialized_rows();
+        PlaylistPane::adjust_selection(&left.view, &initial.entries, SelectionEdit::All).unwrap();
+        assert_eq!(left.live.model.selection().size(), 133);
+        assert_eq!(snapshot_tab().selected.as_ref(), expected_all.as_slice());
+        assert_eq!(
+            right.live.model.selection().size(),
+            2,
+            "the other pane remains independent"
+        );
+        assert!(PlaylistPane::property_selection(&left.view, &initial.entries).is_err());
+        assert_eq!(left.materialized_rows(), before);
+        PlaylistPane::adjust_selection(&left.view, &initial.entries, SelectionEdit::Invert)
+            .unwrap();
+        assert!(left.live.model.selection().is_empty());
+        assert_eq!(snapshot_tab().selected.as_ref(), &[hidden]);
+        assert_eq!(right.live.model.selection().size(), 2);
+        left.search_bar.set_search_mode(false);
+        await_gtk(|| {
+            PlaylistPane::property_selection(&left.view, &initial.entries) == Ok(vec![hidden])
+        });
+
+        // Update Core membership without publishing the new Arc to GTK yet.
+        // The old pane revision cannot change either the model or saved marks.
+        let signals = Rc::new(Cell::new(0u32));
+        let watch = signals.clone();
+        left.live
+            .model
+            .connect_selection_changed(move |_, _, _| watch.set(watch.get() + 1));
+        player
+            .apply(Command::Insert {
+                tab: tab_id,
+                at: None,
+                tracks: vec![(*visible_track).clone()],
+            })
+            .unwrap();
+        assert!(
+            PlaylistPane::adjust_selection(&left.view, &initial.entries, SelectionEdit::All)
+                .is_err()
+        );
+        assert_eq!(signals.get(), 0);
+        assert_eq!(
+            PlaylistPane::property_selection(&left.view, &initial.entries),
+            Ok(vec![hidden])
+        );
+        assert_eq!(snapshot_tab().selected.as_ref(), &[hidden]);
+        assert_eq!(player.snapshot().active, Some(tab_id));
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+        assert!(player.snapshot().playhead.entry.is_none());
         window.close();
     }
 
