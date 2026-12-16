@@ -631,7 +631,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 view.abx.clone(),
                 view.gain_batch.clone(),
                 view.notice.upgrade().as_ref(),
-                view.text_palette,
+                view.text_palette.clone(),
                 move |entry| {
                     let _ = player.try_command(Command::PlayEntry(entry.id));
                 },

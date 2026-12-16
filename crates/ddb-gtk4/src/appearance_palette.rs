@@ -1,6 +1,8 @@
 //! Opt-in player colors; persisted input never becomes CSS source text.
+use super::playlist_detail::{scoped_stylesheet as detail_stylesheet, PlaylistDetailPalette};
 use gtk::{gdk, glib, prelude::*};
 use std::{
+    cell::Cell,
     fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -564,17 +566,24 @@ fn normal_rows_stylesheet(scope: u64, palette: PlaylistRowsPalette) -> String {
     rules
 }
 
-/// Own this for the lifetime of the player panel. Scope is unique even when
-/// another player panel shares the display, and dropped providers are removed.
-pub(crate) struct PlaylistPaletteScope {
+pub(super) type PlaylistColors = (
+    PlaylistSelectionPalette,
+    PlaylistRowsPalette,
+    PlaylistDetailPalette,
+);
+
+/// One provider for the lifetime of the named player panel. Every generated
+/// rule is root-scoped, and dropping the owner removes the provider.
+pub(super) struct PlaylistPaletteScope {
     scope: u64,
     root: glib::WeakRef<gtk::Box>,
     display: gdk::Display,
     provider: gtk::CssProvider,
+    current: Cell<Option<PlaylistColors>>,
 }
 
 impl PlaylistPaletteScope {
-    pub(crate) fn new(root: &gtk::Box) -> Self {
+    pub(super) fn new(root: &gtk::Box) -> Self {
         let provider = gtk::CssProvider::new();
         let display = WidgetExt::display(root);
         gtk::style_context_add_provider_for_display(
@@ -587,16 +596,22 @@ impl PlaylistPaletteScope {
             root: root.downgrade(),
             display,
             provider,
+            current: Cell::default(),
         }
     }
 
-    pub(crate) fn apply(&self, selection: PlaylistSelectionPalette, rows: PlaylistRowsPalette) {
+    pub(super) fn apply(&self, colors: PlaylistColors) {
         let Some(root) = self.root.upgrade() else {
             return;
         };
+        if self.current.replace(Some(colors)) == Some(colors) {
+            return;
+        }
+        let (selection, rows, detail) = colors;
         let class = selector(self.scope);
         let mut css = stylesheet(self.scope, selection);
         css.push_str(&normal_rows_stylesheet(self.scope, rows));
+        css.push_str(&detail_stylesheet(&class, detail));
         self.provider.load_from_data(&css);
         if css.is_empty() {
             root.remove_css_class(&class);

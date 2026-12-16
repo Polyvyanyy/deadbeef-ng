@@ -123,7 +123,7 @@ pub fn run_with_desktop_settings(
         }
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.add_css_class("ddb-window");
-        appearance::decorate(&panel, appearance);
+        let appearance_runtime = appearance::decorate(&panel, appearance);
         let model = PlaylistModel::default();
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -163,7 +163,7 @@ pub fn run_with_desktop_settings(
                 hotkeys.clone(),
                 window_titles.clone(),
                 equalizer,
-                appearance::LiveRows::new(&panel),
+                appearance_runtime.clone(),
             );
             if files.can_migrate_legacy() {
                 migration::install(&window, files.clone(), window_titles.clone());
@@ -185,7 +185,7 @@ pub fn run_with_desktop_settings(
             control.clone(),
             files.clone(),
             &notice,
-            appearance.into(),
+            appearance_runtime.text_palette(),
             appearance.visualization_palette,
         );
         panel.append(&layout);

@@ -1014,7 +1014,7 @@ fn build(
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
     equalizer: crate::equalizer::Launcher,
-    live_rows: crate::appearance::LiveRows,
+    appearance_runtime: crate::appearance::Runtime,
 ) -> gtk::Window {
     let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
@@ -1411,7 +1411,7 @@ fn build(
         let title_runtime = title_runtime.clone();
         let titles = values.window_titles.clone();
         let saved_appearance = values.appearance;
-        let live_rows = live_rows.clone();
+        let appearance_runtime = appearance_runtime.clone();
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
@@ -1420,7 +1420,7 @@ fn build(
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
                     form.appearance.acknowledge_palettes(saved_appearance);
-                    live_rows.saved(saved_appearance);
+                    appearance_runtime.saved(saved_appearance);
                     if form.playback.incoming.has_warning() {
                         form.playback.incoming.clear_warning();
                     }
@@ -1450,7 +1450,7 @@ pub(crate) fn install(
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
     equalizer: crate::equalizer::Launcher,
-    live_rows: crate::appearance::LiveRows,
+    appearance_runtime: crate::appearance::Runtime,
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
@@ -1472,7 +1472,7 @@ pub(crate) fn install(
         let hotkeys = hotkeys.clone();
         let title_runtime = title_runtime.clone();
         let equalizer = equalizer.clone();
-        let live_rows = live_rows.clone();
+        let appearance_runtime = appearance_runtime.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(files.clone(), FileRequest::PreferencesLoad).await;
             loading.set(false);
@@ -1485,7 +1485,7 @@ pub(crate) fn install(
                         hotkeys,
                         title_runtime,
                         equalizer,
-                        live_rows,
+                        appearance_runtime,
                     );
                     current.replace(dialog.downgrade());
                     dialog.present();
@@ -1703,7 +1703,7 @@ mod tests {
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
             crate::window_title::Runtime::default(),
             crate::equalizer::install(&parent, service.clone(), Default::default()),
-            crate::appearance::LiveRows::new(&player_root),
+            crate::appearance::decorate(&player_root, seed.appearance),
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
@@ -2075,6 +2075,16 @@ mod tests {
         let alternating = check_button(&appearance, "Shade alternating playlist rows");
         assert!(!alternating.is_active());
         alternating.set_active(true);
+        let selection_override = check_button(&appearance, "Override selected-row colors");
+        selection_override.set_active(true);
+        let playlist_palette_mounted = || {
+            player_root
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-playlist-palette-"))
+        };
+        assert!(!playlist_palette_mounted());
+
         assert!(!player_root.has_css_class("ddb-relaxed"));
         assert!(!player_root.has_css_class("ddb-alternating"));
 
@@ -2158,6 +2168,7 @@ mod tests {
         assert!(!player_root.has_css_class("ddb-relaxed"));
         assert!(!player_root.has_css_class("ddb-alternating"));
         assert!(service.saved.lock().unwrap().is_none());
+        assert!(!playlist_palette_mounted());
         service.reject_save.store(false, Ordering::Release);
         save.emit_clicked();
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -2166,6 +2177,10 @@ mod tests {
             appearance: crate::files::AppearanceSettings {
                 playlist_density: crate::files::PlaylistDensity::Relaxed,
                 alternating_rows: true,
+                selection_palette: crate::files::PlaylistSelectionPalette::parse_pair(
+                    "#ffffff", "#182a4d",
+                )
+                .unwrap(),
                 ..Default::default()
             },
             backend: AudioBackend::Auto,
@@ -2248,7 +2263,11 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         };
-        window.close();
+        assert!(playlist_palette_mounted());
+        selection_override.set_active(false);
+        button(window.upcast_ref(), "Close").emit_clicked();
+        assert!(playlist_palette_mounted());
+        assert!(service.saved.lock().unwrap().is_none());
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);
         assert_eq!(reloaded.value().ok(), Some(expected.pcm_rate));

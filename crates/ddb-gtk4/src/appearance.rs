@@ -1,6 +1,7 @@
 //! Appearance settings that affect the player, not the desktop theme.
 use crate::{
     files::{AppearanceSettings, PlaylistDensity},
+    playlist::PlaybackTextPalette,
     preferences::{heading, note, page},
 };
 use gtk::prelude::*;
@@ -16,10 +17,10 @@ use palette::{
     PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
     SelectionColors, SelectionPaletteError, VisualizationColor, VisualizationPalette,
 };
-use playlist_detail::{attach_playlist_detail, PlaylistDetailEditor};
+use playlist_detail::PlaylistDetailEditor;
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 use tabs_palette::{attach_tab_palette, TabPaletteEditor};
 
@@ -52,40 +53,52 @@ fn decorate_rows(root: &gtk::Box, settings: AppearanceSettings) {
     }
 }
 
-/// A Preferences save restyles existing panes without owning or rebuilding them.
+/// A confirmed Preferences save restyles existing panes; it never owns a pane.
 #[derive(Clone)]
-pub(crate) struct LiveRows(gtk::glib::WeakRef<gtk::Box>);
+pub(crate) struct Runtime {
+    root: gtk::glib::WeakRef<gtk::Box>,
+    colors: Weak<RefCell<Option<PlaylistPaletteScope>>>,
+    text: PlaybackTextPalette,
+}
 
-impl LiveRows {
-    pub(crate) fn new(root: &gtk::Box) -> Self {
-        Self(root.downgrade())
+impl Runtime {
+    pub(crate) fn text_palette(&self) -> PlaybackTextPalette {
+        self.text.clone()
     }
 
     pub(crate) fn saved(&self, settings: AppearanceSettings) {
-        if let Some(root) = self.0.upgrade() {
-            decorate_rows(&root, settings);
+        let (Some(root), Some(colors)) = (self.root.upgrade(), self.colors.upgrade()) else {
+            return;
+        };
+        decorate_rows(&root, settings);
+        if let Some(scope) = colors.borrow().as_ref() {
+            scope.apply((
+                settings.selection_palette,
+                settings.row_palette,
+                settings.playlist_detail_palette,
+            ));
+            // CSS does not override explicit Pango Title Formatting spans.
+            // Publish the same policy to already-bound and future row labels.
+            self.text.saved(settings);
         }
     }
 }
 
-pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
-    decorate_rows(root, settings);
+pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) -> Runtime {
+    let colors = Rc::new(RefCell::new(Some(PlaylistPaletteScope::new(root))));
+    let runtime = Runtime {
+        root: root.downgrade(),
+        colors: Rc::downgrade(&colors),
+        text: PlaybackTextPalette::default(),
+    };
+    root.connect_destroy(move |_| {
+        // Release the root-scoped provider without keeping the widget alive.
+        drop(colors.borrow_mut().take());
+    });
+    runtime.saved(settings);
     attach_bars(root, settings.bar_palette, BarsSurface::Transport);
     attach_tab_palette(root, settings.tab_palette);
-    attach_playlist_detail(root, settings.playlist_detail_palette);
-    if matches!(
-        settings.selection_palette,
-        PlaylistSelectionPalette::Custom(_)
-    ) || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
-    {
-        let scope = PlaylistPaletteScope::new(root);
-        scope.apply(settings.selection_palette, settings.row_palette);
-        let owned_scope = RefCell::new(Some(scope));
-        root.connect_destroy(move |_| {
-            // Release the root-scoped provider without keeping the widget alive.
-            drop(owned_scope.borrow_mut().take());
-        });
-    }
+    runtime
 }
 
 pub(crate) struct AppearancePage {
@@ -276,7 +289,7 @@ impl SelectionPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. Turn this off to use the GTK theme. Custom text and background must contrast clearly.",
+            "Save to apply. Turn this off to use the GTK theme. Custom text and background must contrast clearly.",
         ));
         Self {
             widget,
@@ -402,7 +415,7 @@ impl RowsPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. These colors affect only unselected track rows, not selection, group headers or tabs.",
+            "Save to apply. These colors affect only unselected track rows, not selection, group headers or tabs.",
         ));
         Self {
             widget,
@@ -960,7 +973,7 @@ mod tests {
         player_root.append(&design.widget);
         root.append(&player_root);
         root.append(&independent.widget);
-        decorate(&player_root, AppearanceSettings::default());
+        let live = decorate(&player_root, AppearanceSettings::default());
         let window = gtk::ApplicationWindow::builder()
             .application(&app)
             .default_width(920)
@@ -1008,7 +1021,6 @@ mod tests {
         let scrolls = panes.map(|pane| pane.view.vadjustment());
         models[0].select_item(1, true);
         models[1].select_item(4, true);
-        let live = LiveRows::new(&player_root);
         live.saved(AppearanceSettings {
             playlist_density: PlaylistDensity::Compact,
             alternating_rows: true,
@@ -1086,10 +1098,31 @@ mod tests {
         crate::chrome::style(&window);
 
         let styled_pair = PlaylistSelectionPalette::parse_pair("#ffe040", "#182a4d").unwrap();
+        let row_palette =
+            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35").unwrap();
+        let make_pane = |source: &PlaylistModel, runtime: &Runtime| {
+            let mut layout = PlaylistSettings {
+                grouping: None,
+                ..Default::default()
+            };
+            layout.columns.retain(|column| column.title == "Title");
+            layout.columns[0].format = "$rgb(230,20,40)%title%".into();
+            PlaylistPane::with_bookmarks(
+                source,
+                &layout,
+                None,
+                None,
+                None,
+                None,
+                runtime.text_palette(),
+                |_| panic!("restyling must not activate a track"),
+            )
+            .unwrap()
+        };
         let make_panel = |selection_palette, row_palette| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             root.set_hexpand(true);
-            decorate(
+            let runtime = decorate(
                 &root,
                 AppearanceSettings {
                     selection_palette,
@@ -1117,41 +1150,21 @@ mod tests {
                     })
                     .collect(),
             );
-            let mut layout = PlaylistSettings {
-                grouping: None,
-                ..Default::default()
-            };
-            layout.columns.retain(|column| column.title == "Title");
-            layout.columns[0].format = "$rgb(230,20,40)%title%".into();
-            let pane = PlaylistPane::with_bookmarks(
-                &source,
-                &layout,
-                None,
-                None,
-                None,
-                None,
-                AppearanceSettings {
-                    selection_palette,
-                    row_palette,
-                    ..Default::default()
-                }
-                .into(),
-                |_| {},
-            )
-            .unwrap();
+            let pane = make_pane(&source, &runtime);
             root.append(&pane.widget);
             outer.append(&root);
-            (root, pane, source)
+            (root, pane, source, runtime)
         };
-        let (custom, custom_pane, _) = make_panel(styled_pair, PlaylistRowsPalette::ThemeDefault);
-        let (themed, themed_pane, _) = make_panel(
+        let (custom, custom_pane, _, _) =
+            make_panel(styled_pair, PlaylistRowsPalette::ThemeDefault);
+        let (themed, themed_pane, _, _) = make_panel(
             PlaylistSelectionPalette::ThemeDefault,
             PlaylistRowsPalette::ThemeDefault,
         );
-        let (rows, rows_pane, rows_source) = make_panel(
-            PlaylistSelectionPalette::ThemeDefault,
-            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35").unwrap(),
-        );
+        let (rows, rows_pane, rows_source, live) =
+            make_panel(PlaylistSelectionPalette::ThemeDefault, row_palette);
+        let second_pane = make_pane(&rows_source, &live);
+        rows.append(&second_pane.widget);
         window.present();
 
         fn title(root: &gtk::Widget, text: &str) -> Option<gtk::Label> {
@@ -1255,6 +1268,87 @@ mod tests {
         assert_color(&current, PaletteColor::rgb(255, 235, 53));
         rows_source.reflect_playhead(&ddb_core::Playhead::default());
         assert_color(&current, PaletteColor::rgb(238, 238, 238));
+
+        // Runtime updates the same two panes and only their bound labels.
+        // Keep the painted cell, models, selections and adjustments across
+        // transitions, including an independent malformed selection palette.
+        use playlist_detail::{PlaylistDetailColor, PlaylistDetailPalette};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let second = loop {
+            if let Some(second) = title(second_pane.widget.upcast_ref(), "Alpha") {
+                break second;
+            }
+            ctx.iteration(false);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second pane did not map"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        };
+        let second_model = select(&second_pane.view);
+        let adjustment = rows_pane.view.vadjustment();
+        let second_adjustment = second_pane.view.vadjustment();
+        assert!(rows_model.select_item(1, true));
+        assert!(second_model.select_item(0, true));
+        await_style(&current, true);
+        await_style(&second, true);
+        let column = title(rows_pane.widget.upcast_ref(), "Title").unwrap();
+        let theme_column_color = WidgetExt::color(&column);
+        let scope_classes = || {
+            rows.css_classes()
+                .into_iter()
+                .filter(|class| class.starts_with("ddb-playlist-palette-"))
+                .collect::<Vec<_>>()
+        };
+        let scope = scope_classes();
+        assert_eq!(scope.len(), 1);
+        live.saved(AppearanceSettings {
+            selection_palette: styled_pair,
+            row_palette,
+            playlist_detail_palette: PlaylistDetailPalette {
+                group_text: PlaylistDetailColor::InvalidSaved,
+                column_text: PlaylistDetailColor::Custom(PaletteColor::rgb(18, 245, 151)),
+                cursor: PlaylistDetailColor::ThemeDefault,
+            },
+            bar_palette: PlaybackBarsPalette::parse_pair("#ffe040", "#182a4d").unwrap(),
+            ..Default::default()
+        });
+        await_style(&current, false);
+        await_style(&second, false);
+        assert_color(&current, PaletteColor::rgb(255, 224, 64));
+        assert_color(&second, PaletteColor::rgb(255, 224, 64));
+        assert_color(&column, PaletteColor::rgb(18, 245, 151));
+        assert_eq!(scope_classes(), scope);
+        assert!(!rows
+            .css_classes()
+            .iter()
+            .any(|class| class.starts_with("ddb-bars-palette-")));
+        assert!(has_explicit_style(&themed_selected));
+        assert!(has_explicit_style(&selected));
+
+        live.saved(AppearanceSettings {
+            selection_palette: PlaylistSelectionPalette::InvalidSaved,
+            ..Default::default()
+        });
+        await_style(&current, true);
+        await_style(&second, true);
+        assert!(has_explicit_style(&normal));
+        assert!(scope_classes().is_empty());
+        assert_eq!(WidgetExt::color(&column), theme_column_color);
+        assert_eq!(rows_pane.view.model().as_ref(), Some(&rows_model));
+        assert_eq!(second_pane.view.model().as_ref(), Some(&second_model));
+        assert_eq!(rows_pane.view.vadjustment(), adjustment);
+        assert_eq!(second_pane.view.vadjustment(), second_adjustment);
+        assert!(rows_model.is_selected(1) && second_model.is_selected(0));
+
+        // A subsequent explicit Custom save uses the existing unique provider.
+        live.saved(AppearanceSettings {
+            row_palette,
+            ..Default::default()
+        });
+        await_style(&normal, false);
+        assert_eq!(scope_classes(), scope);
+        assert!(has_explicit_style(&current) && has_explicit_style(&second));
         window.close();
     }
 }
