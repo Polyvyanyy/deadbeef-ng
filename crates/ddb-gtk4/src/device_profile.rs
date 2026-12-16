@@ -1,6 +1,6 @@
 //! Editing a profile saves preferences for one exact endpoint; no device is opened here.
 use crate::{
-    files::{ask, AudioBackend, FileControl, FileReply, FileRequest},
+    files::{ask, AudioBackend, DeviceProfileSaveEffect, FileControl, FileReply, FileRequest},
     preferences::{heading, note, page, picker, row, scroll_page, selected},
 };
 use ddb_core::device_profiles::{
@@ -54,10 +54,34 @@ fn spin(value: f64, low: f64, high: f64, step: f64, digits: u32) -> gtk::SpinBut
     control
 }
 
+fn profile_saved_message(removes: bool, effect: DeviceProfileSaveEffect) -> String {
+    let action = if removes {
+        "Profile removed."
+    } else {
+        "Profile saved."
+    };
+    let outcome = match effect {
+        DeviceProfileSaveEffect::CurrentUnchanged => {
+            "The current output already uses these effective settings."
+        }
+        DeviceProfileSaveEffect::ApplyAfterStop => {
+            "With playback stopped, use Apply Saved Output in Sound."
+        }
+        DeviceProfileSaveEffect::WhenSelected => {
+            "This change takes effect when this device is selected. The current output is unchanged."
+        }
+        DeviceProfileSaveEffect::StoredOnly => {
+            "Live application is unavailable for this route. The current output is unchanged."
+        }
+    };
+    format!("{action} {outcome}")
+}
+
 struct Editor {
     backend: AudioBackend,
     device: String,
     service: Arc<dyn FileControl>,
+    on_saved: Rc<dyn Fn()>,
     dsd: gtk::DropDown,
     transport_note: gtk::Label,
     dop: gtk::CheckButton,
@@ -185,24 +209,24 @@ impl Editor {
         });
         let service = self.service.clone();
         let editor = Rc::downgrade(self);
+        let on_saved = self.on_saved.clone();
         glib::MainContext::default().spawn_local(async move {
             let reply = ask(service, request).await;
+            // The modal can be closed while the durable save is running.
+            // Still invalidate the parent Sound offer on a confirmed change.
+            if matches!(&reply, Ok(FileReply::DeviceProfileSaved(_))) {
+                on_saved();
+            }
             let Some(editor) = editor.upgrade() else {
                 return;
             };
             match reply {
-                Ok(FileReply::Done) if removes => {
-                    editor.exists.set(false);
-                    editor.removed.set(true);
+                Ok(FileReply::DeviceProfileSaved(effect)) => {
+                    editor.exists.set(!removes);
+                    editor.removed.set(removes);
                     editor
                         .status
-                        .set_label("Removed. This endpoint uses global settings after restart.");
-                }
-                Ok(FileReply::Done) => {
-                    editor.exists.set(true);
-                    editor
-                        .status
-                        .set_label("Profile saved. Restart DeaDBeeF to apply it to this endpoint.");
+                        .set_label(&profile_saved_message(removes, effect));
                 }
                 Ok(_) => editor
                     .status
@@ -299,12 +323,13 @@ impl Editor {
 pub(crate) fn dialog(
     parent: &gtk::Window,
     service: Arc<dyn FileControl>,
-    backend: AudioBackend,
-    device: String,
+    device: (AudioBackend, String),
     profile: DeviceProfile,
     dop_confirmed: bool,
     exists: bool,
+    on_saved: impl Fn() + 'static,
 ) -> gtk::Window {
+    let (backend, device) = device;
     let (width, height) = crate::preferences::preference_size(parent);
     let window = gtk::Window::builder()
         .title("Device Profile")
@@ -327,7 +352,7 @@ pub(crate) fn dialog(
     endpoint.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     endpoint.set_selectable(true);
     body.append(&endpoint);
-    body.append(&note("This profile overrides global playback settings only for this exact ID after restart. Saving does not select or open the device."));
+    body.append(&note("This profile overrides global playback settings only for this exact device ID. Saving or removing it does not select or open the device."));
 
     let grid = gtk::Grid::builder()
         .column_spacing(16)
@@ -418,6 +443,7 @@ pub(crate) fn dialog(
         backend,
         device,
         service,
+        on_saved: Rc::new(on_saved),
         dsd: dsd.clone(),
         transport_note,
         dop,
@@ -529,6 +555,32 @@ mod tests {
         assert!(target(AudioBackend::Alsa, "hw:CARD=Codec,DEV=0").is_some());
     }
 
+    #[test]
+    fn profile_receipt_guidance_depends_on_the_confirmed_runtime_effect() {
+        use DeviceProfileSaveEffect::*;
+        for removes in [false, true] {
+            let prefix = if removes {
+                "Profile removed."
+            } else {
+                "Profile saved."
+            };
+            let apply = profile_saved_message(removes, ApplyAfterStop);
+            assert!(apply.starts_with(prefix));
+            assert!(apply.contains("With playback stopped, use Apply Saved Output in Sound."));
+            for (effect, wording) in [
+                (CurrentUnchanged, "already uses these effective settings"),
+                (WhenSelected, "takes effect when this device is selected"),
+                (StoredOnly, "Live application is unavailable for this route"),
+            ] {
+                let non_apply = profile_saved_message(removes, effect);
+                assert!(non_apply.starts_with(prefix));
+                assert!(non_apply.contains(wording));
+                assert!(!non_apply.contains("Apply Saved Output"));
+                assert!(!non_apply.to_lowercase().contains("restart"));
+            }
+        }
+    }
+
     fn descendants<T: IsA<gtk::Widget> + glib::types::StaticType>(widget: &gtk::Widget) -> Vec<T> {
         let mut found = Vec::new();
         let mut child = widget.first_child();
@@ -556,18 +608,30 @@ mod tests {
         struct Service(Mutex<Vec<FileRequest>>);
         impl FileControl for Service {
             fn execute(&self, req: FileRequest) -> Result<FileReply, String> {
-                self.0.lock().unwrap().push(req);
-                Ok(FileReply::Done)
+                let mut requests = self.0.lock().unwrap();
+                let reply = match &req {
+                    FileRequest::DeviceProfileSave { .. } if requests.is_empty() => FileReply::Done,
+                    FileRequest::DeviceProfileSave { profile, .. } if profile.bit_perfect => {
+                        FileReply::DeviceProfileSaved(DeviceProfileSaveEffect::StoredOnly)
+                    }
+                    FileRequest::DeviceProfileSave { .. } => {
+                        FileReply::DeviceProfileSaved(DeviceProfileSaveEffect::ApplyAfterStop)
+                    }
+                    _ => return Err("Unexpected profile fixture request".into()),
+                };
+                requests.push(req);
+                Ok(reply)
             }
         }
         let parent = gtk::Window::new();
         parent.present();
         let service = Arc::new(Service::default());
+        let refreshes = Rc::new(Cell::new(0));
+        let callback = refreshes.clone();
         let window = dialog(
             &parent,
             service.clone(),
-            AudioBackend::Alsa,
-            "hw:CARD=Codec,DEV=2".into(),
+            (AudioBackend::Alsa, "hw:CARD=Codec,DEV=2".into()),
             DeviceProfile {
                 replaygain: ReplayGainProfile {
                     preamp_db: 2.5,
@@ -577,6 +641,7 @@ mod tests {
             },
             false,
             false,
+            move || callback.set(callback.get() + 1),
         );
         window.present();
         let get_button = |name| {
@@ -608,22 +673,32 @@ mod tests {
         assert!(!dropdowns[1].is_sensitive());
         save.emit_clicked();
         let context = glib::MainContext::default();
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            for _ in 0..16 {
-                if !context.pending() {
-                    break;
+        let wait = |confirmed: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !confirmed() {
+                for _ in 0..16 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
                 }
-                context.iteration(false);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
             }
-            if remove.is_sensitive() {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        };
+        let shows = |text: &str| {
+            descendants::<gtk::Label>(window.upcast_ref())
+                .iter()
+                .any(|label| label.label().contains(text))
+        };
+        wait(&|| save.is_sensitive() && shows("The player did not confirm the change."));
+        assert!(!remove.is_sensitive(), "bare Done must not confirm storage");
+        assert_eq!(refreshes.get(), 0);
+        save.emit_clicked();
+        wait(&|| remove.is_sensitive() && shows("Live application is unavailable for this route."));
+        assert_eq!(refreshes.get(), 1);
         let saved = service.0.lock().unwrap();
-        let [FileRequest::DeviceProfileSave {
+        let [_, FileRequest::DeviceProfileSave {
             backend,
             device,
             profile,
@@ -638,6 +713,15 @@ mod tests {
         assert_eq!(profile.pre_roll_ms, MAX_PRE_ROLL_MS);
         assert_eq!(profile.replaygain.preamp_db, 2.5);
         assert!(profile.bit_perfect && *dop_confirmed);
+        drop(saved);
+
+        dropdowns[0].set_selected(1);
+        bit_perfect.set_active(false);
+        save.emit_clicked();
+        wait(&|| shows("With playback stopped, use Apply Saved Output in Sound."));
+        assert_eq!(refreshes.get(), 2);
+        assert!(remove.is_sensitive());
+        assert!(!shows("Restart DeaDBeeF"));
         window.close();
         parent.close();
     }

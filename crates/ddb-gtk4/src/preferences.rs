@@ -742,7 +742,7 @@ impl Form {
             .set_sensitive(!self.profile_loading.get() && self.profile_target().is_some());
     }
 
-    fn open_profile(self: &Rc<Self>, owner: &gtk::Window) {
+    fn open_profile(self: &Rc<Self>, owner: &gtk::Window, saved_output: &Rc<SavedOutput>) {
         let Some(key) = self.profile_target() else {
             return;
         };
@@ -756,6 +756,7 @@ impl Form {
         let service = self.service.clone();
         let weak_form = Rc::downgrade(self);
         let weak_owner = owner.downgrade();
+        let saved_output = Rc::downgrade(saved_output);
         glib::MainContext::default().spawn_local(async move {
             let reply = ask(
                 service.clone(),
@@ -785,16 +786,22 @@ impl Form {
                         .upgrade()
                         .filter(gtk::prelude::WidgetExt::is_visible)
                     {
-                        form.status
-                            .set_label("Profile changes apply to this endpoint after restart.");
+                        form.status.set_label("Editing this device profile.");
                         device_profile::dialog(
                             &owner,
                             service,
-                            backend,
-                            device,
+                            (backend, device),
                             profile,
                             dop_confirmed,
                             exists,
+                            move || {
+                                if let Some(output) = saved_output.upgrade() {
+                                    if output.operation.get() == OutputOperation::Idle {
+                                        output.result("");
+                                    }
+                                    output.refresh();
+                                }
+                            },
                         )
                         .present();
                     }
@@ -1034,9 +1041,11 @@ struct SavedOutput {
     outcome: gtk::Label,
     apply: gtk::Button,
     save: glib::WeakRef<gtk::Button>,
+    close: glib::WeakRef<gtk::Button>,
     offer: RefCell<Option<SavedOutputOffer>>,
     sequence: Cell<u64>,
     operation: Cell<OutputOperation>,
+    refresh_after_operation: Cell<bool>,
 }
 
 impl SavedOutput {
@@ -1064,9 +1073,11 @@ impl SavedOutput {
             outcome,
             apply,
             save: glib::WeakRef::new(),
+            close: glib::WeakRef::new(),
             offer: RefCell::new(None),
             sequence: Cell::new(0),
             operation: Cell::new(OutputOperation::Idle),
+            refresh_after_operation: Cell::new(false),
         });
         let weak = Rc::downgrade(&view);
         view.apply.connect_clicked(move |_| {
@@ -1116,6 +1127,11 @@ impl SavedOutput {
 
     fn refresh(self: &Rc<Self>) {
         let sequence = self.invalidate();
+        if self.operation.get() != OutputOperation::Idle {
+            self.refresh_after_operation.set(true);
+            return;
+        }
+        self.refresh_after_operation.set(false);
         let weak = Rc::downgrade(self);
         let service = self.service.clone();
         glib::MainContext::default().spawn_local(async move {
@@ -1146,10 +1162,19 @@ impl SavedOutput {
 
     fn save_finished(self: &Rc<Self>, saved: bool) {
         self.operation.set(OutputOperation::Idle);
-        if saved {
+        if saved || self.refresh_after_operation.get() {
             self.refresh();
         } else {
             self.result("Reopen Sound to check which output settings are saved.");
+        }
+    }
+
+    fn apply_controls_busy(&self, busy: bool) {
+        for button in [self.save.upgrade(), self.close.upgrade()]
+            .into_iter()
+            .flatten()
+        {
+            button.set_sensitive(!busy);
         }
     }
 
@@ -1163,9 +1188,7 @@ impl SavedOutput {
         self.operation.set(OutputOperation::Applying);
         self.invalidate();
         self.result("Applying saved output…");
-        if let Some(save) = self.save.upgrade() {
-            save.set_sensitive(false);
-        }
+        self.apply_controls_busy(true);
         let weak = Rc::downgrade(self);
         let service = self.service.clone();
         glib::MainContext::default().spawn_local(async move {
@@ -1174,19 +1197,20 @@ impl SavedOutput {
                 return;
             };
             view.operation.set(OutputOperation::Idle);
-            if let Some(save) = view.save.upgrade() {
-                save.set_sensitive(true);
-            }
+            view.apply_controls_busy(false);
             match reply {
                 Ok(FileReply::PreferencesOutputStatus(status)) => {
                     let confirmed = status.current_backend == offer.backend
                         && status.current_device.as_deref() == Some(offer.device.as_str());
                     view.reflect(status);
                     view.result(if confirmed {
-                        "Saved output applied."
+                        "Saved output settings selected for the next Play."
                     } else {
                         "The requested output was not confirmed as current. See the reported output above."
                     });
+                    if view.refresh_after_operation.get() {
+                        view.refresh();
+                    }
                 }
                 Err(reason) => {
                     view.result(&format!("Could not apply the saved output: {reason}"));
@@ -1386,6 +1410,19 @@ fn build(
     let save = gtk::Button::with_label("Save");
     save.add_css_class("suggested-action");
     saved_output.save.set(Some(&save));
+    saved_output.close.set(Some(&close));
+    // WM close and Escape must not orphan the receipt of a dispatched Apply.
+    let output = Rc::downgrade(&saved_output);
+    window.connect_close_request(move |_| {
+        if output
+            .upgrade()
+            .is_some_and(|output| output.operation.get() == OutputOperation::Applying)
+        {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
     let weak_save = save.downgrade();
     let weak_status = status.downgrade();
     let weak_controls = local_keys.footer.downgrade();
@@ -1497,9 +1534,12 @@ fn build(
 
     let weak_form = Rc::downgrade(&form);
     let weak_owner = window.downgrade();
+    let output = Rc::downgrade(&saved_output);
     profile_button.connect_clicked(move |_| {
-        if let (Some(form), Some(owner)) = (weak_form.upgrade(), weak_owner.upgrade()) {
-            form.open_profile(&owner);
+        if let (Some(form), Some(owner), Some(output)) =
+            (weak_form.upgrade(), weak_owner.upgrade(), output.upgrade())
+        {
+            form.open_profile(&owner, &output);
         }
     });
 
@@ -1696,7 +1736,10 @@ mod tests {
     use super::*;
     use gtk::gio;
     use std::{
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
         time::{Duration, Instant},
     };
 
@@ -1705,6 +1748,7 @@ mod tests {
         saved: Mutex<Option<PreferencesValues>>,
         output: Mutex<Option<OutputApplyStatus>>,
         applied: Mutex<Vec<u64>>,
+        release_apply: AtomicBool,
     }
 
     fn synthetic_offer(ticket: u64, device: &str, can_apply: bool) -> SavedOutputOffer {
@@ -1764,6 +1808,15 @@ mod tests {
                 }
                 FileRequest::ApplySavedOutput { ticket } => {
                     self.applied.lock().unwrap().push(ticket);
+                    if ticket == 777 {
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        while !self.release_apply.load(Ordering::Acquire) {
+                            if Instant::now() > deadline {
+                                return Err("Fixture did not release Apply".into());
+                            }
+                            std::thread::sleep(Duration::from_millis(4));
+                        }
+                    }
                     let mut output = self.output.lock().unwrap();
                     let output = output.as_mut().expect("fixture output status");
                     match ticket {
@@ -1780,6 +1833,25 @@ mod tests {
                         }
                         _ => Err("Unexpected or denied output ticket.".into()),
                     }
+                }
+                FileRequest::DeviceProfileLoad {
+                    backend: AudioBackend::PipeWire,
+                    device,
+                } if device == "synthetic.saved-revised" => Ok(FileReply::DeviceProfile {
+                    profile: Default::default(),
+                    dop_confirmed: false,
+                    exists: false,
+                }),
+                FileRequest::DeviceProfileSave {
+                    backend: AudioBackend::PipeWire,
+                    device,
+                    ..
+                } if device == "synthetic.saved-revised" => {
+                    self.output.lock().unwrap().as_mut().unwrap().pending =
+                        Some(synthetic_offer(888, "synthetic.saved-revised", true));
+                    Ok(FileReply::DeviceProfileSaved(
+                        crate::files::DeviceProfileSaveEffect::ApplyAfterStop,
+                    ))
                 }
                 _ => Err("unexpected file service request".into()),
             }
@@ -2499,14 +2571,55 @@ mod tests {
         assert!(apply_report.label().contains("ticket is stale"));
         assert!(actual_output.label().contains("Null output"));
         apply.emit_clicked();
+        wait(&|| service.applied.lock().unwrap().as_slice() == [204, 777]);
+        let close = button(&footer, "Close");
+        assert!(!close.is_sensitive());
+        close.emit_clicked();
+        window.close();
+        assert!(
+            window.is_visible(),
+            "a dispatched Apply must present its receipt"
+        );
+        assert_eq!(apply_report.label(), "Applying saved output…");
+        service.release_apply.store(true, Ordering::Release);
         wait(&|| !apply.is_visible() && actual_output.label().contains("synthetic.saved-revised"));
+        assert!(close.is_sensitive());
         assert_eq!(*service.applied.lock().unwrap(), [204, 777]);
-        assert_eq!(apply_report.label(), "Saved output applied.");
+        assert_eq!(
+            apply_report.label(),
+            "Saved output settings selected for the next Play."
+        );
         assert_eq!(target.text(), "synthetic.unsaved-draft");
         assert!(service.saved.lock().unwrap().is_none());
         assert!(descendants::<gtk::Label>(&footer)
             .iter()
             .any(|label| label.label() == "Saved."));
+
+        // Profile storage refreshes the Sound offer via typed status without
+        // applying the route or saving the surrounding Preferences draft.
+        backend.set_selected(1);
+        target.set_text("synthetic.saved-revised");
+        button(&sound, "Edit Device Profile…").emit_clicked();
+        let profile = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|child| {
+                    child.title().as_deref() == Some("Device Profile") && child.is_visible()
+                })
+        };
+        wait(&|| profile().is_some());
+        let profile = profile().unwrap();
+        button(profile.upcast_ref(), "Save Profile").emit_clicked();
+        wait(&|| apply.is_visible() && apply.is_sensitive());
+        assert!(saved_device.label().contains("synthetic.saved-revised"));
+        assert_eq!(
+            *service.applied.lock().unwrap(),
+            [204, 777],
+            "profile Save never applies"
+        );
+        assert!(service.saved.lock().unwrap().is_none());
+        profile.close();
         window.close();
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);

@@ -393,6 +393,7 @@ pub enum FileReply {
         dop_confirmed: bool,
         exists: bool,
     },
+    DeviceProfileSaved(DeviceProfileSaveEffect),
     DeviceProfilePeq(PeqProfile),
     TrackProperties(TrackPropertiesSnapshot),
     MoveToTrashPreview {
@@ -655,6 +656,15 @@ pub enum AudioBackend {
     PipeWire,
     Alsa,
     Null,
+}
+
+/// Effect of a confirmed durable save or removal of an exact device profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceProfileSaveEffect {
+    CurrentUnchanged,
+    ApplyAfterStop,
+    WhenSelected,
+    StoredOnly,
 }
 
 /// Authoritative running audio route and an optional durable route to apply.
