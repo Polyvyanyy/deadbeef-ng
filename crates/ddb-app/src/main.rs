@@ -394,7 +394,11 @@ fn run(
                                 &prefs,
                                 selection.is_none() && device.is_none(),
                             )
-                            .with_next_pcm_widening(playback.next_pcm_widening),
+                            .with_next_pcm_widening(playback.next_pcm_widening)
+                            .with_next_pcm_plan(
+                                playback.next_pcm_plan,
+                                selection.is_none() && device.is_none(),
+                            ),
                     )
             } else {
                 front

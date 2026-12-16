@@ -1368,6 +1368,8 @@ mod gtk_settings {
         incoming: bool,
         resume: bool,
         next_widening: bool,
+        next_pcm_format: bool,
+        pcm_format_unavailable: bool,
         forced_depth: bool,
         restart: Vec<&'static str>,
     }
@@ -1390,6 +1392,12 @@ mod gtk_settings {
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
+            }
+            if self.next_pcm_format {
+                append("Sample rate and bit depth apply to the next eligible new PCM stream. The current stream is unchanged.");
+            }
+            if self.pcm_format_unavailable {
+                append("The PCM format was saved, but cannot be applied to the selected output in this session.");
             }
             if self.forced_depth {
                 append("A forced PCM bit depth takes precedence over widening.");
@@ -1437,6 +1445,21 @@ mod gtk_settings {
             let mut copy = self.clone();
             copy.pcm_precision.widen_8_to_16 = false;
             copy.pcm_precision.widen_16_to_24 = false;
+            copy
+        }
+
+        fn without_pcm_format(&self) -> Self {
+            let mut copy = self.clone();
+            copy.pcm_rate = PcmRatePolicy::Original;
+            copy.pcm_precision = PcmPrecisionPolicy::default();
+            // Only the controls comprising the validated ordinary PCM
+            // request are ignored for the route compatibility comparison.
+            copy.other[4].retain(|name, _| {
+                !matches!(
+                    name.as_str(),
+                    "fixed_hz" | "fallback_hz" | "hz_44100_family" | "hz_48000_family"
+                )
+            });
             copy
         }
     }
@@ -1613,6 +1636,7 @@ mod gtk_settings {
         bookmarks_available: bool,
         live_startup_context: Option<LiveContext>,
         next_pcm_widening: Option<NextPcmWidening>,
+        next_pcm_plan: Option<crate::playback::pending_pcm_plan::NextPcmPlan>,
     }
 
     fn model(backend: Option<Output>) -> AudioBackend {
@@ -1704,6 +1728,7 @@ mod gtk_settings {
                 bookmarks_available: false,
                 live_startup_context: None,
                 next_pcm_widening: None,
+                next_pcm_plan: None,
             }
         }
 
@@ -1725,6 +1750,28 @@ mod gtk_settings {
         pub(crate) fn with_next_pcm_widening(mut self, next: Option<NextPcmWidening>) -> Self {
             self.next_pcm_widening = next;
             self
+        }
+
+        pub(crate) fn with_next_pcm_plan(
+            mut self,
+            next: Option<crate::playback::pending_pcm_plan::NextPcmPlan>,
+            no_cli_output: bool,
+        ) -> Self {
+            if no_cli_output && self.live_startup_context.is_some() && next.is_some() {
+                self.next_pcm_plan = next;
+                // A single publisher must own both parts of the new
+                // ordinary PCM policy for one running playback owner.
+                self.next_pcm_widening = None;
+            }
+            self
+        }
+
+        fn invalidate_pending_pcm_format(&self) {
+            if let Some(mailbox) = &self.next_pcm_plan {
+                let _ = mailbox.publish(None);
+            } else if let Some(mailbox) = &self.next_pcm_widening {
+                let _ = mailbox.publish(None);
+            }
         }
 
         pub fn with_bookmarks_available(mut self, available: bool) -> Self {
@@ -2394,18 +2441,18 @@ mod gtk_settings {
             };
             let after = self.snapshot(&prefs, false).values;
             let after_precision = pcm_precision_policy(&prefs).ok();
-            let before_context = prior_context.as_ref().map(LiveContext::without_widening);
-            let after_context = saved_context.as_ref().map(LiveContext::without_widening);
-            let startup_context = self
-                .live_startup_context
-                .as_ref()
-                .map(LiveContext::without_widening);
+            let live_key = if self.next_pcm_plan.is_some() {
+                LiveContext::without_pcm_format
+            } else {
+                LiveContext::without_widening
+            };
+            let before_context = prior_context.as_ref().map(live_key);
+            let after_context = saved_context.as_ref().map(live_key);
+            let startup_context = self.live_startup_context.as_ref().map(live_key);
             let compatible = after_context.is_some() && after_context == startup_context;
             if prefs == original_document {
                 if !compatible {
-                    if let Some(mailbox) = &self.next_pcm_widening {
-                        let _ = mailbox.publish(None);
-                    }
+                    self.invalidate_pending_pcm_format();
                 }
                 return Ok(SavedPreferences {
                     rack: live_attempt,
@@ -2471,21 +2518,48 @@ mod gtk_settings {
             }
             // No inter-thread message on validation or disk-write failure.
             prefs.save(&self.path)?;
-            let proposed =
-                after_precision.filter(|policy| compatible && policy.override_precision.is_none());
-            let published = self
-                .next_pcm_widening
-                .as_ref()
-                .and_then(|mailbox| mailbox.publish(proposed));
-            if changed_widening {
-                effects.next_widening = published == Some(true);
-                effects.forced_depth =
-                    after_precision.is_some_and(|p| p.override_precision.is_some());
-                if !effects.forced_depth && (proposed.is_none() || published.is_none()) {
-                    effects.restart.push("PCM widening");
+            if let Some(mailbox) = &self.next_pcm_plan {
+                use crate::playback::pending_pcm_plan::{PcmFormatRequest, Publication};
+                let proposed = saved_context
+                    .as_ref()
+                    .filter(|_| compatible)
+                    .map(|context| PcmFormatRequest {
+                        rate: context.pcm_rate,
+                        precision: context.pcm_precision,
+                    });
+                let format = |context: &LiveContext| {
+                    (context.pcm_rate, context.pcm_precision.override_precision)
+                };
+                let changed_format =
+                    prior_context.as_ref().map(format) != saved_context.as_ref().map(format);
+                let published = mailbox.publish(proposed);
+                if proposed.is_some() && matches!(published, Ok(Publication::Deferred)) {
+                    effects.forced_depth = changed_widening
+                        && after_precision.is_some_and(|p| p.override_precision.is_some());
+                    effects.next_widening = changed_widening && !effects.forced_depth;
+                    effects.next_pcm_format = changed_format || !changed_widening;
+                } else if (changed_format || changed_widening)
+                    && (proposed.is_none() || published.is_err())
+                {
+                    effects.pcm_format_unavailable = true;
                 }
-            } else if before_context != after_context && published == Some(true) {
-                effects.next_widening = true;
+            } else {
+                let proposed = after_precision
+                    .filter(|policy| compatible && policy.override_precision.is_none());
+                let published = self
+                    .next_pcm_widening
+                    .as_ref()
+                    .and_then(|mailbox| mailbox.publish(proposed));
+                if changed_widening {
+                    effects.next_widening = published == Some(true);
+                    effects.forced_depth =
+                        after_precision.is_some_and(|p| p.override_precision.is_some());
+                    if !effects.forced_depth && (proposed.is_none() || published.is_none()) {
+                        effects.restart.push("PCM widening");
+                    }
+                } else if before_context != after_context && published == Some(true) {
+                    effects.next_widening = true;
+                }
             }
             Ok(SavedPreferences {
                 rack: live_attempt,
@@ -2606,10 +2680,11 @@ mod gtk_settings {
             let mut profiles = DeviceProfiles::from_preferences(&prefs)?;
             profiles.set_profile(key.clone(), profile)?;
             profiles.set_dop_confirmed(&key, grant)?;
+            let before = prefs.clone();
             profiles.write_preferences(&mut prefs)?;
-            prefs.save(&self.path)?;
-            if let Some(mailbox) = &self.next_pcm_widening {
-                let _ = mailbox.publish(None);
+            if prefs != before {
+                prefs.save(&self.path)?;
+                self.invalidate_pending_pcm_format();
             }
             Ok(())
         }
@@ -2625,9 +2700,7 @@ mod gtk_settings {
             if profiles.remove(&key) {
                 profiles.write_preferences(&mut prefs)?;
                 prefs.save(&self.path)?;
-                if let Some(mailbox) = &self.next_pcm_widening {
-                    let _ = mailbox.publish(None);
-                }
+                self.invalidate_pending_pcm_format();
             }
             Ok(())
         }
