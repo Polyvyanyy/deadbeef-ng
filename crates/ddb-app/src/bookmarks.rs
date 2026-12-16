@@ -13,12 +13,120 @@ use std::{
     fs::Metadata,
     io,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc, Mutex,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "gtk4")]
+use std::sync::Weak;
+
 const RETRY_DELAY: Duration = Duration::from_secs(10);
+const MIN_AUTO_DURATION: u64 = 60;
+const MAX_AUTO_DURATION: u64 = 86_400;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AutoPolicy {
+    enabled: bool,
+    min_duration: Duration,
+}
+
+#[cfg(feature = "gtk4")]
+impl AutoPolicy {
+    pub(crate) fn new(enabled: bool, min_duration_seconds: u64) -> io::Result<Self> {
+        if !(MIN_AUTO_DURATION..=MAX_AUTO_DURATION).contains(&min_duration_seconds) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Bookmark threshold must be between 60 and 86400 seconds",
+            ));
+        }
+        Ok(Self {
+            enabled,
+            min_duration: Duration::from_secs(min_duration_seconds),
+        })
+    }
+}
+
+struct LivePolicy {
+    wanted: AutoPolicy,
+    #[cfg(feature = "gtk4")]
+    generation: u64,
+    disabled_at: u64,
+    after_epoch: Option<u64>,
+    storage_ready: bool,
+}
+
+impl LivePolicy {
+    fn for_epoch(&self, epoch: u64) -> Option<Duration> {
+        (self.storage_ready
+            && self.wanted.enabled
+            && self.after_epoch.is_none_or(|floor| epoch > floor))
+        .then_some(self.wanted.min_duration)
+    }
+}
+
+/// A saved preference can reach only the one already-loaded bookmark store.
+#[cfg(feature = "gtk4")]
+#[derive(Clone)]
+pub(crate) struct PolicyControl(Weak<Mutex<LivePolicy>>);
+
+#[cfg(feature = "gtk4")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PolicyApply {
+    Unchanged,
+    Disabled,
+    NextEligible,
+    Unavailable,
+}
+
+#[cfg(feature = "gtk4")]
+impl PolicyControl {
+    /// Publish after the caller has saved successfully under its write lock.
+    /// Read the current play epoch inside the publication boundary so an
+    /// already selected or buffering track cannot be backdated.
+    pub(crate) fn publish_after_save(
+        &self,
+        wanted: AutoPolicy,
+        current_epoch: impl FnOnce() -> u64,
+    ) -> PolicyApply {
+        let Some(mailbox) = self.0.upgrade() else {
+            return PolicyApply::Unavailable;
+        };
+        let Ok(mut live) = mailbox.lock() else {
+            return PolicyApply::Unavailable;
+        };
+        if wanted == live.wanted {
+            return if live.storage_ready {
+                PolicyApply::Unchanged
+            } else {
+                PolicyApply::Unavailable
+            };
+        }
+        let Some(generation) = live.generation.checked_add(1) else {
+            live.wanted.enabled = false;
+            live.storage_ready = false;
+            return PolicyApply::Unavailable;
+        };
+        live.after_epoch = Some(current_epoch());
+        live.generation = generation;
+        live.wanted = wanted;
+        // Preserve a disable even if a later enable arrives before the
+        // controller processes another observation.
+        if !wanted.enabled {
+            live.disabled_at = generation;
+        }
+        if !live.storage_ready {
+            PolicyApply::Unavailable
+        } else if wanted.enabled {
+            PolicyApply::NextEligible
+        } else {
+            PolicyApply::Disabled
+        }
+    }
+}
 
 pub(crate) struct Config {
     path: PathBuf,
@@ -35,7 +143,7 @@ pub(crate) fn settings(prefs: &Preferences) -> (bool, u64) {
     let seconds = values
         .and_then(|values| values.get("min_duration_seconds"))
         .and_then(|v| v.as_u64())
-        .filter(|seconds| (60..=86_400).contains(seconds))
+        .filter(|seconds| (MIN_AUTO_DURATION..=MAX_AUTO_DURATION).contains(seconds))
         .unwrap_or(BookmarkPolicy::default().min_duration.as_secs());
     (autosave, seconds)
 }
@@ -129,7 +237,8 @@ pub(crate) struct Coordinator {
     pending: bool,
     retry: Option<Instant>,
     active: Option<Active>,
-    autosave: bool,
+    policy: Arc<Mutex<LivePolicy>>,
+    seen_disable: u64,
     #[cfg(feature = "gtk4")]
     mutations: Vec<Reply>,
 }
@@ -162,7 +271,17 @@ impl Coordinator {
     pub fn start(config: Config) -> io::Result<Self> {
         // On corrupt state do not replace it with a new, empty store.
         let state = Bookmarks::load(&config.path, config.policy)?;
-        let autosave = config.autosave;
+        let policy = Arc::new(Mutex::new(LivePolicy {
+            wanted: AutoPolicy {
+                enabled: config.autosave,
+                min_duration: config.policy.min_duration,
+            },
+            #[cfg(feature = "gtk4")]
+            generation: 0,
+            disabled_at: 0,
+            after_epoch: None,
+            storage_ready: true,
+        }));
         let (send, receiver) = mpsc::sync_channel::<BookmarkFlush>(1);
         let (reply, result) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -182,10 +301,54 @@ impl Coordinator {
             pending: false,
             retry: None,
             active: None,
-            autosave,
+            policy,
+            seen_disable: 0,
             #[cfg(feature = "gtk4")]
             mutations: Vec::new(),
         })
+    }
+
+    #[cfg(feature = "gtk4")]
+    pub(crate) fn policy_control(&self) -> PolicyControl {
+        PolicyControl(Arc::downgrade(&self.policy))
+    }
+
+    fn cancel_automatic(&mut self) {
+        if let Some(active) = &self.active {
+            // Failed drops the automatic observation only; it cannot create,
+            // clear or flush a point. Keep the verified manual source live.
+            self.state
+                .observe(active.epoch, Observation::Failed, Instant::now());
+        }
+    }
+
+    /// Serialize the decision to record an automatic point with policy
+    /// publication. This is the control thread, and no file I/O is done here.
+    fn with_policy<T>(&mut self, act: impl FnOnce(&mut Self, Option<&LivePolicy>) -> T) -> T {
+        let mailbox = Arc::clone(&self.policy);
+        let live = mailbox.lock().ok();
+        let current = live.as_deref();
+        if let Some(current) = current {
+            if !current.storage_ready
+                || !current.wanted.enabled
+                || self.seen_disable != current.disabled_at
+            {
+                self.cancel_automatic();
+            }
+            self.seen_disable = current.disabled_at;
+        } else {
+            self.cancel_automatic();
+        }
+        act(self, current)
+    }
+
+    fn storage_status(&mut self, ready: bool) {
+        if let Ok(mut mailbox) = self.policy.lock() {
+            mailbox.storage_ready = ready;
+        }
+        if !ready {
+            self.cancel_automatic();
+        }
     }
 
     pub fn begin(
@@ -199,23 +362,23 @@ impl Coordinator {
         let start = track.key.range.start;
         let candidate =
             metadata.and_then(|metadata| source_identity(track, source, total, metadata));
-        self.state.begin(
-            epoch,
-            if self.autosave {
-                candidate.as_ref().map(|(identity, _)| identity.clone())
-            } else {
-                None
-            },
-            Instant::now(),
-        );
-        self.active = candidate.map(|(_identity, source_len)| Active {
-            epoch,
-            source_start: start,
-            source_len,
-            #[cfg(feature = "gtk4")]
-            identity: _identity,
-            #[cfg(feature = "gtk4")]
-            key: track.key.clone(),
+        self.with_policy(|coordinator, live| {
+            let threshold = live.and_then(|policy| policy.for_epoch(epoch));
+            let automatic = threshold
+                .and(candidate.as_ref())
+                .map(|(identity, _)| identity.clone());
+            coordinator
+                .state
+                .begin_with_min_duration(epoch, automatic, Instant::now(), threshold);
+            coordinator.active = candidate.map(|(_identity, source_len)| Active {
+                epoch,
+                source_start: start,
+                source_len,
+                #[cfg(feature = "gtk4")]
+                identity: _identity,
+                #[cfg(feature = "gtk4")]
+                key: track.key.clone(),
+            });
         });
     }
 
@@ -293,34 +456,44 @@ impl Coordinator {
     }
 
     pub fn position(&mut self, epoch: u64, relative: u64, divisor: u64, seek: bool) {
-        if let Some(active) = self.active.as_ref().filter(|active| active.epoch == epoch) {
-            let pos = active.position(relative, divisor);
-            let observed = if seek {
-                Observation::Seeked(pos)
-            } else {
-                Observation::Progress(pos)
-            };
-            self.state.observe(epoch, observed, Instant::now());
-        }
+        self.with_policy(|coordinator, _| {
+            if let Some(active) = coordinator
+                .active
+                .as_ref()
+                .filter(|active| active.epoch == epoch)
+            {
+                let pos = active.position(relative, divisor);
+                let observed = if seek {
+                    Observation::Seeked(pos)
+                } else {
+                    Observation::Progress(pos)
+                };
+                coordinator.state.observe(epoch, observed, Instant::now());
+            }
+        });
     }
 
     pub fn event(&mut self, observation: Observation) {
-        if let Some(active) = &self.active {
-            self.state
-                .observe(active.epoch, observation, Instant::now());
-            if matches!(
-                observation,
-                Observation::Stopped | Observation::Ended | Observation::Failed
-            ) {
-                self.active = None;
+        self.with_policy(|coordinator, _| {
+            if let Some(active) = &coordinator.active {
+                coordinator
+                    .state
+                    .observe(active.epoch, observation, Instant::now());
+                if matches!(
+                    observation,
+                    Observation::Stopped | Observation::Ended | Observation::Failed
+                ) {
+                    coordinator.active = None;
+                }
             }
-        }
+        });
     }
 
     pub fn pulse(&mut self) {
         match self.result.try_recv() {
             Ok(Ok(commit)) => {
                 self.pending = false;
+                self.storage_status(true);
                 if self.state.acknowledge_flush(&commit) {
                     #[cfg(feature = "gtk4")]
                     self.resolve_mutations(Ok(()));
@@ -328,6 +501,7 @@ impl Coordinator {
             }
             Ok(Err(err)) => {
                 self.pending = false;
+                self.storage_status(false);
                 self.retry = Some(Instant::now() + RETRY_DELAY);
                 eprintln!("deadbeef-rs: cannot save playback bookmark: {err}");
                 #[cfg(feature = "gtk4")]
@@ -337,6 +511,7 @@ impl Coordinator {
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
+                self.storage_status(false);
                 #[cfg(feature = "gtk4")]
                 self.resolve_mutations(Err("Bookmark storage is not responding".into()));
                 return;
@@ -409,6 +584,243 @@ mod tests {
         let config = Config::from_preferences(&prefs, Some(&paths), false).unwrap();
         assert_eq!(config.path, paths.bookmarks());
         assert_eq!(config.policy.min_duration, Duration::from_secs(120));
+    }
+
+    #[cfg(feature = "gtk4")]
+    struct LocalFixture {
+        track: Track,
+        format: Format,
+        metadata: Metadata,
+        source: BookmarkSource,
+        frames: u64,
+    }
+
+    #[cfg(feature = "gtk4")]
+    impl LocalFixture {
+        fn new(root: &std::path::Path, name: &str, duration_seconds: u64) -> io::Result<Self> {
+            let path = root.join(name);
+            std::fs::write(&path, b"fixture identity only")?;
+            let track = ddb_playlist::uri_track(path.to_str().unwrap());
+            let format = Format {
+                rate: 48_000,
+                channels: 2,
+                channel_mask: 0,
+                encoding: Encoding::S32 { valid_bits: 16 },
+            };
+            let metadata = std::fs::metadata(path)?;
+            let frames = duration_seconds * u64::from(format.rate);
+            let source = BookmarkSource::from_file_metadata(
+                track.key.clone(),
+                &metadata,
+                format.rate,
+                frames,
+            )?;
+            Ok(Self {
+                track,
+                format,
+                metadata,
+                source,
+                frames,
+            })
+        }
+
+        fn begin(&self, coordinator: &mut Coordinator, epoch: u64) {
+            coordinator.begin(
+                epoch,
+                &self.track,
+                self.format,
+                Some(self.frames),
+                Some(&self.metadata),
+            );
+        }
+
+        fn seek(&self, coordinator: &mut Coordinator, epoch: u64, seconds: u64) {
+            coordinator.position(epoch, self.position(seconds), 1, true);
+        }
+
+        fn position(&self, seconds: u64) -> u64 {
+            u64::from(self.format.rate) * seconds
+        }
+    }
+
+    #[cfg(feature = "gtk4")]
+    fn enabled_store(dir: &std::path::Path) -> io::Result<Coordinator> {
+        Coordinator::start(Config {
+            path: dir.join("bookmarks.json"),
+            policy: BookmarkPolicy {
+                min_duration: Duration::from_secs(60),
+                ..BookmarkPolicy::default()
+            },
+            autosave: true,
+        })
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn disabling_automatic_bookmarks_does_not_clear_a_point_or_block_manual() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fixture = LocalFixture::new(dir.path(), "a.wav", 180)?;
+        let next = LocalFixture::new(dir.path(), "b.wav", 180)?;
+        let mut coordinator = enabled_store(dir.path())?;
+        let policy = coordinator.policy_control();
+        fixture.begin(&mut coordinator, 3);
+        fixture.seek(&mut coordinator, 3, 20);
+        assert_eq!(
+            coordinator.state.resume_point(&fixture.source),
+            Some(fixture.position(20))
+        );
+
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(false, 60)?, || 3),
+            PolicyApply::Disabled
+        );
+        fixture.seek(&mut coordinator, 3, 45);
+        coordinator.event(Observation::Paused);
+        coordinator.event(Observation::Ended);
+        assert_eq!(
+            coordinator.state.resume_point(&fixture.source),
+            Some(fixture.position(20))
+        );
+
+        next.begin(&mut coordinator, 4);
+        next.seek(&mut coordinator, 4, 20);
+        assert_eq!(coordinator.state.resume_point(&next.source), None);
+        assert!(coordinator.set_manual(4, &next.track.key, next.position(35), 1)?);
+        coordinator.shutdown();
+        let saved = Bookmarks::load(
+            &dir.path().join("bookmarks.json"),
+            BookmarkPolicy {
+                min_duration: Duration::from_secs(60),
+                ..BookmarkPolicy::default()
+            },
+        )?;
+        assert_eq!(
+            saved.resume_point(&fixture.source),
+            Some(fixture.position(20))
+        );
+        assert_eq!(saved.resume_point(&next.source), Some(next.position(35)));
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(true, 60)?, || 5),
+            PolicyApply::Unavailable
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn confirmed_threshold_applies_to_a_new_epoch_not_an_active_reopen() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = LocalFixture::new(dir.path(), "a.wav", 90)?;
+        let b = LocalFixture::new(dir.path(), "b.wav", 90)?;
+        let c = LocalFixture::new(dir.path(), "c.wav", 90)?;
+        let mut coordinator = enabled_store(dir.path())?;
+        let policy = coordinator.policy_control();
+        a.begin(&mut coordinator, 7);
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(true, 120)?, || 7),
+            PolicyApply::NextEligible
+        );
+        a.begin(&mut coordinator, 7); // same epoch reopen, not a new start
+        a.seek(&mut coordinator, 7, 30);
+        assert_eq!(
+            coordinator.state.resume_point(&a.source),
+            Some(a.position(30))
+        );
+        coordinator.event(Observation::Stopped);
+        b.begin(&mut coordinator, 8);
+        b.seek(&mut coordinator, 8, 30);
+        assert_eq!(coordinator.state.resume_point(&b.source), None);
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(true, 60)?, || 8),
+            PolicyApply::NextEligible
+        );
+        b.begin(&mut coordinator, 8);
+        b.seek(&mut coordinator, 8, 40);
+        assert_eq!(coordinator.state.resume_point(&b.source), None);
+        coordinator.event(Observation::Stopped);
+        c.begin(&mut coordinator, 9);
+        assert_eq!(coordinator.state.resume_point(&c.source), None);
+        c.seek(&mut coordinator, 9, 25);
+        assert_eq!(
+            coordinator.state.resume_point(&c.source),
+            Some(c.position(25))
+        );
+        assert_eq!(
+            coordinator.state.resume_point(&a.source),
+            Some(a.position(30))
+        );
+        coordinator.shutdown();
+        Ok(())
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn rapid_disable_enable_is_not_lost_and_cannot_rearm_the_current_epoch() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = LocalFixture::new(dir.path(), "a.wav", 180)?;
+        let b = LocalFixture::new(dir.path(), "b.wav", 180)?;
+        let mut coordinator = enabled_store(dir.path())?;
+        let policy = coordinator.policy_control();
+        a.begin(&mut coordinator, 3);
+        a.seek(&mut coordinator, 3, 20);
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(false, 60)?, || 3),
+            PolicyApply::Disabled
+        );
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(true, 60)?, || 3),
+            PolicyApply::NextEligible
+        );
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(true, 60)?, || panic!("no-op epoch probe")),
+            PolicyApply::Unchanged
+        );
+        a.seek(&mut coordinator, 3, 40);
+        a.begin(&mut coordinator, 3);
+        coordinator.event(Observation::Paused);
+        assert_eq!(
+            coordinator.state.resume_point(&a.source),
+            Some(a.position(20))
+        );
+        coordinator.event(Observation::Stopped);
+        b.begin(&mut coordinator, 4);
+        coordinator.position(4, b.position(20), 1, false);
+        assert_eq!(coordinator.state.resume_point(&b.source), None);
+        b.seek(&mut coordinator, 4, 25);
+        assert_eq!(
+            coordinator.state.resume_point(&b.source),
+            Some(b.position(25))
+        );
+        coordinator.shutdown();
+        Ok(())
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn unavailable_storage_blocks_automatic_observations() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = LocalFixture::new(dir.path(), "a.wav", 180)?;
+        let mut coordinator = enabled_store(dir.path())?;
+        let policy = coordinator.policy_control();
+        a.begin(&mut coordinator, 2);
+        coordinator.storage_status(false);
+        assert_eq!(
+            policy.publish_after_save(AutoPolicy::new(true, 120)?, || 2),
+            PolicyApply::Unavailable
+        );
+        a.seek(&mut coordinator, 2, 25);
+        assert_eq!(coordinator.state.resume_point(&a.source), None);
+        coordinator.storage_status(true);
+        a.seek(&mut coordinator, 2, 35);
+        assert_eq!(coordinator.state.resume_point(&a.source), None);
+        a.begin(&mut coordinator, 3);
+        a.seek(&mut coordinator, 3, 45);
+        assert_eq!(
+            coordinator.state.resume_point(&a.source),
+            Some(a.position(45))
+        );
+        coordinator.shutdown();
+        Ok(())
     }
 
     #[test]

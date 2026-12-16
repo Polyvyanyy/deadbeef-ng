@@ -50,6 +50,8 @@ pub(crate) struct Started {
     #[cfg(feature = "gtk4")]
     pub bookmarks: Option<BookmarkRequester>,
     #[cfg(feature = "gtk4")]
+    pub bookmark_policy: Option<crate::bookmarks::PolicyControl>,
+    #[cfg(feature = "gtk4")]
     pub graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
     #[cfg(feature = "gtk4")]
     pub dsp_live: Option<crate::dsp_live::Sender>,
@@ -259,6 +261,14 @@ pub fn start(
             },
         );
     #[cfg(feature = "gtk4")]
+    let bookmark_policy = if headless {
+        None
+    } else {
+        bookmarks
+            .as_ref()
+            .map(crate::bookmarks::Coordinator::policy_control)
+    };
+    #[cfg(feature = "gtk4")]
     let (bookmark_control, bookmark_requests) = if !headless && bookmarks.is_some() {
         let (control, requests) = crate::bookmarks::channel();
         (Some(control), Some(requests))
@@ -313,6 +323,8 @@ pub fn start(
         abx,
         #[cfg(feature = "gtk4")]
         bookmarks: bookmark_control,
+        #[cfg(feature = "gtk4")]
+        bookmark_policy,
         #[cfg(feature = "gtk4")]
         graphic_equalizer,
         #[cfg(feature = "gtk4")]

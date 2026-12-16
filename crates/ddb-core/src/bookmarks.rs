@@ -349,8 +349,23 @@ impl Bookmarks {
     /// playback to invalidate old reports. The caller closes previous epochs with
     /// Stopped/Ended/Failed before beginning the next one.
     pub fn begin(&mut self, epoch: u64, source: Option<BookmarkSource>, now: Instant) -> bool {
+        self.begin_with_min_duration(epoch, source, now, None)
+    }
+
+    /// Adopt a new automatic threshold only at a newer epoch. Existing points
+    /// and any pending store revision are kept.
+    pub fn begin_with_min_duration(
+        &mut self,
+        epoch: u64,
+        source: Option<BookmarkSource>,
+        now: Instant,
+        min_duration: Option<Duration>,
+    ) -> bool {
         if self.epoch.is_some_and(|previous| epoch <= previous) {
             return false;
+        }
+        if let Some(min_duration) = min_duration {
+            self.policy.min_duration = min_duration;
         }
         self.epoch = Some(epoch);
         self.active = source
