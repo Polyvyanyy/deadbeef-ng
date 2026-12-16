@@ -696,9 +696,11 @@ name = "ddb-playlist"
 version = "0.1.0"
 dependencies = [
  "ddb-plugin-api",
+ "ddb-vfs",
  "encoding_rs",
  "pathdiff",
  "quick-xml",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

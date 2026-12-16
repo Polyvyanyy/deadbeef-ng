@@ -596,6 +596,7 @@ pub use player::{
     LocalRelocationScope, OriginalOrder, Player, SmartTabSnapshot, SmartTabToken, StopAfter,
     StopAfterPolicy,
 };
+pub use player::{PlaylistSaveConflict, PlaylistSaveCopyReview};
 pub use recent_history::{HistoryTarget, RecentTrack};
 
 mod ingest;

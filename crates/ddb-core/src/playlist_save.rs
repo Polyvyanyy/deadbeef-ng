@@ -1,0 +1,335 @@
+//! Checked publication of the exact reviewed playlist, including its last
+//! observed on-disk version. Disk conflict is not a playlist edit.
+use super::*;
+use std::fmt;
+
+/// Authorizes a separate, new native JSON copy of the exact conflicted view.
+/// It does not authorize overwriting any file.
+#[derive(Clone, Debug)]
+pub struct PlaylistSaveCopyReview {
+    tab: PlaylistId,
+    revision: u64,
+    rows: Weak<[Entry]>,
+    path: PathBuf,
+    binding: Arc<()>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistSaveConflict {
+    review: PlaylistSaveCopyReview,
+    reason: &'static str,
+}
+
+impl PlaylistSaveConflict {
+    pub fn path(&self) -> &Path {
+        &self.review.path
+    }
+
+    pub fn reason(&self) -> &str {
+        self.reason
+    }
+
+    pub fn review(&self) -> &PlaylistSaveCopyReview {
+        &self.review
+    }
+}
+
+impl fmt::Display for PlaylistSaveConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {}. The original was not overwritten.",
+            self.path().display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for PlaylistSaveConflict {}
+
+#[cfg(target_os = "linux")]
+struct BoundSaveOrigin {
+    path: PathBuf,
+    binding: Arc<()>,
+    version: Option<ddb_playlist::PlaylistFileVersion>,
+}
+
+#[cfg(target_os = "linux")]
+struct SaveScope {
+    tab: PlaylistId,
+    revision: u64,
+    rows: Arc<[Entry]>,
+    bound: Option<BoundSaveOrigin>,
+}
+
+#[cfg(target_os = "linux")]
+impl SaveScope {
+    fn capture(
+        state: &State,
+        id: PlaylistId,
+        revision: u64,
+        expected_origin: Option<&Path>,
+    ) -> io::Result<Self> {
+        Player::ensure_open(state)?;
+        let tab = state
+            .tabs
+            .get(&id)
+            .ok_or_else(|| bad("playlist was closed"))?;
+        if tab.smart.is_some() {
+            return Err(bad("convert the smart playlist before saving it as a file"));
+        }
+        if tab.data.revision != revision
+            || tab.origin.as_ref().map(|origin| origin.path.as_path()) != expected_origin
+        {
+            return Err(bad(
+                "playlist or its save destination changed; review and save again",
+            ));
+        }
+        Ok(Self {
+            tab: id,
+            revision,
+            rows: tab.data.entries.clone(),
+            bound: tab.origin.as_ref().map(|origin| BoundSaveOrigin {
+                path: origin.path.clone(),
+                binding: origin.binding.clone(),
+                version: origin.file_version.clone(),
+            }),
+        })
+    }
+
+    fn check(&self, state: &State, candidate: &Path) -> io::Result<()> {
+        Player::ensure_open(state)?;
+        let tab = state
+            .tabs
+            .get(&self.tab)
+            .ok_or_else(|| bad("playlist was closed"))?;
+        let same_binding = match (&self.bound, &tab.origin) {
+            (Some(bound), Some(origin)) => {
+                bound.path == origin.path && Arc::ptr_eq(&bound.binding, &origin.binding)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if tab.smart.is_some()
+            || !same_binding
+            || tab.data.revision != self.revision
+            || !Arc::ptr_eq(&self.rows, &tab.data.entries)
+        {
+            return Err(bad(
+                "playlist or its save destination changed; review and save again",
+            ));
+        }
+        if state.tabs.iter().any(|(id, other)| {
+            *id != self.tab
+                && other
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.path == candidate)
+        }) {
+            return Err(bad("file is already bound to another playlist"));
+        }
+        Ok(())
+    }
+
+    fn conflict(&self, reason: &'static str) -> io::Error {
+        let bound = self.bound.as_ref().expect("only a bound save conflicts");
+        io::Error::other(PlaylistSaveConflict {
+            review: PlaylistSaveCopyReview {
+                tab: self.tab,
+                revision: self.revision,
+                rows: Arc::downgrade(&self.rows),
+                path: bound.path.clone(),
+                binding: bound.binding.clone(),
+            },
+            reason,
+        })
+    }
+}
+
+impl Player {
+    pub fn save_playlist(
+        &self,
+        id: PlaylistId,
+        path: Option<&Path>,
+        relative: bool,
+        allow_lossy: bool,
+    ) -> io::Result<()> {
+        let (revision, origin) = {
+            let state = self.lock();
+            let tab = state
+                .tabs
+                .get(&id)
+                .ok_or_else(|| bad("playlist was closed"))?;
+            (
+                tab.data.revision,
+                tab.origin.as_ref().map(|origin| origin.path.clone()),
+            )
+        };
+        self.save_playlist_checked(id, revision, origin.as_deref(), path, relative, allow_lossy)
+    }
+
+    pub fn save_playlist_checked(
+        &self,
+        id: PlaylistId,
+        revision: u64,
+        expected_origin: Option<&Path>,
+        destination: Option<&Path>,
+        relative: bool,
+        allow_lossy: bool,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let scope = SaveScope::capture(&self.lock(), id, revision, expected_origin)?;
+            let candidate = checked_path(
+                destination
+                    .or(expected_origin)
+                    .ok_or_else(|| bad("save as is required"))?,
+            )?;
+            self.publish_reviewed_save(scope, candidate, relative, allow_lossy, false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                id,
+                revision,
+                expected_origin,
+                destination,
+                relative,
+                allow_lossy,
+            );
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "guarded playlist save requires Linux",
+            ))
+        }
+    }
+
+    pub fn save_conflicted_playlist_copy(
+        &self,
+        review: &PlaylistSaveCopyReview,
+        destination: &Path,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let candidate = checked_path(destination)?;
+            if candidate == review.path
+                || candidate
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+            {
+                return Err(bad(
+                    "choose a new, different JSON filename for the playlist copy",
+                ));
+            }
+            let scope = SaveScope::capture(
+                &self.lock(),
+                review.tab,
+                review.revision,
+                Some(&review.path),
+            )?;
+            if !review.rows.ptr_eq(&Arc::downgrade(&scope.rows))
+                || scope
+                    .bound
+                    .as_ref()
+                    .is_none_or(|bound| !Arc::ptr_eq(&bound.binding, &review.binding))
+            {
+                return Err(bad(
+                    "playlist changed since the save conflict; review and save again",
+                ));
+            }
+            self.publish_reviewed_save(scope, candidate, false, false, true)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (review, destination);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "guarded playlist save requires Linux",
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_reviewed_save(
+        &self,
+        scope: SaveScope,
+        candidate: PathBuf,
+        relative: bool,
+        allow_lossy: bool,
+        require_new: bool,
+    ) -> io::Result<()> {
+        scope.check(&self.lock(), &candidate)?;
+        let bound = scope.bound.as_ref().filter(|bound| bound.path == candidate);
+        if bound.is_some_and(|bound| bound.version.is_none()) {
+            return Err(scope.conflict("The previously saved file version is unavailable"));
+        }
+        let current = ddb_playlist::GuardedPlaylistDestination::capture(&candidate, require_new)
+            .map_err(|error| {
+                if bound.is_some() {
+                    scope.conflict("The playlist file is missing or can no longer be verified")
+                } else {
+                    error
+                }
+            })?;
+        if bound.is_some_and(|bound| bound.version.as_ref() != current.observed()) {
+            return Err(scope.conflict("The playlist file changed outside the player"));
+        }
+        let filename = candidate
+            .to_str()
+            .ok_or_else(|| bad("playlist filename is not UTF-8"))?;
+        let format = PlaylistFormat::from_name(filename)?;
+        let tracks = scope
+            .rows
+            .iter()
+            .map(|entry| (*entry.track).clone())
+            .collect::<Vec<_>>();
+        let bytes = ddb_playlist::encode_save(format, filename, &tracks, relative, allow_lossy)?;
+        let signature = scope
+            .rows
+            .iter()
+            .filter(|entry| ddb_playlist::can_represent(format, &entry.track))
+            .map(|entry| entry.track.key.clone())
+            .collect();
+        let staged = current.stage(&bytes).map_err(|err| {
+            if bound.is_some()
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+                )
+            {
+                scope.conflict("The playlist file changed outside the player")
+            } else {
+                err
+            }
+        })?;
+        let mut state = self.lock();
+        scope.check(&state, &candidate)?;
+        let file_version = staged.publish().map_err(|err| {
+            if bound.is_some() && err.kind() == io::ErrorKind::WouldBlock {
+                scope.conflict("The playlist file changed outside the player")
+            } else { err }
+        })?.ok_or_else(|| io::Error::other("The playlist was written, but its installed file could not be verified; the save binding was not changed"))?;
+        let tab = state
+            .tabs
+            .get_mut(&scope.tab)
+            .ok_or_else(|| bad("playlist was closed"))?;
+        tab.origin = Some(Origin {
+            path: candidate,
+            signature,
+            tags_dirty: false,
+            file_version: Some(file_version),
+            binding: Arc::new(()),
+        });
+        state.changed();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn checked_path(path: &Path) -> io::Result<PathBuf> {
+    // Syntactic only: do not redirect a reviewed destination through a
+    // subsequent symlink or file replacement. GuardedLocalDirectory checks
+    // all components and refuses parent traversal.
+    std::path::absolute(path)
+}

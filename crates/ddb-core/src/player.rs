@@ -14,9 +14,12 @@ pub use local_relocation::{LocalRelocationPlan, LocalRelocationRow, LocalRelocat
 pub mod local_trash;
 #[path = "migration_apply.rs"]
 mod migration_apply;
+#[path = "playlist_save.rs"]
+mod playlist_save;
 #[cfg(target_os = "linux")]
 #[path = "replaygain_write.rs"]
 pub mod replaygain_write;
+pub use playlist_save::{PlaylistSaveConflict, PlaylistSaveCopyReview};
 #[path = "session.rs"]
 pub(crate) mod session;
 #[path = "smart_tab.rs"]
@@ -39,6 +42,18 @@ use std::{
 
 const UNDO_LIMIT: usize = 32;
 const LOG_LIMIT: usize = 1000;
+
+fn load_origin(path: &Path) -> io::Result<(Vec<Track>, Option<ddb_playlist::PlaylistFileVersion>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let (tracks, version) = ddb_playlist::load_guarded(path)?;
+        Ok((tracks, Some(version)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok((ddb_playlist::load(path)?, None))
+    }
+}
 
 fn bad(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -113,6 +128,7 @@ struct Origin {
     path: PathBuf,
     signature: Vec<TrackKey>,
     tags_dirty: bool,
+    file_version: Option<ddb_playlist::PlaylistFileVersion>,
     // A Save establishes a new baseline even when path and row keys match.
     binding: Arc<()>,
 }
@@ -2087,7 +2103,7 @@ impl Player {
             }
             PlaylistOpenScope::capture(&state)?
         };
-        let mut tracks = ddb_playlist::load(&path)?;
+        let (mut tracks, file_version) = load_origin(&path)?;
         let mut inspected = tracks.clone();
         hydrate(&mut inspected)?;
         for (track, enriched) in tracks.iter_mut().zip(inspected) {
@@ -2114,7 +2130,7 @@ impl Player {
         if !scope.matches(&state) {
             return Err(bad("the active playlist changed; open the playlist again"));
         }
-        Self::publish_opened_playlist(&mut state, path, tracks)
+        Self::publish_opened_playlist(&mut state, path, tracks, file_version)
     }
 
     fn activate_bound_playlist(state: &mut State, path: &Path) -> Option<PlaylistId> {
@@ -2136,14 +2152,15 @@ impl Player {
                 return Ok(id);
             }
         }
-        let tracks = ddb_playlist::load(&path)?;
-        Self::publish_opened_playlist(&mut self.lock(), path, tracks)
+        let (tracks, file_version) = load_origin(&path)?;
+        Self::publish_opened_playlist(&mut self.lock(), path, tracks, file_version)
     }
 
     fn publish_opened_playlist(
         state: &mut State,
         path: PathBuf,
         tracks: Vec<Track>,
+        file_version: Option<ddb_playlist::PlaylistFileVersion>,
     ) -> io::Result<PlaylistId> {
         if let Some(id) = Self::activate_bound_playlist(state, &path) {
             return Ok(id);
@@ -2178,6 +2195,7 @@ impl Player {
             signature: tab.signature(),
             path,
             tags_dirty: false,
+            file_version,
             binding: Arc::new(()),
         });
         state.tabs.insert(id, tab);
@@ -2200,88 +2218,6 @@ impl Player {
         let state = self.lock();
         let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
         Ok(tab.is_dirty())
-    }
-
-    pub fn save_playlist(
-        &self,
-        id: PlaylistId,
-        path: Option<&Path>,
-        relative: bool,
-        allow_lossy: bool,
-    ) -> io::Result<()> {
-        let (path, snapshot) = {
-            let state = self.lock();
-            let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
-            if tab.smart.is_some() {
-                return Err(bad("convert the smart playlist before saving it as a file"));
-            }
-            let path = path
-                .map(Path::to_path_buf)
-                .or_else(|| tab.origin.as_ref().map(|origin| origin.path.clone()))
-                .ok_or_else(|| bad("save as is required"))?;
-            (path, tab.data.entries.clone())
-        };
-        let candidate = if path.exists() {
-            std::fs::canonicalize(&path)?
-        } else {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            std::fs::canonicalize(parent)?.join(
-                path.file_name()
-                    .ok_or_else(|| bad("missing output file name"))?,
-            )
-        };
-        {
-            let state = self.lock();
-            if state.tabs.iter().any(|(other, tab)| {
-                *other != id
-                    && tab
-                        .origin
-                        .as_ref()
-                        .is_some_and(|origin| origin.path == candidate)
-            }) {
-                return Err(bad("file is already bound to another playlist"));
-            }
-        }
-        let tracks: Vec<_> = snapshot
-            .iter()
-            .map(|entry| (*entry.track).clone())
-            .collect();
-        let fmt = ddb_playlist::Format::from_name(
-            candidate
-                .to_str()
-                .ok_or_else(|| bad("playlist filename is not UTF-8"))?,
-        )?;
-        ddb_playlist::save(&candidate, &tracks, relative, allow_lossy)?;
-        // Keep omitted subtracks unsaved in the tab, but bind the successful
-        // Save As to the newly written file.
-        let signature = snapshot
-            .iter()
-            .filter(|entry| ddb_playlist::can_represent(fmt, &entry.track))
-            .map(|entry| entry.track.key.clone())
-            .collect();
-        let mut state = self.lock();
-        if let Some(tab) = state.tabs.get_mut(&id) {
-            let tags_dirty = !Arc::ptr_eq(&snapshot, &tab.data.entries) && {
-                let saved: BTreeMap<_, _> =
-                    snapshot.iter().map(|row| (row.id, &row.track)).collect();
-                tab.data.entries.iter().any(|row| {
-                    saved
-                        .get(&row.id)
-                        .is_some_and(|old| exported_tags_changed(fmt, old, &row.track.tags))
-                })
-            };
-            tab.origin = Some(Origin {
-                path: candidate,
-                signature,
-                tags_dirty,
-                binding: Arc::new(()),
-            });
-        }
-        state.changed();
-        Ok(())
     }
 
     /// Append exact live playlist occurrences in request order, retaining repeats.

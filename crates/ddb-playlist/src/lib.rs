@@ -735,24 +735,54 @@ fn invalid_json(error: serde_json::Error) -> io::Error {
     invalid(format!("JSON playlist: {error}"))
 }
 
+// Persist only the fixed-size, local-file witness, not the playlist contents.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlaylistFileVersion {
+    parent: (u64, u64),
+    file: PlaylistFileIdentity,
+    sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PlaylistFileIdentity {
+    dev: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    links: u64,
+}
+
+#[cfg(target_os = "linux")]
+mod file_guard;
+#[cfg(target_os = "linux")]
+pub use file_guard::{load_guarded, GuardedPlaylistDestination};
+
 pub fn load(path: &Path) -> io::Result<Vec<Track>> {
     let path = fs::canonicalize(path)?;
-    let filename = path
-        .to_str()
-        .ok_or_else(|| invalid("playlist path is not UTF-8"))?;
-    let format = Format::from_name(filename)?;
     let mut bytes = Vec::new();
     fs::File::open(&path)?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
+    decode_file(&path, &bytes)
+}
+
+fn decode_file(path: &Path, bytes: &[u8]) -> io::Result<Vec<Track>> {
+    let filename = path
+        .to_str()
+        .ok_or_else(|| invalid("playlist path is not UTF-8"))?;
+    let format = Format::from_name(filename)?;
     let origin = if format == Format::Xspf {
-        Url::from_file_path(&path)
+        Url::from_file_path(path)
             .map_err(|()| invalid("invalid XSPF path"))?
             .into()
     } else {
         filename.to_owned()
     };
-    let tracks = format.import(&bytes, &origin)?;
+    let tracks = format.import(bytes, &origin)?;
     #[cfg(unix)]
     let tracks = if format == Format::Json {
         let mut tracks = tracks;
@@ -764,16 +794,14 @@ pub fn load(path: &Path) -> io::Result<Vec<Track>> {
     Ok(tracks)
 }
 
-pub fn save(path: &Path, tracks: &[Track], relative: bool, allow_lossy: bool) -> io::Result<()> {
-    let path = if path.exists() {
-        fs::canonicalize(path)?
-    } else {
-        std::path::absolute(path)?
-    };
-    let filename = path
-        .to_str()
-        .ok_or_else(|| invalid("playlist path is not UTF-8"))?;
-    let format = Format::from_name(filename)?;
+/// Encode a save using the same explicit format-loss policy as the ordinary writer.
+pub fn encode_save(
+    format: Format,
+    filename: &str,
+    tracks: &[Track],
+    relative: bool,
+    allow_lossy: bool,
+) -> io::Result<Vec<u8>> {
     let loss = losses(format, tracks);
     if loss != 0 && !allow_lossy {
         return Err(io::Error::new(
@@ -787,7 +815,20 @@ pub fn save(path: &Path, tracks: &[Track], relative: bool, allow_lossy: bool) ->
             "none of these tracks can be saved in this format; choose JSON",
         ));
     }
-    let bytes = format.export(tracks, filename, relative)?;
+    format.export(tracks, filename, relative)
+}
+
+pub fn save(path: &Path, tracks: &[Track], relative: bool, allow_lossy: bool) -> io::Result<()> {
+    let path = if path.exists() {
+        fs::canonicalize(path)?
+    } else {
+        std::path::absolute(path)?
+    };
+    let filename = path
+        .to_str()
+        .ok_or_else(|| invalid("playlist path is not UTF-8"))?;
+    let format = Format::from_name(filename)?;
+    let bytes = encode_save(format, filename, tracks, relative, allow_lossy)?;
     let mut temp = tempfile::NamedTempFile::new_in(
         path.parent()
             .ok_or_else(|| invalid("playlist has no parent directory"))?,

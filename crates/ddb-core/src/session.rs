@@ -48,6 +48,8 @@ struct SaveOrigin {
     entries: Vec<Key>,
     #[serde(default)]
     tags_dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_version: Option<ddb_playlist::PlaylistFileVersion>,
 }
 #[derive(Serialize, Deserialize)]
 struct SaveViewport {
@@ -147,6 +149,7 @@ impl Player {
                         path: origin.path.clone(),
                         entries: origin.signature.iter().map(Key::from).collect(),
                         tags_dirty: origin.tags_dirty,
+                        file_version: origin.file_version.clone(),
                     }),
                 })
             })
@@ -276,6 +279,7 @@ impl Player {
                     Ok(Origin {
                         path: origin.path,
                         tags_dirty: origin.tags_dirty,
+                        file_version: origin.file_version,
                         binding: Arc::new(()),
                         signature: origin
                             .entries
