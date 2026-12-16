@@ -23,6 +23,7 @@ struct SearchTarget {
     entry: glib::WeakRef<gtk::SearchEntry>,
     list: glib::WeakRef<gtk::ListView>,
     group: gtk::CheckButton,
+    flush_viewport: Box<dyn Fn()>,
 }
 
 struct View {
@@ -195,6 +196,9 @@ impl View {
             .borrow()
             .get(choices.selected() as usize)
             .copied();
+        for target in self.search_targets.borrow().iter() {
+            (target.flush_viewport)();
+        }
         let layout = self.editor.borrow().layout().clone();
         let mut ids = Vec::new();
         let names = gtk::StringList::new(&[]);
@@ -452,7 +456,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 },
             ) {
                 Ok(pane) => {
-                    pane.remember_viewport(view.player.clone());
+                    let flush_viewport = pane.remember_viewport(view.player.clone());
                     let owner = Rc::downgrade(view);
                     let list = pane.view.downgrade();
                     let focus = gtk::EventControllerFocus::new();
@@ -525,6 +529,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                         entry: pane.search.downgrade(),
                         list: pane.view.downgrade(),
                         group: pane.grouping.clone(),
+                        flush_viewport: Box::new(flush_viewport),
                     });
                     pane.widget.upcast()
                 }
@@ -755,6 +760,15 @@ pub fn surface(
         saving_layout: Cell::new(false),
         layout_ready: Cell::new(false),
         startup_selection: RefCell::new(startup_selection),
+    });
+    let closing = Rc::downgrade(&view);
+    window.connect_close_request(move |_| {
+        if let Some(view) = closing.upgrade() {
+            for target in view.search_targets.borrow().iter() {
+                (target.flush_viewport)();
+            }
+        }
+        glib::Propagation::Proceed
     });
     let find = gio::SimpleAction::new("find-playlist", None);
     let weak = Rc::downgrade(&view);

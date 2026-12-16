@@ -297,6 +297,7 @@ struct Results {
     positions: HashMap<EntryId, u32>,
     tracks: Vec<u32>,
     matched: usize,
+    filtered: bool,
 }
 
 impl Results {
@@ -456,6 +457,7 @@ fn project(
         positions,
         tracks,
         matched,
+        filtered: query.is_some(),
     })
 }
 
@@ -1279,6 +1281,11 @@ impl Drop for Live {
 
 impl Live {
     fn refresh(self: &Rc<Self>) {
+        self.flush_viewport();
+        if let Some(viewport) = self.viewport.borrow().as_ref() {
+            viewport.intent.take();
+            viewport.dragging.set(false);
+        }
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.model.imp().fresh.set(false);
         self.launch();
@@ -1404,9 +1411,14 @@ struct Viewport {
     player: Arc<dyn Control>,
     scroll: glib::WeakRef<gtk::ScrolledWindow>,
     input: Cell<u64>,
-    recent: Cell<Option<Instant>>,
+    intent: RefCell<Option<ViewportIntent>>,
     dragging: Cell<bool>,
-    capture_pending: Cell<bool>,
+    pending: RefCell<Option<Rc<Results>>>,
+}
+
+struct ViewportIntent {
+    projection: std::rc::Weak<Results>,
+    at: Instant,
 }
 
 impl Viewport {
@@ -1415,16 +1427,17 @@ impl Viewport {
             player,
             scroll: scroll.downgrade(),
             input: Cell::new(0),
-            recent: Cell::new(None),
+            intent: RefCell::new(None),
             dragging: Cell::new(false),
-            capture_pending: Cell::new(false),
+            pending: RefCell::new(None),
         });
         let input = gtk::EventControllerLegacy::new();
         input.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&viewport);
+        let owner = Rc::downgrade(live);
         input.connect_event(move |_, event| {
             use gtk::gdk::EventType;
-            if let Some(viewport) = weak.upgrade() {
+            if let (Some(viewport), Some(live)) = (weak.upgrade(), owner.upgrade()) {
                 match event.event_type() {
                     EventType::ButtonPress | EventType::TouchBegin => viewport.dragging.set(true),
                     EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel => {
@@ -1435,7 +1448,13 @@ impl Viewport {
                     _ => return glib::Propagation::Proceed,
                 }
                 viewport.input.set(viewport.input.get().wrapping_add(1));
-                viewport.recent.set(Some(Instant::now()));
+                let data = live.model.results();
+                let intent =
+                    (live.model.imp().fresh.get() && !data.filtered).then(|| ViewportIntent {
+                        projection: Rc::downgrade(&data),
+                        at: Instant::now(),
+                    });
+                viewport.intent.replace(intent);
             }
             glib::Propagation::Proceed
         });
@@ -1452,51 +1471,73 @@ impl Viewport {
     }
 
     fn capture(self: &Rc<Self>, live: &Rc<Live>) {
-        if !live.unfiltered_viewport()
-            || !(self.dragging.get()
-                || self
-                    .recent
-                    .get()
-                    .is_some_and(|age| age.elapsed() < Duration::from_millis(500)))
+        let data = live.model.results();
+        if !live.model.imp().fresh.get()
+            || data.filtered
+            || self.pending.borrow().is_some()
+            || !self.intent.borrow().as_ref().is_some_and(|intent| {
+                intent.projection.ptr_eq(&Rc::downgrade(&data))
+                    && (self.dragging.get() || intent.at.elapsed() < Duration::from_millis(500))
+            })
         {
             return;
         }
         let Some(view) = live.view.upgrade().filter(WidgetExt::is_mapped) else {
             return;
         };
-        if self.capture_pending.replace(true) {
-            return;
-        }
-        let data = live.model.results();
+        self.pending.replace(Some(data.clone()));
         let (owner, viewport) = (Rc::downgrade(live), Rc::downgrade(self));
+        let mut wait_for_layout = true;
         view.add_tick_callback(move |_, _| {
             let (Some(live), Some(viewport)) = (owner.upgrade(), viewport.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
-            viewport.capture_pending.set(false);
-            if live.unfiltered_viewport() && Rc::ptr_eq(&data, &live.model.results()) {
-                if let (Some(tab), Some(revision), Some(scroll)) = (
-                    data.source.tab,
-                    data.source.revision,
-                    viewport.scroll.upgrade(),
-                ) {
-                    if let Some(anchor) = live.model.visible_viewport(&scroll, &data) {
-                        if viewport.player.playlist_viewport(tab, revision) != Some(anchor) {
-                            let _ =
-                                viewport
-                                    .player
-                                    .set_playlist_viewport(tab, revision, Some(anchor));
-                        }
-                    }
-                }
+            if !viewport
+                .pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|saved| Rc::ptr_eq(saved, &data))
+            {
+                return glib::ControlFlow::Break;
             }
+            if wait_for_layout {
+                wait_for_layout = false;
+                return glib::ControlFlow::Continue;
+            }
+            viewport.flush(&live);
             glib::ControlFlow::Break
         });
     }
 
+    fn flush(&self, live: &Live) {
+        let Some(data) = self.pending.take() else {
+            return;
+        };
+        if data.filtered
+            || !live.model.imp().fresh.get()
+            || !Rc::ptr_eq(&data, &live.model.results())
+        {
+            return;
+        }
+        let Some((tab, revision)) = data.source.tab.zip(data.source.revision) else {
+            return;
+        };
+        let Some(scroll) = self.scroll.upgrade() else {
+            return;
+        };
+        if let Some(anchor) = live.model.visible_viewport(&scroll, &data) {
+            if self.player.playlist_viewport(tab, revision) != Some(anchor) {
+                let _ = self
+                    .player
+                    .set_playlist_viewport(tab, revision, Some(anchor));
+            }
+        }
+    }
+
     fn restore(self: &Rc<Self>, live: &Rc<Live>, view: &gtk::ListView) {
         let data = live.model.results();
-        if !live.unfiltered_viewport() || live.model.imp().startup_scrolled.get() {
+        if data.filtered || !live.model.imp().fresh.get() || live.model.imp().startup_scrolled.get()
+        {
             return;
         }
         let Some(saved) = data
@@ -1518,7 +1559,7 @@ impl Viewport {
                 return glib::ControlFlow::Break;
             };
             if viewport.input.get() != user_input
-                || !live.unfiltered_viewport()
+                || !live.model.imp().fresh.get()
                 || !Rc::ptr_eq(&data, &live.model.results())
                 || live.model.imp().startup_scrolled.get()
             {
@@ -1556,9 +1597,10 @@ impl Viewport {
 }
 
 impl Live {
-    fn unfiltered_viewport(&self) -> bool {
-        self.model.imp().fresh.get()
-            && (!self.active.get() || self.query.borrow().trim().is_empty())
+    fn flush_viewport(&self) {
+        if let Some(viewport) = self.viewport.borrow().as_ref() {
+            viewport.flush(self);
+        }
     }
 }
 
@@ -1842,8 +1884,14 @@ impl PlaylistPane {
         })
     }
 
-    pub(crate) fn remember_viewport(&self, player: Arc<dyn Control>) {
+    pub(crate) fn remember_viewport(&self, player: Arc<dyn Control>) -> impl Fn() + 'static {
         Viewport::install(player, &self.scroll, &self.live);
+        let live = Rc::downgrade(&self.live);
+        move || {
+            if let Some(live) = live.upgrade() {
+                live.flush_viewport();
+            }
+        }
     }
 
     pub(crate) fn restore_startup_selection(
