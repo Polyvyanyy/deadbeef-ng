@@ -1733,10 +1733,11 @@ mod tests {
         let fallback = rate_entry(2);
         let family_44 = rate_entry(3);
         let family_48 = rate_entry(4);
+        let visible = |entry: &gtk::Entry| gtk::prelude::WidgetExt::is_visible(entry);
         assert_eq!(rate_mode.selected(), 0);
-        assert!(!fixed.is_visible() && !fallback.is_visible() && !family_44.is_visible());
+        assert!(!visible(&fixed) && !visible(&fallback) && !visible(&family_44));
         rate_mode.set_selected(1);
-        assert!(fixed.is_visible() && !fallback.is_visible() && !family_48.is_visible());
+        assert!(visible(&fixed) && !visible(&fallback) && !visible(&family_48));
         fixed.set_text("48000.0");
         button(window.upcast_ref(), "Save").emit_clicked();
         assert!(service.saved.lock().unwrap().is_none());
@@ -1744,13 +1745,13 @@ mod tests {
         fixed.set_text("96000");
         assert!(!fixed.has_css_class("error"));
         rate_mode.set_selected(0);
-        assert!(!fixed.is_visible());
+        assert!(!visible(&fixed));
         rate_mode.set_selected(1);
         assert_eq!(fixed.text(), "96000");
 
         rate_mode.set_selected(2);
-        assert!(!fixed.is_visible() && fallback.is_visible() && family_44.is_visible());
-        assert!(family_48.is_visible());
+        assert!(!visible(&fixed) && visible(&fallback) && visible(&family_44));
+        assert!(visible(&family_48));
         fallback.set_text("7999");
         button(window.upcast_ref(), "Save").emit_clicked();
         assert!(service.saved.lock().unwrap().is_none());
