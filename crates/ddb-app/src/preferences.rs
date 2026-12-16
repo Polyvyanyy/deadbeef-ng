@@ -2447,8 +2447,17 @@ mod gtk_settings {
             if playlist_appearance != live_appearance {
                 effects.immediate.push("playlist colors");
             }
-            if playlist_appearance != after.appearance {
-                effects.restart.push("bar, tab or visualization colors");
+            let bars_appearance = AppearanceSettings {
+                bar_palette: after.appearance.bar_palette,
+                ..playlist_appearance
+            };
+            if bars_appearance != playlist_appearance {
+                effects
+                    .immediate
+                    .push("seek, volume and equalizer track colors");
+            }
+            if bars_appearance != after.appearance {
+                effects.restart.push("tab or visualization colors");
             }
             if (
                 before.bookmark_autosave,
