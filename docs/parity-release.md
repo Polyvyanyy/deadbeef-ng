@@ -32,6 +32,18 @@ because the first release defers its item.
 | ALSA identity in PipeWire DSD | Resolve the configured ALSA hardware identity to the uniquely associated PipeWire playback sink when the registry can establish it. Revalidate the endpoint and carrier at stream open. Verify positive resolution, disabled/unavailable and ambiguous cases, and a graph identity change. Do not guess a default/other sink or silently convert explicit Native/DoP to PCM. DoP stays disabled without consent for the exact endpoint. |
 | Visible Track Spectrogram progress | On a synthetic track, the analysis action visibly enters its working state immediately without blocking playback controls. Show a pulsing progress bar when no exact progress value is available, not invented percentages. Verify it disappears on success, error, cancellation and closing a pending window; reopen the action and check that it still produces a result. |
 
+## Confirmed original playlist behaviors
+
+In addition to playing tracks and saving playlists, exercise these observed
+legacy behaviors using disposable FLAC/DSF fixtures. They are not deferred
+improvements from the issue list.
+
+| Requirement | Pass criterion on the release build |
+| --- | --- |
+| Interactive playback queue | Right-click an unmarked row, add exact occurrences via Play Later/Play Next, remove the intended one, and verify their order across clean restart and actual Next. Equal URIs in separate rows/tabs remain different. The first status column shows 1-based queue positions, including repeated positions, until the active row's playback icon takes precedence. No enqueue command auto-starts playback. |
+| Reload Metadata | Change only the disposable fixture's metadata externally, then use the row menu. Refresh whole, local FLAC/DSF tags only on the exact marked rows; preserve the playback/selection state, source facts and unrelated rows. A changed selection/source or unsupported row must not cause a partial refresh or rewrite of media. Reload is not Save Tags. |
+| Relocate playlist references | In File → Relocate, enter old and new local folder paths. Preview the exact count for the current or all ordinary playlists, leave everything unchanged on Cancel, and apply only the reviewed new paths, including appropriate matches whose old location is missing. An adjacent path prefix is not a match. Confirm one Undo and one Redo preserve exact row IDs, marks, queue and audio bytes; stale or unavailable replacement fails without partial edits. This operation does not move, create, or write media files. |
+
 ## Evidence and publication order
 
 1. Keep a row-by-row inventory of applicable reference behavior, explicit
