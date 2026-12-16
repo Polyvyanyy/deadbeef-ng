@@ -147,6 +147,8 @@ pub enum FileRequest {
         entry: EntryId,
         key: TrackKey,
     },
+    ConverterPresets,
+    ConverterPresetEdit(ConversionPresetEdit),
     /// Inspect and stage a WAVE export. Does not create output files.
     ConverterPreview(ConversionOptions),
     /// Execute one exact preview after explicit confirmation. Tickets are single-use.
@@ -274,6 +276,11 @@ pub enum FileReply {
         rows: usize,
     },
     Spectrogram(SpectrogramData),
+    ConverterPresets(Vec<ConversionPreset>),
+    ConverterPresetsSaved {
+        entries: Vec<ConversionPreset>,
+        selected: u64,
+    },
     ConverterPreview {
         ticket: u64,
         outputs: Vec<ConversionOutput>,
@@ -321,6 +328,37 @@ pub enum WavePreset {
     Pcm24,
     Pcm32,
     Float32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversionPreset {
+    pub id: u64,
+    pub name: String,
+    pub preset: WavePreset,
+    pub dither: DitherSetting,
+    pub readonly: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConversionPresetEdit {
+    Add {
+        name: String,
+        preset: WavePreset,
+        dither: DitherSetting,
+    },
+    Update {
+        expected: ConversionPreset,
+        name: String,
+        preset: WavePreset,
+        dither: DitherSetting,
+    },
+    Copy {
+        expected: ConversionPreset,
+        name: String,
+    },
+    Remove {
+        expected: ConversionPreset,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

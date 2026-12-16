@@ -2,15 +2,16 @@
 use crate::{
     chrome,
     files::{
-        ask, ConversionOptions, ConversionOutput, ConversionRow, DitherSetting, FileControl,
-        FileReply, FileRequest, WavePreset,
+        ask, ConversionOptions, ConversionOutput, ConversionPreset, ConversionPresetEdit,
+        ConversionRow, DitherSetting, FileControl, FileReply, FileRequest, WavePreset,
     },
 };
 use ddb_core::Control;
 use ddb_plugin_api::{Entry, EntryId};
 use gtk::{gio, glib, prelude::*};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashSet,
     fmt::Write,
     path::PathBuf,
     rc::Rc,
@@ -31,6 +32,14 @@ const DITHER: [DitherSetting; 3] = [
     DitherSetting::Off,
     DitherSetting::Tpdf,
     DitherSetting::NoiseShaped,
+];
+
+const PCM_NAMES: [&str; 5] = [
+    "Preserve PCM encoding",
+    "16-bit PCM",
+    "24-bit PCM",
+    "32-bit PCM",
+    "32-bit float",
 ];
 
 fn dither_name(dither: DitherSetting) -> &'static str {
@@ -105,12 +114,69 @@ enum Phase {
     Running(Arc<AtomicBool>),
 }
 
+#[derive(Clone, Copy)]
+enum PresetCommand {
+    Add,
+    Edit,
+    Copy,
+    Remove,
+}
+
+struct NamedPresets {
+    picker: gtk::DropDown,
+    add: gtk::Button,
+    edit: gtk::Button,
+    copy: gtk::Button,
+    remove: gtk::Button,
+    status: gtk::Label,
+    entries: RefCell<Vec<ConversionPreset>>,
+    loaded: Cell<bool>,
+    busy: Cell<bool>,
+    syncing: Cell<bool>,
+}
+
+impl NamedPresets {
+    fn selected(&self) -> Option<ConversionPreset> {
+        let position = self.picker.selected().checked_sub(1)?;
+        self.entries.borrow().get(position as usize).cloned()
+    }
+
+    fn refresh(&self, controls_available: bool) {
+        let editable = controls_available && self.loaded.get();
+        let selected = self.selected();
+        let writable = editable
+            && selected
+                .as_ref()
+                .is_some_and(|preset| preset.id != 0 && !preset.readonly);
+        self.picker.set_sensitive(editable);
+        self.add.set_sensitive(editable);
+        self.edit.set_sensitive(writable);
+        self.copy.set_sensitive(editable && selected.is_some());
+        self.remove.set_sensitive(writable);
+    }
+}
+
+fn valid_inventory(entries: &[ConversionPreset]) -> bool {
+    let mut ids = HashSet::new();
+    !entries.is_empty()
+        && entries.len() <= 65
+        && entries.first().is_some_and(|stock| {
+            stock.id == 0 && stock.readonly && stock.preset == WavePreset::Preserve
+        })
+        && entries.iter().all(|entry| {
+            ids.insert(entry.id)
+                && (entry.id == 0) == entry.readonly
+                && (integer_preset(entry.preset) || entry.dither == DitherSetting::Off)
+        })
+}
+
 struct Form {
     window: glib::WeakRef<gtk::Window>,
     service: Arc<dyn FileControl>,
     row: ConversionRow,
     folder: RefCell<Option<PathBuf>>,
     phase: RefCell<Phase>,
+    named: NamedPresets,
     folder_label: gtk::Label,
     browse: gtk::Button,
     preset: gtk::DropDown,
@@ -131,16 +197,20 @@ impl Form {
             .unwrap_or_default()
     }
 
-    fn options(&self) -> Option<ConversionOptions> {
-        let preset = self.preset();
-        let dither = if integer_preset(preset) {
+    fn effective_dither(&self) -> DitherSetting {
+        if integer_preset(self.preset()) {
             DITHER
                 .get(self.dither.selected() as usize)
                 .copied()
                 .unwrap_or_default()
         } else {
             DitherSetting::Off
-        };
+        }
+    }
+
+    fn options(&self) -> Option<ConversionOptions> {
+        let preset = self.preset();
+        let dither = self.effective_dither();
         Some(ConversionOptions {
             rows: vec![self.row.clone()],
             folder: self.folder.borrow().clone()?,
@@ -151,8 +221,9 @@ impl Form {
 
     fn refresh(&self) {
         let phase = self.phase.borrow();
-        let ready = matches!(*phase, Phase::Ready(_));
-        let editable = matches!(*phase, Phase::Editing | Phase::Ready(_));
+        let ready = !self.named.busy.get() && matches!(*phase, Phase::Ready(_));
+        let editable = !self.named.busy.get() && matches!(*phase, Phase::Editing | Phase::Ready(_));
+        self.named.refresh(editable);
         self.browse.set_sensitive(editable);
         self.preset.set_sensitive(editable);
         self.dither
@@ -181,6 +252,142 @@ impl Form {
         self.refresh();
     }
 
+    fn set_encoding(&self, preset: WavePreset, dither: DitherSetting) {
+        self.preset.set_selected(
+            PRESETS
+                .iter()
+                .position(|&candidate| candidate == preset)
+                .unwrap_or(0) as u32,
+        );
+        self.dither.set_selected(if integer_preset(preset) {
+            DITHER
+                .iter()
+                .position(|&candidate| candidate == dither)
+                .unwrap_or(0) as u32
+        } else {
+            0
+        });
+    }
+
+    fn choose_named(&self) {
+        if self.named.syncing.get() {
+            return;
+        }
+        if let Some(selected) = self.named.selected() {
+            self.named.syncing.set(true);
+            self.set_encoding(selected.preset, selected.dither);
+            self.named.syncing.set(false);
+            self.invalidate();
+        } else {
+            self.refresh();
+        }
+    }
+
+    fn manual_options_changed(&self) {
+        if self.named.syncing.get() {
+            return;
+        }
+        self.named.syncing.set(true);
+        if !integer_preset(self.preset()) {
+            self.dither.set_selected(0);
+        }
+        if self.named.selected().is_some_and(|entry| {
+            entry.preset != self.preset() || entry.dither != self.effective_dither()
+        }) {
+            self.named.picker.set_selected(0);
+        }
+        self.named.syncing.set(false);
+        self.invalidate();
+    }
+
+    fn accept_inventory(&self, entries: Vec<ConversionPreset>, selected: Option<u64>) -> bool {
+        if !valid_inventory(&entries) {
+            return false;
+        }
+        let index = if let Some(id) = selected {
+            let Some(index) = entries.iter().position(|entry| entry.id == id) else {
+                return false;
+            };
+            1 + index as u32
+        } else {
+            0
+        };
+        let labels = gtk::StringList::new(&["Current settings (custom)"]);
+        for entry in &entries {
+            labels.append(&entry.name);
+        }
+        self.named.syncing.set(true);
+        self.named.entries.replace(entries);
+        self.named.picker.set_model(Some(&labels));
+        self.named.picker.set_selected(index);
+        self.named.syncing.set(false);
+        self.named.loaded.set(true);
+        self.choose_named();
+        true
+    }
+
+    fn load_presets(self: &Rc<Self>) {
+        self.named.busy.set(true);
+        self.named.status.set_label("Loading saved WAVE presets…");
+        self.refresh();
+        let service = self.service.clone();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(service, FileRequest::ConverterPresets).await;
+            let Some(form) = weak.upgrade() else { return; };
+            form.named.busy.set(false);
+            match result {
+                Ok(FileReply::ConverterPresets(entries)) => {
+                    if form.accept_inventory(entries, None) {
+                        form.named.status.set_label("Saved presets are available. The current format can still be changed manually.");
+                    } else {
+                        form.named.status.set_label("The player did not return a valid preset list.");
+                    }
+                }
+                Ok(_) => form.named.status.set_label("No saved presets were returned."),
+                Err(error) => form.named.status.set_label(&format!("Could not load presets: {error}")),
+            }
+            form.refresh();
+        });
+    }
+
+    fn change_presets(self: &Rc<Self>, edit: ConversionPresetEdit) {
+        let read_only_change = match &edit {
+            ConversionPresetEdit::Update { expected, .. }
+            | ConversionPresetEdit::Remove { expected } => expected.id == 0 || expected.readonly,
+            _ => false,
+        };
+        if read_only_change
+            || self.named.busy.get()
+            || !self.named.loaded.get()
+            || !matches!(*self.phase.borrow(), Phase::Editing | Phase::Ready(_))
+        {
+            return;
+        }
+        self.named.busy.set(true);
+        self.named.status.set_label("Saving preset changes…");
+        self.refresh();
+        let service = self.service.clone();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(service, FileRequest::ConverterPresetEdit(edit)).await;
+            let Some(form) = weak.upgrade() else { return; };
+            form.named.busy.set(false);
+            match result {
+                Ok(FileReply::ConverterPresetsSaved { entries, selected }) => {
+                    if form.accept_inventory(entries, Some(selected)) {
+                        form.named.status.set_label("Saved presets updated. Preview again before converting.");
+                    } else {
+                        form.named.status.set_label("Preset change could not be confirmed. Reopen the converter to reload the list.");
+                    }
+                }
+                Ok(_) => form.named.status.set_label("The player did not confirm this preset change."),
+                Err(error) => form.named.status.set_label(&format!("Preset was not changed: {error}")),
+            }
+            form.refresh();
+        });
+    }
+
     fn apply_folder(&self, path: PathBuf) {
         self.folder_label.set_label(&path.to_string_lossy());
         self.folder.replace(Some(path));
@@ -189,7 +396,9 @@ impl Form {
     }
 
     fn choose(self: &Rc<Self>) {
-        if !matches!(*self.phase.borrow(), Phase::Editing | Phase::Ready(_)) {
+        if self.named.busy.get()
+            || !matches!(*self.phase.borrow(), Phase::Editing | Phase::Ready(_))
+        {
             return;
         }
         let Some(window) = self.window.upgrade() else {
@@ -221,7 +430,9 @@ impl Form {
     }
 
     fn preview(self: &Rc<Self>) {
-        if !matches!(*self.phase.borrow(), Phase::Editing | Phase::Ready(_)) {
+        if self.named.busy.get()
+            || !matches!(*self.phase.borrow(), Phase::Editing | Phase::Ready(_))
+        {
             return;
         }
         let Some(options) = self.options() else {
@@ -251,6 +462,9 @@ impl Form {
     }
 
     fn run(self: &Rc<Self>) {
+        if self.named.busy.get() {
+            return;
+        }
         let Phase::Ready(ticket) = *self.phase.borrow() else {
             return;
         };
@@ -315,6 +529,221 @@ fn label(text: &str) -> gtk::Label {
         .build()
 }
 
+fn preset_dialog(form: &Rc<Form>, command: PresetCommand) {
+    if form.named.busy.get()
+        || !form.named.loaded.get()
+        || !matches!(*form.phase.borrow(), Phase::Editing | Phase::Ready(_))
+    {
+        return;
+    }
+    let Some(parent) = form.window.upgrade() else {
+        return;
+    };
+    let expected = form.named.selected();
+    if !matches!(command, PresetCommand::Add) && expected.is_none() {
+        return;
+    }
+    if matches!(command, PresetCommand::Edit | PresetCommand::Remove)
+        && expected
+            .as_ref()
+            .is_some_and(|preset| preset.id == 0 || preset.readonly)
+    {
+        return;
+    }
+    let taking_name = !matches!(command, PresetCommand::Remove);
+    let taking_format = matches!(command, PresetCommand::Add | PresetCommand::Edit);
+    let (title, confirmation) = match command {
+        PresetCommand::Add => ("Add WAVE Preset", "Add Preset"),
+        PresetCommand::Edit => ("Edit WAVE Preset", "Save Preset"),
+        PresetCommand::Copy => ("Copy WAVE Preset", "Copy Preset"),
+        PresetCommand::Remove => ("Remove WAVE Preset?", "Remove Preset"),
+    };
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    body.set_margin_top(12);
+    body.set_margin_bottom(12);
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    let window = gtk::Window::builder()
+        .title(title)
+        .transient_for(&parent)
+        .destroy_with_parent(true)
+        .modal(true)
+        .default_width(460)
+        .child(&body)
+        .build();
+
+    let name = gtk::Entry::builder()
+        .max_length(129)
+        .activates_default(true)
+        .hexpand(true)
+        .build();
+    let format = gtk::DropDown::from_strings(&PCM_NAMES);
+    let dither = gtk::DropDown::from_strings(&DITHER.map(dither_name));
+    if taking_name {
+        let grid = gtk::Grid::builder()
+            .row_spacing(8)
+            .column_spacing(8)
+            .build();
+        let caption = label("Display name");
+        caption.set_mnemonic_widget(Some(&name));
+        grid.attach(&caption, 0, 0, 1, 1);
+        grid.attach(&name, 1, 0, 1, 1);
+        if let Some(previous) = &expected {
+            match command {
+                PresetCommand::Edit => name.set_text(&previous.name),
+                PresetCommand::Copy if previous.name.len() + 5 <= 128 => {
+                    name.set_text(&format!("{} copy", previous.name));
+                }
+                _ => {}
+            }
+        }
+        if taking_format {
+            let (encoding, quantization) = if matches!(command, PresetCommand::Edit) {
+                expected
+                    .as_ref()
+                    .map_or((form.preset(), form.effective_dither()), |previous| {
+                        (previous.preset, previous.dither)
+                    })
+            } else {
+                (form.preset(), form.effective_dither())
+            };
+            format.set_selected(
+                PRESETS
+                    .iter()
+                    .position(|&preset| preset == encoding)
+                    .unwrap_or(0) as u32,
+            );
+            dither.set_selected(
+                DITHER
+                    .iter()
+                    .position(|&setting| setting == quantization)
+                    .unwrap_or(0) as u32,
+            );
+            dither.set_sensitive(integer_preset(encoding));
+            let weak = dither.downgrade();
+            format.connect_selected_notify(move |format| {
+                if let Some(dither) = weak.upgrade() {
+                    let integer = PRESETS
+                        .get(format.selected() as usize)
+                        .is_some_and(|&preset| integer_preset(preset));
+                    if !integer {
+                        dither.set_selected(0);
+                    }
+                    dither.set_sensitive(integer);
+                }
+            });
+            for (row, title, picker) in [(1, "WAVE format", &format), (2, "Dither", &dither)] {
+                let caption = label(title);
+                caption.set_mnemonic_widget(Some(picker));
+                grid.attach(&caption, 0, row, 1, 1);
+                grid.attach(picker, 1, row, 1, 1);
+            }
+        }
+        body.append(&grid);
+        body.append(&label(
+            "Use a display name of 1 to 128 bytes without leading or trailing spaces. Saving a preset does not write any audio file.",
+        ));
+    } else if let Some(previous) = &expected {
+        body.append(&label(&format!(
+            "Remove “{}” from the saved WAVE presets? No audio files will be deleted.",
+            previous.name
+        )));
+    }
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let apply = gtk::Button::with_label(confirmation);
+    if taking_name {
+        apply.add_css_class("suggested-action");
+        apply.set_sensitive(valid_preset_name(&name.text()));
+        let weak = apply.downgrade();
+        name.connect_changed(move |name| {
+            if let Some(apply) = weak.upgrade() {
+                apply.set_sensitive(valid_preset_name(&name.text()));
+            }
+        });
+        window.set_default_widget(Some(&apply));
+    } else {
+        apply.add_css_class("destructive-action");
+        window.set_default_widget(Some(&cancel));
+    }
+    row.append(&cancel);
+    row.append(&apply);
+    body.append(&row);
+    let weak = window.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+
+    let keys = gtk::EventControllerKey::new();
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            if let Some(window) = weak.upgrade() {
+                window.close();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(keys);
+    let weak_form = Rc::downgrade(form);
+    let weak = window.downgrade();
+    apply.connect_clicked(move |_| {
+        let Some(form) = weak_form.upgrade() else {
+            return;
+        };
+        let name = name.text().to_string();
+        if taking_name && !valid_preset_name(&name) {
+            return;
+        }
+        let preset = PRESETS
+            .get(format.selected() as usize)
+            .copied()
+            .unwrap_or_default();
+        let dither = if integer_preset(preset) {
+            DITHER
+                .get(dither.selected() as usize)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            DitherSetting::Off
+        };
+        let edit = match (command, expected.clone()) {
+            (PresetCommand::Add, _) => ConversionPresetEdit::Add {
+                name,
+                preset,
+                dither,
+            },
+            (PresetCommand::Edit, Some(expected)) => ConversionPresetEdit::Update {
+                expected,
+                name,
+                preset,
+                dither,
+            },
+            (PresetCommand::Copy, Some(expected)) => ConversionPresetEdit::Copy { expected, name },
+            (PresetCommand::Remove, Some(expected)) => ConversionPresetEdit::Remove { expected },
+            _ => return,
+        };
+        form.change_presets(edit);
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+    window.present();
+}
+
+fn valid_preset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.len() <= 128
+        && !name.chars().any(char::is_control)
+}
+
 fn dialog(
     owner: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
@@ -347,15 +776,33 @@ fn dialog(
     options.attach(&folder_label, 1, 0, 1, 1);
     options.attach(&browse, 2, 0, 1, 1);
 
-    let preset = gtk::DropDown::from_strings(&[
-        "Preserve PCM encoding",
-        "16-bit PCM",
-        "24-bit PCM",
-        "32-bit PCM",
-        "32-bit float",
-    ]);
+    let named = NamedPresets {
+        picker: gtk::DropDown::from_strings(&["Current settings (custom)"]),
+        add: gtk::Button::with_label("Add…"),
+        edit: gtk::Button::with_label("Edit…"),
+        copy: gtk::Button::with_label("Copy…"),
+        remove: gtk::Button::with_label("Remove…"),
+        status: label(""),
+        entries: RefCell::new(Vec::new()),
+        loaded: Cell::new(false),
+        busy: Cell::new(false),
+        syncing: Cell::new(false),
+    };
+    named.picker.set_hexpand(true);
+    let caption = label("Named preset");
+    caption.set_mnemonic_widget(Some(&named.picker));
+    options.attach(&caption, 0, 1, 1, 1);
+    options.attach(&named.picker, 1, 1, 2, 1);
+    let management = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    for button in [&named.add, &named.edit, &named.copy, &named.remove] {
+        management.append(button);
+    }
+    options.attach(&management, 1, 2, 2, 1);
+    options.attach(&named.status, 1, 3, 2, 1);
+
+    let preset = gtk::DropDown::from_strings(&PCM_NAMES);
     let dither = gtk::DropDown::from_strings(&DITHER.map(dither_name));
-    for (row, title, dropdown) in [(1, "WAVE format", &preset), (2, "Dither", &dither)] {
+    for (row, title, dropdown) in [(4, "WAVE format", &preset), (5, "Dither", &dither)] {
         let caption = label(title);
         caption.set_mnemonic_widget(Some(dropdown));
         options.attach(&caption, 0, row, 1, 1);
@@ -422,6 +869,7 @@ fn dialog(
         row,
         folder: RefCell::default(),
         phase: RefCell::new(Phase::Editing),
+        named,
         folder_label,
         browse,
         preset,
@@ -440,11 +888,30 @@ fn dialog(
             form.choose();
         }
     });
+    let weak = Rc::downgrade(&form);
+    form.named.picker.connect_selected_notify(move |_| {
+        if let Some(form) = weak.upgrade() {
+            form.choose_named();
+        }
+    });
+    for (button, command) in [
+        (&form.named.add, PresetCommand::Add),
+        (&form.named.edit, PresetCommand::Edit),
+        (&form.named.copy, PresetCommand::Copy),
+        (&form.named.remove, PresetCommand::Remove),
+    ] {
+        let weak = Rc::downgrade(&form);
+        button.connect_clicked(move |_| {
+            if let Some(form) = weak.upgrade() {
+                preset_dialog(&form, command);
+            }
+        });
+    }
     for dropdown in [&form.preset, &form.dither] {
         let weak = Rc::downgrade(&form);
         dropdown.connect_selected_notify(move |_| {
             if let Some(form) = weak.upgrade() {
-                form.invalidate();
+                form.manual_options_changed();
             }
         });
     }
@@ -509,7 +976,7 @@ fn open_dialog(
         .filter(|title| !title.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| entry.track.key.uri.clone());
-    let (window, _) = dialog(
+    let (window, form) = dialog(
         owner,
         service,
         ConversionRow {
@@ -519,6 +986,7 @@ fn open_dialog(
         &title,
     );
     window.present();
+    form.load_presets();
     window
 }
 
@@ -598,6 +1066,48 @@ mod tests {
         fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
             self.requests.try_send(request.clone()).unwrap();
             match request {
+                FileRequest::ConverterPresets => Ok(FileReply::ConverterPresets(vec![
+                    stock(),
+                    fixture_preset(7, "Portable", WavePreset::Pcm16, DitherSetting::Tpdf),
+                ])),
+                FileRequest::ConverterPresetEdit(edit) => {
+                    let retained =
+                        fixture_preset(7, "Portable", WavePreset::Pcm16, DitherSetting::Tpdf);
+                    let (entries, selected) = match edit {
+                        ConversionPresetEdit::Add {
+                            name,
+                            preset,
+                            dither,
+                        } => (
+                            vec![stock(), retained, fixture_preset(8, &name, preset, dither)],
+                            8,
+                        ),
+                        ConversionPresetEdit::Update {
+                            expected,
+                            name,
+                            preset,
+                            dither,
+                        } if expected.id == 7 && name != "duplicate" => (
+                            vec![stock(), fixture_preset(expected.id, &name, preset, dither)],
+                            expected.id,
+                        ),
+                        ConversionPresetEdit::Copy { expected, name } => (
+                            vec![
+                                stock(),
+                                retained,
+                                fixture_preset(8, &name, expected.preset, expected.dither),
+                            ],
+                            8,
+                        ),
+                        ConversionPresetEdit::Remove { expected }
+                            if expected.id != 0 && !expected.readonly =>
+                        {
+                            (vec![stock()], 0)
+                        }
+                        _ => return Err("Stale or invalid preset".into()),
+                    };
+                    Ok(FileReply::ConverterPresetsSaved { entries, selected })
+                }
                 FileRequest::ConverterPreview(options) => {
                     let (ticket, bits) = match options.preset {
                         WavePreset::Pcm16 => (1, Some(16)),
@@ -634,6 +1144,30 @@ mod tests {
         }
     }
 
+    fn fixture_preset(
+        id: u64,
+        name: &str,
+        preset: WavePreset,
+        dither: DitherSetting,
+    ) -> ConversionPreset {
+        ConversionPreset {
+            id,
+            name: name.into(),
+            preset,
+            dither,
+            readonly: id == 0,
+        }
+    }
+
+    fn stock() -> ConversionPreset {
+        fixture_preset(
+            0,
+            "WAVE (preserve PCM)",
+            WavePreset::Preserve,
+            DitherSetting::Off,
+        )
+    }
+
     fn drive(mut ready: impl FnMut() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -658,6 +1192,124 @@ mod tests {
             details,
             "Written: /synthetic/outputs/an exact path.wav\nError: destination changed\n"
         );
+    }
+
+    #[test]
+    fn converter_preset_inventory_requires_stock_and_refuses_invalid_dither() {
+        assert!(valid_inventory(&[stock()]));
+        assert!(!valid_inventory(&[stock(), stock()]));
+        assert!(!valid_inventory(&[fixture_preset(
+            3,
+            "Wrong",
+            WavePreset::Float32,
+            DitherSetting::Off
+        )]));
+        assert!(!valid_inventory(&[
+            stock(),
+            fixture_preset(1, "Wrong", WavePreset::Preserve, DitherSetting::Tpdf)
+        ]));
+        assert!(!valid_preset_name(" "));
+        assert!(!valid_preset_name("name\nother"));
+        assert!(!valid_preset_name(&"é".repeat(65)));
+        assert!(valid_preset_name("Studio export"));
+    }
+
+    #[test]
+    fn converter_presets_gtk_preserve_working_options_and_invalidate_only_changed_preview() {
+        if std::env::var("DDB_TEST_CONVERTER_PRESETS_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.deadbeef_rs.converter_presets_test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let owner = gtk::ApplicationWindow::new(&app);
+        let (sender, requests) = mpsc::sync_channel(12);
+        let row = ConversionRow {
+            entry: EntryId(4),
+            key: TrackKey {
+                uri: "/synthetic/a.flac".into(),
+                stream: None,
+                range: Default::default(),
+            },
+        };
+        let (window, form) = dialog(
+            &owner,
+            Arc::new(ConverterService { requests: sender }),
+            row,
+            "Fixture",
+        );
+        window.present();
+        form.apply_folder("/synthetic/out".into());
+        form.preset.set_selected(4);
+        form.load_presets();
+        drive(|| form.named.loaded.get());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(FileRequest::ConverterPresets)
+        ));
+        assert_eq!(form.preset(), WavePreset::Float32);
+        assert!(form.named.selected().is_none());
+
+        form.named.picker.set_selected(2);
+        assert_eq!(form.preset(), WavePreset::Pcm16);
+        assert_eq!(form.effective_dither(), DitherSetting::Tpdf);
+        form.preview.emit_clicked();
+        drive(|| form.convert.is_sensitive());
+        assert!(
+            matches!(requests.try_recv(), Ok(FileRequest::ConverterPreview(options))
+            if options.preset == WavePreset::Pcm16 && options.dither == DitherSetting::Tpdf)
+        );
+        let expected = form.named.selected().unwrap();
+        form.change_presets(ConversionPresetEdit::Update {
+            expected: expected.clone(),
+            name: "duplicate".into(),
+            preset: WavePreset::Pcm24,
+            dither: DitherSetting::Off,
+        });
+        drive(|| !form.named.busy.get());
+        assert!(
+            matches!(requests.try_recv(), Ok(FileRequest::ConverterPresetEdit(ConversionPresetEdit::Update { expected: sent, .. })) if sent == expected)
+        );
+        assert_eq!(form.named.selected(), Some(expected));
+        assert!(form.convert.is_sensitive());
+
+        form.named.picker.set_selected(1);
+        assert!(!form.convert.is_sensitive());
+        assert_eq!(form.preset(), WavePreset::Preserve);
+        assert_eq!(form.dither.selected(), 0);
+        assert!(!form.named.edit.is_sensitive() && !form.named.remove.is_sensitive());
+        assert!(form.named.copy.is_sensitive());
+        assert!(
+            requests.try_recv().is_err(),
+            "selection must not write or trigger conversion"
+        );
+        form.change_presets(ConversionPresetEdit::Remove { expected: stock() });
+        assert!(
+            requests.try_recv().is_err(),
+            "stock is protected before the app call"
+        );
+
+        form.change_presets(ConversionPresetEdit::Copy {
+            expected: stock(),
+            name: "Working copy".into(),
+        });
+        drive(|| form.named.selected().is_some_and(|entry| entry.id == 8));
+        assert!(
+            matches!(requests.try_recv(), Ok(FileRequest::ConverterPresetEdit(ConversionPresetEdit::Copy { expected, .. })) if expected.id == 0)
+        );
+        assert!(form.named.remove.is_sensitive());
+        form.change_presets(ConversionPresetEdit::Remove {
+            expected: form.named.selected().unwrap(),
+        });
+        drive(|| form.named.selected().is_some_and(|entry| entry.id == 0));
+        assert!(
+            matches!(requests.try_recv(), Ok(FileRequest::ConverterPresetEdit(ConversionPresetEdit::Remove { expected })) if expected.id == 8)
+        );
+        assert!(!form.convert.is_sensitive());
+        window.close();
     }
 
     #[test]
