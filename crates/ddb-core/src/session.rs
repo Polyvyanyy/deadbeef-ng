@@ -10,6 +10,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[path = "session/close_checkpoint.rs"]
+mod close_checkpoint;
+use close_checkpoint::SessionCapture;
+pub use close_checkpoint::SessionCheckpointStale;
+
 #[cfg(target_os = "linux")]
 #[path = "session/guarded_slot.rs"]
 mod guarded_slot;
@@ -137,95 +142,8 @@ impl Player {
     }
 
     fn session_checkpoint(&self) -> io::Result<Session> {
-        let (tabs, active, queue, playhead, resume, shuffle, repeat, all_tabs, recent) = {
-            let state = self.lock();
-            (
-                state.tabs.clone(),
-                state.active,
-                state.queue.clone(),
-                state.playhead,
-                state.resume,
-                state.shuffle,
-                state.loop_mode,
-                state.all_tabs,
-                state.recent.clone(),
-            )
-        };
-        let tabs = tabs
-            .values()
-            .map(|tab| -> io::Result<SaveTab> {
-                let rows: Vec<_> = tab
-                    .data
-                    .entries
-                    .iter()
-                    .map(|row| (*row.track).clone())
-                    .collect();
-                Ok(SaveTab {
-                    id: tab.data.id.0,
-                    name: tab.data.title.clone(),
-                    ids: tab.data.entries.iter().map(|row| row.id.0).collect(),
-                    tracks: pack_tracks(&rows)?,
-                    selected: tab.data.selected.iter().map(|id| id.0).collect(),
-                    viewport: tab.checked_viewport().map(|viewport| SaveViewport {
-                        anchor: viewport.anchor.0,
-                        row_offset_per_mille: viewport.row_offset_per_mille,
-                    }),
-                    manual: tab.manual.iter().map(|id| id.0).collect(),
-                    locked: tab.locked,
-                    duplicate_filter: tab.duplicate_filter,
-                    sort: tab.sort.as_ref().map(|s| (s.raw.clone(), s.ascending)),
-                    smart: tab.smart.as_ref().map(|smart| smart.definition.clone()),
-                    origin: tab.origin.as_ref().map(|origin| SaveOrigin {
-                        path: origin.path.clone(),
-                        entries: origin.signature.iter().map(Key::from).collect(),
-                        tags_dirty: origin.tags_dirty,
-                        file_version: origin.file_version.clone(),
-                    }),
-                })
-            })
-            .collect::<io::Result<_>>()?;
-        let history = recent
-            .iter()
-            .map(|entry| -> io::Result<_> {
-                let at = entry
-                    .timestamp
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Ok((
-                    entry.entry.id.0,
-                    at,
-                    pack_tracks(std::slice::from_ref(&entry.entry.track))?,
-                ))
-            })
-            .collect::<io::Result<_>>()?;
-        let current = playhead
-            .entry
-            .map(|entry| ResumePosition {
-                entry,
-                position_frames: playhead.position_frames,
-                length_frames: playhead.length_frames,
-                rate_hz: playhead.rate_hz,
-                paused: playhead.status == PlaybackStatus::Paused,
-            })
-            .or(resume);
-        Ok(Session {
-            version: 1,
-            active: active.0,
-            queue: queue.into_iter().map(|id| id.0).collect(),
-            tabs,
-            current: current.map(|saved| (saved.entry.0, saved.position_frames)),
-            current_playback: current.map(|saved| PlaybackHint {
-                rate_hz: saved.rate_hz,
-                length_frames: saved.length_frames,
-                paused: saved.paused,
-            }),
-            gain: playhead.linear_gain,
-            shuffle: shuffle as u8,
-            repeat: repeat as u8,
-            all_tabs,
-            history,
-        })
+        let capture = SessionCapture::capture(&self.lock());
+        capture.encode()
     }
 
     /// Restore session and per-tab save targets, never start output on load.
@@ -488,6 +406,14 @@ pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_checked(path, write, || Ok(()))
+}
+
+fn write_atomic_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    check: impl FnOnce() -> io::Result<T>,
+) -> io::Result<()> {
     let path = if path.exists() {
         fs::canonicalize(path)?
     } else {
@@ -503,7 +429,10 @@ pub(crate) fn write_atomic(
     }
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    let guard = check()?;
+    let published = temp.persist(path);
+    drop(guard);
+    published?;
     Ok(())
 }
 

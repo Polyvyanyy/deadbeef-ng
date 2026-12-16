@@ -47,6 +47,7 @@ mod relocation;
 mod remote;
 #[cfg(feature = "gtk4")]
 mod replaygain_write;
+mod session_exit;
 mod session_startup;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
@@ -273,8 +274,10 @@ fn run(
         save_target: session_save_target,
         notice: session_notice,
     } = session_startup::SessionStartup::load(state_path);
-    #[cfg(not(feature = "gtk4"))]
-    let _ = session_notice;
+    let session_exit = Arc::new(session_exit::SessionExit::new(
+        session_save_target,
+        session_notice,
+    ));
     let player = Arc::new(player);
     player.set_stop_after_policy(preferences::stop_after_policy(&prefs));
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
@@ -396,8 +399,8 @@ fn run(
             } else {
                 front
             };
-            let front = match (&paths, &session_save_target) {
-                (Some(paths), Some(_)) => front.with_migration(paths.preferences.clone()),
+            let front = match (&paths, session_exit.has_target()) {
+                (Some(paths), true) => front.with_migration(paths.preferences.clone()),
                 _ => front,
             };
             #[cfg(feature = "medialib")]
@@ -466,9 +469,7 @@ fn run(
             let _ = desktop.join();
         }
     }
-    let saved = session_save_target
-        .as_ref()
-        .map_or(Ok(()), |target| target.save(&player));
+    let saved = session_exit.finish_unattended(&player);
     let _ = player.apply(Command::Shutdown);
     signal_hook::low_level::unregister(term);
     signal_hook::low_level::unregister(int);
@@ -480,7 +481,7 @@ fn run(
         // A later pre-close coordinator can instead consume this same result
         // before exit. Do not try a different or refreshed writer here.
         match (result, saved) {
-            (Ok(()), Err(err)) => Err(io::Error::other(err)),
+            (Ok(()), Err(err)) => Err(err),
             (Err(err), Err(save_err)) => {
                 eprintln!("deadbeef-rs: {save_err}");
                 Err(err)

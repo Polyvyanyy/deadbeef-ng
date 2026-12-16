@@ -1,6 +1,6 @@
-use ddb_core::Player;
 #[cfg(target_os = "linux")]
 use ddb_core::{ExistingSessionSlot, FreshSessionSlot};
+use ddb_core::{Player, SessionCheckpointStale};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -25,6 +25,7 @@ pub(crate) enum SessionSaveTarget {
 /// checks must not retry with a refreshed target or the legacy writer.
 #[derive(Debug)]
 pub(crate) enum SessionSaveError {
+    Stale,
     #[cfg(target_os = "linux")]
     TargetChanged(io::Error),
     Write(io::Error),
@@ -33,6 +34,7 @@ pub(crate) enum SessionSaveError {
 impl std::fmt::Display for SessionSaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stale => f.write_str("playback session changed; retry the save or stay open"),
             #[cfg(target_os = "linux")]
             Self::TargetChanged(err) => write!(
                 f,
@@ -46,6 +48,7 @@ impl std::fmt::Display for SessionSaveError {
 impl std::error::Error for SessionSaveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Stale => None,
             #[cfg(target_os = "linux")]
             Self::TargetChanged(err) => Some(err),
             Self::Write(err) => Some(err),
@@ -63,13 +66,35 @@ impl SessionSaveTarget {
             #[cfg(not(target_os = "linux"))]
             Self::Legacy(path) => player.save_session(path),
         }
-        .map_err(|err| match err.kind() {
+        .map_err(Self::classify_error)
+    }
+
+    pub(crate) fn save_checked(&self, player: &Player) -> Result<(), SessionSaveError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Existing(slot) => player.save_existing_session_checked(slot),
+            #[cfg(target_os = "linux")]
+            Self::Fresh(slot) => player.save_fresh_session_checked(slot),
+            #[cfg(not(target_os = "linux"))]
+            Self::Legacy(path) => player.save_session_checked(path),
+        }
+        .map_err(Self::classify_error)
+    }
+
+    fn classify_error(err: io::Error) -> SessionSaveError {
+        if err
+            .get_ref()
+            .is_some_and(|source| source.is::<SessionCheckpointStale>())
+        {
+            return SessionSaveError::Stale;
+        }
+        match err.kind() {
             #[cfg(target_os = "linux")]
             io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists => {
                 SessionSaveError::TargetChanged(err)
             }
             _ => SessionSaveError::Write(err),
-        })
+        }
     }
 }
 
