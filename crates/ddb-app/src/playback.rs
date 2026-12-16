@@ -36,6 +36,9 @@ use crate::bookmarks::{
 };
 
 #[cfg(feature = "gtk4")]
+pub(crate) mod pending_pcm_plan;
+
+#[cfg(feature = "gtk4")]
 struct BookmarkResume {
     epoch: u64,
     source: BookmarkSource,
@@ -55,6 +58,8 @@ pub(crate) struct Started {
     pub dsp_live: Option<crate::dsp_live::Sender>,
     #[cfg(feature = "gtk4")]
     pub next_pcm_widening: Option<crate::preferences::NextPcmWidening>,
+    #[cfg(feature = "gtk4")]
+    pub next_pcm_plan: Option<pending_pcm_plan::NextPcmPlan>,
 }
 
 pub(crate) struct Startup {
@@ -129,12 +134,45 @@ pub fn start(
     };
     #[cfg(feature = "gtk4")]
     let widening_for_control = next_pcm_widening.clone();
+    #[cfg(feature = "gtk4")]
+    let (next_pcm_plan, pcm_plan_control) = if !headless
+        && options.dsd_mode == DsdMode::Auto
+        && !profile.profile().bit_perfect
+        && !output_binding.is_alias()
+        && output_binding.refusal().is_none()
+        && next_pcm_route_is_pinned(kind, options.device.as_deref())
+    {
+        match (pcm_rate_policy.as_ref(), pcm_precision_policy.as_ref()) {
+            (Ok(&rate), Ok(&precision)) => {
+                let (publisher, owner) =
+                    pending_pcm_plan::channel(pending_pcm_plan::PcmFormatRequest {
+                        rate,
+                        precision,
+                    });
+                (Some(publisher), Some(owner))
+            }
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let output = output(
         kind,
         &options,
         profile.profile().bit_perfect,
         output_binding,
     )?;
+    // Null has exactly one endpoint. Give the new plan API that literal
+    // address without changing the saved value, diagnostics or ABX.
+    #[cfg(feature = "gtk4")]
+    let options = if kind == Output::Null && options.device.is_none() && next_pcm_plan.is_some() {
+        PlaybackOptions {
+            device: Some("null".into()),
+            ..options
+        }
+    } else {
+        options
+    };
     let mut audio = Playback::new(output, options);
     let pcm_rate_error = pcm_rate_policy
         .and_then(|policy| {
@@ -296,6 +334,8 @@ pub fn start(
                     #[cfg(feature = "gtk4")]
                     next_pcm_widening: widening_for_control,
                     #[cfg(feature = "gtk4")]
+                    pcm_plan_control,
+                    #[cfg(feature = "gtk4")]
                     abx: abx_worker,
                     #[cfg(feature = "gtk4")]
                     bookmark_requests,
@@ -319,6 +359,8 @@ pub fn start(
         dsp_live,
         #[cfg(feature = "gtk4")]
         next_pcm_widening,
+        #[cfg(feature = "gtk4")]
+        next_pcm_plan,
     })
 }
 
@@ -334,6 +376,25 @@ fn widening_route_is_pinned(kind: Output, device: Option<&str>) -> bool {
             !id.starts_with("hw:") && crate::preferences::named_pipewire_sink(id)
         }),
     }
+}
+
+#[cfg(feature = "gtk4")]
+fn next_pcm_route_is_pinned(kind: Output, device: Option<&str>) -> bool {
+    if kind == Output::Alsa {
+        device.is_some_and(|id| DeviceKey::new(OutputBackend::Alsa, id).is_ok())
+    } else {
+        widening_route_is_pinned(kind, device)
+    }
+}
+
+fn current_initial_pcm_intent(player: &Player, head: ddb_core::Playhead, track: &Track) -> bool {
+    let now = player.snapshot();
+    now.playhead.epoch == head.epoch
+        && now.playhead.entry == head.entry
+        && now.playhead.status == PlaybackStatus::Buffering
+        && now.playhead.position_frames == 0
+        && now.playing.as_ref().is_some_and(|row| row.key == track.key)
+        && player.latest_seek(head.epoch).is_none()
 }
 
 #[cfg(feature = "gtk4")]
@@ -692,6 +753,8 @@ struct LoopSettings {
     #[cfg(feature = "gtk4")]
     next_pcm_widening: Option<crate::preferences::NextPcmWidening>,
     #[cfg(feature = "gtk4")]
+    pcm_plan_control: Option<pending_pcm_plan::Control>,
+    #[cfg(feature = "gtk4")]
     abx: Option<crate::abx::Worker>,
     #[cfg(feature = "gtk4")]
     bookmark_requests: Option<BookmarkRequests>,
@@ -723,6 +786,8 @@ fn drive(
         mut dsp_live,
         #[cfg(feature = "gtk4")]
         next_pcm_widening,
+        #[cfg(feature = "gtk4")]
+        mut pcm_plan_control,
         #[cfg(feature = "gtk4")]
         mut abx,
         #[cfg(feature = "gtk4")]
@@ -817,6 +882,9 @@ fn drive(
             .filter(|(sequence, _)| applied_seek != Some((head.epoch, *sequence)));
         let mut cross_error_is_terminal = cross_tail.is_some();
         let mut selected_alsa_busy = None;
+        let mut explicit_pcm_plan_failure = false;
+        #[cfg(feature = "gtk4")]
+        let mut pcm_admission = None;
         #[cfg(feature = "gtk4")]
         let mut dsp_runtime = None;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -1066,7 +1134,10 @@ fn drive(
                     let absolute = origin.saturating_add(restored);
                     #[cfg(feature = "gtk4")]
                     if let Some(widening) = next_pcm_widening.as_ref().filter(|_| {
-                        new_pcm_intent
+                        !pcm_plan_control
+                            .as_ref()
+                            .is_some_and(pending_pcm_plan::Control::adopted)
+                            && new_pcm_intent
                             && !profile.profile().bit_perfect
                             && widening_source_is_whole_pcm(track, format)
                             && segments.len() == 1
@@ -1094,54 +1165,105 @@ fn drive(
                             widening.configure(&mut audio)?;
                         }
                     }
+                    let fresh_whole_pcm = !recovery
+                        && !profile.profile().bit_perfect
+                        && format.encoding != Encoding::DsdMsb
+                        && track.cue.is_none()
+                        && track.key.stream.is_none()
+                        && track.key.range == ddb_plugin_api::TrackRange::default()
+                        && metadata.as_ref().is_some_and(Metadata::is_file)
+                        && seekable
+                        && matches!(segments.as_slice(), [only] if only.pregap_frames == 0)
+                        && cross_candidate.is_none()
+                        && resume_from_tail.is_none()
+                        && bookmark_target.is_none()
+                        && restored == 0
+                        && seek.is_none()
+                        && head.position_frames == 0
+                        && head.status == PlaybackStatus::Buffering;
+
+                    #[cfg(feature = "gtk4")]
+                    if let Some(owner) = pcm_plan_control.as_mut().filter(|owner| {
+                        owner.adopted()
+                            && new_pcm_intent
+                            && fresh_whole_pcm
+                            && !head.seekable
+                            && decoder.format() == format
+                            && decoder.position() == 0
+                    }) {
+                        if current_initial_pcm_intent(player, head, track) {
+                            // The normal Core epoch transition already
+                            // acknowledged audio.stop()? above. Save itself
+                            // neither reopens nor stops any stream.
+                            pcm_admission = owner.prepare(&mut audio, format.encoding)?;
+                        }
+                    }
+                    #[cfg(feature = "gtk4")]
+                    let plan_format = pcm_admission
+                        .as_ref()
+                        .and_then(pending_pcm_plan::Admission::plan_format);
+                    #[cfg(not(feature = "gtk4"))]
+                    let plan_format = None;
+                    #[cfg(feature = "gtk4")]
+                    let requested_format = pcm_admission
+                        .as_ref()
+                        .is_some_and(pending_pcm_plan::Admission::owns_explicit_format);
+                    #[cfg(not(feature = "gtk4"))]
+                    let requested_format = false;
+
                     if recovery {
                         // The drain released A. Open the replacement at the
                         // accepted cursor, without a discarded stream or a
                         // shortened plan that rejects a later backward seek.
                         audio.play_segments_from(decoder, &segments, absolute)?;
-                    } else if let Some(device) = signal.named_alsa_pcm().filter(|_| {
-                        !profile.profile().bit_perfect
-                            && format.encoding != Encoding::DsdMsb
-                            && track.cue.is_none()
-                            && track.key.stream.is_none()
-                            && track.key.range == ddb_plugin_api::TrackRange::default()
-                            && metadata.as_ref().is_some_and(Metadata::is_file)
-                            && seekable
-                            && matches!(segments.as_slice(), [only] if only.pregap_frames == 0)
-                            && cross_candidate.is_none()
-                            && resume_from_tail.is_none()
-                            && bookmark_target.is_none()
-                            && restored == 0
-                            && seek.is_none()
-                            && head.position_frames == 0
-                            && head.status == PlaybackStatus::Buffering
-                    }) {
-                        let now = player.snapshot();
-                        let fresh = now.playhead.epoch == head.epoch
-                            && now.playhead.entry == Some(id)
-                            && now.playhead.status == PlaybackStatus::Buffering
-                            && now.playhead.position_frames == 0
-                            && now.playing.as_ref().is_some_and(|row| row.key == track.key)
-                            && player.latest_seek(head.epoch).is_none();
-                        if fresh {
-                            if let Err(error) = audio.play_segments_detailed(decoder, &segments) {
-                                if let PlaybackStartError::OutputNegotiation(OutputError::Busy(
-                                    detail,
-                                )) = &error
-                                {
-                                    // A failed snd_pcm_open cannot yield a handle type;
-                                    // name the selected logical address, not assumed hardware.
-                                    selected_alsa_busy = Some(format!(
-                                        "The selected ALSA output {device:?} is busy: {detail}. Playback stopped; no other output was selected."
-                                    ));
+                    } else {
+                        let selected_alsa = signal.named_alsa_pcm().filter(|_| {
+                            fresh_whole_pcm && current_initial_pcm_intent(player, head, track)
+                        });
+                        #[cfg(feature = "gtk4")]
+                        if pcm_admission.is_some()
+                            && !current_initial_pcm_intent(player, head, track)
+                        {
+                            // Don't commit a new format for a replaced,
+                            // paused or stopped Core program.
+                            epoch = None;
+                            return Ok(());
+                        }
+                        if plan_format.is_some() || requested_format || selected_alsa.is_some() {
+                            let attempt = match plan_format {
+                                Some(pair) => audio.play_segments_with_pcm_format(
+                                    decoder, &segments, format, pair,
+                                ),
+                                None => audio.play_segments_detailed(decoder, &segments),
+                            };
+                            if let Err(error) = attempt {
+                                if let PlaybackStartError::OutputNegotiation(failure) = &error {
+                                    if let (Some(device), OutputError::Busy(detail)) =
+                                        (selected_alsa, failure)
+                                    {
+                                        // A failed snd_pcm_open cannot yield a
+                                        // handle type; report the logical ID.
+                                        selected_alsa_busy = Some(format!(
+                                            "The selected ALSA output {device:?} is busy: {detail}. Playback stopped; no other output was selected."
+                                        ));
+                                    } else {
+                                        explicit_pcm_plan_failure = requested_format;
+                                    }
                                 }
                                 return Err(error.into_playback_error().into());
                             }
                         } else {
                             audio.play_segments(decoder, &segments)?;
                         }
-                    } else {
-                        audio.play_segments(decoder, &segments)?;
+                    }
+
+                    #[cfg(feature = "gtk4")]
+                    if pcm_admission.is_some() && !current_initial_pcm_intent(player, head, track) {
+                        // Negotiation can block while Core accepts a new
+                        // command. No audio bytes have been submitted yet.
+                        audio.stop()?;
+                        epoch = None;
+                        return Ok(());
                     }
                     if let (Some(source), Some(wire)) = (source_format, audio.negotiated_format()) {
                         profile.processing_for(source, wire)?;
@@ -1164,6 +1286,15 @@ fn drive(
                         }
                         return Ok(());
                     }
+                    #[cfg(feature = "gtk4")]
+                    let admitted_this_turn = if let Some(admission) = pcm_admission.take() {
+                        if let Some(owner) = &pcm_plan_control {
+                            owner.accept(admission);
+                        }
+                        true
+                    } else {
+                        false
+                    };
                     if let Some(format) = source_format {
                         player.report_decoded_source_with_bitrate(
                             head.epoch,
@@ -1186,6 +1317,12 @@ fn drive(
                     #[cfg(feature = "gtk4")]
                     if let Some(reply) = resume_reply.take() {
                         let _ = reply.send(Ok(()));
+                    }
+                    #[cfg(feature = "gtk4")]
+                    if admitted_this_turn {
+                        // Observe newly accepted Core control before the
+                        // first poll, which can start a backend worker.
+                        return Ok(());
                     }
                 } else {
                     return Ok(());
@@ -1423,7 +1560,11 @@ fn drive(
                     error.downcast_ref::<ddb_audio::PlaybackError>(),
                     Some(ddb_audio::PlaybackError::Output(_))
                 );
-            if forced_dsd || aliased_output_failed || selected_alsa_busy.is_some() {
+            if forced_dsd
+                || aliased_output_failed
+                || selected_alsa_busy.is_some()
+                || explicit_pcm_plan_failure
+            {
                 signal.observe(
                     player,
                     Observation {
@@ -1442,6 +1583,8 @@ fn drive(
             let terminal_alsa_busy = selected_alsa_busy.is_some();
             let reason = if let Some(reason) = selected_alsa_busy {
                 reason
+            } else if explicit_pcm_plan_failure {
+                format!("The selected output could not open the saved PCM format: {error}. Playback stopped; no other output was selected.")
             } else if forced_dsd {
                 let mode = if signal.mode == DsdMode::Native {
                     "Native DSD"
@@ -1453,6 +1596,7 @@ fn drive(
                 error.to_string()
             };
             let reported = if terminal_alsa_busy
+                || explicit_pcm_plan_failure
                 || forced_dsd
                 || aliased_output_failed
                 || cross_error_is_terminal
@@ -1464,6 +1608,12 @@ fn drive(
             };
             if reported && headless {
                 eprintln!("deadbeef-rs: playback failed: {reason}");
+            }
+        }
+        #[cfg(feature = "gtk4")]
+        if let (Some(owner), Some(uncommitted)) = (&mut pcm_plan_control, pcm_admission) {
+            if let Err(error) = owner.rollback(&mut audio, uncommitted) {
+                eprintln!("deadbeef-rs: PCM plan rollback failed: {error}");
             }
         }
         // Stage only after authoritative Pause/Seek/Stop and this poll. The
@@ -2058,6 +2208,8 @@ mod playback_start_tests {
                             #[cfg(feature = "gtk4")]
                             next_pcm_widening: None,
                             #[cfg(feature = "gtk4")]
+                            pcm_plan_control: None,
+                            #[cfg(feature = "gtk4")]
                             abx: None,
                             #[cfg(feature = "gtk4")]
                             bookmark_requests: None,
@@ -2239,6 +2391,53 @@ mod playback_start_tests {
             format.encoding = coding;
             assert!(!widening_source_is_whole_pcm(&track, format));
         }
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn pcm_plan_runtime_requires_an_exact_route_and_unreplaced_initial_occurrence() -> io::Result<()>
+    {
+        use ddb_core::Command;
+
+        assert!(next_pcm_route_is_pinned(Output::Null, None));
+        assert!(next_pcm_route_is_pinned(
+            Output::PipeWire,
+            Some("test.sink")
+        ));
+        assert!(next_pcm_route_is_pinned(
+            Output::Alsa,
+            Some("hw:CARD=Synthetic,DEV=0"),
+        ));
+        for (output, address) in [
+            (Output::PipeWire, Some("hw:CARD=Synthetic,DEV=0")),
+            (Output::PipeWire, None),
+            (Output::Alsa, Some("hw:1,0")),
+            (Output::Alsa, Some("plughw:CARD=Synthetic,DEV=0")),
+        ] {
+            assert!(!next_pcm_route_is_pinned(output, address));
+        }
+
+        let player = Player::new();
+        let list = player.snapshot().active.unwrap();
+        let file = ddb_playlist::uri_track("/synthetic/whole.flac");
+        player.apply(Command::Insert {
+            tab: list,
+            at: None,
+            tracks: vec![file.clone(), file.clone()],
+        })?;
+        let loaded = player.snapshot();
+        let a = loaded.tabs[0].entries[0].id;
+        let b = loaded.tabs[0].entries[1].id;
+        player.apply(Command::PlayEntry(a))?;
+        let a_start = player.snapshot().playhead;
+        assert!(current_initial_pcm_intent(&player, a_start, &file));
+        player.apply(Command::PlayEntry(b))?;
+        assert!(!current_initial_pcm_intent(&player, a_start, &file));
+        let b_start = player.snapshot().playhead;
+        assert!(current_initial_pcm_intent(&player, b_start, &file));
+        assert!(player.report_ready(b_start.epoch, 48_000, Some(500), true));
+        assert!(!current_initial_pcm_intent(&player, b_start, &file));
+        Ok(())
     }
 
     #[cfg(feature = "gtk4")]
@@ -2480,6 +2679,8 @@ mod playback_start_tests {
                     dsp_live: None,
                     #[cfg(feature = "gtk4")]
                     next_pcm_widening: None,
+                    #[cfg(feature = "gtk4")]
+                    pcm_plan_control: None,
                     #[cfg(feature = "gtk4")]
                     abx: None,
                     #[cfg(feature = "gtk4")]
