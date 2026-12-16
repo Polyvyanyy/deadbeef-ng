@@ -5,7 +5,7 @@ use crate::{
     dsp_settings,
     output_binding::OutputBinding,
     playback::route::{CurrentRoute, Facts, PreparedRoute, Publisher, SavedRevision},
-    preferences,
+    preferences::{self, DspApplyEffect, SavedSoundTarget},
 };
 use ddb_cli::Output;
 use ddb_core::{config::Preferences, device_profiles::ResolvedProfile, PlaybackStatus, Player};
@@ -36,18 +36,51 @@ fn logical_device(backend: Output, device: Option<&str>) -> Option<&str> {
     }
 }
 
+fn same_endpoint(current: &CurrentRoute, target: &SavedSoundTarget) -> bool {
+    current.backend == target.backend
+        && logical_device(current.backend, current.device.as_deref())
+            == Some(target.device.as_str())
+}
+
+fn exact_profile_changed(current: &CurrentRoute, target: &SavedSoundTarget) -> bool {
+    (current.profile.is_exact_profile() || target.profile.is_exact_profile())
+        && current.profile != target.profile
+}
+
+fn recipe_uses_external_impulse(prefs: &Preferences) -> bool {
+    use dsp_settings::{Rack, RackStage, Settings};
+    Settings::load(prefs).fir_wav.is_some()
+        && !Rack::load(prefs)
+            .is_ok_and(|rack| rack.is_some_and(|rack| !rack.stages().contains(&RackStage::Fir)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfferKind {
+    Output,
+    NamedDsp,
+}
+
 struct Pending {
     offer: SavedOutputOffer,
     revision: SavedRevision,
     profile: ResolvedProfile,
     preferences: Arc<Preferences>,
+    kind: OfferKind,
+}
+
+struct Applied {
+    owner: Arc<CurrentRoute>,
+    preferences: Arc<Preferences>,
+    // A later relevant write may change live DSP or invalidate the exact
+    // saved recipe, without changing which audio owner is installed.
+    dsp_receipt_current: bool,
 }
 
 #[derive(Default)]
 struct Offers {
     ticket: u64,
     pending: Option<Arc<Pending>>,
-    applied: Option<(Arc<CurrentRoute>, Arc<Preferences>)>,
+    applied: Option<Applied>,
 }
 
 pub(crate) struct OutputHandoff {
@@ -85,8 +118,8 @@ impl OutputHandoff {
             .offers()?
             .applied
             .as_ref()
-            .filter(|(bound, _)| Arc::ptr_eq(bound, &current))
-            .map(|(_, prefs)| prefs.clone());
+            .filter(|applied| Arc::ptr_eq(&applied.owner, &current))
+            .map(|applied| applied.preferences.clone());
         Ok((current, prefs))
     }
 
@@ -104,6 +137,9 @@ impl OutputHandoff {
         self.publisher.invalidate_saved()?;
         let mut state = self.offers()?;
         let stale = state.pending.take();
+        if let Some(applied) = &mut state.applied {
+            applied.dsp_receipt_current = false;
+        }
         drop(state);
         drop(stale);
         Ok(())
@@ -116,30 +152,79 @@ impl OutputHandoff {
             return Ok(false);
         };
         let current = self.publisher.current()?;
-        let same_endpoint = current.backend == target.backend
-            && logical_device(current.backend, current.device.as_deref())
-                == Some(target.device.as_str());
-        let exact_profile_changed = (current.profile.is_exact_profile()
-            || target.profile.is_exact_profile())
-            && current.profile != target.profile;
-        if same_endpoint && !exact_profile_changed {
+        if same_endpoint(&current, &target) && !exact_profile_changed(&current, &target) {
             return Ok(false);
         }
+        self.offer(prefs, target, &current, OfferKind::Output)
+            .map(|effect| effect == DspApplyEffect::ApplyAfterStop)
+    }
+
+    /// A named preset may offer the already selected endpoint, but never
+    /// selects or substitutes a different device for that preset.
+    pub(crate) fn offer_saved_dsp(
+        &self,
+        prefs: &Preferences,
+        owner: &Arc<CurrentRoute>,
+    ) -> io::Result<DspApplyEffect> {
+        let Some(target) = preferences::saved_sound_target(prefs)? else {
+            return Ok(DspApplyEffect::StoredOnly);
+        };
+        if !same_endpoint(owner, &target) || exact_profile_changed(owner, &target) {
+            // Preserve a separate durable Sound selection/profile offer with
+            // its original destination. It is not a live DSP receipt.
+            if Arc::ptr_eq(&self.publisher.current()?, owner) {
+                let _ = self.offer(prefs, target, owner, OfferKind::Output)?;
+            }
+            return Ok(DspApplyEffect::StoredOnly);
+        }
+        self.offer(prefs, target, owner, OfferKind::NamedDsp)
+    }
+
+    fn offer(
+        &self,
+        prefs: &Preferences,
+        target: SavedSoundTarget,
+        owner: &Arc<CurrentRoute>,
+        kind: OfferKind,
+    ) -> io::Result<DspApplyEffect> {
+        // The document pins a FIR path, not the bytes that may now occupy it.
+        // A repeated preset Apply with an active external impulse can offer
+        // a fresh cold compilation instead of claiming those bytes are live.
+        let may_reuse_dsp_receipt =
+            kind == OfferKind::NamedDsp && !recipe_uses_external_impulse(prefs);
         let mut state = self.offers()?;
-        // Re-saving the same durable document recovers a missing offer,
-        // but must not cancel an existing exact request or mint a new ticket.
+        if !Arc::ptr_eq(&self.publisher.current()?, owner) {
+            return Ok(DspApplyEffect::StoredOnly);
+        }
+        // Re-saving the same durable document must not cancel an existing
+        // exact request or mint a new ticket.
         if state
             .pending
             .as_ref()
-            .is_some_and(|old| *old.preferences == *prefs)
+            .is_some_and(|old| old.kind == kind && *old.preferences == *prefs)
         {
-            return Ok(true);
+            return Ok(DspApplyEffect::ApplyAfterStop);
+        }
+        if may_reuse_dsp_receipt
+            && state.pending.is_none()
+            && state.applied.as_ref().is_some_and(|applied| {
+                applied.dsp_receipt_current
+                    && Arc::ptr_eq(&applied.owner, owner)
+                    && *applied.preferences == *prefs
+            })
+        {
+            return Ok(DspApplyEffect::CurrentUnchanged);
         }
         let ticket = state
             .ticket
             .checked_add(1)
             .ok_or_else(|| unavailable("Saved output request limit exhausted."))?;
         let revision = self.publisher.mark_saved()?;
+        // mark_saved fences older Apply work. If an old handoff had already
+        // installed a new owner, it cannot inherit this same-endpoint offer.
+        if !Arc::ptr_eq(&self.publisher.current()?, owner) {
+            return Ok(DspApplyEffect::StoredOnly);
+        }
         let offer = SavedOutputOffer {
             ticket,
             backend: model(target.backend),
@@ -153,10 +238,11 @@ impl OutputHandoff {
             revision,
             profile: target.profile,
             preferences: Arc::new(prefs.clone()),
+            kind,
         }));
         drop(state);
         drop(old);
-        Ok(true)
+        Ok(DspApplyEffect::ApplyAfterStop)
     }
 
     /// Changing an inactive profile never switches the current device. A
@@ -197,7 +283,8 @@ impl OutputHandoff {
         let current = self.publisher.current()?;
         let pending = self.offers()?.pending.as_ref().and_then(|pending| {
             let mut offer = pending.offer.clone();
-            if model(current.backend) == offer.backend
+            if pending.kind == OfferKind::Output
+                && model(current.backend) == offer.backend
                 && logical_device(current.backend, current.device.as_deref())
                     == Some(offer.device.as_str())
                 && current.profile == pending.profile
@@ -288,12 +375,16 @@ impl OutputHandoff {
                     "The output changed before this request was confirmed.",
                 ));
             }
-            state.applied = Some((current, prefs.clone()));
-            if state
+            let receipt_current = state
                 .pending
                 .as_ref()
-                .is_some_and(|latest| Arc::ptr_eq(latest, &pending))
-            {
+                .is_some_and(|latest| Arc::ptr_eq(latest, &pending));
+            state.applied = Some(Applied {
+                owner: current,
+                preferences: prefs.clone(),
+                dsp_receipt_current: receipt_current,
+            });
+            if receipt_current {
                 state.pending = None;
             }
         }

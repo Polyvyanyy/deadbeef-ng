@@ -760,6 +760,14 @@ pub(crate) fn runtime_audio_setup(
 }
 
 #[cfg(feature = "gtk4")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DspApplyEffect {
+    ApplyAfterStop,
+    CurrentUnchanged,
+    StoredOnly,
+}
+
+#[cfg(feature = "gtk4")]
 mod gtk_settings {
     use super::*;
     use crate::output_handoff::OutputHandoff;
@@ -2991,12 +2999,35 @@ mod gtk_settings {
             Ok(dsp_preset_rows(&catalog))
         }
 
-        pub fn dsp_preset_apply(&self, name: &str, generation: u64) -> io::Result<DspSettings> {
-            let mut prefs = Preferences::load(&self.path)?;
+        pub(crate) fn dsp_preset_apply_with_effect(
+            &self,
+            name: &str,
+            generation: u64,
+        ) -> io::Result<(DspSettings, DspApplyEffect)> {
+            let original = Preferences::load(&self.path)?;
+            let mut prefs = original.clone();
             let catalog = crate::dsp_settings::named::Catalog::load(&prefs)?;
+            // Validate the generation, canonical fields and active FIR
+            // before revoking any existing offer or attempting persistence.
             catalog.apply(&mut prefs, name, generation)?;
-            prefs.save(&self.path)?;
-            Ok(dsp_settings_snapshot(&prefs))
+            let owner = self
+                .output_handoff
+                .as_ref()
+                .and_then(|handoff| handoff.live_selection().ok())
+                .map(|(owner, _)| owner);
+            if prefs != original {
+                // FileControl serializes preference writes. Fence the old
+                // exact recipe immediately before the only durable write.
+                self.invalidate_saved_output()?;
+                prefs.save(&self.path)?;
+            }
+            let effect = self
+                .output_handoff
+                .as_ref()
+                .zip(owner.as_ref())
+                .and_then(|(handoff, owner)| handoff.offer_saved_dsp(&prefs, owner).ok())
+                .unwrap_or(DspApplyEffect::StoredOnly);
+            Ok((dsp_settings_snapshot(&prefs), effect))
         }
 
         pub fn dsp_preset_remove(
@@ -4269,7 +4300,7 @@ mod gtk_settings {
 #[cfg(feature = "gtk4")]
 pub use gtk_settings::{appearance_settings, shortcut_settings, Settings};
 #[cfg(feature = "gtk4")]
-pub(crate) use gtk_settings::{saved_sound_target, SavedRack};
+pub(crate) use gtk_settings::{saved_sound_target, SavedRack, SavedSoundTarget};
 #[cfg(feature = "gtk4")]
 pub(crate) use gtk_settings::{set_window_title, window_title_value, window_titles};
 
