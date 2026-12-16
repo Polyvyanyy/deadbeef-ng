@@ -1070,11 +1070,25 @@ mod tests {
         assert!(has_explicit_style(&selected));
         assert!(has_explicit_style(&unselected));
         assert!(has_explicit_style(&themed_selected));
+        // Real selection changes repaint recycled item labels from an idle
+        // callback, not synchronously in GTK's selection signal.
+        let await_style = |label: &gtk::Label, expected| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while has_explicit_style(label) != expected {
+                ctx.iteration(false);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "title {:?} did not restore the expected explicit style state {expected}",
+                    label.label(),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        };
         let select = |view: &gtk::ListView| view.model().unwrap();
         let custom_model = select(&custom_pane.view);
         assert!(custom_model.select_item(0, true));
         assert!(select(&themed_pane.view).select_item(0, true));
-        assert!(!has_explicit_style(&selected));
+        await_style(&selected, false);
         assert!(has_explicit_style(&unselected));
         assert!(has_explicit_style(&themed_selected));
         let assert_color = |label: &gtk::Label, expected: PaletteColor| {
@@ -1086,7 +1100,7 @@ mod tests {
         };
         assert_color(&selected, PaletteColor::rgb(255, 224, 64));
         assert!(custom_model.unselect_item(0));
-        assert!(has_explicit_style(&selected));
+        await_style(&selected, true);
 
         assert!(!has_explicit_style(&normal));
         assert!(!has_explicit_style(&current));
@@ -1100,9 +1114,10 @@ mod tests {
         assert_color(&normal, PaletteColor::rgb(238, 238, 238));
         let rows_model = select(&rows_pane.view);
         assert!(rows_model.select_item(1, true));
-        assert!(has_explicit_style(&current)); // No selected-row override in this panel.
+        // No selected-row override in this panel.
+        await_style(&current, true);
         assert!(rows_model.unselect_item(1));
-        assert!(!has_explicit_style(&current));
+        await_style(&current, false);
         assert_color(&current, PaletteColor::rgb(255, 235, 53));
         rows_source.reflect_playhead(&ddb_core::Playhead::default());
         assert_color(&current, PaletteColor::rgb(238, 238, 238));
