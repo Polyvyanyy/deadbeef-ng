@@ -292,6 +292,16 @@ impl Library {
         self.revision
     }
 
+    /// Invalidate view keys on a new scan scope even when every indexed row
+    /// happened to stay the same. The scope revision is runtime-only.
+    pub fn advance_scope_revision(&mut self) -> io::Result<()> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("library view revisions are exhausted"))?;
+        Ok(())
+    }
+
     fn retain_configured_roots(&mut self, roots: &[Root]) -> bool {
         let old = (self.files.len(), self.offline.len());
         let configured = |path: &PathBuf| roots.iter().any(|root| path == &root.path);

@@ -2,6 +2,7 @@
 mod custom;
 mod folders;
 mod presets;
+mod scan_state;
 mod stock;
 
 use crate::{
@@ -15,15 +16,16 @@ use ddb_core::{
 use ddb_gtk4::files::{
     LibraryArtwork, LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection, LibraryViewPreset,
 };
-use ddb_medialib::{AlbumKey, Group, GroupKey, Library, ProbedTrack, Root};
+use ddb_medialib::{AlbumKey, Group, GroupKey, Library, ProbedTrack};
 use ddb_plugin_api::{Format, PlaylistId};
+use scan_state::{Publication, Scope};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -34,10 +36,9 @@ const PAGE: usize = 512;
 
 pub struct MediaLibrary {
     paths: Paths,
-    roots: Mutex<Vec<Root>>,
-    index: Mutex<Arc<Library>>,
-    scanning: Mutex<()>,
-    roots_revision: AtomicU64,
+    roots: Mutex<Scope>,
+    index: Mutex<Publication>,
+    scanning: AtomicBool,
     selection: Mutex<Option<PlaylistId>>,
     pub drafts: Mutex<Drafts>,
     preset_query: Mutex<Option<presets::PresetCache>>,
@@ -64,16 +65,17 @@ impl MediaLibrary {
             .and_then(|cfg| cfg.get("follow_links"))
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        let roots: Vec<_> = settings
-            .and_then(|cfg| cfg.get("roots"))
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|value| value.as_str())
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map(|path| Root { path, follow_links })
-            .collect();
+        let roots = Scope::new(
+            settings
+                .and_then(|cfg| cfg.get("roots"))
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
+            follow_links,
+        );
         let selection = settings
             .and_then(|cfg| cfg.get("selection_tab"))
             .and_then(|value| value.as_u64())
@@ -85,19 +87,7 @@ impl MediaLibrary {
         let mut index =
             Library::load(&paths.session.with_file_name("library.json")).unwrap_or_default();
         index.retain_roots(&roots);
-        let library = Arc::new(Self {
-            paths,
-            roots: Mutex::new(roots),
-            index: Mutex::new(Arc::new(index)),
-            scanning: Mutex::new(()),
-            roots_revision: AtomicU64::new(0),
-            selection: Mutex::new(selection),
-            drafts: Mutex::default(),
-            preset_query: Mutex::default(),
-            folder_query: Mutex::default(),
-            custom_access: Mutex::default(),
-            custom_query: Mutex::default(),
-        });
+        let library = Arc::new(Self::from_snapshot(paths, roots, index, selection));
         let worker = library.clone();
         let _ = std::thread::Builder::new()
             .name("media-library".into())
@@ -105,37 +95,58 @@ impl MediaLibrary {
         library
     }
 
+    fn from_snapshot(
+        paths: Paths,
+        roots: Scope,
+        index: Library,
+        selection: Option<PlaylistId>,
+    ) -> Self {
+        Self {
+            paths,
+            roots: Mutex::new(roots),
+            index: Mutex::new(Publication::new(index)),
+            scanning: AtomicBool::new(false),
+            selection: Mutex::new(selection),
+            drafts: Mutex::default(),
+            preset_query: Mutex::default(),
+            folder_query: Mutex::default(),
+            custom_access: Mutex::default(),
+            custom_query: Mutex::default(),
+        }
+    }
+
     pub fn add(&self, path: &Path) -> io::Result<()> {
         let path = path.canonicalize()?;
         if !path.is_dir() {
             return Err(io::Error::other("select a music folder"));
         }
-        let mut roots = lock(&self.roots);
-        if roots.iter().all(|root| root.path != path) {
-            let mut prefs = Preferences::load(&self.paths.preferences)?;
-            let follow_links = prefs
-                .components
-                .get("medialib")
-                .and_then(|cfg| cfg.get("follow_links"))
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            let mut new = roots.clone();
-            new.push(Root { path, follow_links });
-            prefs.set(
-                Some("medialib"),
-                "roots",
-                serde_json::to_value(new.iter().map(|root| &root.path).collect::<Vec<_>>())?,
-            );
-            prefs.save(&self.paths.preferences)?;
-            *roots = new;
-            self.roots_revision.fetch_add(1, Ordering::Release);
+        let scope = lock(&self.roots).clone();
+        if scope.iter().any(|root| root.path == path) {
+            return Ok(());
         }
-        drop(roots);
-        self.scan()
+        let mut prefs = Preferences::load(&self.paths.preferences)?;
+        let mut roots: Vec<_> = scope.iter().map(|root| root.path.clone()).collect();
+        roots.push(path);
+        prefs.set(Some("medialib"), "roots", serde_json::to_value(&roots)?);
+        // The App serializes this Preferences write and the subsequent scope
+        // publication with ordinary Preferences Save.
+        prefs.save(&self.paths.preferences)?;
+        self.apply_saved_scan_configuration(roots, scope.follow_links)?;
+        Ok(())
     }
 
     pub fn index(&self) -> Arc<Library> {
-        lock(&self.index).clone()
+        lock(&self.index).index.clone()
+    }
+
+    pub(crate) fn ready_index(&self) -> io::Result<Arc<Library>> {
+        let publication = lock(&self.index);
+        if !publication.ready() {
+            return Err(io::Error::other(
+                "Media Library settings changed; wait for the rescan and refresh.",
+            ));
+        }
+        Ok(publication.index.clone())
     }
 
     /// Commit a preview only while the matching index publication is current.
@@ -145,7 +156,7 @@ impl MediaLibrary {
         run: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
         let index = lock(&self.index);
-        if !Arc::ptr_eq(expected, &index) {
+        if !index.ready() || !Arc::ptr_eq(expected, &index.index) {
             return Err(io::Error::other(
                 "The library changed after Preview. Preview again.",
             ));
@@ -154,12 +165,14 @@ impl MediaLibrary {
     }
 
     pub fn revision(&self) -> u64 {
-        lock(&self.index).revision()
+        lock(&self.index).index.revision()
     }
 
-    pub fn groups(&self, albums: bool, filter: &str, offset: usize) -> LibraryPage {
-        let roots = lock(&self.roots).clone();
-        let index = lock(&self.index).clone();
+    pub fn groups(&self, albums: bool, filter: &str, offset: usize) -> io::Result<LibraryPage> {
+        let (roots, index) = {
+            let roots = lock(&self.roots);
+            (roots.clone(), self.ready_index()?)
+        };
         let results = if albums {
             Arc::new(index.query(Group::Album, filter))
         } else {
@@ -200,17 +213,19 @@ impl MediaLibrary {
                 })
             })
             .collect();
-        LibraryPage {
-            revision: index.revision(),
-            groups,
-        }
+        self.with_current_index(&index, || {
+            Ok(LibraryPage {
+                revision: index.revision(),
+                groups,
+            })
+        })
     }
 
     pub fn artwork(&self, selection: LibrarySelection) -> io::Result<Option<LibraryArtwork>> {
         let LibraryGroupKey::Album { artist, title } = selection.key else {
             return Ok(None);
         };
-        let index = lock(&self.index).clone();
+        let index = self.ready_index()?;
         if index.revision() != selection.revision {
             return Ok(None);
         }
@@ -231,14 +246,9 @@ impl MediaLibrary {
         };
         let artwork = album_artwork(&file, &root.path);
         // A removed root or new revision cannot publish an old thumbnail.
-        let index_is_current = Arc::ptr_eq(&index, &lock(&self.index));
-        let root_is_present = lock(&self.roots)
-            .iter()
-            .any(|saved| saved.path == root.path);
-        if !index_is_current || !root_is_present {
-            return Ok(None);
-        }
-        Ok(artwork)
+        // The index pointer and its configured root scope are published
+        // together; readiness also rejects an in-flight settings change.
+        self.with_current_index(&index, || Ok(artwork))
     }
 
     pub fn select(
@@ -247,7 +257,7 @@ impl MediaLibrary {
         selection: LibrarySelection,
         play: bool,
     ) -> io::Result<()> {
-        let index = lock(&self.index).clone();
+        let index = self.ready_index()?;
         if index.revision() != selection.revision {
             return Err(io::Error::other(
                 "Library results changed; refresh before selecting.",
@@ -298,10 +308,7 @@ impl MediaLibrary {
                 self.with_custom_record(&record, || self.publish_selection(player, tracks, play))
             });
         }
-        if !Arc::ptr_eq(&index, &lock(&self.index)) {
-            return Err(presets::library_changed());
-        }
-        self.publish_selection(player, tracks, play)
+        self.with_current_index(&index, || self.publish_selection(player, tracks, play))
     }
 
     fn select_folder(
@@ -388,52 +395,42 @@ impl MediaLibrary {
     }
 
     pub fn scan(&self) -> io::Result<()> {
-        let _guard = lock(&self.scanning);
-        let roots = lock(&self.roots).clone();
-        let previous = lock(&self.index).clone();
-        let mut index = (*previous).clone();
         let options = crate::files::cue_options().map_err(|error| {
             io::Error::other(format!("Media Library scan was not changed: {error}"))
         })?;
-        index.refresh_with_formats(&roots, &|path| probe_file(path, &options));
-        if &index != previous.as_ref() {
-            let cache = self.paths.session.with_file_name("library.json");
-            if let Some(parent) = cache.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(err) = index.save(&cache) {
-                eprintln!("deadbeef-rs: library index wasn't saved: {err}");
-            }
-            *lock(&self.index) = Arc::new(index);
-        }
-        Ok(())
+        self.scan_with(|path| probe_file(path, &options))
     }
 
     fn scan_watched(&self) {
         if let Err(error) = self.scan() {
-            eprintln!("deadbeef-rs: {error}");
+            if error.kind() != io::ErrorKind::WouldBlock {
+                eprintln!("deadbeef-rs: {error}");
+            }
         }
     }
 
     fn watch(&self, stop: Arc<AtomicBool>, startup: bool, player: &Player) {
-        let mut roots = lock(&self.roots).clone();
-        let mut watch = ddb_medialib::watch(&roots).ok();
-        let mut revision = self.roots_revision.load(Ordering::Acquire);
+        let initial = lock(&self.roots).clone();
+        let mut watch = ddb_medialib::watch(&initial).ok();
+        let mut watched = initial.generation;
         let mut retry = std::time::Instant::now();
-        if startup && !roots.is_empty() {
+        if startup && !initial.is_empty() {
             self.scan_watched();
         }
         let mut reconcile = Reconciler::default();
         while !stop.load(Ordering::Acquire) {
             reconcile.update(self, player);
-            let requested = self.roots_revision.load(Ordering::Acquire);
-            if revision != requested
-                || retry.elapsed() >= Duration::from_secs(5)
-                    && !lock(&self.index).offline.is_empty()
-            {
-                roots = lock(&self.roots).clone();
-                watch = ddb_medialib::watch(&roots).ok();
-                revision = requested;
+            let scope = lock(&self.roots).clone();
+            let (pending, offline) = {
+                let current = lock(&self.index);
+                (!current.ready(), !current.index.offline.is_empty())
+            };
+            let changed = watched != scope.generation;
+            if changed {
+                watch = ddb_medialib::watch(&scope).ok();
+                watched = scope.generation;
+            }
+            if changed || (pending || offline) && retry.elapsed() >= Duration::from_secs(5) {
                 retry = std::time::Instant::now();
                 self.scan_watched();
             }
@@ -535,6 +532,7 @@ fn probe_file(path: &Path, options: &ddb_core::ImportOptions) -> io::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ddb_medialib::Root;
 
     #[test]
     fn selection_preserves_the_visible_album_filter_and_rejects_stale_results() -> io::Result<()> {
@@ -570,22 +568,15 @@ mod tests {
         };
         let mut index = Library::default();
         index.refresh(&roots, &probe);
-        let library = MediaLibrary {
-            paths: Paths {
+        let library = MediaLibrary::from_snapshot(
+            Paths {
                 preferences: scratch.path().join("preferences.json"),
                 session: scratch.path().join("session.json"),
             },
-            roots: Mutex::new(roots.clone()),
-            index: Mutex::new(Arc::new(index.clone())),
-            scanning: Mutex::new(()),
-            roots_revision: AtomicU64::new(0),
-            selection: Mutex::new(None),
-            drafts: Mutex::default(),
-            preset_query: Mutex::default(),
-            folder_query: Mutex::default(),
-            custom_access: Mutex::default(),
-            custom_query: Mutex::default(),
-        };
+            Scope::new([media.clone()], false),
+            index.clone(),
+            None,
+        );
         let player = Player::new();
         let default = player.snapshot().active.unwrap();
         player.apply(Command::Insert {
@@ -594,9 +585,9 @@ mod tests {
             tracks: vec![ddb_playlist::uri_track("unrelated.flac")],
         })?;
         let originals = player.snapshot().tabs[0].entries.clone();
-        assert_eq!(library.groups(true, "", 0).groups.len(), 2);
+        assert_eq!(library.groups(true, "", 0)?.groups.len(), 2);
         let filter = "birch current";
-        let page = library.groups(true, filter, 0);
+        let page = library.groups(true, filter, 0)?;
         assert_eq!(page.groups.len(), 1);
         assert_eq!(page.groups[0].track_count, 1);
         let selection = LibrarySelection {
@@ -614,7 +605,7 @@ mod tests {
 
         std::fs::remove_file(media.join("02.flac"))?;
         index.refresh(&roots, &probe);
-        *lock(&library.index) = Arc::new(index);
+        lock(&library.index).index = Arc::new(index);
         assert!(library.select(&player, selection, true).is_err());
         assert_eq!(player.snapshot().tabs[1].entries, selected.tabs[1].entries);
         assert!(player.snapshot().playing.is_none());
@@ -653,25 +644,15 @@ mod tests {
         write_wave(&root.join("low.wav"), 44_100)?;
         std::fs::write(root.join("not-really-audio.dsf"), b"not a DSD file")?;
 
-        let library = Arc::new(MediaLibrary {
-            paths: Paths {
+        let library = Arc::new(MediaLibrary::from_snapshot(
+            Paths {
                 preferences: scratch.path().join("preferences.json"),
                 session: scratch.path().join("session.json"),
             },
-            roots: Mutex::new(vec![Root {
-                path: root.clone(),
-                follow_links: false,
-            }]),
-            index: Mutex::new(Arc::new(Library::default())),
-            scanning: Mutex::new(()),
-            roots_revision: AtomicU64::new(0),
-            selection: Mutex::new(None),
-            drafts: Mutex::default(),
-            preset_query: Mutex::default(),
-            folder_query: Mutex::default(),
-            custom_access: Mutex::default(),
-            custom_query: Mutex::default(),
-        });
+            Scope::new([root.clone()], false),
+            Library::default(),
+            None,
+        ));
         let player = Arc::new(Player::new());
         let service = crate::files::GtkFiles::new(player.clone()).with_library(library.clone());
         let ask = |request| service.execute(request).map_err(io::Error::other);
