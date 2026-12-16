@@ -366,15 +366,20 @@ impl Player {
                 .back()
                 .and_then(|recent| state.entry_matching(recent.entry.id, &recent.entry.track.key)),
         };
-        if let Some((id, entry)) = focus {
+        // The user may have switched tabs or explicitly marked other tracks.
+        // Restore that saved view as-is. Only fill an empty active selection,
+        // or reveal the occurrence when it was already among the saved marks.
+        if let Some((id, entry)) = focus.filter(|(id, _)| *id == state.active) {
             if let Some(tab) = state.tabs.get_mut(&id) {
-                let marks = tab.data.selected.clone();
-                tab.select(marks.iter().copied().chain(std::iter::once(entry.id)));
-                state.active = id;
-                state.startup_focus = Some(SessionFocus {
-                    tab: id,
-                    entry: entry.id,
-                });
+                if tab.data.selected.is_empty() {
+                    tab.select([entry.id]);
+                }
+                if tab.data.selected.contains(&entry.id) {
+                    state.startup_focus = Some(SessionFocus {
+                        tab: id,
+                        entry: entry.id,
+                    });
+                }
             }
         }
         state.next_id = highest
@@ -503,16 +508,10 @@ mod tests {
         let first = viewport_test_tab(&saved, first_tab);
         let second = viewport_test_tab(&saved, second_tab);
         let third = viewport_test_tab(&saved, third_tab);
-        assert_eq!(saved.active, Some(first_tab));
+        assert_eq!(saved.active, Some(second_tab));
         assert_eq!(saved.playhead.status, PlaybackStatus::Stopped);
-        assert_eq!(
-            restored.startup_focus(),
-            Some(SessionFocus {
-                tab: first_tab,
-                entry: played
-            }),
-        );
-        assert_eq!(first.selected.as_ref(), &[first_view.anchor, played]);
+        assert_eq!(restored.startup_focus(), None);
+        assert_eq!(first.selected.as_ref(), &[first_view.anchor]);
         assert_eq!(second.selected.as_ref(), &[second.entries[0].id]);
         assert_eq!(
             restored.playlist_viewport(first_tab, first.revision),
@@ -524,6 +523,20 @@ mod tests {
         );
         assert_eq!(restored.playlist_viewport(third_tab, third.revision), None);
 
+        // With no deliberate marks in the played tab, its exact track can
+        // take precedence over even a different valid viewport in that tab.
+        player.apply(Command::Select {
+            tab: first_tab,
+            entries: Vec::new(),
+        })?;
+        player.save_session(&file)?;
+        assert_eq!(
+            Player::load_session(&file)?.startup_focus(),
+            Some(SessionFocus {
+                tab: first_tab,
+                entry: played,
+            })
+        );
         // Ignore a stale/cross-tab anchor and an invalid offset without
         // disturbing the rest of the restored session.
         let mut wire: serde_json::Value = read_json(&file)?;
@@ -625,8 +638,12 @@ mod tests {
             let [first, exact] = [before.tabs[0].entries[0].id, before.tabs[0].entries[1].id];
             let lookalike = before.tabs[1].entries[0].id;
             source.apply(Command::Select {
+                tab: other_tab,
+                entries: vec![lookalike],
+            })?;
+            source.apply(Command::Select {
                 tab: played_tab,
-                entries: vec![first],
+                entries: Vec::new(),
             })?;
             source.apply(Command::PlayEntry(exact))?;
             let epoch = source.snapshot().playhead.epoch;
@@ -638,12 +655,9 @@ mod tests {
                 PlaybackStatus::Stopped => source.apply(Command::Stop)?,
                 _ => (),
             }
-            source.apply(Command::Select {
-                tab: other_tab,
-                entries: vec![lookalike],
-            })?;
             let quitting = source.snapshot();
-            assert_eq!(quitting.active, Some(other_tab));
+            assert_eq!(quitting.active, Some(played_tab));
+            assert!(quitting.tabs[0].selected.is_empty());
             assert_eq!(quitting.playhead.status, before_quit);
             source.save_session(&file)?;
 
@@ -658,7 +672,7 @@ mod tests {
             );
             assert_eq!(control.startup_focus(), Some(focus));
             assert_eq!(saved.active, Some(played_tab));
-            assert_eq!(saved.tabs[0].selected.as_ref(), &[first, exact]);
+            assert_eq!(saved.tabs[0].selected.as_ref(), &[exact]);
             assert_eq!(saved.tabs[1].selected.as_ref(), &[lookalike]);
             assert_eq!(saved.queue, quitting.queue);
             assert_eq!(saved.playhead.status, PlaybackStatus::Stopped);
@@ -696,6 +710,59 @@ mod tests {
     }
 
     #[test]
+    fn explicit_marks_and_tab_precede_last_song_reveal() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let other = player.create_tab("Independent")?;
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: (0..3)
+                .map(|_| ddb_playlist::uri_track("/synthetic/repeated.flac"))
+                .collect(),
+        })?;
+        let view = player.snapshot();
+        let [chosen, exact, second] = [
+            view.tabs[0].entries[0].id,
+            view.tabs[0].entries[1].id,
+            view.tabs[0].entries[2].id,
+        ];
+        player.apply(Command::Select {
+            tab,
+            entries: vec![chosen, second],
+        })?;
+        player.apply(Command::PlayEntry(exact))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48_000, Some(96_000), true));
+        assert!(player.report_position(epoch, 48_000));
+        player.apply(Command::Stop)?;
+        player.save_session(&file)?;
+        let reopened = Player::load_session(&file)?;
+        assert_eq!(reopened.startup_focus(), None);
+        assert_eq!(
+            reopened.snapshot().tabs[0].selected.as_ref(),
+            &[chosen, second]
+        );
+
+        player.apply(Command::Select {
+            tab: other,
+            entries: Vec::new(),
+        })?;
+        player.save_session(&file)?;
+        let reopened = Player::load_session(&file)?;
+        assert_eq!(reopened.startup_focus(), None);
+        assert_eq!(reopened.snapshot().active, Some(other));
+        assert_eq!(
+            reopened.snapshot().tabs[0].selected.as_ref(),
+            &[chosen, second]
+        );
+        assert!(reopened.snapshot().tabs[1].selected.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn missing_startup_focus_does_not_choose_another_occurrence_or_history_row() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("session.json");
@@ -726,13 +793,17 @@ mod tests {
             tab: other_tab,
             entries: vec![lookalike],
         })?;
+        source.apply(Command::Select {
+            tab,
+            entries: Vec::new(),
+        })?;
         source.save_session(&file)?;
         let mut invalid: serde_json::Value = read_json(&file)?;
         invalid["current"][0] = serde_json::json!(99);
         write_json(&file, &invalid)?;
         let player = Player::load_session(&file)?;
         assert!(player.startup_focus().is_none()); // even with an earlier live history row
-        assert_eq!(player.snapshot().active, Some(other_tab));
+        assert_eq!(player.snapshot().active, Some(tab));
         assert!(!player.resume_saved(false)?);
 
         source.apply(Command::Stop)?;
@@ -742,7 +813,7 @@ mod tests {
         assert_eq!(player.recent_history(2).len(), 2);
         assert!(player.recent_history(1)[0].available.is_none());
         assert!(player.startup_focus().is_none());
-        assert_eq!(player.snapshot().active, Some(other_tab));
+        assert_eq!(player.snapshot().active, Some(tab));
         assert_eq!(player.snapshot().tabs[1].selected.as_ref(), &[lookalike]);
         assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
         Ok(())

@@ -28,7 +28,7 @@ because the first release defers its item.
 
 | Requirement | Pass criterion on the release build |
 | --- | --- |
-| Last song selected after restart | In a private profile, add two tabs with synthetic FLAC and equal-source occurrences. Play the second occurrence, stop or quit at a known state, and reopen. The exact surviving occurrence is visible, selected and brought into view in its tab without auto-starting by default. Check ordinary play, pause and explicit resume preferences separately. No URI substitute for a missing row, no consumed queue, and no discarded unrelated selections. |
+| Last song selected after restart | In a private profile, add two tabs with synthetic FLAC and equal-source occurrences. Play the second occurrence, stop or quit at a known state, and reopen. The exact surviving occurrence is visible, selected and brought into view in its tab without auto-starting by default. Check ordinary play, pause and explicit resume preferences separately. Keep a different saved active tab or explicit unrelated marks. No URI substitute for a missing row and no consumed queue. |
 | ALSA identity in PipeWire DSD | Resolve the configured ALSA hardware identity to the uniquely associated PipeWire playback sink when the registry can establish it. Revalidate the endpoint and carrier at stream open. Verify positive resolution, disabled/unavailable and ambiguous cases, and a graph identity change. Do not guess a default/other sink or silently convert explicit Native/DoP to PCM. DoP stays disabled without consent for the exact endpoint. |
 
 ## Evidence and publication order

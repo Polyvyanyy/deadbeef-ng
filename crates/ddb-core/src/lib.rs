@@ -353,8 +353,8 @@ pub trait Control: Send + Sync {
     fn try_command(&self, cmd: Command) -> Result<RequestId, BusyOrClosed>;
     fn snapshot(&self) -> Arc<Snapshot>;
     fn subscribe(&self, capacity: usize) -> Receiver<Event>;
-    /// A saved row to reveal once when the playlist projection is ready.
-    /// This is not playback intent and does not consume saved resume state.
+    /// A saved occurrence to reveal in the chosen tab once its projection is
+    /// ready. Never overrides explicit marks or starts or resumes playback.
     fn startup_focus(&self) -> Option<SessionFocus> {
         None
     }
