@@ -17,6 +17,7 @@ pub struct CueReloadPreview {
     original: Vec<u8>,
     sheet_stamp: CueSourceStamp,
     sources: Vec<(PathBuf, SourceRevision)>,
+    local_files: LocalCueFiles,
     pub(crate) rows: Vec<CueReloadRow>,
     cross_file_pairs: BTreeMap<(u32, u32), cross_file_cue::CrossFilePairProof>,
 }
@@ -128,6 +129,7 @@ impl CueReloadPreview {
         if bytes != self.original || (require_sheet_stamp && stamp != self.sheet_stamp) {
             return Err(invalid("CUE changed after preview; reload it again"));
         }
+        self.local_files.verify()?;
         verify_sources(&self.sources)
     }
 }
@@ -292,19 +294,22 @@ fn preview_cue_reload_scope(
             "select every AUDIO track from this CUE sheet to scan an album",
         ));
     }
-    let base = path
-        .parent()
-        .ok_or_else(|| invalid("CUE path has no directory"))?;
     let files: BTreeSet<_> = sheet.file_names().collect();
     if files.len() > MAX_RELOAD_SOURCES {
         return Err(invalid("too many CUE sources in a reload"));
     }
-    let paths: BTreeMap<_, _> = files
-        .into_iter()
-        .map(|file| {
-            let candidate = base.join(file.replace('\\', "/"));
-            let observed = SourceRevision::read(&candidate)?;
-            Ok((file.to_owned(), (candidate, observed)))
+    let single_hint = entries
+        .first()
+        .and_then(|entry| local_path(&entry.track.key.uri).ok());
+    let local_files = LocalCueFiles::read(&path, files, single_hint.as_deref(), true)?;
+    let paths: BTreeMap<_, _> = local_files
+        .paths
+        .iter()
+        .map(|(name, candidate)| {
+            Ok((
+                name.clone(),
+                (candidate.clone(), SourceRevision::read(candidate)?),
+            ))
         })
         .collect::<io::Result<_>>()?;
 
@@ -425,6 +430,7 @@ fn preview_cue_reload_scope(
         original,
         sheet_stamp,
         sources: paths.into_values().collect(),
+        local_files,
         rows,
         cross_file_pairs,
     };
@@ -465,6 +471,8 @@ pub struct MeasuredCueReplayGainProposal {
     #[cfg(target_os = "linux")]
     sources: Vec<(PathBuf, SourceRevision)>,
     #[cfg(target_os = "linux")]
+    local_files: LocalCueFiles,
+    #[cfg(target_os = "linux")]
     sidecar: ddb_vfs::GuardedLocalFile,
 }
 
@@ -494,6 +502,7 @@ impl MeasuredCueReplayGainProposal {
         if self
             .sidecar
             .replace_if_unchanged_checked(self.proposed_bytes(), || {
+                self.local_files.verify()?;
                 verify_sources(&self.sources)?;
                 authorize_rows()
             })?
@@ -530,11 +539,13 @@ impl CueReloadPreview {
             if plan.proposed.len() as u64 > CUE_LIMIT {
                 return Err(invalid("ReplayGain update exceeds the CUE size limit"));
             }
+            self.local_files.verify()?;
             verify_sources(&self.sources)?;
             Ok(MeasuredCueReplayGainProposal {
                 plan,
                 selected,
                 sources: self.sources.clone(),
+                local_files: self.local_files.clone(),
                 sidecar,
             })
         }

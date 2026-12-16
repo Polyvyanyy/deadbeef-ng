@@ -10,6 +10,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[path = "cue_sources.rs"]
+mod cue_sources;
+use cue_sources::LocalCueFiles;
+
 #[path = "cue_reload.rs"]
 mod cue_reload;
 pub(crate) use cue_reload::MAX_RELOAD_ROWS;
@@ -240,56 +244,20 @@ impl<'a> Importer<'a> {
         &mut self,
         path: &Path,
         fallback: Option<&Path>,
+        per_file: bool,
     ) -> io::Result<Vec<CueTrack>> {
         let path = fs::canonicalize(path)?;
         let uri = display_path(&path)?;
         let sheet = self.sheet(&uri, self.options.encodings.get(&path).map(String::as_str))?;
-        let names: BTreeSet<_> = sheet.file_names().collect();
-        let mut sources = BTreeMap::new();
-        let base = path
-            .parent()
-            .ok_or_else(|| invalid("CUE path has no directory"))?;
-        for &name in &names {
-            let normalized = name.replace('\\', "/");
-            let candidate = base.join(&normalized);
-            let candidate = if candidate.is_file() {
-                candidate
-            } else if names.len() == 1 {
-                if let Some(path) = fallback {
-                    path.to_owned()
-                } else {
-                    let stem = path
-                        .file_stem()
-                        .ok_or_else(|| invalid("invalid sheet filename"))?;
-                    let mut options: Vec<_> = fs::read_dir(base)?
-                        .filter_map(Result::ok)
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_stem() == Some(stem)
-                                && p.is_file()
-                                && !cue_file(p)
-                                && !extension(p, "zip")
-                                && Format::from_name(p.to_str().unwrap_or("")).is_err()
-                        })
-                        .collect();
-                    options.sort();
-                    if options.len() != 1 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "CUE references missing media and has no unique sibling image",
-                        ));
-                    }
-                    options.pop().ok_or_else(|| invalid("missing CUE source"))?
-                }
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("CUE references missing media: {name}"),
-                ));
-            };
-            let audio = display_path(&fs::canonicalize(candidate)?)?;
-            sources.insert(name.to_owned(), self.source(&audio)?);
-        }
+        let files = LocalCueFiles::read(&path, sheet.file_names(), fallback, per_file)?;
+        let sources: BTreeMap<_, _> = files
+            .paths
+            .iter()
+            .map(|(name, candidate)| {
+                let audio = display_path(&fs::canonicalize(candidate)?)?;
+                Ok((name.clone(), self.source(&audio)?))
+            })
+            .collect::<io::Result<_>>()?;
         let mut tracks = sheet.resolve(&uri, &sources)?;
         self.enrich_cue(&mut tracks);
         Ok(tracks)
@@ -323,7 +291,7 @@ impl<'a> Importer<'a> {
             match if *embedded {
                 self.embedded(&uri)
             } else if let Some(sheet) = &sibling {
-                self.external_local(sheet, Some(path)).map(Some)
+                self.external_local(sheet, Some(path), false).map(Some)
             } else {
                 Ok(None)
             } {
@@ -506,7 +474,7 @@ pub fn import_media_paths(
         if !*explicit && (!external_allowed || !options.auto_pair || !options.permits(path)) {
             continue;
         }
-        match importer.external_local(path, None) {
+        match importer.external_local(path, None, !explicit) {
             Ok(mut tracks) => {
                 if !explicit && options.cue == CuePreference::EmbeddedFirst {
                     let uris = tracks
@@ -586,18 +554,18 @@ pub fn reload_cue_track(
     } else {
         let sheet = local_path(&cue.sheet_uri)?;
         let audio = local_path(&track.key.uri).ok();
-        importer.external_local(&sheet, audio.as_deref())?
+        importer.external_local(&sheet, audio.as_deref(), true)?
     };
-    tracks
+    let resolved = tracks
         .into_iter()
-        .find(|track| {
-            track
-                .track
-                .cue
-                .as_ref()
-                .is_some_and(|id| id.number == cue.number)
-        })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CUE track no longer exists"))
+        .find(|resolved| resolved.track.cue.as_ref() == Some(cue))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CUE track no longer exists"))?;
+    if resolved.track.key != track.key || resolved.track.sample_rate != track.sample_rate {
+        return Err(invalid(
+            "CUE playback source or range changed; review the track again",
+        ));
+    }
+    Ok(resolved)
 }
 
 pub fn write_cue_replaygain(
@@ -654,6 +622,127 @@ pub fn write_cue_replaygain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_recovers_each_missing_file_and_reload_checks_the_same_mapping() -> io::Result<()> {
+        use ddb_plugin_api::{Entry, EntryId, TrackRange};
+
+        let dir = tempfile::tempdir()?;
+        let folder = fs::canonicalize(dir.path())?;
+        let sheet = folder.join("album.cue");
+        let a = folder.join("Disc A.flac");
+        let b = folder.join("disc b.flac");
+        let data = b"FILE \"disc a.wav\" WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:01\nFILE \"DISC B.WAV\" WAVE\nTRACK 02 AUDIO\n INDEX 01 00:00:02\n";
+        fs::write(&sheet, data)?;
+        fs::write(&a, b"synthetic file a")?;
+        fs::write(&b, b"synthetic file b")?;
+        fs::write(folder.join("Disc A.jpg"), b"not an audio candidate")?;
+        let options = ImportOptions::default();
+        let probe = |uri: &str| {
+            if uri.ends_with(".jpg") {
+                return Err(invalid("not audio"));
+            }
+            Ok(if uri.ends_with("Disc A.flac") {
+                ProbedSource {
+                    sample_rate: 44_100,
+                    total_frames: Some(88_200),
+                }
+            } else {
+                ProbedSource {
+                    sample_rate: 48_000,
+                    total_frames: Some(144_000),
+                }
+            })
+        };
+        let found = import_media_paths(std::slice::from_ref(&folder), &options, &probe)?;
+        assert_eq!(found.tracks.len(), 2);
+        assert_eq!(found.cue_plans.len(), 2);
+        assert_eq!(found.tracks[0].key.uri, display_path(&a)?);
+        assert_eq!(found.tracks[1].key.uri, display_path(&b)?);
+        assert_eq!(
+            found.tracks[0].key.range,
+            TrackRange::new(588, Some(88_200))?
+        );
+        assert_eq!(
+            found.tracks[1].key.range,
+            TrackRange::new(1_280, Some(144_000))?
+        );
+        let rows: Vec<_> = found
+            .tracks
+            .into_iter()
+            .enumerate()
+            .map(|(index, track)| Entry {
+                id: EntryId(index as u64 + 1),
+                track: track.into(),
+            })
+            .collect();
+        let preview = preview_cue_reload(&rows, CueCharset::AUTO, &probe)?;
+        for (entry, reviewed) in rows.iter().zip(preview.rows()) {
+            assert_eq!(reviewed.replacement().track.key, entry.track.key);
+            assert_eq!(
+                reload_cue_track(&entry.track, &options, &probe)?.track.key,
+                entry.track.key
+            );
+        }
+
+        let other = folder.join("disc a.ape");
+        fs::write(&other, b"another possible image a")?;
+        assert!(preview.verify_current_inputs().is_err());
+        assert!(reload_cue_track(&rows[1].track, &options, &probe).is_err());
+        let rejected = import_media_paths(std::slice::from_ref(&folder), &options, &probe)?;
+        assert!(rejected.cue_plans.is_empty());
+        assert!(rejected
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ambiguous local CUE FILE")));
+        fs::rename(other, folder.join("unrelated.ape"))?;
+
+        let literal = folder.join("disc a.wav");
+        fs::write(&literal, b"exact declaration now exists")?;
+        let literal_import = import_media_paths(std::slice::from_ref(&folder), &options, &probe)?;
+        assert_eq!(
+            literal_import.cue_plans[0].track.key.uri,
+            display_path(&literal)?
+        );
+        assert!(preview_cue_reload(&rows, CueCharset::AUTO, &probe).is_err());
+        assert!(reload_cue_track(&rows[0].track, &options, &probe).is_err());
+
+        assert_eq!(fs::read(&sheet)?, data);
+        assert_eq!(fs::read(&a)?, b"synthetic file a");
+        assert_eq!(fs::read(&b)?, b"synthetic file b");
+        Ok(())
+    }
+
+    #[test]
+    fn single_image_fallback_can_be_reviewed_after_import() -> io::Result<()> {
+        use ddb_plugin_api::{Entry, EntryId};
+
+        let dir = tempfile::tempdir()?;
+        let base = fs::canonicalize(dir.path())?;
+        let sheet = base.join("album.cue");
+        let media = base.join("album.flac");
+        fs::write(
+            &sheet,
+            b"FILE obsolete.wav WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:01\n",
+        )?;
+        fs::write(&media, b"synthetic audio")?;
+        let probe = |_: &str| {
+            Ok(ProbedSource {
+                sample_rate: 44_100,
+                total_frames: Some(44_100),
+            })
+        };
+        let import = import_media_paths(&[media], &ImportOptions::default(), &probe)?;
+        let track = import.tracks.into_iter().next().unwrap();
+        assert!(track.cue.is_some());
+        let row = Entry {
+            id: EntryId(9),
+            track: track.into(),
+        };
+        let preview = preview_cue_reload(std::slice::from_ref(&row), CueCharset::AUTO, &probe)?;
+        assert_eq!(preview.rows()[0].replacement().track.key, row.track.key);
+        Ok(())
+    }
+
     #[test]
     fn image_autopair_does_not_duplicate_raw_source() {
         let disk = tempfile::tempdir().unwrap();
