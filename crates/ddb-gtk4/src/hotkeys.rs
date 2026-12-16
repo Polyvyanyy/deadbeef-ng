@@ -1,7 +1,8 @@
 //! A bounded whitelist of local player shortcuts, independent of global desktop services.
+use ddb_core::{Control, PlaybackStatus};
 use gtk::{gdk, glib, prelude::*};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::BTreeSet, fmt, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, fmt, rc::Rc, sync::Arc};
 
 pub const MAX_BINDINGS: usize = 32;
 
@@ -15,10 +16,32 @@ pub enum HotkeyAction {
     Previous,
     Next,
     JumpToCurrentTrack,
+    OpenFiles,
+    AddFiles,
+    OpenPlaylist,
+    NewPlaylist,
+    SavePlaylist,
+    SavePlaylistAs,
+    ClosePlaylist,
+    Find,
+    Undo,
+    Redo,
+    SelectAll,
+    DeselectAll,
+    InvertSelection,
+    RemoveMarked,
+    CropToMarked,
+    SortCustom,
+    SortByDate,
+    RandomizePlaylist,
+    TrackProperties,
+    TrackSpectrogram,
+    Equalizer,
+    Preferences,
 }
 
 impl HotkeyAction {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 29] = [
         Self::PlayPause,
         Self::Play,
         Self::Pause,
@@ -26,6 +49,28 @@ impl HotkeyAction {
         Self::Previous,
         Self::Next,
         Self::JumpToCurrentTrack,
+        Self::OpenFiles,
+        Self::AddFiles,
+        Self::OpenPlaylist,
+        Self::NewPlaylist,
+        Self::SavePlaylist,
+        Self::SavePlaylistAs,
+        Self::ClosePlaylist,
+        Self::Find,
+        Self::Undo,
+        Self::Redo,
+        Self::SelectAll,
+        Self::DeselectAll,
+        Self::InvertSelection,
+        Self::RemoveMarked,
+        Self::CropToMarked,
+        Self::SortCustom,
+        Self::SortByDate,
+        Self::RandomizePlaylist,
+        Self::TrackProperties,
+        Self::TrackSpectrogram,
+        Self::Equalizer,
+        Self::Preferences,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -37,6 +82,28 @@ impl HotkeyAction {
             Self::Previous => "Previous track",
             Self::Next => "Next track",
             Self::JumpToCurrentTrack => "Jump to current track",
+            Self::OpenFiles => "Open File(s)…",
+            Self::AddFiles => "Add files…",
+            Self::OpenPlaylist => "Open playlist…",
+            Self::NewPlaylist => "New playlist",
+            Self::SavePlaylist => "Save playlist",
+            Self::SavePlaylistAs => "Save playlist as…",
+            Self::ClosePlaylist => "Close playlist",
+            Self::Find => "Find in playlist…",
+            Self::Undo => "Undo playlist edit",
+            Self::Redo => "Redo playlist edit",
+            Self::SelectAll => "Select all tracks",
+            Self::DeselectAll => "Deselect all tracks",
+            Self::InvertSelection => "Invert playlist selection",
+            Self::RemoveMarked => "Remove marked tracks…",
+            Self::CropToMarked => "Keep marked tracks…",
+            Self::SortCustom => "Sort by custom title format…",
+            Self::SortByDate => "Sort playlist by date",
+            Self::RandomizePlaylist => "Randomize playlist order",
+            Self::TrackProperties => "Track properties…",
+            Self::TrackSpectrogram => "Track spectrogram…",
+            Self::Equalizer => "Equalizer…",
+            Self::Preferences => "Preferences…",
         }
     }
 
@@ -49,6 +116,58 @@ impl HotkeyAction {
             Self::Previous => "win.previous",
             Self::Next => "win.next",
             Self::JumpToCurrentTrack => "win.jump-to-current-track",
+            Self::OpenFiles => "win.open-media",
+            Self::AddFiles => "win.add-files",
+            Self::OpenPlaylist => "win.open-playlist",
+            Self::NewPlaylist => "win.new-playlist",
+            Self::SavePlaylist => "win.save-playlist",
+            Self::SavePlaylistAs => "win.save-playlist-as",
+            Self::ClosePlaylist => "win.close-playlist",
+            Self::Find => "win.find-playlist-legacy",
+            Self::Undo => "win.undo-playlist",
+            Self::Redo => "win.redo-playlist",
+            Self::SelectAll => "win.playlist-select-all",
+            Self::DeselectAll => "win.playlist-deselect-all",
+            Self::InvertSelection => "win.playlist-invert-selection",
+            Self::RemoveMarked => "win.remove-marked-tracks",
+            Self::CropToMarked => "win.crop-marked-tracks",
+            Self::SortCustom => "win.sort-playlist-custom",
+            Self::SortByDate => "win.sort-playlist-date",
+            Self::RandomizePlaylist => "win.sort-playlist-random",
+            Self::TrackProperties => "win.track-properties",
+            Self::TrackSpectrogram => "win.track-spectrogram",
+            Self::Equalizer => "win.equalizer",
+            Self::Preferences => "win.preferences",
+        }
+    }
+
+    fn supports_context(self, context: HotkeyContext) -> bool {
+        match context {
+            HotkeyContext::PlayerWindow | HotkeyContext::Playlist => true,
+            HotkeyContext::SelectedTracks => matches!(
+                self,
+                Self::RemoveMarked
+                    | Self::CropToMarked
+                    | Self::TrackProperties
+                    | Self::TrackSpectrogram
+            ),
+            HotkeyContext::CurrentPlaylist => matches!(
+                self,
+                Self::Find
+                    | Self::SavePlaylist
+                    | Self::SavePlaylistAs
+                    | Self::ClosePlaylist
+                    | Self::SelectAll
+                    | Self::DeselectAll
+                    | Self::InvertSelection
+                    | Self::SortCustom
+                    | Self::SortByDate
+                    | Self::RandomizePlaylist
+            ),
+            HotkeyContext::NowPlaying => matches!(
+                self,
+                Self::PlayPause | Self::Pause | Self::Stop | Self::JumpToCurrentTrack
+            ),
         }
     }
 }
@@ -58,15 +177,27 @@ impl HotkeyAction {
 pub enum HotkeyContext {
     PlayerWindow,
     Playlist,
+    SelectedTracks,
+    CurrentPlaylist,
+    NowPlaying,
 }
 
 impl HotkeyContext {
-    pub(crate) const ALL: [Self; 2] = [Self::PlayerWindow, Self::Playlist];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::PlayerWindow,
+        Self::Playlist,
+        Self::SelectedTracks,
+        Self::CurrentPlaylist,
+        Self::NowPlaying,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::PlayerWindow => "Player window",
             Self::Playlist => "Playlist focus",
+            Self::SelectedTracks => "Selected track(s)",
+            Self::CurrentPlaylist => "Current playlist",
+            Self::NowPlaying => "Now playing",
         }
     }
 }
@@ -282,6 +413,13 @@ pub fn validate(bindings: &[HotkeyBinding]) -> Result<(), String> {
     let mut combinations = BTreeSet::new();
     for binding in bindings {
         binding.combination.validate()?;
+        if !binding.action.supports_context(binding.context) {
+            return Err(format!(
+                "{} does not apply to the {} context.",
+                binding.action.label(),
+                binding.context.label()
+            ));
+        }
         // Window bindings also apply when a playlist owns focus.
         if !combinations.insert(binding.combination) {
             return Err(format!(
@@ -332,7 +470,7 @@ impl Runtime {
         self.0.replace(bindings);
     }
 
-    pub(crate) fn install(&self, owner: &gtk::ApplicationWindow) {
+    pub(crate) fn install(&self, owner: &gtk::ApplicationWindow, player: Arc<dyn Control>) {
         let listener = gtk::EventControllerKey::new();
         listener.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = owner.downgrade();
@@ -351,14 +489,27 @@ impl Runtime {
                 .0
                 .borrow()
                 .iter()
-                .find(|binding| {
-                    binding.combination == key
-                        && (playlist || binding.context == HotkeyContext::PlayerWindow)
-                })
-                .map(|binding| binding.action);
-            if let Some(action) = action {
-                if gtk::prelude::WidgetExt::activate_action(&owner, action.detailed_action(), None)
-                    .is_ok()
+                .find(|binding| binding.combination == key)
+                .copied();
+            if let Some(binding) = action {
+                let permitted = match binding.context {
+                    HotkeyContext::PlayerWindow => true,
+                    HotkeyContext::Playlist => playlist,
+                    HotkeyContext::SelectedTracks => {
+                        playlist && active_marks_or_tab(player.as_ref(), true)
+                    }
+                    HotkeyContext::CurrentPlaylist => active_marks_or_tab(player.as_ref(), false),
+                    HotkeyContext::NowPlaying => {
+                        let playing = player.snapshot().playhead;
+                        playing.entry.is_some() && playing.status != PlaybackStatus::Stopped
+                    }
+                };
+                let action = binding.action.detailed_action();
+                if permitted
+                    && owner
+                        .lookup_action(action.trim_start_matches("win."))
+                        .is_some_and(|action| action.is_enabled() && action.parameter_type().is_none())
+                    && gtk::prelude::WidgetExt::activate_action(&owner, action, None).is_ok()
                 {
                     return glib::Propagation::Stop;
                 }
@@ -367,6 +518,13 @@ impl Runtime {
         });
         owner.add_controller(listener);
     }
+}
+
+fn active_marks_or_tab(player: &dyn Control, require_marks: bool) -> bool {
+    let state = player.snapshot();
+    state.tabs.iter().any(|tab| {
+        Some(tab.id) == state.active && (!require_marks || !tab.selected.is_empty())
+    })
 }
 
 fn classify_focus(mut focus: Option<gtk::Widget>) -> Option<bool> {
@@ -400,6 +558,32 @@ mod tests {
         assert!(jump.combination.ctrl && !jump.combination.alt && !jump.combination.shift);
         assert_eq!(jump.context, HotkeyContext::PlayerWindow);
         assert_eq!(jump.action.detailed_action(), "win.jump-to-current-track");
+    }
+
+    #[test]
+    fn added_local_actions_are_serializable_and_only_allow_real_scopes() {
+        let mut binding = defaults()[0];
+        binding.action = HotkeyAction::SortCustom;
+        binding.context = HotkeyContext::CurrentPlaylist;
+        assert_eq!(decode(&encode(&[binding]).unwrap()).unwrap(), vec![binding]);
+        assert_eq!(binding.action.detailed_action(), "win.sort-playlist-custom");
+        binding.context = HotkeyContext::NowPlaying;
+        assert!(validate(&[binding]).unwrap_err().contains("does not apply"));
+
+        binding.action = HotkeyAction::TrackProperties;
+        binding.context = HotkeyContext::SelectedTracks;
+        assert!(validate(&[binding]).is_ok());
+        binding.action = HotkeyAction::OpenFiles;
+        assert!(validate(&[binding]).is_err());
+        binding.context = HotkeyContext::PlayerWindow;
+        assert!(validate(&[binding]).is_ok());
+        assert_eq!(binding.action.detailed_action(), "win.open-media");
+
+        let unique: BTreeSet<_> = HotkeyAction::ALL
+            .iter()
+            .map(|action| action.detailed_action())
+            .collect();
+        assert_eq!(unique.len(), HotkeyAction::ALL.len());
     }
 
     #[test]

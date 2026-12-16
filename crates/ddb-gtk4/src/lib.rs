@@ -169,7 +169,7 @@ pub fn run_with_desktop_settings(
             }
         }
         panel.append(&chrome::menu(&window, &control, files.as_deref()));
-        hotkeys.install(&window);
+        hotkeys.install(&window, control.clone());
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);
         let (tab_strip, tabs) = chrome::tabs();
