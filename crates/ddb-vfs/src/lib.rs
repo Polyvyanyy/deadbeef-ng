@@ -43,6 +43,26 @@ pub fn open_local_with_metadata(uri: &str) -> io::Result<(Box<dyn Media>, Metada
     Ok((Box::new(media), metadata))
 }
 
+/// Distinguishes an inadmissible source from an error opening a local one.
+#[derive(Debug)]
+pub enum LocalMediaError {
+    NotLocal,
+    Open(io::Error),
+}
+
+/// Open only a filesystem path, file URI, or member of a local ZIP archive.
+/// This entry point has no HTTP-capable VFS instance or fallback.
+pub fn open_local_or_zip(uri: &str) -> Result<Box<dyn Media>, LocalMediaError> {
+    let result = match Url::parse(uri).as_ref().map(Url::scheme) {
+        Ok("zip") => open_zip(uri),
+        Ok("file") | Err(url::ParseError::RelativeUrlWithoutBase) => {
+            open_local_with_metadata(uri).map(|(media, _)| media)
+        }
+        _ => return Err(LocalMediaError::NotLocal),
+    };
+    result.map_err(LocalMediaError::Open)
+}
+
 fn open_regular(path: &Path) -> io::Result<File> {
     open_regular_with_metadata(path).map(|(file, _)| file)
 }
@@ -711,6 +731,48 @@ mod tests {
             .filter_map(|line| line.split_once(':'))
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.trim())
+    }
+
+    #[test]
+    fn local_only_media_opens_regular_files_and_zip_but_rejects_remote_schemes() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("local.media");
+        std::fs::write(&path, b"local media")?;
+        let file_uri = Url::from_file_path(&path).map_err(|()| invalid("test path not local"))?;
+        for source in [path.to_str().unwrap(), file_uri.as_str()] {
+            let mut data = Vec::new();
+            open_local_or_zip(source).unwrap().read_to_end(&mut data)?;
+            assert_eq!(data, b"local media");
+        }
+
+        let archive = tempfile::NamedTempFile::new_in(temp.path())?;
+        let mut zip = zip::ZipWriter::new(archive.reopen()?);
+        zip.start_file("track.media", zip::write::FileOptions::default())
+            .map_err(zip_err)?;
+        zip.write_all(b"archived media")?;
+        zip.finish().map_err(zip_err)?;
+        let mut data = Vec::new();
+        open_local_or_zip(&zip_uri(archive.path(), "track.media")?)
+            .unwrap()
+            .read_to_end(&mut data)?;
+        assert_eq!(data, b"archived media");
+
+        for uri in [
+            "http://example.invalid/audio.flac",
+            "https://example.invalid/audio.flac",
+            "ftp://example.invalid/audio.flac",
+        ] {
+            assert!(matches!(
+                open_local_or_zip(uri),
+                Err(LocalMediaError::NotLocal)
+            ));
+        }
+        let absent = temp.path().join("absent.media");
+        assert!(matches!(
+            open_local_or_zip(absent.to_str().unwrap()),
+            Err(LocalMediaError::Open(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        Ok(())
     }
 
     #[test]

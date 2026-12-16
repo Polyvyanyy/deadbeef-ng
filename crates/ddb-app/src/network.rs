@@ -1,7 +1,7 @@
 //! The process's explicit settings for opening HTTP media.
 use ddb_core::config::Preferences;
 use ddb_plugin_api::Media;
-use ddb_vfs::Vfs;
+use ddb_vfs::{open_local_or_zip, LocalMediaError, Vfs};
 use std::{
     io,
     sync::{Arc, OnceLock, RwLock},
@@ -164,16 +164,13 @@ impl Network {
     fn open(&self, uri: &str) -> io::Result<Box<dyn Media>> {
         match self {
             Self::Ready(vfs) => vfs.open(uri),
-            Self::Unavailable(reason) => {
-                let (scheme, _) = uri.split_once(':').unwrap_or_default();
-                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                    Err(io::Error::other(format!(
-                        "Network media is disabled: {reason}"
-                    )))
-                } else {
-                    base().open(uri)
-                }
-            }
+            Self::Unavailable(reason) => match open_local_or_zip(uri) {
+                Ok(media) => Ok(media),
+                Err(LocalMediaError::NotLocal) => Err(io::Error::other(format!(
+                    "Network media is disabled: {reason}"
+                ))),
+                Err(LocalMediaError::Open(error)) => Err(error),
+            },
         }
     }
 }
