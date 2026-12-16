@@ -39,7 +39,11 @@ because the first release defers its item.
 2. Freeze the release revision and record its executable SHA-256, toolchains
    and flags. Run locked offline Fedora and actual Rust 1.82 verification,
    including headless and the GTK checks. Reuse this executable across desktop
-   scenarios; retain the existing bounded per-scenario verification cadence.
+   scenarios. Prepare and review changes without starting separate test runs.
+   Start the common verification only after integrating 30 independent
+   release changes. If the remaining release scope falls short of 30, decide
+   on the exact final partial batch before starting it. Do not add deferred
+   work just to reach the count. Keep earlier results as historical evidence.
 3. Apply the [desktop acceptance gate](gtk4-acceptance.md) to every applicable
    release row. Compare the exact original and candidate with paired synthetic
    screenshots at matching geometry/theme/scale and perform the interactions.
