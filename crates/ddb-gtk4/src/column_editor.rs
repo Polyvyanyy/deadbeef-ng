@@ -1,8 +1,11 @@
-use crate::playlist::{Alignment, Column, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT};
+use crate::{
+    layout::ColumnChange,
+    playlist::{Alignment, Column, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT, MAX_COLUMNS},
+};
 use gtk::{gdk, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
-type SaveColumn = dyn Fn(usize, &Column, Column) -> Result<(), &'static str>;
+type SaveColumn = dyn Fn(&[Column], ColumnChange) -> Result<(), &'static str>;
 
 // Textual column types all use the same renderer as the custom expression.
 // Artwork and the playback icon cannot be represented by a text preset.
@@ -60,79 +63,162 @@ impl FormatDraft {
     }
 }
 
+struct ColumnMenu {
+    columns: Vec<Column>,
+    save: Rc<SaveColumn>,
+    notice: glib::WeakRef<gtk::Label>,
+}
+
+fn close_menu(menu: &glib::WeakRef<gtk::Popover>) {
+    if let Some(menu) = menu.upgrade() {
+        menu.popdown();
+        if menu.parent().is_some() {
+            menu.unparent();
+        }
+    }
+}
+
+impl ColumnMenu {
+    fn open(self: &Rc<Self>, widget: &gtk::Widget, position: gdk::Rectangle, index: Option<usize>) {
+        let Some(parent) = widget.root().and_downcast::<gtk::Window>() else {
+            return;
+        };
+        let at = index.unwrap_or(self.columns.len());
+        let column = index.and_then(|idx| self.columns.get(idx)).cloned();
+        let can_edit = column
+            .as_ref()
+            .is_some_and(|column| !column.is_playback_marker());
+        let text_count = self
+            .columns
+            .iter()
+            .filter(|column| !column.is_playback_marker())
+            .count();
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let add = gtk::Button::with_label("Add column");
+        let edit = gtk::Button::with_label("Edit column");
+        let remove = gtk::Button::with_label("Remove column");
+        add.set_sensitive(self.columns.len() < MAX_COLUMNS);
+        edit.set_sensitive(can_edit);
+        remove.set_sensitive(can_edit && text_count > 1);
+        for button in [&add, &edit, &remove] {
+            button.add_css_class("flat");
+            box_.append(button);
+        }
+        let menu = gtk::Popover::builder()
+            .has_arrow(false)
+            .pointing_to(&position)
+            .child(&box_)
+            .build();
+        menu.set_parent(widget);
+        menu.connect_closed(|popover| {
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        });
+
+        let weak_menu = menu.downgrade();
+        let weak_parent = parent.downgrade();
+        let actions = self.clone();
+        add.connect_clicked(move |_| {
+            close_menu(&weak_menu);
+            if let Some(parent) = weak_parent.upgrade() {
+                let actions = actions.clone();
+                dialog(&parent, true, default_column(), move |column| {
+                    (actions.save)(&actions.columns, ColumnChange::Insert(at, column))
+                });
+            }
+        });
+        let weak_menu = menu.downgrade();
+        let weak_parent = parent.downgrade();
+        let actions = self.clone();
+        edit.connect_clicked(move |_| {
+            close_menu(&weak_menu);
+            if let (Some(parent), Some(column)) = (weak_parent.upgrade(), column.clone()) {
+                let actions = actions.clone();
+                dialog(&parent, false, column, move |column| {
+                    (actions.save)(&actions.columns, ColumnChange::Replace(at, column))
+                });
+            }
+        });
+        let weak_menu = menu.downgrade();
+        let actions = self.clone();
+        remove.connect_clicked(move |_| {
+            close_menu(&weak_menu);
+            if let Err(error) = (actions.save)(&actions.columns, ColumnChange::Remove(at)) {
+                if let Some(notice) = actions.notice.upgrade() {
+                    notice.set_label(error);
+                }
+            }
+        });
+        menu.popup();
+        if can_edit {
+            edit.grab_focus();
+        } else {
+            add.grab_focus();
+        }
+    }
+}
+
+fn default_column() -> Column {
+    let (title, format) = TEXT_TYPES[0];
+    Column {
+        title: title.into(),
+        format: format.into(),
+        sort_format: None,
+        playback_marker: false,
+        right_aligned: true,
+        center_aligned: false,
+        expand: false,
+        width_chars: Some(12),
+    }
+}
+
 pub(crate) fn install(
     header: &gtk::Box,
     columns: &[Column],
-    save: impl Fn(usize, &Column, Column) -> Result<(), &'static str> + 'static,
+    notice: Option<&gtk::Label>,
+    save: impl Fn(&[Column], ColumnChange) -> Result<(), &'static str> + 'static,
 ) {
-    let save: Rc<SaveColumn> = Rc::new(save);
+    let menu = Rc::new(ColumnMenu {
+        columns: columns.to_vec(),
+        save: Rc::new(save),
+        notice: notice.map_or_else(glib::WeakRef::new, |notice| notice.downgrade()),
+    });
     let mut child = header.first_child();
     for (index, column) in columns.iter().enumerate() {
         let Some(widget) = child else {
             break;
         };
         child = widget.next_sibling();
-        if column.is_playback_marker() {
-            continue;
-        }
-
         widget.set_focusable(true);
         widget.set_tooltip_text(Some(&format!(
-            "{}\nRight-click or press Shift+F10 to edit this column.",
+            "{}\nRight-click or press Shift+F10 for column options.",
             column.title
         )));
-        let popup = {
-            let expected = column.clone();
-            let save = save.clone();
-            Rc::new(move |widget: &gtk::Widget, point| {
-                let Some(parent) = widget.root().and_downcast::<gtk::Window>() else {
-                    return;
-                };
-                let button = gtk::Button::with_label("Edit column");
-                button.add_css_class("flat");
-                let menu = gtk::Popover::builder()
-                    .has_arrow(false)
-                    .pointing_to(&point)
-                    .child(&button)
-                    .build();
-                menu.set_parent(widget);
-                menu.connect_closed(gtk::prelude::WidgetExt::unparent);
-                let menu_ref = menu.downgrade();
-                let parent = parent.downgrade();
-                let expected = expected.clone();
-                let save = save.clone();
-                button.connect_clicked(move |_| {
-                    if let Some(menu) = menu_ref.upgrade() {
-                        menu.popdown();
-                    }
-                    if let Some(parent) = parent.upgrade() {
-                        dialog(&parent, index, expected.clone(), save.clone());
-                    }
-                });
-                menu.popup();
-                button.grab_focus();
-            })
-        };
-
         let right = gtk::GestureClick::builder().button(3).build();
-        let open = popup.clone();
+        let actions = menu.clone();
         right.connect_pressed(move |gesture, _, x, y| {
             if let Some(widget) = gesture.widget() {
-                open(&widget, gdk::Rectangle::new(x as i32, y as i32, 1, 1));
+                actions.open(
+                    &widget,
+                    gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                    Some(index),
+                );
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
         });
         widget.add_controller(right);
-
         let keys = gtk::EventControllerKey::new();
+        let actions = menu.clone();
         keys.connect_key_pressed(move |keys, key, _, modifiers| {
             let shortcut = key == gdk::Key::Menu
                 || key == gdk::Key::F10 && modifiers.contains(gdk::ModifierType::SHIFT_MASK);
             if shortcut {
                 if let Some(widget) = keys.widget() {
-                    popup(
+                    actions.open(
                         &widget,
                         gdk::Rectangle::new(widget.width() / 2, widget.height() - 1, 1, 1),
+                        Some(index),
                     );
                     return glib::Propagation::Stop;
                 }
@@ -141,6 +227,17 @@ pub(crate) fn install(
         });
         widget.add_controller(keys);
     }
+
+    let blank = gtk::GestureClick::builder().button(3).build();
+    blank.connect_pressed(move |gesture, _, x, y| {
+        if let Some(widget) = gesture.widget() {
+            if widget.pick(x, y, gtk::PickFlags::DEFAULT).as_ref() == Some(&widget) {
+                menu.open(&widget, gdk::Rectangle::new(x as i32, y as i32, 1, 1), None);
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        }
+    });
+    header.add_controller(blank);
 }
 
 fn field(grid: &gtk::Grid, row: i32, text: &str, widget: &impl IsA<gtk::Widget>) {
@@ -154,9 +251,14 @@ fn field(grid: &gtk::Grid, row: i32, text: &str, widget: &impl IsA<gtk::Widget>)
     grid.attach(widget, 1, row, 1, 1);
 }
 
-fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColumn>) {
+fn dialog(
+    parent: &gtk::Window,
+    adding: bool,
+    current: Column,
+    save: impl Fn(Column) -> Result<(), &'static str> + 'static,
+) {
     let dialog = gtk::Window::builder()
-        .title("Edit column")
+        .title(if adding { "Add column" } else { "Edit column" })
         .transient_for(parent)
         .destroy_with_parent(true)
         .modal(true)
@@ -164,7 +266,7 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
         .default_height(328)
         .build();
     let cancel = gtk::Button::with_mnemonic("_Cancel");
-    let confirm = gtk::Button::with_mnemonic("_Save");
+    let confirm = gtk::Button::with_mnemonic(if adding { "_Add" } else { "_Save" });
     confirm.add_css_class("suggested-action");
     dialog.set_default_widget(Some(&confirm));
 
@@ -188,11 +290,24 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
     kind.set_selected(draft.borrow().selected);
     format.set_editable(kind.selected() == CUSTOM_TYPE);
     let weak_format = format.downgrade();
+    let weak_title = title.downgrade();
+    let suggested = RefCell::new(adding.then(|| current.title.clone()));
     kind.connect_selected_notify(move |kind| {
         if let Some(format) = weak_format.upgrade() {
             if let Some(expression) = draft.borrow_mut().select(kind.selected(), &format.text()) {
                 format.set_editable(kind.selected() == CUSTOM_TYPE);
                 format.set_text(expression);
+            }
+        }
+        if let (Some(title), Some((name, _))) = (
+            weak_title.upgrade(),
+            TEXT_TYPES.get(kind.selected() as usize),
+        ) {
+            if suggested.borrow().as_deref() == Some(title.text().as_str()) {
+                title.set_text(name);
+                suggested.replace(Some((*name).into()));
+            } else {
+                suggested.replace(None);
             }
         }
     });
@@ -308,7 +423,7 @@ fn dialog(parent: &gtk::Window, index: usize, current: Column, save: Rc<SaveColu
         let Some(dialog) = weak.upgrade() else {
             return;
         };
-        match read().and_then(|column| save(index, &current, column)) {
+        match read().and_then(&save) {
             Ok(()) => dialog.close(),
             Err(message) => {
                 details.add_css_class("error");

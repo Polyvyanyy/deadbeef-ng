@@ -175,6 +175,12 @@ impl Layout {
 
 const HISTORY_LIMIT: usize = 64;
 
+pub(crate) enum ColumnChange {
+    Replace(usize, crate::playlist::Column),
+    Insert(usize, crate::playlist::Column),
+    Remove(usize),
+}
+
 pub struct Editor {
     layout: Layout,
     undo: Vec<Layout>,
@@ -252,12 +258,11 @@ impl Editor {
         Ok(true)
     }
 
-    pub(crate) fn replace_column(
+    pub(crate) fn change_columns(
         &mut self,
         id: u32,
-        index: usize,
-        expected: &crate::playlist::Column,
-        replacement: crate::playlist::Column,
+        expected: &[crate::playlist::Column],
+        change: ColumnChange,
     ) -> Result<bool, &'static str> {
         let mut next = self.layout.clone();
         let node = next.root.find_mut(id).ok_or("unknown playlist panel")?;
@@ -266,18 +271,40 @@ impl Editor {
             Kind::PlaylistColumns { settings } => settings.clone(),
             _ => return Err("not a playlist panel"),
         };
-        let selected = settings
-            .columns
-            .get_mut(index)
-            .filter(|selected| **selected == *expected)
-            .ok_or("The column has changed. Open the editor again.")?;
-        if selected.is_playback_marker() || replacement.is_playback_marker() {
-            return Err("The playback indicator is not a text column.");
+        let columns = &mut settings.columns;
+        if columns.as_slice() != expected {
+            return Err("The columns have changed. Open the menu again.");
         }
-        if *selected == replacement {
-            return Ok(false);
+        match change {
+            ColumnChange::Replace(index, replacement) => {
+                let selected = columns.get_mut(index).ok_or("Unknown playlist column.")?;
+                if selected.is_playback_marker() || replacement.is_playback_marker() {
+                    return Err("The playback indicator is not a text column.");
+                }
+                if *selected == replacement {
+                    return Ok(false);
+                }
+                *selected = replacement;
+            }
+            ColumnChange::Insert(index, column) => {
+                if index > columns.len() || columns.len() >= crate::playlist::MAX_COLUMNS {
+                    return Err("There is no room for another playlist column.");
+                }
+                if column.is_playback_marker() {
+                    return Err("Only a text column can be added here.");
+                }
+                columns.insert(index, column);
+            }
+            ColumnChange::Remove(index) => {
+                let selected = columns.get(index).ok_or("Unknown playlist column.")?;
+                if selected.is_playback_marker()
+                    || columns.iter().filter(|c| !c.is_playback_marker()).count() <= 1
+                {
+                    return Err("Keep the playback indicator and at least one text column.");
+                }
+                columns.remove(index);
+            }
         }
-        *selected = replacement;
         node.kind = Kind::PlaylistColumns { settings };
         self.apply(next)?;
         Ok(true)
@@ -559,13 +586,23 @@ mod tests {
             .with_sort_format("%album%")
             .unwrap();
         assert!(editor
-            .replace_column(1, 3, column, replacement.clone())
+            .change_columns(
+                1,
+                &before.columns,
+                ColumnChange::Replace(3, replacement.clone())
+            )
             .unwrap());
         assert!(editor
-            .replace_column(1, 3, column, replacement.clone())
+            .change_columns(
+                1,
+                &before.columns,
+                ColumnChange::Replace(3, replacement.clone())
+            )
             .is_err());
+        let mut current = before.columns.clone();
+        current[3] = replacement.clone();
         assert!(!editor
-            .replace_column(1, 3, &replacement, replacement.clone())
+            .change_columns(1, &current, ColumnChange::Replace(3, replacement.clone()))
             .unwrap());
         let edited = Layout::from_json(&editor.layout().to_json().unwrap()).unwrap();
         let Kind::PlaylistColumns { settings: after } = &edited.root.kind else {
@@ -583,6 +620,84 @@ mod tests {
         assert_eq!(editor.layout(), &classic);
         assert!(editor.redo());
         assert_eq!(editor.layout(), &edited);
+    }
+
+    #[test]
+    fn column_membership_keeps_exact_slots_and_undo_without_removing_the_last_text() {
+        let classic = Layout::preset(Preset::Classic);
+        let settings = |layout: &Layout| {
+            let Kind::PlaylistColumns { settings } = &layout.root.kind else {
+                panic!()
+            };
+            settings.clone()
+        };
+        let original = settings(&classic);
+        let mut editor = Editor::new(classic.clone()).unwrap();
+        let extra = original.columns[3]
+            .edited("Title", "%album%", crate::playlist::Alignment::Center)
+            .unwrap();
+        assert!(editor
+            .change_columns(1, &original.columns, ColumnChange::Insert(3, extra.clone()))
+            .unwrap());
+        let mut added = original.clone();
+        added.columns.insert(3, extra);
+        assert_eq!(settings(editor.layout()), added);
+        assert_eq!(added.columns[4].format, "%title%");
+        assert!(
+            editor
+                .change_columns(1, &original.columns, ColumnChange::Remove(3))
+                .is_err(),
+            "stale menu must not remove the inserted occurrence"
+        );
+        assert!(
+            editor
+                .change_columns(1, &added.columns, ColumnChange::Remove(0))
+                .is_err(),
+            "playback indicator remains a distinct, reserved column"
+        );
+        assert!(editor
+            .change_columns(1, &added.columns, ColumnChange::Remove(3))
+            .unwrap());
+        assert_eq!(editor.layout(), &classic);
+        assert!(editor.undo());
+        assert_eq!(settings(editor.layout()), added);
+        let roundtrip = Layout::from_json(&editor.layout().to_json().unwrap()).unwrap();
+        assert_eq!(settings(&roundtrip), added);
+        assert!(editor.redo());
+        assert_eq!(editor.layout(), &classic);
+
+        let mut only = original.clone();
+        only.columns
+            .retain(|column| column.is_playback_marker() || column.title == "Title");
+        editor
+            .replace(
+                1,
+                Kind::PlaylistColumns {
+                    settings: only.clone(),
+                },
+            )
+            .unwrap();
+        assert!(editor
+            .change_columns(1, &only.columns, ColumnChange::Remove(1))
+            .is_err());
+        let title = only.columns[1].clone();
+        assert!(editor
+            .change_columns(1, &only.columns, ColumnChange::Insert(3, title.clone()))
+            .is_err());
+        only.columns
+            .resize(crate::playlist::MAX_COLUMNS, title.clone());
+        editor
+            .replace(
+                1,
+                Kind::PlaylistColumns {
+                    settings: only.clone(),
+                },
+            )
+            .unwrap();
+        assert!(editor
+            .change_columns(1, &only.columns, ColumnChange::Insert(0, title))
+            .is_err());
+        assert_eq!(settings(editor.layout()), only);
     }
 
     #[test]

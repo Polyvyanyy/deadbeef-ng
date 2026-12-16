@@ -484,14 +484,13 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     crate::column_editor::install(
                         &pane.header,
                         &settings.columns,
-                        move |index, expected, replacement| {
+                        view.notice.upgrade().as_ref(),
+                        move |expected, change| {
                             let owner = owner.upgrade().ok_or("The playlist has closed.")?;
-                            let changed = owner.editor.borrow_mut().replace_column(
-                                panel,
-                                index,
-                                expected,
-                                replacement,
-                            )?;
+                            let changed = owner
+                                .editor
+                                .borrow_mut()
+                                .change_columns(panel, expected, change)?;
                             if changed {
                                 owner.rebuild();
                                 owner.persist_layout();

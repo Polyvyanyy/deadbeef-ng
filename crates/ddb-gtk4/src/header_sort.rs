@@ -250,7 +250,7 @@ pub(crate) fn install(
             continue;
         };
         label.set_tooltip_text(Some(&format!(
-            "{}\nClick or press Enter to sort. Right-click or press Shift+F10 to edit.",
+            "{}\nClick or press Enter to sort. Right-click or press Shift+F10 for column options.",
             column.title
         )));
         let click = gtk::GestureClick::builder().button(1).build();

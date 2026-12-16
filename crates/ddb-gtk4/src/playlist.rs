@@ -107,6 +107,7 @@ impl Default for PlaylistSettings {
     }
 }
 
+pub(crate) const MAX_COLUMNS: usize = 16;
 pub(crate) const COLUMN_TITLE_LIMIT: usize = 160;
 pub(crate) const COLUMN_FORMAT_LIMIT: usize = 2048;
 
@@ -146,7 +147,7 @@ impl PlaylistSettings {
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        if self.columns.is_empty() || self.columns.len() > 16 {
+        if self.columns.is_empty() || self.columns.len() > MAX_COLUMNS {
             return Err("expected one to sixteen playlist columns");
         }
         for column in &self.columns {
