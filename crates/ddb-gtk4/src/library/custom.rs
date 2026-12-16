@@ -2,9 +2,9 @@
 use super::{stock, Panel};
 use crate::{
     files::{
-        ask, FileReply, FileRequest, LibraryCustomEdit, LibraryCustomPreset, LibraryPresetKey,
-        LibraryPresetNode, LibraryStockCatalog, LibraryStockEdit, LibraryStockPreset,
-        LibraryViewPreset,
+        ask, FileReply, FileRequest, LibraryCustomEdit, LibraryCustomPreset, LibraryCustomTree,
+        LibraryPresetKey, LibraryPresetNode, LibraryStockCatalog, LibraryStockEdit,
+        LibraryStockPreset, LibraryViewPreset,
     },
     preferences::{heading, note, preference_size, row},
 };
@@ -37,7 +37,7 @@ pub(super) fn valid_levels(levels: &[String]) -> bool {
             !expr.trim().is_empty()
                 && expr.len() <= LEVEL_BYTES
                 && !expr.contains('\0')
-                && !expr.trim().eq_ignore_ascii_case("%folder_tree%")
+                && !expr.to_ascii_lowercase().contains("%folder_tree%")
         })
 }
 
@@ -51,7 +51,12 @@ pub(super) fn valid_inventory(items: &[LibraryCustomPreset]) -> bool {
                 && ids.insert(preset.id)
                 && valid_name(&preset.name)
                 && names.insert(preset.name.to_ascii_lowercase())
-                && valid_levels(&preset.expressions)
+                && match preset.tree {
+                    LibraryCustomTree::TitleFormat => valid_levels(&preset.expressions),
+                    LibraryCustomTree::FolderTree => {
+                        stock::valid_folder_levels(&preset.expressions)
+                    }
+                }
         })
 }
 
@@ -245,9 +250,7 @@ impl Manager {
             has_selection
                 && room
                 && match &item {
-                    Some(ManagedPreset::Stock(row)) => {
-                        row.visible && !stock::has_folder_tree(&row.expressions)
-                    }
+                    Some(ManagedPreset::Stock(row)) => row.visible,
                     Some(ManagedPreset::Custom(_)) => true,
                     None => false,
                 },
@@ -276,9 +279,12 @@ impl Manager {
         self.use_preset
             .set_sensitive(idle && item.as_ref().is_some_and(ManagedPreset::can_use));
         self.layout.set_label(&match item {
+            Some(ManagedPreset::Custom(row)) if row.tree == LibraryCustomTree::FolderTree => {
+                format!("Custom folder tree: {}. Physical folders stay intact; later levels sort tracks within each directory and the final level labels them.", row.expressions.join("  →  "))
+            }
             Some(ManagedPreset::Custom(row)) => format!("Levels: {}", row.expressions.join("  →  ")),
-            Some(ManagedPreset::Stock(row)) if stock::has_folder_tree(&row.expressions) => format!(
-                "Folder tree · {}. Physical folders stay intact. Remaining expressions sort tracks within each directory; the last labels them. Copying the special folder-tree recipe as a custom preset is not available here.",
+            Some(ManagedPreset::Stock(row)) if stock::folder_tree(&row) => format!(
+                "Folder tree · {}. Physical folders stay intact. Remaining expressions sort tracks within each directory; the last labels them. Duplicate to keep a separate folder recipe.",
                 if row.visible { "shown" } else { "hidden" },
             ),
             Some(ManagedPreset::Stock(row)) => {
@@ -636,8 +642,13 @@ fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Win
                     },
                     "Hide this built-in query preset?",
                     &format!(
-                        "Hide “{}” from the library choices. Restore its default to show it again.",
-                        row.name
+                        "Hide “{}” from the library choices. {}",
+                        row.name,
+                        if stock::has_default(&row) {
+                            "Restore its default to show it again."
+                        } else {
+                            "This name has no individual default. Reset Built-ins restores the shipped catalog."
+                        }
                     ),
                 );
             }
@@ -820,12 +831,17 @@ impl Draft {
 
     fn set_levels(&self, values: &[String]) {
         let count = values.len();
+        let physical = values.first().is_some_and(|level| level == "%folder_tree%");
         self.count.set(count);
         for (index, level) in self.levels.iter().enumerate() {
             level.row.set_visible(index < count);
             if let Some(value) = values.get(index) {
-                let role = if index + 1 == count {
+                let role = if physical && index == 0 {
+                    "Folder tree".into()
+                } else if index + 1 == count {
                     "Track label".into()
+                } else if physical {
+                    format!("Sort {index}")
                 } else {
                     format!("Group {}", index + 1)
                 };
@@ -863,18 +879,16 @@ impl Draft {
             return;
         }
         let expressions = self.expressions();
-        if !self.mode.copies() && !valid_levels(&expressions) {
-            match &self.mode {
-                EditMode::ReplaceStock(..) if stock::valid_folder_levels(&expressions) => {}
-                EditMode::ReplaceStock(..) if stock::has_folder_tree(&expressions) => {
-                    self.status.set_label("For a physical folder tree, use exactly %folder_tree% as the first level. Optional following levels sort tracks within each folder; the last labels tracks.");
-                    return;
-                }
-                _ => {
-                    self.status.set_label("Enter 1–8 nonempty Title Formatting levels. Each may contain up to 4096 bytes; %folder_tree% is reserved.");
-                    return;
-                }
-            }
+        if !self.mode.copies()
+            && !valid_levels(&expressions)
+            && !stock::valid_folder_levels(&expressions)
+        {
+            self.status.set_label(if stock::has_folder_tree(&expressions) {
+                "For a physical folder tree, use exactly %folder_tree% as the first level. Optional following levels sort tracks within each folder; the last labels tracks."
+            } else {
+                "Enter 1–8 nonempty Title Formatting levels, at most 4096 bytes each. For a physical folder tree, put exactly %folder_tree% first."
+            });
+            return;
         }
         let (request, preferred) = match &self.mode {
             EditMode::Add => (
@@ -949,14 +963,10 @@ fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Wi
     row(&grid, 0, "Preset name", &name);
     body.append(&grid);
     let copy = mode.copies();
-    let add_level = gtk::Button::with_label("Add Grouping Level");
+    let add_level = gtk::Button::with_label("Add Level");
     let mut levels = Vec::new();
     if !copy {
-        body.append(&note(if matches!(&mode, EditMode::ReplaceStock(..)) {
-            "The last expression labels tracks. Earlier expressions normally group them. With %folder_tree% first, physical folders group the files and remaining expressions sort the tracks inside each folder."
-        } else {
-            "Use one Title Formatting expression per level. The last level labels tracks; earlier levels group them."
-        }));
+        body.append(&note("The last expression labels tracks. Earlier expressions normally group them. With %folder_tree% first, physical folders group the files and remaining expressions sort the tracks inside each folder."));
         for index in 0..MAX_LEVELS {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             let caption = gtk::Label::new(None);
@@ -1121,6 +1131,7 @@ mod tests {
             generation: 3,
             name: name.into(),
             expressions: vec!["%genre%".into(), "%title%".into()],
+            tree: LibraryCustomTree::TitleFormat,
         }
     }
 
@@ -1138,6 +1149,16 @@ mod tests {
         assert!(!valid_inventory(&[first, other]));
         assert!(!valid_inventory(&[preset("aRtIsTs")]));
         assert!(!valid_levels(&["%folder_tree%".into()]));
+        let mut folders = preset("Library by folder");
+        folders.tree = LibraryCustomTree::FolderTree;
+        folders.expressions = vec![
+            "%folder_tree%".into(),
+            "%tracknumber%".into(),
+            "%title%".into(),
+        ];
+        assert!(valid_inventory(std::slice::from_ref(&folders)));
+        folders.tree = LibraryCustomTree::TitleFormat;
+        assert!(!valid_inventory(&[folders]));
     }
 
     #[test]
@@ -1238,6 +1259,26 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push((expected_revision, edit.clone()));
+                        if let LibraryStockEdit::Duplicate {
+                            view: LibraryViewPreset::Folders,
+                            generation: 1,
+                            ref name,
+                        } = edit
+                        {
+                            if expected_revision != 1 {
+                                return Err("Stock catalog changed; reload.".into());
+                            }
+                            self.presets.lock().unwrap().push(LibraryCustomPreset {
+                                id: 12,
+                                generation: 1,
+                                name: name.clone(),
+                                expressions: vec!["%folder_tree%".into(), "%title%".into()],
+                                tree: LibraryCustomTree::FolderTree,
+                            });
+                            return Ok(FileReply::LibraryStockCatalog(
+                                self.stock.lock().unwrap().as_ref().unwrap().clone(),
+                            ));
+                        }
                         let LibraryStockEdit::Replace {
                             view,
                             generation,
@@ -1272,6 +1313,11 @@ mod tests {
                                 id: 9,
                                 generation: 1,
                                 name,
+                                tree: if stock::valid_folder_levels(&expressions) {
+                                    LibraryCustomTree::FolderTree
+                                } else {
+                                    LibraryCustomTree::TitleFormat
+                                },
                                 expressions,
                             });
                             return Ok(FileReply::LibraryCustomPresets(current.clone()));
@@ -1326,12 +1372,31 @@ mod tests {
         wait(|| manager.add.is_sensitive());
         assert!(manager.edit.is_sensitive(), "a shipped preset is selected");
         assert!(
-            !manager.copy.is_sensitive(),
-            "stock Folders cannot be copied yet"
+            manager.copy.is_sensitive(),
+            "stock Folders can be duplicated as a structural preset"
         );
         let Some(ManagedPreset::Stock(folders)) = manager.selected() else {
             panic!("expected the built-in Folders slot");
         };
+        let (copy_window, copy) = draft(
+            &manager_window,
+            &manager,
+            EditMode::CopyStock(folders.clone(), 1),
+        );
+        copy_window.present();
+        copy.name.set_text("Folder Mirror");
+        copy.save.emit_clicked();
+        wait(|| {
+            manager
+                .selected()
+                .is_some_and(|row| row.view() == LibraryViewPreset::Custom(12))
+        });
+        assert!(!copy_window.is_visible());
+        let scope = panel
+            .custom_folder_scope(LibraryViewPreset::Custom(12))
+            .unwrap();
+        assert_eq!((scope.id, scope.generation), (12, 1));
+        assert!(panel.query_shape(LibraryViewPreset::Custom(12)).is_none());
         let (stock_window, editor) = draft(
             &manager_window,
             &manager,
@@ -1344,15 +1409,25 @@ mod tests {
         wait(|| !editor.busy.get());
         assert_eq!(
             probe.stock_edits.lock().unwrap().as_slice(),
-            &[(
-                1,
-                LibraryStockEdit::Replace {
-                    view: LibraryViewPreset::Folders,
-                    generation: 1,
-                    name: "Genres in Folders slot".into(),
-                    expressions: ["%genre%".into(), "%title%".into()].to_vec(),
-                }
-            )]
+            &[
+                (
+                    1,
+                    LibraryStockEdit::Duplicate {
+                        view: LibraryViewPreset::Folders,
+                        generation: 1,
+                        name: "Folder Mirror".into(),
+                    }
+                ),
+                (
+                    1,
+                    LibraryStockEdit::Replace {
+                        view: LibraryViewPreset::Folders,
+                        generation: 1,
+                        name: "Genres in Folders slot".into(),
+                        expressions: ["%genre%".into(), "%title%".into()].to_vec(),
+                    }
+                )
+            ]
         );
         assert_eq!(panel.query_shape(LibraryViewPreset::Folders), Some((2, 2)));
         assert!(!panel.uses_folders());
@@ -1393,10 +1468,10 @@ mod tests {
         wait(|| !editor.busy.get());
         assert!(editor.status.label().contains("Preset changed"));
         assert_eq!(manager.selected(), Some(ManagedPreset::Custom(old.clone())));
-        assert_eq!(
-            panel.inventory.borrow().as_slice(),
-            std::slice::from_ref(&old)
-        );
+        let inventory = panel.inventory.borrow();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].tree, LibraryCustomTree::FolderTree);
+        assert_eq!(&inventory[1], &old);
         assert!(replace_window.is_visible());
         replace_window.close();
         manager_window.close();

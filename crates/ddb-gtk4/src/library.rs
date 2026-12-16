@@ -1,8 +1,8 @@
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, LibraryCustomPreset, LibraryFolderTrack,
-    LibraryGroup, LibraryGroupKey, LibraryPresetKey, LibraryPresetNode, LibrarySelection,
-    LibraryStockCatalog, LibraryStockPreset, LibraryStockScope, LibraryStockTree,
-    LibraryViewPreset,
+    ask, FileControl, FileReply, FileRequest, LibraryCustomFolderScope, LibraryCustomPreset,
+    LibraryCustomTree, LibraryFolderTrack, LibraryGroup, LibraryGroupKey, LibraryPresetKey,
+    LibraryPresetNode, LibrarySelection, LibraryStockCatalog, LibraryStockPreset,
+    LibraryStockScope, LibraryStockTree, LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -82,7 +82,9 @@ fn group_label(group: &LibraryGroup) -> String {
         LibraryGroupKey::Folder { path, .. } | LibraryGroupKey::FolderTrack { path, .. } => {
             format!("{} ({})", path.display(), group.track_count)
         }
-        LibraryGroupKey::Stock { .. } => "Library preset".into(),
+        LibraryGroupKey::CustomFolder { .. } | LibraryGroupKey::Stock { .. } => {
+            "Library preset".into()
+        }
         LibraryGroupKey::Preset { node, .. } => match node {
             LibraryPresetKey::Category(Some(value)) => value.clone(),
             LibraryPresetKey::Album {
@@ -241,10 +243,17 @@ impl FolderBranch {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FolderBinding {
+    Native,
+    Stock(LibraryStockScope),
+    Custom(LibraryCustomFolderScope),
+}
+
 #[derive(Clone)]
 struct FolderQuery {
     panel: Weak<Panel>,
-    scope: Option<LibraryStockScope>,
+    scope: FolderBinding,
     generation: u64,
     revision: u64,
     filter: String,
@@ -255,7 +264,7 @@ impl FolderQuery {
         self.panel.upgrade().filter(|panel| {
             !panel.albums
                 && panel.uses_folders()
-                && panel.stock_scope(panel.preset.get()) == self.scope
+                && panel.folder_binding() == self.scope
                 && panel.generation.get() == self.generation
                 && panel.rendered_revision.get() == Some(self.revision)
                 && panel
@@ -280,23 +289,30 @@ impl FolderQuery {
         let filter = self.filter.clone();
         let revision = self.revision;
         let offset = loading.offset() as usize;
-        let request = if let Some(scope) = self.scope {
-            FileRequest::LibraryStockFolderTracks {
+        let request = match self.scope {
+            FolderBinding::Stock(scope) => FileRequest::LibraryStockFolderTracks {
                 scope,
                 root,
                 path,
                 filter,
                 revision,
                 offset,
-            }
-        } else {
-            FileRequest::LibraryFolderTracks {
+            },
+            FolderBinding::Custom(scope) => FileRequest::LibraryCustomFolderTracks {
+                scope,
                 root,
                 path,
                 filter,
                 revision,
                 offset,
-            }
+            },
+            FolderBinding::Native => FileRequest::LibraryFolderTracks {
+                root,
+                path,
+                filter,
+                revision,
+                offset,
+            },
         };
         let service = panel.service.clone();
         let query = self.clone();
@@ -1054,13 +1070,16 @@ impl Panel {
         {
             return;
         }
-        let scope = if self.albums {
-            None
-        } else {
-            self.stock_scope(self.preset.get())
-        };
-        let key = if let Some(scope) = scope {
+        let active = self.preset.get();
+        let key = if self.albums {
+            key
+        } else if let Some(scope) = self.stock_scope(active) {
             LibraryGroupKey::Stock {
+                scope,
+                node: Box::new(key),
+            }
+        } else if let Some(scope) = self.custom_folder_scope(active) {
+            LibraryGroupKey::CustomFolder {
                 scope,
                 node: Box::new(key),
             }
@@ -1127,7 +1146,7 @@ impl Panel {
         });
     }
 
-    fn custom_shape(&self, view: LibraryViewPreset) -> Option<(u64, usize)> {
+    fn custom_row(&self, view: LibraryViewPreset) -> Option<LibraryCustomPreset> {
         let LibraryViewPreset::Custom(id) = view else {
             return None;
         };
@@ -1135,7 +1154,31 @@ impl Panel {
             .borrow()
             .iter()
             .find(|preset| preset.id == id)
+            .cloned()
+    }
+
+    fn custom_shape(&self, view: LibraryViewPreset) -> Option<(u64, usize)> {
+        self.custom_row(view)
             .map(|preset| (preset.generation, preset.expressions.len()))
+    }
+
+    fn custom_folder_scope(&self, view: LibraryViewPreset) -> Option<LibraryCustomFolderScope> {
+        let row = self.custom_row(view)?;
+        (row.tree == LibraryCustomTree::FolderTree).then_some(LibraryCustomFolderScope {
+            id: row.id,
+            generation: row.generation,
+        })
+    }
+
+    fn folder_binding(&self) -> FolderBinding {
+        let active = self.preset.get();
+        if let Some(scope) = self.custom_folder_scope(active) {
+            FolderBinding::Custom(scope)
+        } else if let Some(scope) = self.stock_scope(active) {
+            FolderBinding::Stock(scope)
+        } else {
+            FolderBinding::Native
+        }
     }
 
     fn stock_row(&self, view: LibraryViewPreset) -> Option<LibraryStockPreset> {
@@ -1166,6 +1209,9 @@ impl Panel {
 
     fn uses_folders(&self) -> bool {
         let view = self.preset.get();
+        if self.custom_folder_scope(view).is_some() {
+            return true;
+        }
         match self.stock_row(view) {
             Some(row) => row.visible && stock::folder_tree(&row),
             None => view == LibraryViewPreset::Folders,
@@ -1173,11 +1219,13 @@ impl Panel {
     }
 
     fn query_shape(&self, view: LibraryViewPreset) -> Option<(u64, usize)> {
-        self.custom_shape(view).or_else(|| {
-            let row = self.stock_row(view)?;
-            (row.tree == LibraryStockTree::TitleFormat)
-                .then_some((row.generation, row.expressions.len()))
-        })
+        if let Some(row) = self.custom_row(view) {
+            return (row.tree == LibraryCustomTree::TitleFormat)
+                .then_some((row.generation, row.expressions.len()));
+        }
+        let row = self.stock_row(view)?;
+        (row.tree == LibraryStockTree::TitleFormat)
+            .then_some((row.generation, row.expressions.len()))
     }
 
     fn view_choices(&self) -> Vec<(LibraryViewPreset, String)> {
@@ -1513,7 +1561,7 @@ impl Panel {
                                 generation,
                                 revision: page.revision,
                                 filter: filter.clone(),
-                                scope: this.stock_scope(this.preset.get()),
+                                scope: this.folder_binding(),
                             },
                         )
                     };
