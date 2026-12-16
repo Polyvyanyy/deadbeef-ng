@@ -1492,6 +1492,14 @@ mod gtk_settings {
         }
     }
 
+    fn valid_custom_sort(expression: &str) -> io::Result<()> {
+        if expression.trim().is_empty() || expression.len() > 4_096 {
+            return Err(error("Enter a title format of 1 to 4096 bytes"));
+        }
+        ddb_core::tf::Program::compile(expression)?;
+        Ok(())
+    }
+
     pub struct Settings {
         path: PathBuf,
         current: Output,
@@ -1754,6 +1762,71 @@ mod gtk_settings {
 
         pub fn load_window_titles(&self) -> io::Result<TitleFormats> {
             Preferences::load(&self.path).map(|prefs| window_titles(&prefs))
+        }
+
+        pub fn status_bar_visible(&self) -> io::Result<bool> {
+            let prefs = Preferences::load(&self.path)?;
+            Ok(prefs
+                .components
+                .get("classic_chrome")
+                .and_then(|values| values.get("status_bar_visible"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true))
+        }
+
+        pub fn save_status_bar_visible(&self, visible: bool) -> io::Result<()> {
+            let mut prefs = Preferences::load(&self.path)?;
+            prefs.set(Some("classic_chrome"), "status_bar_visible", visible.into());
+            prefs.save(&self.path)
+        }
+
+        pub fn load_custom_playlist_sort(
+            &self,
+        ) -> io::Result<ddb_gtk4::files::CustomPlaylistSortSettings> {
+            use ddb_core::SortDirection;
+            use ddb_gtk4::files::CustomPlaylistSortSettings;
+            let prefs = Preferences::load(&self.path)?;
+            let Some(values) = prefs.components.get("classic_chrome") else {
+                return Ok(CustomPlaylistSortSettings::default());
+            };
+            let Some(expression) = values
+                .get("custom_sort_expression")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| valid_custom_sort(value).is_ok())
+            else {
+                return Ok(CustomPlaylistSortSettings::default());
+            };
+            let descending = values
+                .get("custom_sort_descending")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Ok(CustomPlaylistSortSettings {
+                expression: expression.to_owned(),
+                direction: if descending {
+                    SortDirection::Descending
+                } else {
+                    SortDirection::Ascending
+                },
+            })
+        }
+
+        pub fn save_custom_playlist_sort(
+            &self,
+            settings: ddb_gtk4::files::CustomPlaylistSortSettings,
+        ) -> io::Result<()> {
+            valid_custom_sort(&settings.expression)?;
+            let mut prefs = Preferences::load(&self.path)?;
+            prefs.set(
+                Some("classic_chrome"),
+                "custom_sort_expression",
+                settings.expression.into(),
+            );
+            prefs.set(
+                Some("classic_chrome"),
+                "custom_sort_descending",
+                (settings.direction == ddb_core::SortDirection::Descending).into(),
+            );
+            prefs.save(&self.path)
         }
 
         pub fn load_hotkeys(&self) -> io::Result<HotkeysSnapshot> {

@@ -898,6 +898,32 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     return Ok(FileReply::Preferences(Box::new(prefs.load()?)));
                 }
+                FileRequest::StatusBarLoad
+                | FileRequest::StatusBarSave(_)
+                | FileRequest::CustomPlaylistSortLoad
+                | FileRequest::CustomPlaylistSortSave(_) => {
+                    let settings = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    match request {
+                        FileRequest::StatusBarLoad => {
+                            return Ok(FileReply::StatusBarVisible(settings.status_bar_visible()?));
+                        }
+                        FileRequest::StatusBarSave(visible) => {
+                            settings.save_status_bar_visible(visible)?;
+                        }
+                        FileRequest::CustomPlaylistSortLoad => {
+                            return Ok(FileReply::CustomPlaylistSort(
+                                settings.load_custom_playlist_sort()?,
+                            ));
+                        }
+                        FileRequest::CustomPlaylistSortSave(sort) => {
+                            settings.save_custom_playlist_sort(sort)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
                 FileRequest::HotkeysLoad => {
                     let prefs = self
                         .preferences

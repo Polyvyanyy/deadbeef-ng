@@ -30,6 +30,10 @@ pub enum FileRequest {
         tab: PlaylistId,
     },
     OpenPlaylist(PathBuf),
+    StatusBarLoad,
+    StatusBarSave(bool),
+    CustomPlaylistSortLoad,
+    CustomPlaylistSortSave(CustomPlaylistSortSettings),
     /// Replace the ordinary active tab captured before showing the chooser.
     OpenMedia {
         tab: PlaylistId,
@@ -329,9 +333,26 @@ pub struct SaveRequest {
     pub allow_loss: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomPlaylistSortSettings {
+    pub expression: String,
+    pub direction: ddb_core::SortDirection,
+}
+
+impl Default for CustomPlaylistSortSettings {
+    fn default() -> Self {
+        Self {
+            expression: String::new(),
+            direction: ddb_core::SortDirection::Ascending,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum FileReply {
     Done,
+    StatusBarVisible(bool),
+    CustomPlaylistSort(CustomPlaylistSortSettings),
     ActiveLayout(Option<String>),
     PlaylistPickerFolder(Option<PathBuf>),
     Info {
