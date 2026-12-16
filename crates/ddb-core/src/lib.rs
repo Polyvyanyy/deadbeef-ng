@@ -105,6 +105,18 @@ pub const MAX_PLAYLIST_SELECTION_MARKS: usize = 1_000_000;
 /// This is not the limit on ordinary playlist marks in the player.
 pub const MAX_EXPLICIT_PLAYLIST_MARKS: usize = 128;
 
+/// Capacity of the legacy interactive playback queue. This does not cap
+/// internal queue recovery, existing saved queues, or playlist imports.
+pub const MAX_INTERACTIVE_PLAYBACK_QUEUE: usize = 100;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaybackQueueEdit {
+    PlayNext,
+    PlayLater,
+    /// Remove every queued repeat of the requested live occurrences.
+    Remove,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaylistSelectionDisposition {
     RemoveMarked,
@@ -496,6 +508,23 @@ pub trait Control: Send + Sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "checked playlist selection is unavailable",
+        ))
+    }
+    /// Apply a playback queue action to exact visible rows of the active
+    /// ordinary playlist. The caller supplies distinct EntryIds in captured
+    /// view order. Repeated actions may queue the same occurrence again.
+    /// Return the number inserted or removed; zero has no state notification.
+    /// This never starts playback or changes tabs, marks, history or Undo.
+    fn edit_playback_queue(
+        &self,
+        _tab: PlaylistId,
+        _expected_revision: u64,
+        _visible: &[EntryId],
+        _edit: PlaybackQueueEdit,
+    ) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "playlist playback queue actions are unavailable",
         ))
     }
     /// A saved viewport for the exact live playlist revision. This does not

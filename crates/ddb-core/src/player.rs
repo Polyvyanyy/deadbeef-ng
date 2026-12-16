@@ -3085,6 +3085,87 @@ impl Control for Player {
         Ok(())
     }
 
+    fn edit_playback_queue(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        visible: &[EntryId],
+        edit: PlaybackQueueEdit,
+    ) -> io::Result<usize> {
+        if visible.is_empty() || visible.len() > MAX_PLAYLIST_SELECTION_MARKS {
+            return Err(bad("select valid playlist rows for the playback queue"));
+        }
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if state.active != tab {
+            return Err(bad(
+                "the active playlist changed; open its queue action again",
+            ));
+        }
+        let target = state
+            .tabs
+            .get(&tab)
+            .filter(|tab| tab.data.revision == expected_revision)
+            .ok_or_else(|| bad("playlist changed; open its queue action again"))?;
+        if target.smart.is_some() {
+            return Err(bad(
+                "playback queue actions are unavailable for a dynamic playlist",
+            ));
+        }
+        if visible.len() > target.data.entries.len() {
+            return Err(bad("a queued row no longer belongs to this playlist"));
+        }
+        if edit != PlaybackQueueEdit::Remove
+            && visible.len() > MAX_INTERACTIVE_PLAYBACK_QUEUE.saturating_sub(state.queue.len())
+        {
+            return Err(bad("playback queue capacity is 100 entries"));
+        }
+
+        let mut wanted = HashSet::new();
+        wanted
+            .try_reserve(visible.len())
+            .map_err(io::Error::other)?;
+        if visible.iter().copied().any(|id| !wanted.insert(id)) {
+            return Err(bad("playback queue action rows must be distinct"));
+        }
+        let found = target
+            .data
+            .entries
+            .iter()
+            .filter(|row| wanted.contains(&row.id))
+            .take(wanted.len())
+            .count();
+        if found != wanted.len() {
+            return Err(bad("a queued row no longer belongs to this playlist"));
+        }
+
+        let changed = match edit {
+            PlaybackQueueEdit::PlayNext | PlaybackQueueEdit::PlayLater => {
+                state
+                    .queue
+                    .try_reserve(visible.len())
+                    .map_err(io::Error::other)?;
+                if edit == PlaybackQueueEdit::PlayNext {
+                    for id in visible.iter().rev() {
+                        state.queue.push_front(*id);
+                    }
+                } else {
+                    state.queue.extend(visible.iter().copied());
+                }
+                visible.len()
+            }
+            PlaybackQueueEdit::Remove => {
+                let before = state.queue.len();
+                state.queue.retain(|id| !wanted.contains(id));
+                before - state.queue.len()
+            }
+        };
+        if changed != 0 {
+            state.changed();
+        }
+        Ok(changed)
+    }
+
     fn playlist_viewport(
         &self,
         tab: PlaylistId,
@@ -3886,6 +3967,142 @@ mod tests {
         assert_eq!(loaded.tabs[1].selected, edited.tabs[1].selected);
         assert_eq!(loaded.queue, initial.queue);
         assert_eq!(loaded.playhead.status, PlaybackStatus::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_queue_actions_keep_order_repeats_and_exact_same_source_identity() -> io::Result<()> {
+        use PlaybackQueueEdit::*;
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let other = control.snapshot().active.unwrap();
+        let keep = insert_named(&player, other, &["same.flac"])[0];
+        let other_revision = control.snapshot().tabs[0].revision;
+        assert_eq!(
+            control.edit_playback_queue(other, other_revision, &[keep], PlayLater)?,
+            1
+        );
+
+        let tab = player.create_tab("Actual occurrences")?;
+        let ids = insert_named(&player, tab, &["same.flac", "pivot.flac", "same.flac"]);
+        player.set_playlist_rules(tab, true, false)?;
+        player.apply(Command::PlayEntry(ids[2]))?;
+        let epoch = control.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48_000, Some(48_000), true));
+        assert!(player.report_position(epoch, 123));
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[1]],
+        })?;
+        let baseline = control.snapshot();
+        let revision = baseline.tabs[1].revision;
+        let history = player.history();
+        let undo = player.lock().undo.len();
+
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[1], ids[0]], PlayLater)?,
+            2
+        );
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[0], ids[2]], PlayNext)?,
+            2
+        );
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[0]], PlayNext)?,
+            1
+        );
+        assert_eq!(
+            control.snapshot().queue.as_ref(),
+            &[ids[0], ids[0], ids[2], keep, ids[1], ids[0]]
+        );
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[0], ids[1]], Remove)?,
+            4
+        );
+        let after = control.snapshot();
+        assert_eq!(after.queue.as_ref(), &[ids[2], keep]);
+        assert_eq!(after.active, baseline.active);
+        assert_eq!(after.tabs, baseline.tabs);
+        assert_eq!(after.playhead, baseline.playhead);
+        assert_eq!(after.playing, baseline.playing);
+        assert_eq!(player.lock().undo.len(), undo);
+        assert_eq!(player.history().len(), history.len());
+        assert_eq!(player.history()[0].entry.id, history[0].entry.id);
+        assert_eq!(player.history()[0].timestamp, history[0].timestamp);
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[0]], Remove)?,
+            0
+        );
+        assert_eq!(control.snapshot(), after);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_queue_actions_refuse_stale_foreign_duplicate_or_over_budget_atomically(
+    ) -> io::Result<()> {
+        use PlaybackQueueEdit::*;
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let other = control.snapshot().active.unwrap();
+        let foreign = insert_named(&player, other, &["same.flac"])[0];
+        let tab = player.create_tab("Queue candidates")?;
+        let ids = insert_named(&player, tab, &["same.flac", "same.flac"]);
+        player.enqueue(&[ids[0]; MAX_INTERACTIVE_PLAYBACK_QUEUE - 1])?;
+        let before = control.snapshot();
+        let revision = before.tabs[1].revision;
+        for (scope, stamp, rows, action) in [
+            (other, before.tabs[0].revision, &[foreign][..], PlayLater),
+            (tab, revision.wrapping_add(1), &[ids[0]][..], Remove),
+            (tab, revision, &[ids[0], foreign][..], Remove),
+            (tab, revision, &[ids[0], ids[0]][..], Remove),
+            (tab, revision, &ids[..], PlayNext),
+            (tab, revision, &ids[..], PlayLater),
+            (tab, revision, &[][..], Remove),
+        ] {
+            assert!(control
+                .edit_playback_queue(scope, stamp, rows, action)
+                .is_err());
+            assert_eq!(control.snapshot(), before);
+        }
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[1]], PlayNext)?,
+            1
+        );
+        let full = control.snapshot();
+        assert_eq!(full.queue.len(), MAX_INTERACTIVE_PLAYBACK_QUEUE);
+        assert_eq!(full.queue[0], ids[1]);
+        assert!(control
+            .edit_playback_queue(tab, revision, &[ids[1]], PlayLater)
+            .is_err());
+        assert_eq!(control.snapshot(), full);
+
+        // Existing programmatic/saved queues need not be trimmed on load;
+        // removal is still safe when an old queue exceeds the legacy cap.
+        player.enqueue(&[ids[1]])?;
+        assert_eq!(
+            control.edit_playback_queue(tab, revision, &[ids[1]], Remove)?,
+            2
+        );
+        assert!(control.snapshot().queue.iter().all(|&id| id == ids[0]));
+        assert_eq!(
+            control.snapshot().queue.len(),
+            MAX_INTERACTIVE_PLAYBACK_QUEUE - 1
+        );
+
+        let smart = player.create_smart_tab(crate::smart_playlist::Definition::new(
+            "Dynamic",
+            r#"genre HAS "Jazz""#,
+        )?)?;
+        let token = player.smart_tab(smart).unwrap().token;
+        let mut track = ddb_playlist::uri_track("/test/jazz.flac");
+        track.tags.insert("genre".into(), vec!["Jazz".into()]);
+        player.refresh_smart_tab(&token, 1, &[Arc::new(track)])?;
+        let dynamic = control.snapshot();
+        let view = dynamic.tabs.iter().find(|tab| tab.id == smart).unwrap();
+        assert!(control
+            .edit_playback_queue(smart, view.revision, &[view.entries[0].id], PlayLater)
+            .is_err());
+        assert_eq!(control.snapshot(), dynamic);
         Ok(())
     }
 
