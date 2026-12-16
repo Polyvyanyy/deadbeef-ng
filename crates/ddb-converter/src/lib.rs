@@ -1,6 +1,9 @@
 //! Bounded conversion batches and WAVE export.
 #![forbid(unsafe_code)]
 mod preflight;
+mod presets;
+
+pub use presets::{WavPresetBook, WavPresetEntry, WavPresetId};
 
 pub use ddb_dsp::DitherMode;
 use ddb_dsp::IntegerDither;
