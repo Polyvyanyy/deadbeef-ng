@@ -899,6 +899,66 @@ mod gtk_settings {
         Ok(())
     }
 
+    const ROW_PALETTE: &str = "row_palette";
+
+    fn row_palette(prefs: &Preferences) -> ddb_gtk4::files::PlaylistRowsPalette {
+        use ddb_gtk4::files::PlaylistRowsPalette as Palette;
+        let Some(saved) = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(ROW_PALETTE))
+        else {
+            return Palette::ThemeDefault;
+        };
+        let Some(group) = saved.as_array().filter(|items| items.len() == 4) else {
+            return Palette::InvalidSaved;
+        };
+        let values = [
+            group[0].as_str(),
+            group[1].as_str(),
+            group[2].as_str(),
+            group[3].as_str(),
+        ];
+        let [Some(even), Some(odd), Some(text), Some(playing)] = values else {
+            return Palette::InvalidSaved;
+        };
+        match Palette::parse_group(even, odd, text, playing) {
+            Ok(value @ Palette::Custom(_)) => value,
+            _ => Palette::InvalidSaved,
+        }
+    }
+
+    fn store_row_palette(
+        prefs: &mut Preferences,
+        value: ddb_gtk4::files::PlaylistRowsPalette,
+    ) -> io::Result<()> {
+        use ddb_gtk4::files::PlaylistRowsPalette as Palette;
+        match value {
+            Palette::ThemeDefault => {
+                if let Some(settings) = prefs.components.get_mut("appearance") {
+                    settings.remove(ROW_PALETTE);
+                }
+            }
+            Palette::InvalidSaved if row_palette(prefs) == Palette::InvalidSaved => {}
+            Palette::InvalidSaved => return Err(error("Reload changed playlist row colors")),
+            Palette::Custom(colors) => prefs.set(
+                Some("appearance"),
+                ROW_PALETTE,
+                vec![
+                    colors.even_background().canonical_hex(),
+                    colors.odd_background().canonical_hex(),
+                    colors.foreground().canonical_hex(),
+                    colors
+                        .playing_foreground()
+                        .map(|color| color.canonical_hex())
+                        .unwrap_or_default(),
+                ]
+                .into(),
+            ),
+        }
+        Ok(())
+    }
+
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
         let playlist_density = settings
@@ -916,6 +976,7 @@ mod gtk_settings {
             },
             alternating_rows,
             selection_palette: selection_palette(prefs),
+            row_palette: row_palette(prefs),
         }
     }
 
@@ -1406,6 +1467,7 @@ mod gtk_settings {
                 );
             }
             store_selection_palette(&mut prefs, values.appearance.selection_palette)?;
+            store_row_palette(&mut prefs, values.appearance.row_palette)?;
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),

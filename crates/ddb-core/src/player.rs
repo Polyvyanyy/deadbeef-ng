@@ -2535,9 +2535,7 @@ impl Player {
             || path.alsa_route.is_some()
                 && (path.backend != crate::SignalBackend::Alsa || path.wire.is_none())
             || path.dsp.is_some_and(|dsp| {
-                path.wire.is_none_or(|wire| wire.is_passthrough())
-                    || !dsp.submitted.subset_of(dsp.prepared)
-                    || dsp.rack.is_some_and(|rack| !rack.valid())
+                path.wire.is_none_or(|wire| wire.is_passthrough()) || !dsp.valid()
             })
         {
             return false;
@@ -4793,12 +4791,17 @@ mod tests {
         path.dsp.as_mut().unwrap().submitted = bs2b;
         use crate::{SignalDspRack, SignalRackStage::*};
         let rack = SignalDspRack {
-            prepared: [Some(Fir), Some(Bs2b), None, None],
-            submitted: [Some(Bs2b), Some(Fir), None, None],
+            prepared: [Some(Fir), None, None, None],
+            submitted: [Some(Bs2b), None, None, None],
         };
         // A safe future live reorder can be prepared while the old order
         // still owns the last frame confirmed by the callback.
-        path.dsp.as_mut().unwrap().rack = Some(rack);
+        let effects = path.dsp.as_mut().unwrap();
+        effects.rack = Some(rack);
+        effects.prepared = SignalDspStages {
+            fir_convolver: true,
+            ..Default::default()
+        };
         assert!(player.report_signal_path(path.clone()));
         path.dsp.as_mut().unwrap().rack = Some(SignalDspRack {
             submitted: [Some(Bs2b), Some(Bs2b), None, None],

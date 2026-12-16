@@ -290,12 +290,7 @@ impl SignalDspRack {
                     && (stages[..index].contains(&None) || stages[..index].contains(entry))
             })
         }
-        compact_unique(self.prepared)
-            && compact_unique(self.submitted)
-            && self
-                .submitted
-                .iter()
-                .all(|entry| entry.is_none() || self.prepared.contains(entry))
+        compact_unique(self.prepared) && compact_unique(self.submitted)
     }
 }
 
@@ -307,6 +302,28 @@ pub struct SignalDsp {
     pub submitted: SignalDspStages,
     pub replaygain: SignalReplayGain,
     pub rack: Option<SignalDspRack>,
+}
+
+impl SignalDsp {
+    pub(crate) fn valid(self) -> bool {
+        let Some(rack) = self.rack else {
+            return self.submitted.subset_of(self.prepared);
+        };
+        fn matches(order: [Option<SignalRackStage>; 4], flags: SignalDspStages) -> bool {
+            use SignalRackStage::*;
+            order.contains(&Some(ParametricEq)) == flags.parametric_eq
+                && order.contains(&Some(Fir)) == flags.fir_convolver
+                && order.contains(&Some(Bs2b)) == flags.bs2b
+        }
+        // A previous topology can still own the last callback-confirmed
+        // frame. Its evidence must not be rewritten to match the new plan.
+        rack.valid()
+            && matches(rack.prepared, self.prepared)
+            && matches(rack.submitted, self.submitted)
+            && (!self.submitted.pitch_tempo || self.prepared.pitch_tempo)
+            && (!self.submitted.resampler || self.prepared.resampler)
+            && (self.submitted.dither.is_none() || self.submitted.dither == self.prepared.dither)
+    }
 }
 
 /// Observations for one active playback epoch; an absent value is unknown.
