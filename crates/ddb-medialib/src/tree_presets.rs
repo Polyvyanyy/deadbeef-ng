@@ -1,8 +1,10 @@
-//! Built-in artist and genre trees over the existing media index.
+//! Built-in album, artist and genre trees over the existing media index.
 use super::{Arc, BTreeMap, Library, TagMap, Track, TrackKey};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreePreset {
+    /// Album and disc branches start directly at the root.
+    Albums,
     Artists,
     Genres,
 }
@@ -45,6 +47,7 @@ struct Album {
 /// own identity (render as "<?>" if desired); labels are not selection paths.
 pub struct PresetQuery {
     revision: u64,
+    preset: TreePreset,
     entries: BTreeMap<Option<String>, Category>,
 }
 
@@ -53,6 +56,7 @@ impl PresetQuery {
         self.revision
     }
 
+    /// Albums has no visible category level. Start at albums instead.
     pub fn categories(
         &self,
         offset: usize,
@@ -60,11 +64,13 @@ impl PresetQuery {
     ) -> impl Iterator<Item = (&Option<String>, usize)> {
         self.entries
             .values()
+            .filter(move |_| self.preset != TreePreset::Albums)
             .skip(offset)
             .take(limit)
             .map(|group| (&group.label, group.track_count))
     }
 
+    /// Use category None for the root of the Albums preset.
     pub fn albums<'a>(
         &'a self,
         category: &Option<String>,
@@ -96,6 +102,7 @@ impl PresetQuery {
 
     pub fn selection(&self, key: &PresetKey) -> Vec<Arc<Track>> {
         match key {
+            PresetKey::Category(_) if self.preset == TreePreset::Albums => Vec::new(),
             PresetKey::Category(category) => self
                 .entries
                 .get(&fold(category))
@@ -128,14 +135,16 @@ impl PresetQuery {
 }
 
 impl Library {
-    /// Query a two-level built-in preset, with individually addressable track
-    /// leaves. This does not rescan files or change the smart or flat views.
+    /// Query a built-in tree with individually addressable track leaves.
+    /// Albums starts at the album level; Artists and Genres have a parent
+    /// category level. No files are rescanned and other views are unaffected.
     pub fn query_preset(&self, preset: TreePreset, words: &str) -> PresetQuery {
         let mut entries = BTreeMap::<Option<String>, Category>::new();
         for file in self.matching_files(words) {
             let tags = &file.tags;
             let artist = album_artist(tags);
             let label = match preset {
+                TreePreset::Albums => None,
                 TreePreset::Artists => artist.clone(),
                 TreePreset::Genres => first_values(tags, &["genre"]),
             };
@@ -166,6 +175,7 @@ impl Library {
         }
         PresetQuery {
             revision: self.revision(),
+            preset,
             entries,
         }
     }
@@ -240,4 +250,100 @@ fn track_order(track: &Track) -> (Option<u64>, String) {
         .unwrap_or_default()
         .to_ascii_lowercase();
     (number, title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{File, RootIndex, TrackRange};
+
+    fn indexed(uri: &str, artist: &str, disc: &str, number: &str, start: u64) -> File {
+        File::new(
+            uri.into(),
+            Track {
+                key: TrackKey {
+                    uri: uri.into(),
+                    stream: None,
+                    range: TrackRange {
+                        start,
+                        end: Some(start + 40),
+                    },
+                },
+                sample_rate: Some(44_100),
+                tags: [
+                    ("album", "Shared"),
+                    ("albumartist", artist),
+                    ("disc", disc),
+                    ("tracknumber", number),
+                    ("title", "Same Title"),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.into(), vec![value.into()]))
+                .collect(),
+                cue: None,
+            },
+        )
+    }
+
+    #[test]
+    fn albums_starts_at_distinct_album_discs_and_selects_exact_filtered_ranges() {
+        let library = Library {
+            files: BTreeMap::from([(
+                "/synthetic".into(),
+                RootIndex::Legacy(vec![
+                    indexed("/synthetic/image.flac", "Aster", "1", "10/12", 0),
+                    indexed("/synthetic/image.flac", "ASTER", "1", "2/12", 40),
+                    indexed("/synthetic/disc-two.flac", "Aster", "2", "1", 0),
+                    indexed("/synthetic/birch.flac", "Birch", "1", "1", 0),
+                ]),
+            )]),
+            revision: 9,
+            ..Library::default()
+        };
+
+        let query = library.query_preset(TreePreset::Albums, "shared");
+        assert_eq!(query.revision(), 9);
+        assert!(query.categories(0, 10).next().is_none());
+        assert!(query.selection(&PresetKey::Category(None)).is_empty());
+        let albums = query.albums(&None, 0, 10).collect::<Vec<_>>();
+        assert_eq!(albums.len(), 3);
+        let expected = [("Aster", "1", 2), ("Aster", "2", 1), ("Birch", "1", 1)];
+        for ((album, tracks), (artist, disc, count)) in albums.iter().zip(expected) {
+            assert_eq!(album.artist.as_deref(), Some(artist));
+            assert_eq!(album.disc.as_deref(), Some(disc));
+            assert_eq!(album.title.as_deref(), Some("Shared"));
+            assert_eq!(*tracks, count);
+        }
+        assert_eq!(query.albums(&None, 1, 1).collect::<Vec<_>>(), [albums[1]]);
+        assert!(query.albums(&Some("Aster".into()), 0, 10).next().is_none());
+
+        let first_album = albums[0].0;
+        let album_selection = PresetKey::Album {
+            category: None,
+            album: first_album.clone(),
+        };
+        let selected = query.selection(&album_selection);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].key.uri, selected[1].key.uri);
+        assert_eq!(selected[0].key.range.start, 40);
+        assert_eq!(selected[1].key.range.start, 0);
+        let first_leaf = query.tracks(&None, first_album, 0, 1).next().unwrap();
+        let track_selection = PresetKey::Track {
+            category: None,
+            album: first_album.clone(),
+            track: first_leaf.key.clone(),
+        };
+        assert_eq!(query.selection(&track_selection), [Arc::clone(first_leaf)]);
+        assert!(query
+            .selection(&PresetKey::Track {
+                category: None,
+                album: albums[1].0.clone(),
+                track: first_leaf.key.clone(),
+            })
+            .is_empty());
+
+        let filtered = library.query_preset(TreePreset::Albums, "BIRCH shared");
+        assert_eq!(filtered.albums(&None, 0, 10).collect::<Vec<_>>(), [albums[2]]);
+        assert!(filtered.selection(&track_selection).is_empty());
+    }
 }
