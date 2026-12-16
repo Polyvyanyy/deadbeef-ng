@@ -2317,6 +2317,7 @@ mod tests {
             let tree = selection.model().and_downcast::<gtk::TreeListModel>()?;
             Some((selection, tree))
         };
+        #[track_caller]
         fn settle(mut ready: impl FnMut() -> bool) {
             let context = glib::MainContext::default();
             let end = Instant::now() + Duration::from_secs(8);
@@ -2331,7 +2332,21 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(3));
             }
         }
-        settle(|| picker.selected() == 1 && results().is_some_and(|(_, tree)| tree.n_items() == 1));
+        // A one-row root can still contain the non-expandable Loading marker.
+        // Wait for the actual scoped category before issuing the expand action.
+        let aster = LibraryPresetKey::Category(Some("Aster".into()));
+        settle(|| {
+            picker.selected() == 1
+                && results().is_some_and(|(_, tree)| {
+                    tree.n_items() == 1
+                        && tree.row(0).is_some_and(|row| {
+                            row.is_expandable()
+                                && row.item().and_downcast::<glib::BoxedAnyObject>().is_some_and(
+                                    |item| matches!(&*item.borrow::<PresetRow>(), PresetRow::Node(node, _) if node.key == aster),
+                                )
+                        })
+                })
+        });
         assert!(!probe.artists_child_started.load(Ordering::Acquire));
         let (_, artists) = results().unwrap();
         artists.row(0).unwrap().set_expanded(true);
