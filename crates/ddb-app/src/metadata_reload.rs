@@ -1,0 +1,459 @@
+//! Refresh exact playlist rows from whole local FLAC or DSF files, without writing media.
+use ddb_core::{Control, CueSourceStamp, Player, MAX_EXPLICIT_PLAYLIST_MARKS};
+use ddb_gtk4::files::TrackMetadataReloadTarget;
+use ddb_plugin_api::{EntryId, TagMap, Track};
+use ddb_vfs::GuardedLocalDirectory;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+const MAX_READ_BYTES_PER_SOURCE: usize = 16 * 1024 * 1024;
+const MAX_BATCH_TAG_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum NativeFormat {
+    Flac,
+    Dsf,
+}
+
+impl NativeFormat {
+    fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("flac") {
+            Some(Self::Flac)
+        } else if ext.eq_ignore_ascii_case("dsf") {
+            Some(Self::Dsf)
+        } else {
+            None
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Flac => b"fLaC",
+            Self::Dsf => b"DSD ",
+        }
+    }
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Reload Metadata needs whole local FLAC or DSF files, not streams or subtracks",
+    )
+}
+
+fn changed() -> io::Error {
+    io::Error::other("The playlist or local source changed; select the tracks and reload again")
+}
+
+struct Row {
+    entry: EntryId,
+    track: Arc<Track>,
+    path: PathBuf,
+    format: NativeFormat,
+}
+
+fn source_path(track: &Track) -> io::Result<(PathBuf, NativeFormat)> {
+    if track.cue.is_some() || track.key.stream.is_some() || track.key.range != Default::default() {
+        return Err(unsupported());
+    }
+    let path = ddb_vfs::local_path(&track.key.uri).map_err(|_| unsupported())?;
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(unsupported());
+    }
+    let format = NativeFormat::from_path(&path).ok_or_else(unsupported)?;
+    Ok((path, format))
+}
+
+fn rows(player: &Player, target: &TrackMetadataReloadTarget) -> io::Result<Vec<Row>> {
+    if target.tracks.is_empty() || target.tracks.len() > MAX_EXPLICIT_PLAYLIST_MARKS {
+        return Err(io::Error::other(format!(
+            "Mark 1–{MAX_EXPLICIT_PLAYLIST_MARKS} whole local FLAC or DSF tracks"
+        )));
+    }
+    let snapshot = player.snapshot();
+    if snapshot.active != Some(target.tab) || player.smart_definition(target.tab).is_some() {
+        return Err(changed());
+    }
+    let tab = snapshot
+        .tabs
+        .iter()
+        .find(|tab| tab.id == target.tab && tab.revision == target.revision)
+        .ok_or_else(changed)?;
+    let mut requested: HashMap<_, _> = target
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(position, row)| (row.entry, (position, &row.key)))
+        .collect();
+    if requested.len() != target.tracks.len()
+        || tab
+            .selected
+            .iter()
+            .filter(|id| requested.contains_key(*id))
+            .count()
+            != requested.len()
+    {
+        return Err(changed());
+    }
+    let mut resolved: Vec<Option<Row>> = (0..requested.len()).map(|_| None).collect();
+    for row in tab.entries.iter() {
+        if let Some((position, key)) = requested.remove(&row.id) {
+            if &row.track.key != key {
+                return Err(changed());
+            }
+            let (path, format) = source_path(&row.track)?;
+            resolved[position] = Some(Row {
+                entry: row.id,
+                track: row.track.clone(),
+                path,
+                format,
+            });
+            if requested.is_empty() {
+                break;
+            }
+        }
+    }
+    resolved
+        .into_iter()
+        .map(|row| row.ok_or_else(changed))
+        .collect()
+}
+
+/// Lightweight check for the context menu; no file is opened until activation.
+pub(crate) fn can_reload(player: &Player, target: &TrackMetadataReloadTarget) -> bool {
+    rows(player, target).is_ok()
+}
+
+struct Source {
+    parent_id: (u64, u64),
+    handle: File,
+    stamp: CueSourceStamp,
+    tags: TagMap,
+    source_rate: u32,
+}
+
+fn parent(path: &Path) -> io::Result<GuardedLocalDirectory> {
+    GuardedLocalDirectory::open_absolute(path.parent().ok_or_else(unsupported)?)
+}
+
+impl Source {
+    fn read(path: &Path, format: NativeFormat) -> io::Result<Self> {
+        let directory = parent(path)?;
+        let mut handle = directory.open_regular(path.file_name().ok_or_else(unsupported)?)?;
+        let stamp = CueSourceStamp::from_open_metadata(&handle.metadata()?)?;
+        let mut magic = [0; 4];
+        handle.read_exact(&mut magic)?;
+        if &magic != format.magic() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The file is not native FLAC or DSF as named",
+            ));
+        }
+        handle.rewind()?;
+        let disk = ddb_tags::read(
+            ReadBudget {
+                handle: &mut handle,
+                remaining: MAX_READ_BYTES_PER_SOURCE,
+            },
+            &ddb_tags::Options::default(),
+        )?;
+        let source_rate = disk
+            .sample_rate
+            .filter(|rate| *rate > 0 && disk.channels.is_some_and(|channels| channels > 0))
+            .ok_or_else(|| io::Error::other("The file has no valid audio properties"))?;
+        let source = Self {
+            parent_id: directory.identity()?,
+            handle,
+            stamp,
+            tags: disk.tags,
+            source_rate,
+        };
+        source.recheck(path)?;
+        Ok(source)
+    }
+
+    fn recheck(&self, path: &Path) -> io::Result<()> {
+        if CueSourceStamp::from_open_metadata(&self.handle.metadata()?)? != self.stamp {
+            return Err(changed());
+        }
+        let directory = parent(path)?;
+        if directory.identity()? != self.parent_id {
+            return Err(changed());
+        }
+        let named = directory.open_regular(path.file_name().ok_or_else(unsupported)?)?;
+        if CueSourceStamp::from_open_metadata(&named.metadata()?)? != self.stamp {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+struct ReadBudget<'a> {
+    handle: &'a mut File,
+    remaining: usize,
+}
+impl Read for ReadBudget<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let len = self.remaining.min(out.len());
+        if len == 0 {
+            return Err(io::Error::other("Metadata exceeds the per-file read limit"));
+        }
+        let read = self.handle.read(&mut out[..len])?;
+        self.remaining -= read;
+        Ok(read)
+    }
+}
+impl Seek for ReadBudget<'_> {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        self.handle.seek(target)
+    }
+}
+
+fn track_tags(track: &Track, source: &Source) -> io::Result<TagMap> {
+    if track
+        .sample_rate
+        .is_some_and(|rate| rate != source.source_rate)
+    {
+        return Err(changed());
+    }
+    let mut tags = source.tags.clone();
+    // Importers also store source duration as display facts on playlist rows.
+    // Do not let the metadata reload erase them with an absent on-disk field.
+    for key in ["duration", "duration_ms"] {
+        if let Some(values) = track.tags.get(key) {
+            tags.entry(key.into()).or_insert_with(|| values.clone());
+        }
+    }
+    Ok(tags)
+}
+
+fn tag_size(tags: &TagMap) -> usize {
+    tags.iter().fold(0usize, |bytes, (key, values)| {
+        values.iter().fold(
+            bytes.saturating_add(64).saturating_add(key.len()),
+            |bytes, value| bytes.saturating_add(32).saturating_add(value.len()),
+        )
+    })
+}
+
+pub(crate) fn reload(player: &Player, target: &TrackMetadataReloadTarget) -> io::Result<usize> {
+    let mut sources = BTreeMap::<PathBuf, Source>::new();
+    let mut updates = Vec::with_capacity(target.tracks.len().min(MAX_EXPLICIT_PLAYLIST_MARKS));
+    let mut remaining_tags = MAX_BATCH_TAG_BYTES;
+    for row in rows(player, target)? {
+        let source = match sources.entry(row.path) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let opened = Source::read(entry.key(), row.format)?;
+                entry.insert(opened)
+            }
+        };
+        let tags = track_tags(&row.track, source)?;
+        remaining_tags = remaining_tags
+            .checked_sub(tag_size(&tags))
+            .ok_or_else(|| io::Error::other("The selected metadata exceeds the batch limit"))?;
+        updates.push((row.entry, row.track, tags));
+    }
+    // Do not refresh the playlist until all reads completed and the original
+    // descriptors still match their guarded names. Never write audio files.
+    for (path, source) in &sources {
+        source.recheck(path)?;
+    }
+    player.refresh_tags_for_entries_checked(target.tab, target.revision, &updates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ddb_core::Command;
+    use ddb_gtk4::files::TrackActionTarget;
+    use std::fs;
+
+    fn flac() -> Vec<u8> {
+        let mut stream = [0; 34];
+        stream[..4].copy_from_slice(&[0, 16, 0, 16]);
+        stream[10..18].copy_from_slice(&((44_100_u64 << 44) | (15 << 36) | 16).to_be_bytes());
+        let mut file = b"fLaC\0\0\0\x22".to_vec();
+        file.extend(stream);
+        let mut text = Vec::new();
+        let mut put = |value: &[u8]| {
+            text.extend((value.len() as u32).to_le_bytes());
+            text.extend(value);
+        };
+        put(b"Synthetic metadata");
+        text.extend(3_u32.to_le_bytes());
+        for value in [
+            b"TITLE=Updated".as_slice(),
+            b"ARTIST=First",
+            b"ARTIST=Second",
+        ] {
+            text.extend((value.len() as u32).to_le_bytes());
+            text.extend(value);
+        }
+        file.push(0x84);
+        file.extend(&((text.len() as u32).to_be_bytes()[1..]));
+        file.extend(text);
+        file
+    }
+
+    fn untagged_dsf() -> Vec<u8> {
+        let len = 92 + 2 * 4096;
+        let mut file = vec![0; len];
+        file[..4].copy_from_slice(b"DSD ");
+        file[4..12].copy_from_slice(&28_u64.to_le_bytes());
+        file[12..20].copy_from_slice(&(len as u64).to_le_bytes());
+        file[28..32].copy_from_slice(b"fmt ");
+        file[32..40].copy_from_slice(&52_u64.to_le_bytes());
+        file[40..44].copy_from_slice(&1_u32.to_le_bytes());
+        file[48..52].copy_from_slice(&2_u32.to_le_bytes());
+        file[52..56].copy_from_slice(&2_u32.to_le_bytes());
+        file[56..60].copy_from_slice(&2_822_400_u32.to_le_bytes());
+        file[60..64].copy_from_slice(&1_u32.to_le_bytes());
+        file[64..72].copy_from_slice(&32768_u64.to_le_bytes());
+        file[72..76].copy_from_slice(&4096_u32.to_le_bytes());
+        file[80..84].copy_from_slice(b"data");
+        file[84..92].copy_from_slice(&8204_u64.to_le_bytes());
+        file[92..].fill(0x69);
+        file
+    }
+
+    fn row(path: &Path, rate: u32) -> Track {
+        let mut track = ddb_playlist::uri_track(path.to_str().unwrap());
+        track.sample_rate = Some(rate);
+        track.tags = TagMap::from([
+            ("title".into(), vec!["Cached".into()]),
+            ("comment".into(), vec!["Removed externally".into()]),
+            ("duration".into(), vec!["3".into()]),
+            ("duration_ms".into(), vec!["3456".into()]),
+        ]);
+        track
+    }
+
+    fn mark(
+        player: &Player,
+        tracks: Vec<Track>,
+        which: &[usize],
+    ) -> io::Result<TrackMetadataReloadTarget> {
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks,
+        })?;
+        let before = player.snapshot();
+        let rows = &before.tabs[0].entries;
+        let tracks: Vec<_> = which
+            .iter()
+            .map(|&index| TrackActionTarget {
+                entry: rows[index].id,
+                key: rows[index].track.key.clone(),
+            })
+            .collect();
+        player.apply(Command::Select {
+            tab,
+            entries: tracks.iter().map(|row| row.entry).collect(),
+        })?;
+        Ok(TrackMetadataReloadTarget {
+            tab,
+            revision: player.snapshot().tabs[0].revision,
+            tracks,
+        })
+    }
+
+    #[test]
+    fn refresh_exact_duplicates_and_valid_empty_dsf_without_touching_source() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let flac_path = root.join("record.FLAC");
+        let dsf_path = root.join("record.dsf");
+        let flac = flac();
+        let dsf = untagged_dsf();
+        fs::write(&flac_path, &flac)?;
+        fs::write(&dsf_path, &dsf)?;
+        let stamps = [&flac_path, &dsf_path]
+            .map(|path| CueSourceStamp::from_open_metadata(&fs::metadata(path).unwrap()).unwrap());
+        let a = row(&flac_path, 44_100);
+        let b = row(&dsf_path, 2_822_400);
+        let player = Player::new();
+        let target = mark(&player, vec![a.clone(), a.clone(), b, a], &[0, 1, 2])?;
+        let before = player.snapshot();
+        assert!(can_reload(&player, &target));
+        assert_eq!(reload(&player, &target)?, 3);
+        let after = player.snapshot();
+        assert_eq!(before.playhead, after.playhead);
+        assert_eq!(before.queue, after.queue);
+        assert_eq!(before.tabs[0].selected, after.tabs[0].selected);
+        let rows = &after.tabs[0].entries;
+        for index in 0..2 {
+            let actual = &rows[index].track;
+            assert_eq!(actual.tags["title"], ["Updated"]);
+            assert_eq!(actual.tags["artist"], ["First", "Second"]);
+            assert!(!actual.tags.contains_key("comment"));
+            assert_eq!(actual.tags["duration"], ["3"]);
+            assert_eq!(actual.sample_rate, Some(44_100));
+        }
+        assert_eq!(
+            rows[2].track.tags,
+            TagMap::from([
+                ("duration".into(), vec!["3".into()]),
+                ("duration_ms".into(), vec!["3456".into()])
+            ])
+        );
+        assert_eq!(rows[3], before.tabs[0].entries[3]);
+        assert_eq!(fs::read(&flac_path)?, flac);
+        assert_eq!(fs::read(&dsf_path)?, dsf);
+        for (path, stamp) in [&flac_path, &dsf_path].into_iter().zip(stamps) {
+            assert_eq!(
+                CueSourceStamp::from_open_metadata(&fs::metadata(path)?)?,
+                stamp
+            );
+        }
+        assert!(reload(&player, &target).is_err());
+        assert_eq!(player.snapshot(), after);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_full_batch_when_a_source_is_malformed_or_alias_only() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let good = root.join("good.flac");
+        let bad = root.join("bad.dsf");
+        let link = root.join("link.flac");
+        fs::write(&good, flac())?;
+        fs::write(&bad, b"DSD \0\0")?;
+        std::os::unix::fs::symlink(&good, &link)?;
+        for invalid in [row(&bad, 2_822_400), row(&link, 44_100)] {
+            let player = Player::new();
+            let target = mark(&player, vec![row(&good, 44_100), invalid], &[0, 1])?;
+            let before = player.snapshot();
+            assert!(reload(&player, &target).is_err());
+            assert_eq!(player.snapshot(), before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_refuses_a_source_replaced_between_loading_and_commit() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let path = root.join("source.dsf");
+        let move_to = root.join("original.dsf");
+        let fixture = untagged_dsf();
+        fs::write(&path, &fixture)?;
+        let source = Source::read(&path, NativeFormat::Dsf)?;
+        fs::rename(&path, move_to)?;
+        fs::write(&path, fixture)?;
+        assert!(source.recheck(&path).is_err());
+        Ok(())
+    }
+}
