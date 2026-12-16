@@ -100,6 +100,48 @@ fn has_queue_marker(widget: &gtk::Widget, title: &str, positions: &str) -> bool 
     }) == 1
 }
 
+fn find_mapped(root: &gtk::Widget, matches: &impl Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+    if root.is_mapped() && matches(root) {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child.take() {
+        child = widget.next_sibling();
+        if let Some(found) = find_mapped(&widget, matches) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn check_status_column_alignment(pane: &PlaylistPane, view: &gtk::Widget) {
+    let panel = pane.widget.upcast_ref::<gtk::Widget>();
+    let header = find_mapped(panel, &|w| w.has_css_class("ddb-playlist-header")).unwrap();
+    let row = find_mapped(view, &|w| {
+        w.has_css_class("ddb-track-cells") && has_label(w, "First by A")
+    })
+    .unwrap();
+    let status = row.first_child().unwrap();
+    assert!(status.has_css_class("ddb-playback-cell"));
+    assert!(status.property::<bool>("hexpand-set"));
+    assert!(!status.property::<bool>("hexpand"));
+    let queue_label = status.last_child().and_downcast::<gtk::Label>().unwrap();
+    assert_eq!(
+        queue_label.property::<gtk::pango::EllipsizeMode>("ellipsize"),
+        gtk::pango::EllipsizeMode::End,
+    );
+    let next_header = header.first_child().unwrap().next_sibling().unwrap();
+    let next_cell = status.next_sibling().unwrap();
+    await_gtk(|| {
+        next_header
+            .compute_bounds(panel)
+            .zip(next_cell.compute_bounds(panel))
+            .is_some_and(|(header, cell)| {
+                header.width() > 0.0 && cell.width() > 0.0 && (header.x() - cell.x()).abs() <= 8.0
+            })
+    });
+}
+
 #[test]
 fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     if std::env::var_os("DDB_TEST_GTK").is_none() {
@@ -149,6 +191,7 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     source.replace_named(first_tab.clone(), "Small");
     await_gtk(|| model.n_items() == 5 && has_label(&view, "Second by B"));
     assert!(has_label(&view, "Live · 2 tracks"));
+    check_status_column_alignment(&pane, &view);
     let marker_count =
         || count_matching(&view, &|widget| widget.has_css_class("ddb-current-track"));
     let expected_current = || {
@@ -163,6 +206,7 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
         has_queue_marker(&view, "First by A", "(1,3)")
             && has_queue_marker(&view, "Second by B", "(2)")
     });
+    check_status_column_alignment(&pane, &view);
     assert_eq!(marker_count(), 0, "the queue does not make a track current");
     assert_eq!(pane.materialized_rows(), before_play);
     let mut head = Playhead {
@@ -174,6 +218,7 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     await_gtk(|| markers(&view, "media-playback-start-symbolic") == 1 && marker_count() == 1);
     assert!(has_queue_marker(&view, "First by A", "(1,3)"));
     assert!(!has_queue_marker(&view, "Second by B", "(2)"));
+    check_status_column_alignment(&pane, &view);
     head.position_frames = 8_000;
     head.status = PlaybackStatus::Paused;
     source.reflect_playhead(&head);

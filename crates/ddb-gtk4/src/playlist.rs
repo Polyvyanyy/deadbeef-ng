@@ -957,6 +957,9 @@ fn column_label(column: &Column) -> gtk::Label {
 
 fn playback_cell(column: &Column) -> gtk::Box {
     let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    // The active child fills this cell, but must not make the column itself
+    // expand when its header and other rows keep the configured width.
+    cell.set_hexpand(column.expand);
     cell.add_css_class("ddb-playback-cell");
     let icon = gtk::Image::builder()
         .pixel_size(16)
