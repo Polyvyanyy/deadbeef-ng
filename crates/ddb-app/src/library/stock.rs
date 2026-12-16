@@ -1,15 +1,23 @@
 //! Durable overlays for the four shipped library query slots.
+use super::{custom, lock, MediaLibrary};
 use ddb_core::{
     config::Preferences,
     tf::{ContextInput, Program},
+    Player,
 };
-use ddb_gtk4::files::LibraryViewPreset as View;
-use ddb_medialib::{CustomPreset, MAX_CUSTOM_LEVELS};
+use ddb_gtk4::files::{
+    LibraryFolderTrack, LibraryGroupKey, LibraryPresetKey, LibraryPresetNode,
+    LibraryStockCatalog as UiCatalog, LibraryStockEdit as UiEdit, LibraryStockPreset as UiPreset,
+    LibraryStockScope as Scope, LibraryStockTree as UiTree, LibraryViewPreset as View,
+};
+use ddb_medialib::{CustomKey, CustomPath, CustomPreset, CustomQuery, Library, MAX_CUSTOM_LEVELS};
+use ddb_plugin_api::Track;
 use serde_json::{json, Value};
-use std::{collections::HashSet, io};
+use std::{collections::HashSet, io, path::Path, sync::Arc};
 
 const COMPONENT: &str = "medialib";
 const CATALOG: &str = "stock_query_overlays";
+const ACTIVE_VIEW: &str = "tree_preset";
 const VERSION: u64 = 1;
 const FOLDER_MARKER: &str = "%folder_tree%";
 const FOLDER_DEFAULT_LEAF: &str = "[%tracknumber%. ]%title%";
@@ -539,6 +547,339 @@ fn stale() -> io::Error {
     io::Error::other("Stock library query presets changed; refresh them and try again")
 }
 
+/// Prefer Folders if present, then the first remaining stock row. An
+/// independent valid custom preset can keep the chooser usable with no stock.
+pub(super) fn fallback_view(prefs: &Preferences) -> Option<View> {
+    let catalog = Catalog::load(prefs).ok()?;
+    fallback(&catalog, prefs)
+}
+
+fn fallback(catalog: &Catalog, prefs: &Preferences) -> Option<View> {
+    catalog
+        .visible(Slot::Folders)
+        .or_else(|| catalog.rows().iter().find(|row| row.visible))
+        .map(|row| row.slot.view())
+        .or_else(|| custom::first_custom_view(prefs))
+}
+
+pub(super) fn can_use_view(prefs: &Preferences, view: View) -> io::Result<()> {
+    if let Some(slot) = Slot::from_view(view) {
+        Catalog::load(prefs)?.visible(slot).ok_or_else(stale)?;
+    }
+    Ok(())
+}
+
+fn slot(view: View) -> io::Result<Slot> {
+    Slot::from_view(view).ok_or_else(|| invalid("This is not a shipped library preset"))
+}
+
+fn unavailable_folder_recipe() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Custom folder captions and sorting are not available yet; use the shipped folder recipe",
+    )
+}
+
+fn ui_catalog(catalog: &Catalog) -> UiCatalog {
+    UiCatalog {
+        revision: catalog.revision,
+        rows: catalog
+            .rows()
+            .iter()
+            .map(|row| UiPreset {
+                view: row.slot.view(),
+                generation: row.generation,
+                name: row.name.clone(),
+                expressions: row.recipe.expressions(),
+                visible: row.visible,
+                tree: match &row.recipe {
+                    Recipe::NativeDefault(source) => UiTree::Native(source.view()),
+                    Recipe::TitleFormat(_) => UiTree::TitleFormat,
+                    Recipe::FolderTree(_) => UiTree::FolderTree,
+                },
+            })
+            .collect(),
+    }
+}
+
+fn edit_prefs(path: &Path, revision: u64, edit: UiEdit) -> io::Result<UiCatalog> {
+    let previous = Preferences::load(path)?;
+    let saved = Catalog::load(&previous)?;
+    saved.check_revision(revision)?;
+    let edit = match edit {
+        UiEdit::Replace {
+            view,
+            generation,
+            name,
+            expressions,
+        } => Edit::Replace {
+            slot: slot(view)?,
+            generation,
+            name,
+            expressions,
+        },
+        UiEdit::Remove { view, generation } => Edit::Remove {
+            slot: slot(view)?,
+            generation,
+        },
+        UiEdit::RestoreDefault { view, generation } => Edit::RestoreDefault {
+            slot: slot(view)?,
+            generation,
+        },
+        UiEdit::Reorder { rows } => {
+            if rows.len() != saved.rows().len() {
+                return Err(stale());
+            }
+            let slots = rows
+                .into_iter()
+                .map(|(view, generation)| {
+                    let slot = slot(view)?;
+                    saved.exact(slot, generation)?;
+                    Ok(slot)
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            Edit::Reorder { slots }
+        }
+        UiEdit::Duplicate {
+            view,
+            generation,
+            name,
+        } => {
+            let draft = saved.duplicate(revision, slot(view)?, generation, name)?;
+            if matches!(
+                draft.recipe,
+                Recipe::FolderTree(_) | Recipe::NativeDefault(Slot::Folders)
+            ) {
+                return Err(unavailable_folder_recipe());
+            }
+            let mut next = previous.clone();
+            custom::append_custom_duplicate(&mut next, draft.name, draft.recipe.expressions())?;
+            custom::save_checked(path, &previous, &next)?;
+            return Ok(ui_catalog(&saved));
+        }
+        UiEdit::ResetAll => Edit::ResetAll,
+    };
+    let Some(next_catalog) = saved.apply(revision, edit)? else {
+        return Ok(ui_catalog(&saved));
+    };
+    if next_catalog
+        .rows()
+        .iter()
+        .any(|row| row.visible && matches!(row.recipe, Recipe::FolderTree(_)))
+    {
+        return Err(unavailable_folder_recipe());
+    }
+    let names = custom::custom_names(&previous)?;
+    if next_catalog.rows().iter().any(|row| {
+        row.visible
+            && names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&row.name))
+    }) {
+        return Err(invalid("Duplicate library query preset name"));
+    }
+    let available = fallback(&next_catalog, &previous)
+        .ok_or_else(|| invalid("Keep at least one visible library query preset"))?;
+    let mut next = previous.clone();
+    next_catalog.store(&mut next);
+    if Slot::from_view(custom::parse_view(&previous))
+        .is_some_and(|slot| next_catalog.visible(slot).is_none())
+    {
+        next.set(Some(COMPONENT), ACTIVE_VIEW, custom::view_value(available));
+    }
+    custom::save_checked(path, &previous, &next)?;
+    Ok(ui_catalog(&next_catalog))
+}
+
+impl MediaLibrary {
+    pub(crate) fn stock_catalog(&self) -> io::Result<UiCatalog> {
+        let _guard = lock(&self.custom_access);
+        Catalog::load(&Preferences::load(&self.paths.preferences)?)
+            .map(|catalog| ui_catalog(&catalog))
+    }
+
+    pub(crate) fn edit_stock_catalog(&self, revision: u64, edit: UiEdit) -> io::Result<UiCatalog> {
+        let _guard = lock(&self.custom_access);
+        edit_prefs(&self.paths.preferences, revision, edit)
+    }
+
+    /// Old default-only callers did not publish a generation. They may use
+    /// an unchanged native recipe, but cannot replay rows after edit or reset.
+    pub(crate) fn check_unscoped_stock(&self, view: View) -> io::Result<()> {
+        if let Some(slot) = Slot::from_view(view) {
+            let row = self.stock_row(Scope {
+                view,
+                generation: 1,
+            })?;
+            if row.recipe != Recipe::NativeDefault(slot) {
+                return Err(stale());
+            }
+        }
+        Ok(())
+    }
+
+    fn load_stock_row(&self, scope: Scope) -> io::Result<Row> {
+        let prefs = Preferences::load(&self.paths.preferences)?;
+        let catalog = Catalog::load(&prefs)?;
+        catalog
+            .visible(slot(scope.view)?)
+            .filter(|row| row.generation == scope.generation)
+            .cloned()
+            .ok_or_else(stale)
+    }
+
+    fn stock_row(&self, scope: Scope) -> io::Result<Row> {
+        let _guard = lock(&self.custom_access);
+        self.load_stock_row(scope)
+    }
+
+    fn with_stock_row<T>(&self, row: &Row, run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let _guard = lock(&self.custom_access);
+        let scope = Scope {
+            view: row.slot.view(),
+            generation: row.generation,
+        };
+        if self.load_stock_row(scope)? != *row {
+            return Err(stale());
+        }
+        run()
+    }
+
+    fn stock_tree_query(
+        &self,
+        index: &Arc<Library>,
+        row: &Row,
+        filter: &str,
+    ) -> io::Result<Arc<CustomQuery>> {
+        let Recipe::TitleFormat(levels) = &row.recipe else {
+            return Err(invalid("This library preset has no title-format tree"));
+        };
+        let definition = CustomPreset::new("Shipped library overlay", levels.clone())?;
+        let key = custom::QueryOwner::Stock(row.slot);
+        if let Some(query) =
+            self.cached_custom_tree(index, key, row.generation, &definition, filter)
+        {
+            return Ok(query);
+        }
+        let programs = row.recipe.programs()?;
+        let query = Arc::new(index.query_custom(&definition, filter, |level, track| {
+            custom::render_level(&programs, level, track)
+        })?);
+        self.with_current_index(index, || {
+            self.with_stock_row(row, || {
+                self.remember_custom_tree(index, key, row.generation, query.clone());
+                Ok(())
+            })
+        })?;
+        Ok(query)
+    }
+
+    pub(crate) fn stock_children(
+        &self,
+        scope: Scope,
+        filter: &str,
+        parent: Option<LibraryPresetKey>,
+        revision: Option<u64>,
+        offset: usize,
+    ) -> io::Result<(u64, Vec<LibraryPresetNode>)> {
+        let row = self.stock_row(scope)?;
+        let index = self.index();
+        if revision.is_some_and(|expected| expected != index.revision()) {
+            return Err(super::presets::library_changed());
+        }
+        let result = match &row.recipe {
+            Recipe::NativeDefault(Slot::Folders) | Recipe::FolderTree(_) => {
+                return Err(invalid("Browse this preset as a directory tree"));
+            }
+            Recipe::NativeDefault(source) => self.preset_children(
+                source.view(),
+                filter,
+                parent,
+                Some(index.revision()),
+                offset,
+            )?,
+            Recipe::TitleFormat(_) => {
+                let path = match parent {
+                    None => CustomPath::root(),
+                    Some(key) => match custom::decode_key(key)? {
+                        (generation, CustomKey::Branch(path)) if generation == row.generation => {
+                            path
+                        }
+                        _ => return Err(stale()),
+                    },
+                };
+                let query = self.stock_tree_query(&index, &row, filter)?;
+                (
+                    query.scope().revision(),
+                    custom::tree_nodes(&query, &path, offset, row.generation)?,
+                )
+            }
+        };
+        self.with_current_index(&index, || self.with_stock_row(&row, || Ok(result)))
+    }
+
+    pub(crate) fn stock_folder_tracks(
+        &self,
+        scope: Scope,
+        root: &Path,
+        path: &Path,
+        filter: &str,
+        revision: u64,
+        offset: usize,
+    ) -> io::Result<(u64, Vec<LibraryFolderTrack>)> {
+        let row = self.stock_row(scope)?;
+        if row.recipe != Recipe::NativeDefault(Slot::Folders) {
+            return Err(invalid(
+                "This preset does not show the shipped directory tree",
+            ));
+        }
+        let result = self.folder_tracks(root, path, filter, revision, offset)?;
+        self.with_stock_row(&row, || Ok(result))
+    }
+
+    pub(super) fn select_stock(
+        &self,
+        player: &Player,
+        index: &Arc<Library>,
+        scope: Scope,
+        node: LibraryGroupKey,
+        filter: &str,
+        play: bool,
+    ) -> io::Result<()> {
+        let row = self.stock_row(scope)?;
+        let tracks: Vec<Arc<Track>> = match (&row.recipe, node) {
+            (Recipe::TitleFormat(_), LibraryGroupKey::Preset { view, node })
+                if view == scope.view =>
+            {
+                let (generation, key) = custom::decode_key(node)?;
+                if generation != row.generation
+                    || matches!(&key, CustomKey::Branch(path) if path.parts().is_empty())
+                {
+                    return Err(stale());
+                }
+                let query = self.stock_tree_query(index, &row, filter)?;
+                query.selection(query.scope(), &key)?
+            }
+            (Recipe::NativeDefault(Slot::Folders), LibraryGroupKey::Folder { root, path }) => {
+                self.select_folder(index, &root, &path, filter)?
+            }
+            (
+                Recipe::NativeDefault(Slot::Folders),
+                LibraryGroupKey::FolderTrack { root, path, track },
+            ) => self.select_folder_track(index, &root, &path, filter, &track)?,
+            (Recipe::NativeDefault(source), LibraryGroupKey::Preset { view, node })
+                if view == scope.view =>
+            {
+                self.select_tree_preset(index, source.view(), filter, node)?
+            }
+            _ => return Err(invalid("This row is not part of the selected stock recipe")),
+        };
+        self.with_current_index(index, || {
+            self.with_stock_row(&row, || self.publish_selection(player, tracks, play))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +959,87 @@ mod tests {
         reset.store(&mut prefs);
         assert_eq!(prefs.components[COMPONENT]["custom_query_presets"], custom);
         assert_eq!(Catalog::load(&prefs)?, reset);
+        Ok(())
+    }
+
+    #[test]
+    fn stock_profile_changes_and_active_fallback_publish_together() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("preferences.json");
+        let mut prefs = Preferences::default();
+        prefs.set(Some(COMPONENT), ACTIVE_VIEW, "artists".into());
+        prefs.set(Some(COMPONENT), "other", true.into());
+        prefs.save(&path)?;
+
+        let result = edit_prefs(
+            &path,
+            1,
+            UiEdit::Replace {
+                view: View::Artists,
+                generation: 1,
+                name: "People".into(),
+                expressions: vec!["%artist%".into(), "%title%".into()],
+            },
+        )?;
+        assert_eq!(result.revision, 2);
+        assert_eq!(result.rows[1].tree, UiTree::TitleFormat);
+        assert_eq!(
+            custom::parse_view(&Preferences::load(&path)?),
+            View::Artists
+        );
+
+        edit_prefs(
+            &path,
+            2,
+            UiEdit::Duplicate {
+                view: View::Artists,
+                generation: 2,
+                name: "People copy".into(),
+            },
+        )?;
+        let saved = Preferences::load(&path)?;
+        assert_eq!(custom::custom_names(&saved)?, ["People copy"]);
+        let before = std::fs::read(&path)?;
+        for bad in [
+            UiEdit::Remove {
+                view: View::Artists,
+                generation: 1,
+            },
+            UiEdit::Replace {
+                view: View::Genres,
+                generation: 1,
+                name: "People copy".into(),
+                expressions: vec!["%genre%".into(), "%title%".into()],
+            },
+            UiEdit::Replace {
+                view: View::Folders,
+                generation: 1,
+                name: "Folders".into(),
+                expressions: vec![FOLDER_MARKER.into(), "%title%".into()],
+            },
+        ] {
+            assert!(edit_prefs(&path, 2, bad).is_err());
+            assert_eq!(std::fs::read(&path)?, before);
+        }
+        for (revision, view, generation) in [
+            (2, View::Artists, 2),
+            (3, View::Folders, 1),
+            (4, View::Albums, 1),
+            (5, View::Genres, 1),
+        ] {
+            edit_prefs(&path, revision, UiEdit::Remove { view, generation })?;
+            let saved = Preferences::load(&path)?;
+            assert_eq!(Catalog::load(&saved)?.revision, revision + 1);
+            assert_eq!(Some(custom::parse_view(&saved)), fallback_view(&saved));
+        }
+        let saved = Preferences::load(&path)?;
+        assert_eq!(custom::parse_view(&saved), View::Custom(1));
+        assert_eq!(saved.components[COMPONENT]["other"], Value::Bool(true));
+        edit_prefs(&path, 6, UiEdit::ResetAll)?;
+        let saved = Preferences::load(&path)?;
+        assert_eq!(Catalog::load(&saved)?, Catalog::defaults_at(7));
+        assert_eq!(custom::parse_view(&saved), View::Custom(1));
+        assert_eq!(custom::custom_names(&saved)?, ["People copy"]);
         Ok(())
     }
 

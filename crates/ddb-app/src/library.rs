@@ -255,6 +255,9 @@ impl MediaLibrary {
         }
         let mut custom = None;
         let tracks = match selection.key {
+            LibraryGroupKey::Stock { scope, node } => {
+                return self.select_stock(player, &index, scope, *node, &selection.filter, play);
+            }
             LibraryGroupKey::Preset {
                 view: LibraryViewPreset::Custom(id),
                 node,
@@ -267,24 +270,16 @@ impl MediaLibrary {
             LibraryGroupKey::Album { artist, title } => index
                 .query(Group::Album, &selection.filter)
                 .selection([&GroupKey::Album(AlbumKey { artist, title })]),
-            LibraryGroupKey::Folder { root, path: parent } => {
-                if !parent.starts_with(&root)
-                    || !lock(&self.roots).iter().any(|item| item.path == root)
-                {
-                    return Err(io::Error::other(
-                        "This library folder is no longer configured.",
-                    ));
-                }
-                let query = index.query(Group::Folder, &selection.filter);
-                query.selection(query.groups(0, usize::MAX).filter_map(|(key, _)| {
-                    matches!(key, GroupKey::Folder(path) if path.starts_with(&parent))
-                        .then_some(key)
-                }))
+            LibraryGroupKey::Folder { root, path } => {
+                self.check_unscoped_stock(LibraryViewPreset::Folders)?;
+                self.select_folder(&index, &root, &path, &selection.filter)?
             }
             LibraryGroupKey::FolderTrack { root, path, track } => {
+                self.check_unscoped_stock(LibraryViewPreset::Folders)?;
                 self.select_folder_track(&index, &root, &path, &selection.filter, &track)?
             }
             LibraryGroupKey::Preset { view, node } => {
+                self.check_unscoped_stock(view)?;
                 self.select_tree_preset(&index, view, &selection.filter, node)?
             }
         };
@@ -297,6 +292,26 @@ impl MediaLibrary {
             return Err(presets::library_changed());
         }
         self.publish_selection(player, tracks, play)
+    }
+
+    fn select_folder(
+        &self,
+        index: &Arc<Library>,
+        root: &Path,
+        parent: &Path,
+        filter: &str,
+    ) -> io::Result<Vec<Arc<ddb_plugin_api::Track>>> {
+        if !parent.starts_with(root) || !lock(&self.roots).iter().any(|item| item.path == root) {
+            return Err(io::Error::other(
+                "This library folder is no longer configured.",
+            ));
+        }
+        let query = index.query(Group::Folder, filter);
+        Ok(
+            query.selection(query.groups(0, usize::MAX).filter_map(|(key, _)| {
+                matches!(key, GroupKey::Folder(path) if path.starts_with(parent)).then_some(key)
+            })),
+        )
     }
 
     fn publish_selection(

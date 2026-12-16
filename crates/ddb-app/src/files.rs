@@ -849,6 +849,60 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .map(FileReply::LibraryCustomPresets);
                 }
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryStockCatalog => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return library.stock_catalog().map(FileReply::LibraryStockCatalog);
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryStockEdit {
+                    expected_revision,
+                    edit,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return library
+                        .edit_stock_catalog(expected_revision, edit)
+                        .map(FileReply::LibraryStockCatalog);
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryStockChildren {
+                    scope,
+                    filter,
+                    parent,
+                    revision,
+                    offset,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    let (revision, nodes) =
+                        library.stock_children(scope, &filter, parent, revision, offset)?;
+                    return Ok(FileReply::LibraryPresetChildren { revision, nodes });
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryStockFolderTracks {
+                    scope,
+                    root,
+                    path,
+                    filter,
+                    revision,
+                    offset,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    let (revision, tracks) =
+                        library.stock_folder_tracks(scope, &root, &path, &filter, revision, offset)?;
+                    return Ok(FileReply::LibraryFolderTracks { revision, tracks });
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryPresetViewLoad => {
                     let library = self
                         .library
@@ -878,6 +932,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .library
                         .as_ref()
                         .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    library.check_unscoped_stock(view)?;
                     let (revision, nodes) =
                         library.preset_children(view, &filter, parent, revision, offset)?;
                     return Ok(FileReply::LibraryPresetChildren { revision, nodes });
@@ -894,6 +949,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .library
                         .as_ref()
                         .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    library.check_unscoped_stock(ddb_gtk4::files::LibraryViewPreset::Folders)?;
                     let (revision, tracks) =
                         library.folder_tracks(&root, &path, &filter, revision, offset)?;
                     return Ok(FileReply::LibraryFolderTracks { revision, tracks });
@@ -920,6 +976,10 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryGroups { .. }
                 | FileRequest::LibraryCustomPresets
                 | FileRequest::LibraryCustomEdit(_)
+                | FileRequest::LibraryStockCatalog
+                | FileRequest::LibraryStockEdit { .. }
+                | FileRequest::LibraryStockChildren { .. }
+                | FileRequest::LibraryStockFolderTracks { .. }
                 | FileRequest::LibraryPresetViewLoad
                 | FileRequest::LibraryPresetViewSave(_)
                 | FileRequest::LibraryPresetChildren { .. }

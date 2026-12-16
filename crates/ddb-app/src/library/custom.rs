@@ -1,5 +1,5 @@
 //! Profile persistence and exact request scopes for custom library trees.
-use super::{lock, MediaLibrary};
+use super::{lock, stock, MediaLibrary};
 use ddb_core::{
     config::Preferences,
     tf::{Context, ContextInput, Program},
@@ -73,23 +73,19 @@ impl Record {
     }
 
     fn render(&self, level: usize, track: &Track) -> io::Result<Option<String>> {
-        let program = self
-            .programs
-            .get(level)
-            .ok_or_else(|| invalid("Missing library query title-format level"))?;
-        let text = program
-            .render(&Context {
-                track: Some(track),
-                ..Context::default()
-            })?
-            .text;
-        Ok((!text.is_empty()).then_some(text))
+        render_level(&self.programs, level, track)
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum QueryOwner {
+    Custom(u64),
+    Stock(stock::Slot),
 }
 
 pub(super) struct CustomCache {
     index: Weak<Library>,
-    id: u64,
+    owner: QueryOwner,
     generation: u64,
     query: Arc<CustomQuery>,
 }
@@ -239,7 +235,7 @@ impl Catalog {
         Ok(true)
     }
 
-    fn store(&self, prefs: &mut Preferences) {
+    fn store(&self, prefs: &mut Preferences) -> io::Result<()> {
         prefs.set(
             Some(COMPONENT),
             CATALOG,
@@ -251,9 +247,12 @@ impl Catalog {
         );
         if let View::Custom(id) = parse_view(prefs) {
             if self.get(id).is_err() {
-                prefs.set(Some(COMPONENT), VIEW, view_value(View::Folders));
+                let view = stock::fallback_view(prefs)
+                    .ok_or_else(|| invalid("Keep at least one visible library query preset"))?;
+                prefs.set(Some(COMPONENT), VIEW, view_value(view));
             }
         }
+        Ok(())
     }
 }
 
@@ -296,7 +295,7 @@ fn item<'a>(prefs: &'a Preferences, key: &str) -> Option<&'a Value> {
     prefs.components.get(COMPONENT)?.get(key)
 }
 
-fn parse_view(prefs: &Preferences) -> View {
+pub(super) fn parse_view(prefs: &Preferences) -> View {
     match item(prefs, VIEW) {
         Some(value) => match value.as_str() {
             Some("artists") => View::Artists,
@@ -312,7 +311,7 @@ fn parse_view(prefs: &Preferences) -> View {
     }
 }
 
-fn view_value(view: View) -> Value {
+pub(super) fn view_value(view: View) -> Value {
     match view {
         View::Folders => "folders".into(),
         View::Artists => "artists".into(),
@@ -323,15 +322,23 @@ fn view_value(view: View) -> Value {
 }
 
 fn usable_view(prefs: &Preferences) -> View {
-    match parse_view(prefs) {
-        View::Custom(id) if !Catalog::load(prefs).is_ok_and(|catalog| catalog.get(id).is_ok()) => {
-            View::Folders
-        }
-        view => view,
+    let view = parse_view(prefs);
+    let usable = match view {
+        View::Custom(id) => Catalog::load(prefs).is_ok_and(|catalog| catalog.get(id).is_ok()),
+        _ => stock::can_use_view(prefs, view).is_ok(),
+    };
+    if usable {
+        view
+    } else {
+        stock::fallback_view(prefs).unwrap_or(View::Folders)
     }
 }
 
-fn save_checked(path: &Path, previous: &Preferences, next: &Preferences) -> io::Result<()> {
+pub(super) fn save_checked(
+    path: &Path,
+    previous: &Preferences,
+    next: &Preferences,
+) -> io::Result<()> {
     // Serialized App requests share one preferences update. Also refuse an
     // observed outside change; an atomic save is not an external writer CAS.
     if Preferences::load(path)? != *previous {
@@ -344,6 +351,8 @@ fn save_view(path: &Path, view: View) -> io::Result<View> {
     let previous = Preferences::load(path)?;
     if let View::Custom(id) = view {
         Catalog::load(&previous)?.get(id)?;
+    } else {
+        stock::can_use_view(&previous, view)?;
     }
     let value = view_value(view);
     if item(&previous, VIEW) != Some(&value) {
@@ -359,10 +368,68 @@ fn edit_catalog(path: &Path, edit: Edit) -> io::Result<Vec<UiPreset>> {
     let mut catalog = Catalog::load(&previous)?;
     if catalog.apply(edit)? {
         let mut next = previous.clone();
-        catalog.store(&mut next);
+        check_stock_names(&previous, &catalog)?;
+        catalog.store(&mut next)?;
         save_checked(path, &previous, &next)?;
     }
     Ok(catalog.inventory())
+}
+
+pub(super) fn custom_names(prefs: &Preferences) -> io::Result<Vec<String>> {
+    Ok(Catalog::load(prefs)?
+        .rows
+        .into_iter()
+        .map(|row| row.definition.name().into())
+        .collect())
+}
+
+pub(super) fn first_custom_view(prefs: &Preferences) -> Option<View> {
+    Catalog::load(prefs)
+        .ok()?
+        .rows
+        .first()
+        .map(|row| View::Custom(row.id))
+}
+
+fn check_stock_names(prefs: &Preferences, catalog: &Catalog) -> io::Result<()> {
+    let stock = stock::Catalog::load(prefs)?;
+    if catalog.rows.iter().any(|row| {
+        stock
+            .rows()
+            .iter()
+            .any(|stock| stock.visible && stock.name.eq_ignore_ascii_case(row.definition.name()))
+    }) {
+        return Err(invalid("Duplicate library query preset name"));
+    }
+    Ok(())
+}
+
+pub(super) fn append_custom_duplicate(
+    prefs: &mut Preferences,
+    name: String,
+    expressions: Vec<String>,
+) -> io::Result<()> {
+    let mut catalog = Catalog::load(prefs)?;
+    catalog.apply(Edit::Add { name, expressions })?;
+    check_stock_names(prefs, &catalog)?;
+    catalog.store(prefs)
+}
+
+pub(super) fn render_level(
+    programs: &[Program],
+    level: usize,
+    track: &Track,
+) -> io::Result<Option<String>> {
+    let program = programs
+        .get(level)
+        .ok_or_else(|| invalid("Missing library query title-format level"))?;
+    let text = program
+        .render(&Context {
+            track: Some(track),
+            ..Context::default()
+        })?
+        .text;
+    Ok((!text.is_empty()).then_some(text))
 }
 
 impl MediaLibrary {
@@ -419,31 +486,58 @@ impl MediaLibrary {
             let _guard = lock(&self.custom_access);
             self.custom_record(id, generation)?
         };
-        let weak = Arc::downgrade(index);
-        if let Some(cache) = lock(&self.custom_query).as_ref().filter(|cache| {
-            Weak::ptr_eq(&cache.index, &weak)
-                && cache.id == record.id
-                && cache.generation == record.generation
-                && cache.query.scope().preset() == &record.definition
-                && cache.query.scope().filter() == filter
-        }) {
-            return Ok((record, cache.query.clone()));
+        let owner = QueryOwner::Custom(record.id);
+        if let Some(query) =
+            self.cached_custom_tree(index, owner, record.generation, &record.definition, filter)
+        {
+            return Ok((record, query));
         }
         let query = Arc::new(index.query_custom(&record.definition, filter, |ix, track| {
             record.render(ix, track)
         })?);
         self.with_current_index(index, || {
             self.with_custom_record(&record, || {
-                lock(&self.custom_query).replace(CustomCache {
-                    index: weak,
-                    id: record.id,
-                    generation: record.generation,
-                    query: query.clone(),
-                });
+                self.remember_custom_tree(index, owner, record.generation, query.clone());
                 Ok(())
             })
         })?;
         Ok((record, query))
+    }
+
+    pub(super) fn cached_custom_tree(
+        &self,
+        index: &Arc<Library>,
+        owner: QueryOwner,
+        generation: u64,
+        definition: &CustomPreset,
+        filter: &str,
+    ) -> Option<Arc<CustomQuery>> {
+        let weak = Arc::downgrade(index);
+        lock(&self.custom_query)
+            .as_ref()
+            .filter(|cache| {
+                Weak::ptr_eq(&cache.index, &weak)
+                    && cache.owner == owner
+                    && cache.generation == generation
+                    && cache.query.scope().preset() == definition
+                    && cache.query.scope().filter() == filter
+            })
+            .map(|cached| cached.query.clone())
+    }
+
+    pub(super) fn remember_custom_tree(
+        &self,
+        index: &Arc<Library>,
+        owner: QueryOwner,
+        generation: u64,
+        query: Arc<CustomQuery>,
+    ) {
+        *lock(&self.custom_query) = Some(CustomCache {
+            index: Arc::downgrade(index),
+            owner,
+            generation,
+            query,
+        });
     }
 
     pub(super) fn custom_children(
@@ -464,30 +558,9 @@ impl MediaLibrary {
             },
         };
         let (record, query) = self.custom_query(index, id, generation, filter)?;
-        let scope = query.scope();
-        let nodes = query
-            .children(scope, &path, offset, MAX_CUSTOM_PAGE)?
-            .into_iter()
-            .map(|node| {
-                let (path, track) = match node.key {
-                    CustomKey::Branch(path) => (path, None),
-                    CustomKey::Track { parent, track } => (parent, Some(track)),
-                };
-                let expandable = track.is_none();
-                UiNode {
-                    key: UiKey::Custom {
-                        generation: record.generation,
-                        parts: path.parts().to_vec(),
-                        track,
-                    },
-                    title: node.label.unwrap_or_else(|| "<?>".into()),
-                    track_count: node.track_count,
-                    expandable,
-                }
-            })
-            .collect();
+        let nodes = tree_nodes(&query, &path, offset, record.generation)?;
         self.with_current_index(index, || {
-            self.with_custom_record(&record, || Ok((scope.revision(), nodes)))
+            self.with_custom_record(&record, || Ok((query.scope().revision(), nodes)))
         })
     }
 
@@ -508,7 +581,37 @@ impl MediaLibrary {
     }
 }
 
-fn decode_key(node: UiKey) -> io::Result<(u64, CustomKey)> {
+pub(super) fn tree_nodes(
+    query: &CustomQuery,
+    path: &CustomPath,
+    offset: usize,
+    generation: u64,
+) -> io::Result<Vec<UiNode>> {
+    let scope = query.scope();
+    Ok(query
+        .children(scope, path, offset, MAX_CUSTOM_PAGE)?
+        .into_iter()
+        .map(|node| {
+            let (path, track) = match node.key {
+                CustomKey::Branch(path) => (path, None),
+                CustomKey::Track { parent, track } => (parent, Some(track)),
+            };
+            let expandable = track.is_none();
+            UiNode {
+                key: UiKey::Custom {
+                    generation,
+                    parts: path.parts().to_vec(),
+                    track,
+                },
+                title: node.label.unwrap_or_else(|| "<?>".into()),
+                track_count: node.track_count,
+                expandable,
+            }
+        })
+        .collect())
+}
+
+pub(super) fn decode_key(node: UiKey) -> io::Result<(u64, CustomKey)> {
     let UiKey::Custom {
         generation,
         parts,
@@ -664,7 +767,7 @@ mod tests {
         let mut prefs = Preferences::load(&path)?;
         let mut catalog = Catalog::load(&prefs)?;
         catalog.rows[0].generation = u64::MAX;
-        catalog.store(&mut prefs);
+        catalog.store(&mut prefs)?;
         prefs.save(&path)?;
         let before = fs::read(&path)?;
         assert!(edit_catalog(
