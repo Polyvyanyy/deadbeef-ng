@@ -176,6 +176,41 @@ async fn checkpoint_failure(
     }
 }
 
+enum LayoutRecovery {
+    Stay,
+    Retry,
+    ContinueWithoutLayout,
+}
+
+async fn layout_failure(window: &gtk::ApplicationWindow, reason: &str) -> LayoutRecovery {
+    match choose(
+        window,
+        "Could not save the active layout",
+        reason,
+        &["Stay", "Retry", "Exit Without Saving Layout…"],
+    )
+    .await
+    {
+        Some(1) => LayoutRecovery::Retry,
+        Some(2) => {
+            if choose(
+                window,
+                "Exit without saving this layout?",
+                "Unsaved layout changes may be lost. This only skips the layout write for this attempt; it does not authorize discarding your session.",
+                &["Stay", "Exit Without Saving This Layout"],
+            )
+            .await
+                == Some(1)
+            {
+                LayoutRecovery::ContinueWithoutLayout
+            } else {
+                LayoutRecovery::Stay
+            }
+        }
+        _ => LayoutRecovery::Stay,
+    }
+}
+
 async fn retry_confirmation(window: &gtk::ApplicationWindow, step: Step, reason: &str) -> bool {
     let action = match step {
         Step::Begin(_) => "Check Quit Again",
@@ -213,27 +248,19 @@ async fn exit(
                 view.flush_playlist_viewports();
                 match view.wait_for_layout(retry_layout).await {
                     Ok(()) => break,
-                    Err(reason) => {
-                        if choose(
-                            window,
-                            "Could not save the active layout",
-                            &reason,
-                            &["Stay", "Retry"],
-                        )
-                        .await
-                            == Some(1)
-                        {
-                            retry_layout = true;
-                        } else {
-                            match step {
-                                Step::Retry(failure) | Step::Discard(failure) => {
-                                    step = Step::Stay(failure);
-                                    break;
-                                }
-                                _ => return Decision::Stay,
+                    Err(reason) => match layout_failure(window, &reason).await {
+                        LayoutRecovery::Retry => retry_layout = true,
+                        // No acknowledgement or state change: the layout remains
+                        // dirty, and the exact Core request still needs its own receipt.
+                        LayoutRecovery::ContinueWithoutLayout => break,
+                        LayoutRecovery::Stay => match step {
+                            Step::Retry(failure) | Step::Discard(failure) => {
+                                step = Step::Stay(failure);
+                                break;
                             }
-                        }
-                    }
+                            _ => return Decision::Stay,
+                        },
+                    },
                 }
             }
         }
