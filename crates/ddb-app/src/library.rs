@@ -2,6 +2,7 @@
 mod custom;
 mod folders;
 mod presets;
+mod stock;
 
 use crate::{
     playback,
