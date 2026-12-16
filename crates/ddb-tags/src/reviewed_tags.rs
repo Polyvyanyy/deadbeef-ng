@@ -14,7 +14,7 @@ use std::{
 
 /// The source and its parent directory as observed by the reader. This is an
 /// optimistic filesystem witness, not a digest or a compare-and-swap token.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TagSourceStamp {
     source: Stamp,
     parent: (u64, u64),
@@ -65,6 +65,8 @@ pub fn verify(path: &Path, expected: TagSourceStamp) -> io::Result<()> {
 }
 
 pub struct WriteReceipt {
+    /// True only when a replacement was actually published.
+    pub written: bool,
     /// Reading the tags for the playlist can fail after the real replacement.
     /// The caller must still report the file as saved in that case.
     pub refreshed: io::Result<Metadata>,
@@ -91,19 +93,25 @@ pub fn write(
     recheck: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<WriteReceipt> {
     let mut source = checked_source(path, expected)?;
-    let file = if dsf::has_magic(&mut source.file)? {
+    let (file, written) = if edit.tags.is_empty() && edit.artwork.is_none() {
+        (source.keep_checked(recheck)?, false)
+    } else if dsf::has_magic(&mut source.file)? {
         dsf::write_guarded(source, edit, recheck)?
     } else {
         let len = source.len();
         match plan_tag_patch(&mut source.file, len, edit)? {
-            Some(patch) => source.replace_streamed_checked(
-                |original, staged| patch.write(original, staged),
-                recheck,
-            )?,
-            None => source.keep_checked(recheck)?,
+            Some(patch) => (
+                source.replace_streamed_checked(
+                    |original, staged| patch.write(original, staged),
+                    recheck,
+                )?,
+                true,
+            ),
+            None => (source.keep_checked(recheck)?, false),
         }
     };
     Ok(WriteReceipt {
+        written,
         refreshed: refreshed(path, file),
     })
 }

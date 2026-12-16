@@ -200,7 +200,7 @@ pub(crate) fn write_guarded(
     mut source: LocalAudio,
     edit: &Edit,
     recheck: impl FnOnce() -> io::Result<()>,
-) -> io::Result<fs::File> {
+) -> io::Result<(fs::File, bool)> {
     source.ensure_writable()?;
     let Some(dsf) = header(&mut source.file)? else {
         return Err(io::Error::other("DSF file changed before tag editing"));
@@ -239,7 +239,7 @@ pub(crate) fn write_guarded(
         let plan = ordinal.plan(original, &tag)?;
         if other.is_empty() && edit.artwork.is_none() {
             if !plan.changed() {
-                return source.keep_checked(recheck);
+                return source.keep_checked(recheck).map(|file| (file, false));
             }
             // Ordinary ordinal-only edits keep the original ID3 version and
             // every unrelated raw frame/padding byte, not just parsed values.
@@ -252,23 +252,25 @@ pub(crate) fn write_guarded(
     if bytes.len() as u64 > TAG_MAX {
         return Err(invalid("DSF ID3 metadata exceeds size limit"));
     }
-    source.replace_streamed_checked(
-        |reader, staged| {
-            reader.rewind()?;
-            if io::copy(&mut reader.take(at), staged)? != at {
-                return Err(invalid_dsf("DSF changed during tag update"));
-            }
-            staged.write_all(&bytes)?;
-            staged.seek(SeekFrom::Start(12))?;
-            staged.write_all(
-                &at.checked_add(bytes.len() as u64)
-                    .ok_or_else(|| invalid_dsf("DSF file size overflow"))?
-                    .to_le_bytes(),
-            )?;
-            staged.write_all(&at.to_le_bytes())
-        },
-        recheck,
-    )
+    source
+        .replace_streamed_checked(
+            |reader, staged| {
+                reader.rewind()?;
+                if io::copy(&mut reader.take(at), staged)? != at {
+                    return Err(invalid_dsf("DSF changed during tag update"));
+                }
+                staged.write_all(&bytes)?;
+                staged.seek(SeekFrom::Start(12))?;
+                staged.write_all(
+                    &at.checked_add(bytes.len() as u64)
+                        .ok_or_else(|| invalid_dsf("DSF file size overflow"))?
+                        .to_le_bytes(),
+                )?;
+                staged.write_all(&at.to_le_bytes())
+            },
+            recheck,
+        )
+        .map(|file| (file, true))
 }
 
 #[cfg(target_os = "linux")]
