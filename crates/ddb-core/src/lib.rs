@@ -189,6 +189,35 @@ pub struct SessionFocus {
     pub entry: EntryId,
 }
 
+/// A genuine newly playing occurrence. Saved-session resume and a seek
+/// within an existing epoch do not offer an automatic playlist follow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaybackFollowStart {
+    pub epoch: u64,
+    pub entry: EntryId,
+}
+
+/// A single-use authorization for the exact tab/view observed at song start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaybackFollowScope {
+    pub target: SessionFocus,
+    pub revision: u64,
+    pub foreground: bool,
+    start: PlaybackFollowStart,
+    view_authority: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaybackFollowApplied {
+    pub target: SessionFocus,
+    pub revision: u64,
+    pub marks_changed: bool,
+    /// The active view may reveal this exact row with its own input guard.
+    pub scroll_foreground: bool,
+    /// A background or currently unmapped playlist stored an intended anchor.
+    pub background_viewport_changed: bool,
+}
+
 /// The first visible track and the fraction of its row above the viewport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaylistViewport {
@@ -363,6 +392,7 @@ pub struct SignalPathFailure {
 pub struct Snapshot {
     pub version: u64,
     pub playhead: Playhead,
+    pub playback_follow_start: Option<PlaybackFollowStart>,
     pub tabs: Arc<[TabSnapshot]>,
     pub active: Option<PlaylistId>,
     pub queue: Arc<[EntryId]>,
@@ -426,6 +456,28 @@ pub trait Control: Send + Sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "jumping to the current track is unavailable",
+        ))
+    }
+    /// Resolve the exact live tab offered by a genuine song-start marker.
+    /// A newer user view edit makes the marker unavailable, not retargetable.
+    fn playback_follow_scope(&self, _start: PlaybackFollowStart) -> Option<PlaybackFollowScope> {
+        None
+    }
+    /// Independently follow cursor and scrolling without activating the
+    /// playlist or changing transport. An absent active view may remember an
+    /// intended anchor just like a background playlist. Final onscreen
+    /// scrolling also requires the frontend's own unchanged input scope.
+    fn follow_playback(
+        &self,
+        _scope: &PlaybackFollowScope,
+        _cursor: bool,
+        _scroll: bool,
+        _allow_foreground: bool,
+        _has_foreground_view: bool,
+    ) -> std::io::Result<PlaybackFollowApplied> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "following the current track is unavailable",
         ))
     }
     /// Replace explicit view marks only if this is still the active tab at

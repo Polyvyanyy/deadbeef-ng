@@ -379,12 +379,23 @@ struct ResumePosition {
     paused: bool,
 }
 
+#[derive(Clone, Copy)]
+struct StartedPlaybackFollow {
+    start: PlaybackFollowStart,
+    view_authority: u64,
+    available: bool,
+}
+
 struct State {
     tabs: BTreeMap<PlaylistId, Tab>,
     active: PlaylistId,
     next_id: u64,
     request_id: u64,
     version: u64,
+    view_authority: u64,
+    view_active: PlaylistId,
+    follow_pending_from: Option<u64>,
+    started_follow: Option<StartedPlaybackFollow>,
     playhead: Playhead,
     // Last accepted (generation, relative position) within this epoch.
     // Position reports are observations, not user intent.
@@ -427,6 +438,10 @@ impl State {
             next_id: 2,
             request_id: 0,
             version: 0,
+            view_authority: 0,
+            view_active: PlaylistId(1),
+            follow_pending_from: None,
+            started_follow: None,
             latest_seek: None,
             playhead: Playhead {
                 linear_gain: 1.0,
@@ -480,7 +495,15 @@ impl State {
         });
     }
 
+    fn note_view_intent(&mut self) {
+        self.view_authority = self.view_authority.wrapping_add(1);
+    }
+
     fn changed(&mut self) {
+        if self.view_active != self.active {
+            self.view_active = self.active;
+            self.note_view_intent();
+        }
         self.version = self.version.wrapping_add(1);
         self.notify(Event::Changed {
             version: self.version,
@@ -500,6 +523,59 @@ impl State {
 
     fn entry_matching(&self, id: EntryId, key: &TrackKey) -> Option<(PlaylistId, Entry)> {
         self.entry(id).filter(|(_, entry)| &entry.track.key == key)
+    }
+
+    fn playback_follow_scope(&self, start: PlaybackFollowStart) -> Option<PlaybackFollowScope> {
+        let observed = self.started_follow?;
+        if self.closed
+            || !observed.available
+            || observed.start != start
+            || observed.view_authority != self.view_authority
+            || self.playhead.epoch != start.epoch
+            || self.playhead.entry != Some(start.entry)
+            || self.playhead.status != PlaybackStatus::Playing
+        {
+            return None;
+        }
+        let playing = self
+            .playing
+            .as_ref()
+            .filter(|entry| entry.id == start.entry)?;
+        let (tab, _) = self.entry_matching(start.entry, &playing.track.key)?;
+        let revision = self.tabs.get(&tab)?.data.revision;
+        Some(PlaybackFollowScope {
+            target: SessionFocus {
+                tab,
+                entry: start.entry,
+            },
+            revision,
+            foreground: self.active == tab,
+            start,
+            view_authority: observed.view_authority,
+        })
+    }
+
+    fn note_playback_follow_progress(&mut self, frames: u64, position: u64) {
+        let Some(from) = self.follow_pending_from else {
+            return;
+        };
+        if self.playhead.status != PlaybackStatus::Playing {
+            self.follow_pending_from = Some(position);
+            return;
+        }
+        if position == frames && position > from {
+            self.follow_pending_from = None;
+            // The playback worker records only a constant-size observation.
+            // Resolve the owning playlist later on the control plane.
+            self.started_follow = self.playhead.entry.map(|entry| StartedPlaybackFollow {
+                start: PlaybackFollowStart {
+                    epoch: self.playhead.epoch,
+                    entry,
+                },
+                view_authority: self.view_authority,
+                available: true,
+            });
+        }
     }
 
     fn recent_view(&self, limit: usize) -> Arc<[RecentTrack]> {
@@ -641,6 +717,7 @@ impl State {
         Snapshot {
             version: self.version,
             playhead: self.playhead,
+            playback_follow_start: self.started_follow.map(|follow| follow.start),
             tabs: self.tabs.values().map(|tab| tab.data.clone()).collect(),
             active: Some(self.active),
             queue: self.queue.iter().copied().collect(),
@@ -655,6 +732,7 @@ impl State {
     }
 
     fn remember(&mut self, before: impl IntoIterator<Item = (PlaylistId, Tab)>) {
+        self.note_view_intent();
         let before: BTreeMap<_, _> = before.into_iter().collect();
         let after = before
             .keys()
@@ -677,6 +755,7 @@ impl State {
         let Some(transaction) = transaction else {
             return;
         };
+        self.note_view_intent();
         let changes = if redo {
             &transaction.after
         } else {
@@ -1017,6 +1096,10 @@ impl State {
         self.playhead.status = PlaybackStatus::Buffering;
         self.paused_pending = false;
         self.playing = Some(entry);
+        self.started_follow = None;
+        // A saved position is restoration, not a new playlist interaction.
+        // History replay can still follow even if it does not add a log row.
+        self.follow_pending_from = saved.is_none().then_some(self.playhead.position_frames);
         self.history_from = note.then_some(self.playhead.position_frames);
         if note {
             self.history_cursor = None;
@@ -1041,6 +1124,8 @@ impl State {
     }
 
     fn stop(&mut self) {
+        self.follow_pending_from = None;
+        self.started_follow = None;
         self.history_from = None;
         self.terminal_retry = None;
         self.restoring_saved = false;
@@ -1436,6 +1521,9 @@ impl State {
                     .map_or(target, |limit| target.min(limit));
                 self.latest_seek = Some((self.seek_generation().wrapping_add(1), target));
                 self.playhead.position_frames = target;
+                // A seek/rebase cannot be mistaken for a new audible start.
+                self.follow_pending_from = None;
+                self.started_follow = None;
                 // Do not carry codec evidence through a seek until the
                 // playback owner confirms the decoder handling it.
                 self.playhead.source_codec = None;
@@ -1498,6 +1586,7 @@ impl State {
                     self.order.clear();
                 }
                 self.active = tab;
+                self.note_view_intent();
             }
             Command::Undo => self.restore_edit(false),
             Command::Redo => self.restore_edit(true),
@@ -2734,6 +2823,17 @@ impl Player {
     }
 
     pub fn report_position(&self, epoch: u64, frames: u64) -> bool {
+        self.report_position_inner(epoch, frames, true)
+    }
+
+    /// Report a decoder cursor correction during setup, not accepted output.
+    /// Position and existing history bookkeeping are unchanged, but a rebase
+    /// does not issue a new-playback playlist-follow authorization.
+    pub fn report_rebased_position(&self, epoch: u64, frames: u64) -> bool {
+        self.report_position_inner(epoch, frames, false)
+    }
+
+    fn report_position_inner(&self, epoch: u64, frames: u64, progressed: bool) -> bool {
         let mut state = self.lock();
         if state.playhead.epoch != epoch || state.playhead.entry.is_none() {
             return false;
@@ -2743,6 +2843,11 @@ impl Player {
             .length_frames
             .map_or(frames, |total| frames.min(total));
         state.playhead.position_frames = position;
+        if progressed {
+            state.note_playback_follow_progress(frames, position);
+        } else if state.follow_pending_from.is_some() {
+            state.follow_pending_from = Some(position);
+        }
         if let Some(from) = state.history_from {
             if state.playhead.status != PlaybackStatus::Playing {
                 state.history_from = Some(position);
@@ -2827,6 +2932,7 @@ impl Control for Player {
         if mark {
             target.data.selected = Arc::from([expected_entry]);
         }
+        state.note_view_intent();
         if activate || mark {
             state.active = tab;
             state.startup_focus = None;
@@ -2869,6 +2975,74 @@ impl Control for Player {
             .then_some(focus)
     }
 
+    fn playback_follow_scope(&self, start: PlaybackFollowStart) -> Option<PlaybackFollowScope> {
+        self.lock().playback_follow_scope(start)
+    }
+
+    fn follow_playback(
+        &self,
+        scope: &PlaybackFollowScope,
+        cursor: bool,
+        scroll: bool,
+        allow_foreground: bool,
+        has_foreground_view: bool,
+    ) -> io::Result<PlaybackFollowApplied> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if state.playback_follow_scope(scope.start).as_ref() != Some(scope) {
+            return Err(bad(
+                "playback or playlist view changed before following the track",
+            ));
+        }
+        let mut result = PlaybackFollowApplied {
+            target: scope.target,
+            revision: scope.revision,
+            marks_changed: false,
+            scroll_foreground: false,
+            background_viewport_changed: false,
+        };
+        if let Some(started) = &mut state.started_follow {
+            // Retain the informational marker for a delayed GTK paint
+            // check, but never grant the same automatic mutation twice.
+            started.available = false;
+        }
+        if scope.foreground && !allow_foreground {
+            return Ok(result);
+        }
+        let tab = state
+            .tabs
+            .get_mut(&scope.target.tab)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        if cursor && tab.data.selected.as_ref() != [scope.target.entry] {
+            tab.data.selected = Arc::from([scope.target.entry]);
+            result.marks_changed = true;
+        }
+        if scroll {
+            if scope.foreground && has_foreground_view {
+                result.scroll_foreground = true;
+            } else {
+                let intended = Some(PlaylistViewport {
+                    anchor: scope.target.entry,
+                    row_offset_per_mille: 0,
+                });
+                if tab.viewport != intended {
+                    tab.viewport = intended;
+                    result.background_viewport_changed = true;
+                }
+            }
+        }
+        if result.marks_changed {
+            if state
+                .startup_focus
+                .is_some_and(|focus| focus.tab == scope.target.tab)
+            {
+                state.startup_focus = None;
+            }
+            state.changed();
+        }
+        Ok(result)
+    }
+
     fn replace_playlist_marks(
         &self,
         tab: PlaylistId,
@@ -2894,13 +3068,18 @@ impl Control for Player {
             .filter(|tab| tab.data.revision == revision && tab.data.selected.as_ref() == expected)
             .ok_or_else(|| bad("playlist rows or marks changed; select the current rows again"))?;
         if expected == marks {
+            state.note_view_intent();
             return Ok(());
         }
 
         let selected = normalize_checked_marks(&tab.data.entries, marks)?;
-        if selected.as_ref() != expected {
+        let changed = selected.as_ref() != expected;
+        if changed {
             tab.data.selected = selected;
             state.startup_focus = None;
+        }
+        state.note_view_intent();
+        if changed {
             state.changed();
         }
         Ok(())
@@ -2939,6 +3118,7 @@ impl Control for Player {
             return Err(bad("playlist viewport has a missing row or invalid inset"));
         }
         tab.viewport = viewport;
+        state.note_view_intent();
         Ok(())
     }
 
@@ -2956,6 +3136,243 @@ impl Control for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FollowFixture {
+        player: Player,
+        scope: PlaybackFollowScope,
+        other: PlaylistId,
+        sibling: EntryId,
+        decoy: EntryId,
+        prior_viewport: PlaylistViewport,
+    }
+
+    fn playback_follow_fixture(foreground: bool) -> io::Result<FollowFixture> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let rows = insert_named(&player, tab, &["same.flac", "same.flac"]);
+        let sibling = rows[0];
+        let exact = rows[1];
+        let other = player.create_tab("Other")?;
+        let decoy = insert_named(&player, other, &["same.flac"])[0];
+        player.apply(Command::Select {
+            tab,
+            entries: vec![sibling],
+        })?;
+        player.apply(Command::PlayEntry(exact))?;
+        player.apply(Command::Select {
+            tab: other,
+            entries: vec![decoy],
+        })?;
+        if foreground {
+            player.apply(Command::Select {
+                tab,
+                entries: vec![sibling],
+            })?;
+        }
+        player.enqueue(&[sibling, decoy])?;
+        let epoch = player.snapshot().playhead.epoch;
+        let revision = player.snapshot().tabs[0].revision;
+        let prior_viewport = PlaylistViewport {
+            anchor: sibling,
+            row_offset_per_mille: 125,
+        };
+        player.set_playlist_viewport(tab, revision, Some(prior_viewport))?;
+
+        assert!(player.snapshot().playback_follow_start.is_none());
+        assert!(player.report_ready(epoch, 48_000, Some(48_000), true));
+        assert!(player.report_position(epoch, 0));
+        assert!(player.report_rebased_position(epoch, 100));
+        assert!(player.report_position(epoch, 100));
+        assert!(player.snapshot().playback_follow_start.is_none());
+        assert!(player.report_position(epoch, 600));
+        let start = player.snapshot().playback_follow_start.unwrap();
+        assert_eq!(
+            start,
+            PlaybackFollowStart {
+                epoch,
+                entry: exact
+            }
+        );
+        let scope = player.playback_follow_scope(start).unwrap();
+        assert_eq!(scope.target, SessionFocus { tab, entry: exact });
+        assert_eq!(scope.revision, revision);
+        assert_eq!(scope.foreground, foreground);
+        Ok(FollowFixture {
+            player,
+            scope,
+            other,
+            sibling,
+            decoy,
+            prior_viewport,
+        })
+    }
+
+    #[test]
+    fn playback_follow_marks_and_viewport_are_independent_on_a_background_tab() -> io::Result<()> {
+        for (cursor, scroll) in [(false, false), (true, false), (false, true), (true, true)] {
+            let FollowFixture {
+                player,
+                scope,
+                other,
+                sibling,
+                decoy,
+                prior_viewport,
+            } = playback_follow_fixture(false)?;
+            let before = player.snapshot();
+            let undo = player.lock().undo.len();
+            let history = player.history();
+            let result = player.follow_playback(&scope, cursor, scroll, false, false)?;
+            assert_eq!(result.target, scope.target);
+            assert_eq!(result.marks_changed, cursor);
+            assert_eq!(result.background_viewport_changed, scroll);
+            assert!(!result.scroll_foreground);
+            assert_eq!(result.revision, scope.revision);
+
+            let after = player.snapshot();
+            assert_eq!(after.active, Some(other));
+            assert_eq!(after.tabs[1].selected.as_ref(), &[decoy]);
+            assert_eq!(
+                after.tabs[0].selected.as_ref(),
+                &[if cursor { scope.target.entry } else { sibling }],
+            );
+            assert_eq!(
+                player.playlist_viewport(scope.target.tab, scope.revision),
+                Some(if scroll {
+                    PlaylistViewport {
+                        anchor: scope.target.entry,
+                        row_offset_per_mille: 0,
+                    }
+                } else {
+                    prior_viewport
+                }),
+            );
+            assert_eq!(after.tabs[0].revision, scope.revision);
+            assert_eq!(after.playhead, before.playhead);
+            assert_eq!(after.queue, before.queue);
+            assert_eq!(after.playback_follow_start, before.playback_follow_start);
+            assert_eq!(player.lock().undo.len(), undo);
+            assert_eq!(player.history().len(), history.len());
+            assert_eq!(player.history()[0].entry.id, history[0].entry.id);
+            assert_eq!(player.history()[0].timestamp, history[0].timestamp);
+            assert!(player.playback_follow_scope(scope.start).is_none());
+            assert!(player
+                .follow_playback(&scope, true, true, true, true)
+                .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_follow_distinguishes_visible_unmapped_and_busy_foreground() -> io::Result<()> {
+        for (allow, mapped) in [(true, true), (true, false), (false, true)] {
+            let FollowFixture {
+                player,
+                scope,
+                sibling,
+                prior_viewport,
+                ..
+            } = playback_follow_fixture(true)?;
+            let before = player.snapshot();
+            let result = player.follow_playback(&scope, true, true, allow, mapped)?;
+            assert_eq!(result.marks_changed, allow);
+            assert_eq!(result.scroll_foreground, allow && mapped);
+            assert_eq!(result.background_viewport_changed, allow && !mapped);
+            let after = player.snapshot();
+            assert_eq!(after.active, before.active);
+            assert_eq!(after.playhead, before.playhead);
+            assert_eq!(
+                after.tabs[0].selected.as_ref(),
+                &[if allow { scope.target.entry } else { sibling }]
+            );
+            let expected = if allow && !mapped {
+                PlaylistViewport {
+                    anchor: scope.target.entry,
+                    row_offset_per_mille: 0,
+                }
+            } else {
+                prior_viewport
+            };
+            assert_eq!(
+                player.playlist_viewport(scope.target.tab, scope.revision),
+                Some(expected)
+            );
+            assert_eq!(after.playback_follow_start, Some(scope.start));
+            assert!(player.playback_follow_scope(scope.start).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_follow_cannot_override_new_view_intent_or_seek() -> io::Result<()> {
+        let FollowFixture {
+            player,
+            scope,
+            sibling,
+            prior_viewport,
+            ..
+        } = playback_follow_fixture(true)?;
+        // An accepted explicit mark transaction is newer even if the
+        // resulting set is identical to what was captured at song start.
+        player.replace_playlist_marks(scope.target.tab, scope.revision, &[sibling], &[sibling])?;
+        let before = player.snapshot();
+        assert!(player
+            .follow_playback(&scope, true, true, true, true)
+            .is_err());
+        assert_eq!(player.snapshot(), before);
+        assert_eq!(
+            player.playlist_viewport(scope.target.tab, scope.revision),
+            Some(prior_viewport)
+        );
+
+        let FollowFixture {
+            player,
+            scope,
+            prior_viewport,
+            ..
+        } = playback_follow_fixture(true)?;
+        player.set_playlist_viewport(scope.target.tab, scope.revision, None)?;
+        player.set_playlist_viewport(scope.target.tab, scope.revision, Some(prior_viewport))?;
+        assert!(player
+            .follow_playback(&scope, true, true, true, true)
+            .is_err());
+
+        let FollowFixture { player, scope, .. } = playback_follow_fixture(true)?;
+        player.apply(Command::Seek {
+            epoch: scope.start.epoch,
+            target: SeekTarget::AbsoluteFrames(1_000),
+        })?;
+        assert!(player.snapshot().playback_follow_start.is_none());
+        assert!(player.report_position(scope.start.epoch, 1_001));
+        assert!(player.snapshot().playback_follow_start.is_none());
+        assert!(player
+            .follow_playback(&scope, true, true, true, true)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn playback_follow_does_not_treat_restoring_a_saved_selection_as_a_new_start() -> io::Result<()>
+    {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("session.json");
+        let FollowFixture {
+            player,
+            other,
+            decoy,
+            ..
+        } = playback_follow_fixture(false)?;
+        player.save_session(&path)?;
+        let resumed = Player::load_session(&path)?;
+        assert!(resumed.snapshot().playback_follow_start.is_none());
+        assert!(resumed.resume_saved(false)?);
+        let epoch = resumed.snapshot().playhead.epoch;
+        assert!(resumed.report_ready(epoch, 48_000, Some(48_000), true));
+        assert!(resumed.report_position(epoch, 700));
+        assert!(resumed.snapshot().playback_follow_start.is_none());
+        assert_eq!(resumed.snapshot().active, Some(other));
+        assert_eq!(resumed.snapshot().tabs[1].selected.as_ref(), &[decoy]);
+        Ok(())
+    }
 
     #[test]
     fn jump_marks_the_current_duplicate_in_its_tab_without_transport_side_effects() -> io::Result<()>
