@@ -483,6 +483,12 @@ struct ResumePosition {
     paused: bool,
 }
 
+struct QueuedContinuation {
+    tab: PlaylistId,
+    repeat: LoopMode,
+    successors: Vec<EntryId>,
+}
+
 #[derive(Clone, Copy)]
 struct StartedPlaybackFollow {
     start: PlaybackFollowStart,
@@ -597,6 +603,7 @@ struct State {
     queue: VecDeque<EntryId>,
     live_queue: RefCell<LiveQueue>,
     queue_return: Option<EntryId>,
+    queue_continuation: Option<QueuedContinuation>,
     from_queue: bool,
     stopped_at: Option<EntryId>,
     terminal_retry: Option<EntryId>,
@@ -648,6 +655,7 @@ impl State {
             queue: VecDeque::new(),
             live_queue: RefCell::default(),
             queue_return: None,
+            queue_continuation: None,
             from_queue: false,
             stopped_at: None,
             terminal_retry: None,
@@ -1364,7 +1372,7 @@ impl State {
     fn start_entry(&mut self, tab: PlaylistId, entry: Entry) -> u64 {
         self.failed.clear();
         self.resume = None;
-        self.queue_return = None;
+        self.clear_queue_continuation();
         self.from_queue = false;
         if self.active != tab {
             self.order.clear();
@@ -1655,6 +1663,83 @@ impl State {
         self.changed();
     }
 
+    fn clear_queue_continuation(&mut self) {
+        self.queue_return = None;
+        self.queue_continuation = None;
+    }
+
+    fn remember_queue_continuation(
+        &mut self,
+        interrupted: Option<EntryId>,
+        first: Option<EntryId>,
+    ) {
+        self.queue_return = first;
+        self.queue_continuation = None;
+        // Use the already resolved order of the interrupted ordinary
+        // playlist; do not infer a successor from a queued item's own tab
+        // or replace the distinct shuffle/Random Tracks contracts.
+        if self.shuffle != ShuffleMode::None || self.all_tabs {
+            return;
+        }
+        let Some((tab, _)) = interrupted.and_then(|id| self.entry(id)) else {
+            return;
+        };
+        let Some(start) = first.and_then(|id| self.order.iter().position(|held| *held == id))
+        else {
+            return;
+        };
+        let wrap = if self.loop_mode == LoopMode::Playlist {
+            start
+        } else {
+            0
+        };
+        let mut successors = Vec::new();
+        if successors
+            .try_reserve_exact(self.order.len() - start - 1 + wrap)
+            .is_err()
+        {
+            return;
+        }
+        successors.extend_from_slice(&self.order[start + 1..]);
+        successors.extend_from_slice(&self.order[..wrap]);
+        self.queue_continuation = Some(QueuedContinuation {
+            tab,
+            repeat: self.loop_mode,
+            successors,
+        });
+    }
+
+    fn original_queue_successor(&self) -> Option<EntryId> {
+        if let Some(first) = self
+            .queue_return
+            .filter(|id| !self.failed.contains(id) && self.entry(*id).is_some())
+        {
+            return Some(first);
+        }
+        let scope = self.queue_continuation.as_ref().filter(|scope| {
+            self.shuffle == ShuffleMode::None && !self.all_tabs && scope.repeat == self.loop_mode
+        })?;
+        let rows = &self.tabs.get(&scope.tab)?.data.entries;
+        let mut remaining: HashSet<_> = scope
+            .successors
+            .iter()
+            .copied()
+            .filter(|id| !self.failed.contains(id))
+            .collect();
+        if remaining.is_empty() {
+            return None;
+        }
+        let matching: HashSet<_> = rows
+            .iter()
+            .filter_map(|row| remaining.remove(&row.id).then_some(row.id))
+            .collect();
+        scope
+            .successors
+            .iter()
+            .find(|id| matching.contains(id))
+            .copied()
+    }
+
     fn advance(&mut self, natural_end: bool) {
         let stopped_at = self.stopped_at.take();
         let retry = self.terminal_retry.take();
@@ -1664,12 +1749,14 @@ impl State {
         self.discard_unavailable_queue_prefix();
         let queued = self.queue.front().copied();
         let successor = if self.from_queue {
-            if self.shuffle == ShuffleMode::RandomTracks && queued.is_none() {
+            if queued.is_some() {
+                None
+            } else if self.shuffle == ShuffleMode::RandomTracks {
                 // Keep the originating playlist but draw at queue exhaustion,
                 // excluding the actually played last queued occurrence.
                 self.random_track_in_scope(self.queue_return.or(current), current, None)
             } else {
-                self.queue_return
+                self.original_queue_successor()
             }
         } else {
             self.successor(current, natural_end)
@@ -1692,7 +1779,11 @@ impl State {
         if stop {
             let next = queued.or_else(|| {
                 if self.from_queue {
-                    self.queue_return
+                    if self.shuffle == ShuffleMode::RandomTracks {
+                        self.queue_return
+                    } else {
+                        self.original_queue_successor()
+                    }
                 } else {
                     self.successor(current, false)
                 }
@@ -1713,18 +1804,19 @@ impl State {
         }
         if let Some((_, entry)) = self.queue.pop_front().and_then(|id| self.entry(id)) {
             if !self.from_queue {
-                self.queue_return = if natural_end {
+                let first = if natural_end {
                     self.successor(current, false)
                 } else {
                     successor
                 };
+                self.remember_queue_continuation(current, first);
             }
             self.from_queue = true;
             self.play(entry, true);
             return;
         }
         self.from_queue = false;
-        self.queue_return = None;
+        self.clear_queue_continuation();
         if let Some((_, entry)) = successor.and_then(|id| self.entry(id)) {
             self.play(entry, true);
         } else {
@@ -1734,27 +1826,38 @@ impl State {
 
     fn skip_failed(&mut self, current: EntryId) {
         self.failed.insert(current);
-        while let Some(id) = self.queue.pop_front() {
-            if !self.failed.contains(&id) {
-                if let Some((_, entry)) = self.entry(id) {
-                    if !self.from_queue {
-                        self.queue_return = self.successor(Some(current), false);
-                    }
-                    self.from_queue = true;
-                    self.play(entry, true);
-                    return;
-                }
+        let queued = self.with_live_queue(|queue| {
+            queue
+                .indices
+                .iter()
+                .zip(queue.entries.iter())
+                .find(|(_, id)| !self.failed.contains(id))
+                .map(|(&raw, &entry)| (raw, entry))
+        });
+        if let Some((raw, (_, entry))) =
+            queued.and_then(|(raw, id)| self.entry(id).map(|row| (raw, row)))
+        {
+            self.queue.drain(..=raw);
+            if !self.from_queue {
+                let first = self.successor(Some(current), false);
+                self.remember_queue_continuation(Some(current), first);
             }
+            self.from_queue = true;
+            self.play(entry, true);
+            return;
         }
+        self.queue.clear();
         if self.from_queue {
+            let next = self.original_queue_successor();
+            let had_ordinary_scope = self.queue_continuation.is_some();
             self.from_queue = false;
-            if let Some((_, entry)) = self
-                .queue_return
-                .take()
-                .filter(|id| !self.failed.contains(id))
-                .and_then(|id| self.entry(id))
-            {
+            self.clear_queue_continuation();
+            if let Some((_, entry)) = next.and_then(|id| self.entry(id)) {
                 self.play(entry, true);
+                return;
+            }
+            if had_ordinary_scope {
+                self.stop();
                 return;
             }
         }
@@ -1868,7 +1971,7 @@ impl State {
             }
             Command::Stop => {
                 self.from_queue = false;
-                self.queue_return = None;
+                self.clear_queue_continuation();
                 self.stopped_at = None;
                 self.resume = None;
                 self.stop();
@@ -1883,7 +1986,7 @@ impl State {
                     .and_then(|id| self.entry(id))
                 {
                     self.from_queue = false;
-                    self.queue_return = None;
+                    self.clear_queue_continuation();
                     self.resume = None;
                     self.play(entry, true);
                 }
@@ -5299,6 +5402,52 @@ mod tests {
         assert_eq!(head.entry, Some(expected));
         assert!(player.report_ready(head.epoch, 44_100, Some(1_000), true));
         assert!(player.report_ended(head.epoch));
+    }
+
+    #[test]
+    fn queue_return_skips_removed_prospective_successors_in_the_original_playlist() -> io::Result<()>
+    {
+        for fail_queued in [false, true] {
+            let player = Player::new();
+            let album = player.snapshot().active.unwrap();
+            let ids = insert_named(&player, album, &["first", "next", "same", "last"]);
+            let other = player.create_tab("Queued elsewhere")?;
+            let queued = insert_named(&player, other, &["queued", "same", "unrelated"])[0];
+
+            player.apply(Command::PlayEntry(ids[0]))?;
+            player.enqueue(&[queued])?;
+            finish(&player, ids[0]);
+            player.remove_entries(album, &ids[1..3])?;
+            assert!(player.snapshot().queue.is_empty());
+            if fail_queued {
+                let head = player.snapshot().playhead;
+                assert_eq!(head.entry, Some(queued));
+                assert!(player.report_error(head.epoch, "synthetic bad media"));
+            } else {
+                finish(&player, queued);
+            }
+            assert_eq!(player.snapshot().playhead.entry, Some(ids[3]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queue_return_does_not_select_an_unrelated_duplicate_after_origin_is_closed() -> io::Result<()>
+    {
+        let player = Player::new();
+        let original = player.snapshot().active.unwrap();
+        let ids = insert_named(&player, original, &["first", "same", "last"]);
+        let other = player.create_tab("Queued elsewhere")?;
+        let queued = insert_named(&player, other, &["queued", "same", "last"])[0];
+        player.apply(Command::PlayEntry(ids[0]))?;
+        player.enqueue(&[queued])?;
+        finish(&player, ids[0]);
+        player.close_tab(original, true)?;
+        finish(&player, queued);
+        let done = player.snapshot();
+        assert_eq!(done.playhead.status, PlaybackStatus::Stopped);
+        assert!(done.playhead.entry.is_none());
+        Ok(())
     }
 
     #[test]
