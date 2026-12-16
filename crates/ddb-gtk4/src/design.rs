@@ -98,6 +98,19 @@ impl View {
         PlaylistPane::selected_entry(&list, &tab.entries)
     }
 
+    fn conversion_selection(&self) -> Result<Vec<Entry>, String> {
+        let state = self.player.snapshot();
+        let tab = state
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == state.active)
+            .ok_or("No active playlist.")?;
+        let list = self
+            .playlist_with_focus()
+            .ok_or("Show the active playlist first.")?;
+        PlaylistPane::conversion_selection(&list, tab)
+    }
+
     fn property_selection(&self) -> Result<Vec<EntryId>, String> {
         let state = self.player.snapshot();
         let tab = state
@@ -851,7 +864,11 @@ pub fn surface(
             service.clone(),
             view.player.clone(),
             notice,
-            move || weak.upgrade().and_then(|view| view.selected_entry()),
+            move || {
+                weak.upgrade()
+                    .ok_or_else(|| "The playlist has closed.".to_owned())?
+                    .conversion_selection()
+            },
         );
     }
     if let Some(batch) = &view.gain_batch {

@@ -893,14 +893,11 @@ fn row_context(
             return;
         };
         let window = cells.root().and_downcast::<gtk::ApplicationWindow>();
-        let actions = [
-            (
-                "Track Spectrogram…",
-                "track-spectrogram-entry",
-                "win.track-spectrogram-entry",
-            ),
-            ("Convert to WAV…", "convert-entry", "win.convert-entry"),
-        ]
+        let actions = [(
+            "Track Spectrogram…",
+            "track-spectrogram-entry",
+            "win.track-spectrogram-entry",
+        )]
         .into_iter()
         .filter(|(_, name, _)| {
             window
@@ -908,6 +905,9 @@ fn row_context(
                 .is_some_and(|window| window.lookup_action(name).is_some())
         })
         .collect::<Vec<_>>();
+        let can_convert = window
+            .as_ref()
+            .is_some_and(|window| window.lookup_action("convert-marked").is_some());
         if cells.last_child().is_some_and(|w| w.is::<gtk::Popover>()) {
             return;
         }
@@ -953,7 +953,12 @@ fn row_context(
             let target = PlaylistPane::projected_gain_batch(&selection, &projection.results());
             Some((actions.clone(), target))
         });
-        if actions.is_empty() && bookmarks.is_none() && compare.is_none() && gain_batch.is_none() {
+        if actions.is_empty()
+            && !can_convert
+            && bookmarks.is_none()
+            && compare.is_none()
+            && gain_batch.is_none()
+        {
             return;
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -968,11 +973,29 @@ fn row_context(
                 selection.select_item(item.position(), true);
             }
         }
+        let conversion = can_convert
+            .then(|| {
+                let selection = selection.upgrade()?;
+                let projection = selection.model().and_downcast::<Projection>()?;
+                let data = projection.results();
+                if !selection.is_selected(item.position())
+                    || data
+                        .entry(item.position())
+                        .is_none_or(|row| row.id != entry.id)
+                {
+                    return None;
+                }
+                PlaylistPane::projected_conversion_marks(&selection, &data)
+            })
+            .flatten();
         let popup = gtk::Popover::new();
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        let has_track_actions = !actions.is_empty() || compare.is_some() || gain_batch.is_some();
+        let has_track_actions = !actions.is_empty()
+            || conversion.is_some()
+            || compare.is_some()
+            || gain_batch.is_some();
         for (title, _, action) in actions {
             let item = gtk::Button::with_label(title);
             item.set_has_frame(false);
@@ -985,6 +1008,22 @@ fn row_context(
                     let _ = anchor.activate_action(action, Some(&id.0.to_variant()));
                 }
                 if let Some(popup) = weak.upgrade() {
+                    popup.popdown();
+                }
+            });
+            menu.append(&item);
+        }
+        if let Some(marks) = conversion {
+            let item = gtk::Button::with_label("Convert to WAV…");
+            item.set_has_frame(false);
+            let anchor = cells.downgrade();
+            let popup = popup.downgrade();
+            let marks = marks.to_variant();
+            item.connect_clicked(move |_| {
+                if let Some(anchor) = anchor.upgrade() {
+                    let _ = anchor.activate_action("win.convert-marked", Some(&marks));
+                }
+                if let Some(popup) = popup.upgrade() {
                     popup.popdown();
                 }
             });
@@ -2146,6 +2185,30 @@ impl PlaylistPane {
             }
         }
         Ok(found)
+    }
+
+    fn projected_conversion_marks(
+        selection: &gtk::MultiSelection,
+        data: &Results,
+    ) -> Option<crate::converter::MarkedRows> {
+        // Do not silently narrow an oversized set to the context row.
+        let ids = Self::bounded_selected(selection, data, crate::converter::MAX_ROWS)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        Some((data.source.tab?.0, data.source.revision?, ids))
+    }
+
+    pub(crate) fn conversion_selection(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+    ) -> Result<Vec<Entry>, String> {
+        let (selection, projection) = Self::visible_selection(view, &tab.entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let marks = Self::projected_conversion_marks(&selection, &projection.results())
+            .ok_or("Wait for the current playlist revision to finish updating.")?;
+        crate::converter::resolve_marks(tab, marks)
     }
 
     pub(crate) fn gain_batch_target(

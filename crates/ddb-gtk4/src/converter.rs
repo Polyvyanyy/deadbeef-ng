@@ -6,12 +6,12 @@ use crate::{
         ConversionRow, DitherSetting, FileControl, FileReply, FileRequest, WavePreset,
     },
 };
-use ddb_core::Control;
-use ddb_plugin_api::{Entry, EntryId};
+use ddb_core::{Control, TabSnapshot};
+use ddb_plugin_api::{Entry, EntryId, PlaylistId};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write,
     path::PathBuf,
     rc::Rc,
@@ -20,6 +20,13 @@ use std::{
         Arc,
     },
 };
+
+pub(crate) const MAX_ROWS: usize = 256;
+pub(crate) const MARK_ROWS_NOTICE: &str =
+    "Mark between 1 and 256 visible playlist tracks to convert.";
+// Internal GAction tuple: the active tab, its projection revision, and the
+// exact marks in visual order. FileControl already accepts an exact row vector.
+pub(crate) type MarkedRows = (u64, u64, Vec<u64>);
 
 const PRESETS: [WavePreset; 5] = [
     WavePreset::Preserve,
@@ -173,7 +180,7 @@ fn valid_inventory(entries: &[ConversionPreset]) -> bool {
 struct Form {
     window: glib::WeakRef<gtk::Window>,
     service: Arc<dyn FileControl>,
-    row: ConversionRow,
+    rows: Vec<ConversionRow>,
     folder: RefCell<Option<PathBuf>>,
     phase: RefCell<Phase>,
     named: NamedPresets,
@@ -212,7 +219,7 @@ impl Form {
         let preset = self.preset();
         let dither = self.effective_dither();
         Some(ConversionOptions {
-            rows: vec![self.row.clone()],
+            rows: self.rows.clone(),
             folder: self.folder.borrow().clone()?,
             preset,
             dither,
@@ -448,13 +455,17 @@ impl Form {
             let reply = ask(form.service.clone(), FileRequest::ConverterPreview(options)).await;
             form.phase.replace(Phase::Editing);
             match reply {
-                Ok(FileReply::ConverterPreview { ticket, outputs }) if !outputs.is_empty() => {
+                Ok(FileReply::ConverterPreview { ticket, outputs })
+                    if outputs.len() == form.rows.len() =>
+                {
                     form.details.set_label(&preview_text(&outputs));
                     form.status
                         .set_label("Ready. Choose Convert to write the listed WAV files.");
                     form.phase.replace(Phase::Ready(ticket));
                 }
-                Ok(_) => form.status.set_label("No WAVE output was planned."),
+                Ok(_) => form.status.set_label(
+                    "The preview does not cover all selected tracks. Nothing was written.",
+                ),
                 Err(message) => form.status.set_label(&message),
             }
             form.refresh();
@@ -747,19 +758,19 @@ fn valid_preset_name(name: &str) -> bool {
 fn dialog(
     owner: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
-    row: ConversionRow,
-    title: &str,
+    rows: Vec<ConversionRow>,
+    summary: &str,
 ) -> (gtk::Window, Rc<Form>) {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_top(16);
     body.set_margin_bottom(12);
     body.set_margin_start(16);
     body.set_margin_end(16);
-    let source = label(&format!("Selected track: {title}"));
+    let source = label(summary);
     source.add_css_class("heading");
     body.append(&source);
     let note = label(
-        "Export the selected local PCM track or CUE range as WAV. The source is not modified. Existing files are not overwritten. Native DSD and DoP are not exported.",
+        "Export the selected local PCM tracks or CUE ranges as WAV. The source is not modified. Existing files are not overwritten. Native DSD and DoP are not exported.",
     );
     body.append(&note);
     let options = gtk::Grid::builder()
@@ -866,7 +877,7 @@ fn dialog(
     let form = Rc::new(Form {
         window: window.downgrade(),
         service,
-        row,
+        rows,
         folder: RefCell::default(),
         phase: RefCell::new(Phase::Editing),
         named,
@@ -966,28 +977,68 @@ fn dialog(
 fn open_dialog(
     owner: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
-    entry: Entry,
+    entries: Vec<Entry>,
 ) -> gtk::Window {
-    let title = entry
-        .track
-        .tags
-        .get("title")
-        .and_then(|values| values.first())
-        .filter(|title| !title.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| entry.track.key.uri.clone());
-    let (window, form) = dialog(
-        owner,
-        service,
-        ConversionRow {
+    let summary = match entries.as_slice() {
+        [entry] => {
+            let title = entry
+                .track
+                .tags
+                .get("title")
+                .and_then(|values| values.first())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(&entry.track.key.uri);
+            format!("Selected track: {title}")
+        }
+        entries => format!("Selected tracks: {}", entries.len()),
+    };
+    let rows = entries
+        .into_iter()
+        .map(|entry| ConversionRow {
             entry: entry.id,
             key: entry.track.key.clone(),
-        },
-        &title,
-    );
+        })
+        .collect();
+    let (window, form) = dialog(owner, service, rows, &summary);
     window.present();
     form.load_presets();
     window
+}
+
+pub(crate) fn resolve_marks(
+    tab: &TabSnapshot,
+    (id, revision, ids): MarkedRows,
+) -> Result<Vec<Entry>, String> {
+    if tab.id != PlaylistId(id) || tab.revision != revision {
+        return Err(
+            "The playlist changed. Select its current rows and open the converter again.".into(),
+        );
+    }
+    if ids.is_empty() || ids.len() > MAX_ROWS {
+        return Err(MARK_ROWS_NOTICE.into());
+    }
+    let wanted: HashSet<_> = ids.iter().copied().collect();
+    if wanted.len() != ids.len() {
+        return Err("A playlist row was marked more than once.".into());
+    }
+    let mut selected = HashMap::with_capacity(ids.len());
+    for entry in tab
+        .entries
+        .iter()
+        .filter(|entry| wanted.contains(&entry.id.0))
+    {
+        selected.insert(entry.id.0, entry.clone());
+        if selected.len() == ids.len() {
+            break;
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            selected
+                .remove(&id)
+                .ok_or_else(|| "A marked playlist row no longer exists.".into())
+        })
+        .collect()
 }
 
 pub(crate) fn install(
@@ -995,14 +1046,24 @@ pub(crate) fn install(
     service: Arc<dyn FileControl>,
     control: Arc<dyn Control>,
     notice: &gtk::Label,
-    selected: impl Fn() -> Option<Entry> + 'static,
+    selected: impl Fn() -> Result<Vec<Entry>, String> + 'static,
 ) {
     if !service.can_convert() {
         return;
     }
     let window = owner.downgrade();
     let active = RefCell::new(None::<glib::WeakRef<gtk::Window>>);
-    let open = Rc::new(move |entry: Entry| {
+    let notice = notice.downgrade();
+    let open = Rc::new(move |result: Result<Vec<Entry>, String>| {
+        let entries = match result {
+            Ok(entries) => entries,
+            Err(message) => {
+                if let Some(notice) = notice.upgrade() {
+                    notice.set_label(&message);
+                }
+                return;
+            }
+        };
         let Some(owner) = window.upgrade() else {
             return;
         };
@@ -1016,43 +1077,35 @@ pub(crate) fn install(
             return;
         }
         active.replace(Some(
-            open_dialog(&owner, service.clone(), entry).downgrade(),
+            open_dialog(&owner, service.clone(), entries).downgrade(),
         ));
     });
-    let notice_ref = notice.downgrade();
-    let by_entry = open.clone();
-    let action = gio::SimpleAction::new("convert-entry", Some(glib::VariantTy::UINT64));
+    let by_marks = open.clone();
+    let action = gio::SimpleAction::new(
+        "convert-marked",
+        Some(glib::VariantTy::new("(ttat)").expect("known GVariant tuple")),
+    );
     action.connect_activate(move |_, argument| {
-        let Some(id) = argument.and_then(glib::Variant::get::<u64>) else {
+        let Some(marks) = argument.and_then(glib::Variant::get::<MarkedRows>) else {
             return;
         };
         let snapshot = control.snapshot();
-        if let Some(entry) = snapshot
+        let result = snapshot
             .tabs
             .iter()
-            .flat_map(|tab| tab.entries.iter())
-            .find(|entry| entry.id == EntryId(id))
-        {
-            by_entry(entry.clone());
-        } else if let Some(notice) = notice_ref.upgrade() {
-            notice.set_label("That playlist track is no longer available.");
-        }
+            .find(|tab| Some(tab.id) == snapshot.active)
+            .ok_or_else(|| "There is no active playlist.".to_owned())
+            .and_then(|tab| resolve_marks(tab, marks));
+        by_marks(result);
     });
     owner.add_action(&action);
-    let notice = notice.downgrade();
-    chrome::action(owner, "convert-selection", move || {
-        if let Some(entry) = selected() {
-            open(entry);
-        } else if let Some(notice) = notice.upgrade() {
-            notice.set_label("Select a playlist track to convert.");
-        }
-    });
+    chrome::action(owner, "convert-selection", move || open(selected()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ddb_plugin_api::{TrackKey, TrackRange};
+    use ddb_plugin_api::{Track, TrackKey, TrackRange};
     use std::{
         sync::mpsc,
         time::{Duration, Instant},
@@ -1116,15 +1169,24 @@ mod tests {
                     };
                     Ok(FileReply::ConverterPreview {
                         ticket,
-                        outputs: vec![ConversionOutput {
-                            path: options.folder.join("exact.wav"),
-                            frames: 24_000,
-                            pcm_bytes: 96_000,
-                            rate_hz: 48_000,
-                            channels: 2,
-                            bits,
-                            dither: options.dither,
-                        }],
+                        outputs: options
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .map(|(index, _)| ConversionOutput {
+                                path: options.folder.join(if index == 0 {
+                                    "exact.wav"
+                                } else {
+                                    "exact (2).wav"
+                                }),
+                                frames: 24_000,
+                                pcm_bytes: 96_000,
+                                rate_hz: 48_000,
+                                channels: 2,
+                                bits,
+                                dither: options.dither,
+                            })
+                            .collect(),
                     })
                 }
                 FileRequest::ConverterRun { ticket: 2, cancel } => {
@@ -1177,6 +1239,53 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "converter UI did not update");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn marked_rows_resolve_in_visual_order_and_reject_stale_or_partial_scope() {
+        let track = Arc::new(Track {
+            key: TrackKey {
+                uri: "/synthetic/repeated.flac".into(),
+                stream: None,
+                range: Default::default(),
+            },
+            tags: Default::default(),
+            sample_rate: None,
+            cue: None,
+        });
+        let tab = TabSnapshot {
+            id: PlaylistId(11),
+            revision: 30,
+            title: "Duplicates".into(),
+            entries: [EntryId(7), EntryId(8), EntryId(9)]
+                .into_iter()
+                .map(|id| Entry {
+                    id,
+                    track: track.clone(),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            selected: vec![EntryId(8)].into(),
+        };
+        let wanted: MarkedRows = (11, 30, vec![9, 7]);
+        let variant = wanted.to_variant();
+        assert_eq!(variant.type_().as_str(), "(ttat)");
+        let resolved = resolve_marks(&tab, variant.get::<MarkedRows>().unwrap()).unwrap();
+        assert!(resolved
+            .iter()
+            .map(|entry| entry.id)
+            .eq([EntryId(9), EntryId(7)]));
+        assert!(Arc::ptr_eq(&resolved[0].track, &resolved[1].track));
+        for invalid in [
+            (12, 30, vec![9, 7]),
+            (11, 29, vec![9, 7]),
+            (11, 30, vec![9, 101]),
+            (11, 30, vec![7, 7]),
+            (11, 30, vec![7; MAX_ROWS + 1]),
+            (11, 30, vec![]),
+        ] {
+            assert!(resolve_marks(&tab, invalid).is_err());
         }
     }
 
@@ -1238,8 +1347,8 @@ mod tests {
         let (window, form) = dialog(
             &owner,
             Arc::new(ConverterService { requests: sender }),
-            row,
-            "Fixture",
+            vec![row],
+            "Selected track: Fixture",
         );
         window.present();
         form.apply_folder("/synthetic/out".into());
@@ -1333,12 +1442,20 @@ mod tests {
                 range: TrackRange::new(48_000, Some(72_000)).unwrap(),
             },
         };
+        let sibling = ConversionRow {
+            entry: EntryId(43),
+            key: TrackKey {
+                range: TrackRange::new(72_000, Some(96_000)).unwrap(),
+                ..exact.key.clone()
+            },
+        };
+        let rows = vec![exact, sibling];
         let folder = PathBuf::from("/synthetic/outputs");
         let (window, form) = dialog(
             &owner,
             Arc::new(ConverterService { requests: sender }),
-            exact.clone(),
-            "Exact CUE selection",
+            rows.clone(),
+            "Selected tracks: 2",
         );
         window.present();
         assert!(!form.preview.is_sensitive());
@@ -1356,13 +1473,17 @@ mod tests {
         form.preview.emit_clicked();
         drive(|| form.convert.is_sensitive());
         assert!(form.details.text().contains("/synthetic/outputs/exact.wav"));
+        assert!(form
+            .details
+            .text()
+            .contains("/synthetic/outputs/exact (2).wav"));
         assert!(form.details.text().contains("48000 Hz"));
         assert!(form.details.text().contains("Dither: Noise shaped"));
         assert!(matches!(
             requests.try_recv(),
             Ok(FileRequest::ConverterPreview(options))
             if options.folder == folder
-                && options.rows == [exact.clone()]
+                && options.rows == rows
                 && options.preset == WavePreset::Pcm16
                 && options.dither == DitherSetting::NoiseShaped
         ));
@@ -1383,7 +1504,7 @@ mod tests {
             requests.try_recv(),
             Ok(FileRequest::ConverterPreview(options))
             if options.folder == folder
-                && options.rows == [exact]
+                && options.rows == rows
                 && options.preset == WavePreset::Float32
                 && options.dither == DitherSetting::Off
         ));
