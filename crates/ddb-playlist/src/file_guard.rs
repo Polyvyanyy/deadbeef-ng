@@ -208,8 +208,8 @@ impl GuardedPlaylistDestination {
         }
         let staged_identity = PlaylistFileIdentity::from(&temporary.as_file().metadata()?);
         Ok(StagedPlaylist {
-            destination: self,
             temporary,
+            destination: self,
             sha256,
             staged_identity,
         })
@@ -217,8 +217,10 @@ impl GuardedPlaylistDestination {
 }
 
 pub struct StagedPlaylist {
-    destination: GuardedPlaylistDestination,
+    // The temporary pathname is relative to the held parent descriptor.
+    // Struct fields drop in declaration order, so remove the file first.
     temporary: tempfile::NamedTempFile,
+    destination: GuardedPlaylistDestination,
     sha256: [u8; 32],
     staged_identity: PlaylistFileIdentity,
 }
@@ -228,13 +230,11 @@ impl StagedPlaylist {
     /// write occurred but the installed descriptor/name cannot be proven
     /// afterwards. Do not rebind to a fresh file from the path in that case.
     pub fn publish(self) -> io::Result<Option<PlaylistFileVersion>> {
-        let Self {
-            destination,
-            temporary,
-            sha256,
-            staged_identity,
-        } = self;
-        let GuardedPlaylistDestination { slot, source } = destination;
+        // Locals drop in reverse declaration order. Keep the owning
+        // descriptor alive until temporary cleanup on every error path.
+        let destination = self.destination;
+        let temporary = self.temporary;
+        let GuardedPlaylistDestination { slot, source } = &destination;
         slot.verify_identity(source.as_ref().map(|v| &v.file))
             .map_err(|_| changed())?;
         let name = slot.child()?;
@@ -249,7 +249,7 @@ impl StagedPlaylist {
         let file = PlaylistFileIdentity::from(&metadata);
         // A rename updates ctime. The staged inode, mtime, size, ownership,
         // permissions and link count must otherwise be as written.
-        let mut expected = staged_identity;
+        let mut expected = self.staged_identity;
         expected.changed = file.changed;
         if file != expected || slot.verify_identity(Some(&file)).is_err() {
             return Ok(None);
@@ -257,7 +257,7 @@ impl StagedPlaylist {
         Ok(Some(PlaylistFileVersion {
             parent: slot.parent_identity,
             file,
-            sha256,
+            sha256: self.sha256,
         }))
     }
 }
@@ -284,7 +284,19 @@ mod tests {
         fs::write(&fresh, b"appeared after staging")?;
         assert!(staged.publish().is_err());
         assert_eq!(fs::read(&fresh)?, b"appeared after staging");
-        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+
+        // Cancellation before acquiring final publication authority must
+        // also remove the descriptor-relative temporary file.
+        let abandoned = dir.path().join("abandoned.json");
+        drop(GuardedPlaylistDestination::capture(&abandoned, true)?.stage(b"unused JSON")?);
+        let mut names = fs::read_dir(dir.path())?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        assert_eq!(
+            names,
+            [OsString::from("a.m3u8"), OsString::from("fresh.json")]
+        );
         Ok(())
     }
 }
