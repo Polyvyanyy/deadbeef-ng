@@ -1,4 +1,7 @@
-use crate::{timeline, AudioProducer, AudioRender, PcmRatePolicy, VisualRead};
+use crate::{
+    timeline, AudioProducer, AudioRender, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy,
+    VisualRead,
+};
 use ddb_dsp::{
     Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
     ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
@@ -192,7 +195,7 @@ fn invalid(message: &str) -> PlaybackError {
     io::Error::new(io::ErrorKind::InvalidInput, message).into()
 }
 
-fn candidates(input: Format, mode: DsdMode) -> Vec<WireFormat> {
+fn candidates(input: Format, mode: DsdMode, precision: Option<PcmPrecision>) -> Vec<WireFormat> {
     let wire = |encoding, units| {
         (input.rate % units == 0).then_some(WireFormat {
             rate: input.rate / units,
@@ -222,14 +225,18 @@ fn candidates(input: Format, mode: DsdMode) -> Vec<WireFormat> {
             result.extend(wire(Dop24PackedLe, 16).filter(|f| f.rate <= 768_000));
         }
     } else {
-        let encodings: &[WireEncoding] = match input.encoding {
-            Encoding::S32 { valid_bits: 1..=16 } => &[S16Le, S24PackedLe, S24Le, S32Le, F32Le],
-            Encoding::S32 {
-                valid_bits: 17..=24,
-            } => &[S24PackedLe, S24Le, S32Le, F32Le],
-            Encoding::S32 { .. } => &[S32Le],
-            Encoding::F32 => &[F32Le, S32Le],
-            Encoding::DsdMsb => &[],
+        let encodings: &[WireEncoding] = if let Some(precision) = precision {
+            precision.encodings()
+        } else {
+            match input.encoding {
+                Encoding::S32 { valid_bits: 1..=16 } => &[S16Le, S24PackedLe, S24Le, S32Le, F32Le],
+                Encoding::S32 {
+                    valid_bits: 17..=24,
+                } => &[S24PackedLe, S24Le, S32Le, F32Le],
+                Encoding::S32 { .. } => &[S32Le],
+                Encoding::F32 => &[F32Le, S32Le],
+                Encoding::DsdMsb => &[],
+            }
         };
         result.extend(encodings.iter().filter_map(|e| wire(*e, 1)));
     }
@@ -1197,6 +1204,7 @@ pub struct Playback {
     gain: f64,
     requested_gain: f64,
     pcm_rate_policy: PcmRatePolicy,
+    pcm_precision_policy: PcmPrecisionPolicy,
     format_preroll_ms: u32,
     last_started_wire: Option<WireFormat>,
     drained_outgoing_tail_epoch: Option<u64>,
@@ -1217,6 +1225,7 @@ impl Playback {
             gain: 1.0,
             requested_gain: 1.0,
             pcm_rate_policy: PcmRatePolicy::Original,
+            pcm_precision_policy: PcmPrecisionPolicy::default(),
             format_preroll_ms: 0,
             last_started_wire: None,
             drained_outgoing_tail_epoch: None,
@@ -1321,7 +1330,12 @@ impl Playback {
         } else {
             input
         };
-        for candidate in candidates(input, self.options.dsd_mode) {
+        let precision = if self.effects.bit_perfect {
+            None
+        } else {
+            self.pcm_precision_policy.explicit_target(input.encoding)
+        };
+        for candidate in candidates(input, self.options.dsd_mode, precision) {
             if self.effects.bit_perfect
                 && candidate.encoding == WireEncoding::F32Le
                 && input.encoding != Encoding::F32
@@ -1829,6 +1843,23 @@ impl Playback {
         Ok(())
     }
 
+    /// Configure the next ordinary PCM plan while stopped. This does not
+    /// open/probe the device or change the transport epoch. An explicit
+    /// precision can try another container of the same depth on Unsupported,
+    /// but does not fall back to a different depth, float, or another rate.
+    pub fn configure_pcm_precision_policy(
+        &mut self,
+        policy: PcmPrecisionPolicy,
+    ) -> Result<(), PlaybackError> {
+        if self.session.is_some() || self.current.status != PlaybackStatus::Stopped {
+            return Err(invalid(
+                "stop playback before configuring the next PCM precision policy",
+            ));
+        }
+        self.pcm_precision_policy = policy;
+        Ok(())
+    }
+
     /// Legacy immediate fixed-rate control. A change to eligible active PCM
     /// reopens the output from the same source position. Prefer
     /// `configure_pcm_rate_policy` for saved settings that must not reopen it.
@@ -2270,6 +2301,7 @@ mod tests {
         trace: Arc<Mutex<Trace>>,
         reject_rate: Option<u32>,
         reject_encoding: Option<WireEncoding>,
+        reject_integer_bits: Option<u8>,
         expected_device: Option<&'static str>,
         fail_open: Option<OutputError>,
         fail_after_start: Option<OutputError>,
@@ -2290,6 +2322,8 @@ mod tests {
                 requested.encoding,
                 WireEncoding::S32Le
                     | WireEncoding::S16Le
+                    | WireEncoding::S24PackedLe
+                    | WireEncoding::S24Le
                     | WireEncoding::F32Le
                     | WireEncoding::DopS32Le
                     | WireEncoding::Dop24PackedLe
@@ -2309,6 +2343,9 @@ mod tests {
             }
             if self.reject_rate == Some(requested.rate)
                 || self.reject_encoding == Some(requested.encoding)
+                || self
+                    .reject_integer_bits
+                    .is_some_and(|bits| integer_wire_bits(requested.encoding) == Some(bits))
             {
                 return Err(OutputError::Unsupported(requested));
             }
@@ -2532,6 +2569,252 @@ mod tests {
             &mut bytes,
         );
         assert_eq!(&bytes, &[0x04, 0x14, 0x05, 0x01, 0x20, 0x40, 0x0c, 0x02]);
+    }
+
+    struct IntegerPcm {
+        valid_bits: u8,
+        samples: Vec<i32>,
+        at: usize,
+    }
+
+    impl Decoder for IntegerPcm {
+        fn format(&self) -> Format {
+            Format {
+                rate: 48_000,
+                channels: 1,
+                channel_mask: 0,
+                encoding: Encoding::S32 {
+                    valid_bits: self.valid_bits,
+                },
+            }
+        }
+
+        fn total_frames(&self) -> Option<u64> {
+            Some(self.samples.len() as u64)
+        }
+
+        fn position(&self) -> u64 {
+            self.at as u64
+        }
+
+        fn seek(&mut self, absolute: u64) -> io::Result<()> {
+            self.at = usize::try_from(absolute)
+                .ok()
+                .filter(|&frame| frame <= self.samples.len())
+                .ok_or_else(|| io::Error::other("test seek outside source"))?;
+            Ok(())
+        }
+
+        fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
+            let AudioMut::S32(dst) = dst else {
+                return Err(io::Error::other("test sample type"));
+            };
+            let count = dst.len().min(self.samples.len() - self.at);
+            dst[..count].copy_from_slice(&self.samples[self.at..self.at + count]);
+            self.at += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn legacy_widening_keeps_exact_codes_in_both_s24_containers_and_override_wins() {
+        let widening = PcmPrecisionPolicy {
+            widen_8_to_16: true,
+            widen_16_to_24: true,
+            ..Default::default()
+        };
+        let hard = PcmPrecisionPolicy {
+            override_precision: Some(PcmPrecision::S16),
+            ..widening
+        };
+        for (policy, reject_encoding, wire, expected) in [
+            (
+                widening,
+                None,
+                WireEncoding::S24PackedLe,
+                &[0, 0, 0x80, 0, 0, 0xff, 0, 0, 1, 0, 0, 0x7f][..],
+            ),
+            (
+                widening,
+                Some(WireEncoding::S24PackedLe),
+                WireEncoding::S24Le,
+                &[
+                    0, 0, 0x80, 0xff, 0, 0, 0xff, 0xff, 0, 0, 1, 0, 0, 0, 0x7f, 0,
+                ][..],
+            ),
+            (
+                hard,
+                None,
+                WireEncoding::S16Le,
+                &[0, 0x80, 0, 0xff, 0, 1, 0, 0x7f][..],
+            ),
+        ] {
+            let output = Harness {
+                reject_encoding,
+                ..Default::default()
+            };
+            let trace = output.trace.clone();
+            let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+            let epoch = playback.transport_epoch();
+            playback.configure_pcm_precision_policy(policy).unwrap();
+            assert_eq!(playback.transport_epoch(), epoch);
+            assert!(trace.lock().unwrap().requests.is_empty());
+            // The dither stage is available, but exact widening must not use it.
+            playback.set_dither_mode(DitherMode::Tpdf).unwrap();
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(IntegerPcm {
+                        valid_bits: 8,
+                        samples: vec![i32::MIN, -0x0100_0000, 0x0100_0000, 0x7f00_0000],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            let epoch = playback.transport_epoch();
+            assert!(playback.configure_pcm_precision_policy(widening).is_err());
+            assert_eq!(playback.transport_epoch(), epoch);
+            assert_eq!(playback.negotiated_format().unwrap().encoding, wire);
+            wait_eof(&mut playback);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(
+                trace.requests.len(),
+                if reject_encoding.is_some() { 2 } else { 1 }
+            );
+            assert_eq!(trace.wire, expected);
+        }
+    }
+
+    #[test]
+    fn forced_precision_refuses_other_depths_and_respects_a_busy_endpoint() {
+        for fail_open in [None, Some(OutputError::Busy("selected test device".into()))] {
+            let output = Harness {
+                reject_integer_bits: Some(24),
+                fail_open: fail_open.clone(),
+                ..Default::default()
+            };
+            let trace = output.trace.clone();
+            let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+            playback
+                .configure_pcm_precision_policy(PcmPrecisionPolicy {
+                    override_precision: Some(PcmPrecision::S24),
+                    ..Default::default()
+                })
+                .unwrap();
+            let result = playback.play(
+                EntryId(1),
+                Box::new(IntegerPcm {
+                    valid_bits: 16,
+                    samples: vec![0; 32],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            );
+            let expected: &[WireEncoding] = if fail_open.is_some() {
+                assert!(matches!(
+                    result,
+                    Err(PlaybackError::Output(OutputError::Busy(_)))
+                ));
+                &[WireEncoding::S24PackedLe]
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(PlaybackError::Output(OutputError::Unsupported(f)))
+                        if f.encoding == WireEncoding::S24Le
+                ));
+                &[WireEncoding::S24PackedLe, WireEncoding::S24Le]
+            };
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 0);
+            assert_eq!(
+                trace
+                    .requests
+                    .iter()
+                    .map(|r| r.encoding)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(trace.requests.iter().all(|r| r.rate == 48_000));
+        }
+    }
+
+    #[test]
+    fn explicit_s32_can_take_float_pcm_without_trying_float_wire() {
+        let output = Harness::default();
+        let trace = output.trace.clone();
+        let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+        playback
+            .configure_pcm_precision_policy(PcmPrecisionPolicy {
+                override_precision: Some(PcmPrecision::S32),
+                ..Default::default()
+            })
+            .unwrap();
+        playback
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: 88_200,
+                    channels: 1,
+                    samples: vec![-0.5, 0.0, 0.5],
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        wait_eof(&mut playback);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.requests.len(), 1);
+        assert_eq!(trace.requests[0].encoding, WireEncoding::S32Le);
+        assert_eq!(
+            trace.wire,
+            [-0x4000_0000_i32, 0, 0x4000_0000]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn explicit_integer_narrowing_uses_dither_only_when_selected() {
+        let render = |mode| {
+            let output = Harness::default();
+            let trace = output.trace.clone();
+            let mut playback = Playback::new(Box::new(output), PlaybackOptions::default());
+            playback
+                .configure_pcm_precision_policy(PcmPrecisionPolicy {
+                    override_precision: Some(PcmPrecision::S16),
+                    ..Default::default()
+                })
+                .unwrap();
+            playback.set_dither_mode(mode).unwrap();
+            playback
+                .play(
+                    EntryId(1),
+                    Box::new(IntegerPcm {
+                        valid_bits: 24,
+                        samples: vec![0; 150],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            wait_eof(&mut playback);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.requests[0].encoding, WireEncoding::S16Le);
+            assert_eq!(trace.wire.len(), 300);
+            trace
+                .wire
+                .chunks_exact(2)
+                .map(|bytes| i16::from_le_bytes(bytes.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(render(DitherMode::Off), vec![0; 150]);
+        let codes = render(DitherMode::Tpdf);
+        assert!(codes.iter().all(|&code| (-1..=1).contains(&code)));
+        assert!(codes.iter().any(|&code| code != 0));
     }
 
     #[test]
@@ -3267,6 +3550,12 @@ mod tests {
             );
             playback.set_visualization_enabled(true);
             playback
+                .configure_pcm_precision_policy(PcmPrecisionPolicy {
+                    override_precision: Some(PcmPrecision::S16),
+                    ..Default::default()
+                })
+                .unwrap();
+            playback
                 .configure_pcm_rate_policy(PcmRatePolicy::Family {
                     fallback_hz: 48_000,
                     hz_44100_family: 48_000,
@@ -3487,6 +3776,12 @@ mod tests {
         let trace = sink.trace.clone();
         let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
         playback.set_rate_override(Some(44_100)).unwrap();
+        playback
+            .configure_pcm_precision_policy(PcmPrecisionPolicy {
+                override_precision: Some(PcmPrecision::S16),
+                ..Default::default()
+            })
+            .unwrap();
         playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
         playback
             .set_convolver(Some(
