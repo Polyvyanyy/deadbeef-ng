@@ -1386,6 +1386,8 @@ mod gtk_settings {
         immediate: Vec<&'static str>,
         pub(crate) bookmark_policy_changed: bool,
         pub(crate) bookmark_policy: Option<crate::bookmarks::PolicyApply>,
+        #[cfg(feature = "notifications")]
+        pub(crate) notification_policy_changed: bool,
         incoming: bool,
         #[cfg(feature = "medialib")]
         pub(crate) library_configuration: Option<SavedLibraryConfiguration>,
@@ -1437,6 +1439,10 @@ mod gtk_settings {
             }
             if self.next_network_open {
                 append("Network settings apply to the next newly opened media source. Existing streams are unchanged.");
+            }
+            #[cfg(feature = "notifications")]
+            if self.notification_policy_changed {
+                append("Notification settings apply to upcoming tracks when the desktop service is available.");
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
@@ -2916,10 +2922,11 @@ mod gtk_settings {
                     });
                 }
             }
-            if (before.notifications, before.notification_templates)
-                != (after.notifications, after.notification_templates)
+            #[cfg(feature = "notifications")]
             {
-                effects.restart.push("notifications");
+                effects.notification_policy_changed =
+                    (before.notifications, before.notification_templates)
+                        != (after.notifications, after.notification_templates);
             }
             effects.next_network_open = network.publish();
             // Publish only to the fenced running owner before making the new

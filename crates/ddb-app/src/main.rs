@@ -36,6 +36,8 @@ mod metadata_reload;
 #[cfg(feature = "gtk4")]
 mod migration;
 mod network;
+#[cfg(feature = "notifications")]
+mod notification_policy;
 mod output_binding;
 #[cfg(feature = "gtk4")]
 mod output_handoff;
@@ -290,13 +292,16 @@ fn run(
         player.resume_saved(force_paused)?;
     }
 
+    #[cfg(feature = "notifications")]
+    let notifications = (!headless).then(|| notification_policy::Control::from_preferences(&prefs));
     #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
     let desktop = start_desktop(
         player.clone(),
         stop.clone(),
         raise.clone(),
         headless,
-        &prefs,
+        #[cfg(feature = "notifications")]
+        notifications.clone(),
     );
     #[cfg(feature = "hotkeys")]
     if !headless {
@@ -389,6 +394,8 @@ fn run(
                 .with_live_dsp(playback.dsp_live);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
+            #[cfg(feature = "notifications")]
+            let front = front.with_notification_control(notifications);
             let front = if let Some(paths) = &paths {
                 let no_cli_output = selection.is_none() && device.is_none();
                 let settings = preferences::Settings::new(paths.preferences.clone(), selected)
@@ -681,20 +688,9 @@ fn start_desktop(
     player: Arc<Player>,
     stop: Arc<AtomicBool>,
     raise: Arc<AtomicBool>,
-    headless: bool,
-    _prefs: &ddb_core::config::Preferences,
+    _headless: bool,
+    #[cfg(feature = "notifications")] notifications: Option<notification_policy::Control>,
 ) -> io::Result<thread::JoinHandle<()>> {
-    #[cfg(feature = "notifications")]
-    let notifications = !headless
-        && _prefs
-            .components
-            .get("desktop")
-            .and_then(|values| values.get("notifications"))
-            .and_then(|value| value.as_bool())
-            == Some(true);
-    #[cfg(feature = "notifications")]
-    let notification_format = notifications
-        .then(|| ddb_desktop::notification_format::Templates::load(_prefs).formatter());
     thread::Builder::new()
         .name("desktop-services".into())
         .spawn(move || {
@@ -705,10 +701,10 @@ fn start_desktop(
 
             #[cfg(feature = "mpris")]
             let mpris =
-                ddb_desktop::mpris::start(player.clone(), raise.clone(), quit.clone(), !headless)
+                ddb_desktop::mpris::start(player.clone(), raise.clone(), quit.clone(), !_headless)
                     .ok();
             #[cfg(feature = "tray")]
-            let tray = if headless || !ddb_desktop::tray::watcher_present() {
+            let tray = if _headless || !ddb_desktop::tray::watcher_present() {
                 None
             } else {
                 ddb_desktop::tray::Service::start(player.clone(), Default::default(), raise, quit)
@@ -716,9 +712,7 @@ fn start_desktop(
             };
 
             #[cfg(feature = "notifications")]
-            let mut notice = notifications
-                .then(ddb_desktop::notify::Notifications::new)
-                .and_then(Result::ok);
+            let mut notice = None;
             #[cfg(feature = "notifications")]
             let mut notified = None;
             let events = player.subscribe(32);
@@ -755,28 +749,50 @@ fn start_desktop(
                     }
                 }
                 #[cfg(feature = "notifications")]
-                if next.playhead.status == PlaybackStatus::Playing
-                    && notified != Some(next.playhead.epoch)
-                {
-                    if let (Some(notice), Some(track), Some(formatter)) =
-                        (&mut notice, &next.playing, &notification_format)
-                    {
-                        let text = formatter.render(track, next.playhead);
-                        let cover = ddb_vfs::local_path(&track.key.uri).ok().and_then(|path| {
-                            let directory = path.parent()?;
-                            let allowed = directory.parent().unwrap_or(directory);
-                            match ddb_desktop::artwork::resolve(
-                                &path,
-                                allowed,
-                                ddb_desktop::artwork::DEFAULT_PRIORITY,
-                                || Ok(None),
-                            )? {
-                                ddb_desktop::artwork::Artwork::LocalFile(path) => Some(path),
-                                ddb_desktop::artwork::Artwork::Embedded(_) => None,
+                if let (Some(control), Some(track)) = (&notifications, &next.playing) {
+                    if next.playhead.status == PlaybackStatus::Playing {
+                        if let Some(snapshot) =
+                            control.for_playing_epoch(next.playhead.epoch, &mut notified)
+                        {
+                            if let Some(formatter) = snapshot.formatter() {
+                                let text = formatter.render(track, next.playhead);
+                                let cover =
+                                    ddb_vfs::local_path(&track.key.uri).ok().and_then(|path| {
+                                        let directory = path.parent()?;
+                                        let allowed = directory.parent().unwrap_or(directory);
+                                        match ddb_desktop::artwork::resolve(
+                                            &path,
+                                            allowed,
+                                            ddb_desktop::artwork::DEFAULT_PRIORITY,
+                                            || Ok(None),
+                                        )? {
+                                            ddb_desktop::artwork::Artwork::LocalFile(path) => {
+                                                Some(path)
+                                            }
+                                            ddb_desktop::artwork::Artwork::Embedded(_) => None,
+                                        }
+                                    });
+                                if control.still_current(&snapshot) && notice.is_none() {
+                                    notice = ddb_desktop::notify::Notifications::new().ok();
+                                }
+                                if control.still_current(&snapshot)
+                                    && notice.as_mut().is_some_and(|client| {
+                                        client
+                                            .now_playing(
+                                                &text.title,
+                                                &text.body,
+                                                cover.as_deref(),
+                                                -1,
+                                            )
+                                            .is_err()
+                                    })
+                                {
+                                    // Try the desktop provider again on a
+                                    // later track, not at every progress tick.
+                                    notice = None;
+                                }
                             }
-                        });
-                        let _ = notice.now_playing(&text.title, &text.body, cover.as_deref(), -1);
-                        notified = Some(next.playhead.epoch);
+                        }
                     }
                 }
                 previous = next;
