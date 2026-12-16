@@ -700,12 +700,77 @@ mod gtk_settings {
         DspSettings, PcmRateSetting, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
-    use ddb_gtk4::files::{PcmPrecisionOverride, PcmPrecisionSetting};
+    use ddb_gtk4::files::{
+        DspRackSetting, DspRackStage, PcmPrecisionOverride, PcmPrecisionSetting,
+    };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
     use ddb_gtk4::window_title::{TitleFormats, WindowTitleMode};
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
+
+    fn dsp_rack_model(prefs: &Preferences) -> DspRackSetting {
+        use crate::dsp_settings::{Rack, RackStage};
+        match Rack::load(prefs) {
+            Ok(None) => DspRackSetting::Automatic,
+            Ok(Some(rack)) => DspRackSetting::Custom(
+                rack.stages()
+                    .iter()
+                    .map(|stage| match stage {
+                        RackStage::GraphicEq => DspRackStage::GraphicEq,
+                        RackStage::ParametricEq => DspRackStage::ParametricEq,
+                        RackStage::Fir => DspRackStage::Fir,
+                        RackStage::Bs2b => DspRackStage::Bs2b,
+                    })
+                    .collect(),
+            ),
+            Err(error) => DspRackSetting::Invalid(error.to_string()),
+        }
+    }
+
+    fn store_dsp_rack(
+        prefs: &mut Preferences,
+        choice: &DspRackSetting,
+        previous_wav: Option<&std::path::Path>,
+        selected_wav: Option<&std::path::Path>,
+    ) -> io::Result<()> {
+        use crate::dsp_settings::{Rack, RackStage};
+        let original = dsp_rack_model(prefs);
+        let draft = match choice {
+            DspRackSetting::Automatic => None,
+            DspRackSetting::Invalid(_) if *choice == original => return Ok(()),
+            DspRackSetting::Invalid(_) => {
+                return Err(error("Replace or reset the invalid saved DSP chain"));
+            }
+            DspRackSetting::Custom(stages) => Some(Rack::new(
+                stages
+                    .iter()
+                    .map(|stage| match stage {
+                        DspRackStage::GraphicEq => RackStage::GraphicEq,
+                        DspRackStage::ParametricEq => RackStage::ParametricEq,
+                        DspRackStage::Fir => RackStage::Fir,
+                        DspRackStage::Bs2b => RackStage::Bs2b,
+                    })
+                    .collect(),
+            )?),
+        };
+        if draft
+            .as_ref()
+            .is_some_and(|rack| rack.stages().contains(&RackStage::Fir))
+            && (*choice != original || previous_wav != selected_wav)
+        {
+            let wav = selected_wav.ok_or_else(|| {
+                error("Select a valid local WAV impulse, or remove FIR from the DSP chain")
+            })?;
+            // The caller checks a newly chosen WAV as part of the existing
+            // FIR preferences. Validate unchanged payload when adding FIR.
+            if selected_wav == previous_wav {
+                crate::dsp_settings::parse_impulse(wav)?;
+            }
+        }
+        Rack::store(prefs, draft.as_ref());
+        Ok(())
+    }
 
     fn pcm_precision_model(policy: PcmPrecisionPolicy) -> PcmPrecisionSetting {
         PcmPrecisionSetting {
@@ -924,6 +989,7 @@ mod gtk_settings {
                     Some(ddb_audio::Bs2bPreset::JanMeier) => Bs2bSetting::JanMeier,
                 },
                 fir_wav: dsp.fir_wav,
+                rack: dsp_rack_model(&prefs),
                 dither: match dither_mode(&prefs) {
                     ddb_audio::DitherMode::Off => DitherSetting::Off,
                     ddb_audio::DitherMode::Tpdf => DitherSetting::Tpdf,
@@ -1240,6 +1306,12 @@ mod gtk_settings {
                 );
             }
             let current_dsp = crate::dsp_settings::Settings::load(&prefs);
+            store_dsp_rack(
+                &mut prefs,
+                &values.dsp.rack,
+                current_dsp.fir_wav.as_deref(),
+                values.dsp.fir_wav.as_deref(),
+            )?;
             if values.dsp.fir_wav != current_dsp.fir_wav {
                 if let Some(path) = &values.dsp.fir_wav {
                     crate::dsp_settings::parse_impulse(path)?;
@@ -1839,6 +1911,35 @@ mod gtk_settings {
         #[cfg(feature = "null-output")]
         #[cfg(feature = "null-output")]
         #[test]
+        fn dsp_rack_preferences_keep_order_and_refuse_missing_payload_or_duplicate(
+        ) -> io::Result<()> {
+            use DspRackStage::*;
+            let mut prefs = Preferences::default();
+            let first = DspRackSetting::Custom(vec![Bs2b, GraphicEq, ParametricEq]);
+            assert_eq!(dsp_rack_model(&prefs), DspRackSetting::Automatic);
+            store_dsp_rack(&mut prefs, &first, None, None)?;
+            assert_eq!(dsp_rack_model(&prefs), first);
+            for impossible in [
+                DspRackSetting::Custom(vec![Fir]),
+                DspRackSetting::Custom(vec![Bs2b, Bs2b]),
+            ] {
+                assert!(store_dsp_rack(&mut prefs, &impossible, None, None).is_err());
+                assert_eq!(dsp_rack_model(&prefs), first);
+            }
+            let empty = DspRackSetting::Custom(Vec::new());
+            store_dsp_rack(&mut prefs, &empty, None, None)?;
+            assert_eq!(dsp_rack_model(&prefs), empty);
+            prefs.set(Some("dsp"), "rack", "bad shape".into());
+            let damaged = dsp_rack_model(&prefs);
+            assert!(matches!(damaged, DspRackSetting::Invalid(_)));
+            store_dsp_rack(&mut prefs, &damaged, None, None)?;
+            assert_eq!(prefs.components["dsp"]["rack"].as_str(), Some("bad shape"));
+            store_dsp_rack(&mut prefs, &DspRackSetting::Automatic, None, None)?;
+            assert_eq!(dsp_rack_model(&prefs), DspRackSetting::Automatic);
+            Ok(())
+        }
+
+        #[test]
         fn dsp_gui_save_roundtrips_and_rejects_an_unrelated_non_wave_file() -> io::Result<()> {
             let temp = tempfile::tempdir()?;
             let path = temp.path().join("preferences.json");
@@ -1856,6 +1957,7 @@ mod gtk_settings {
             let mut values = settings.load()?.values;
             values.backend = AudioBackend::Null;
             values.dsp = DspSettings {
+                rack: DspRackSetting::Automatic,
                 bs2b: Bs2bSetting::ChuMoy,
                 fir_wav: Some(wav.clone()),
                 dither: DitherSetting::NoiseShaped,

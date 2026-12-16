@@ -81,7 +81,7 @@ impl Rack {
         Self::new(stages).map(Some)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "gtk4"))]
     pub(crate) fn store(prefs: &mut Preferences, rack: Option<&Self>) {
         if let Some(rack) = rack {
             prefs.set(
