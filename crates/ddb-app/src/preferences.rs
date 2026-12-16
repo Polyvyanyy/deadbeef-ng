@@ -1390,7 +1390,7 @@ mod gtk_settings {
                 append("Incoming files settings apply to future opens.");
             }
             if self.next_network_open {
-                append("Network settings apply to the next new connection. Existing streams are unchanged.");
+                append("Network settings apply to the next newly opened media source. Existing streams are unchanged.");
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
@@ -3307,7 +3307,7 @@ mod gtk_settings {
             let footer = result.effects.footer(None);
             assert!(footer.contains("Applied now: window titles."));
             assert!(footer.contains("Incoming files settings apply to future opens."));
-            assert!(footer.contains("Network settings apply to the next new connection. Existing streams are unchanged."));
+            assert!(footer.contains("Network settings apply to the next newly opened media source. Existing streams are unchanged."));
             assert!(footer.contains("Restart the player to apply: PCM widening."));
             assert!(!footer.contains("next eligible"));
             assert_eq!(
