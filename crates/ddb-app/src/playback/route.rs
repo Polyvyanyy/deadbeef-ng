@@ -3,7 +3,10 @@
 
 #[cfg(feature = "dsd")]
 use super::pending_dsd_fir;
-use super::{next_pcm_route_is_pinned, output, pending_pcm_plan, peq_preset, SignalReporter};
+use super::{
+    next_pcm_route_is_pinned, output, pending_pcm_plan, pending_replaygain, peq_preset,
+    SignalReporter,
+};
 use crate::{abx, dsp_live, output_binding::OutputBinding, preferences::ReplayPreferences};
 use ddb_audio::{
     DitherMode, DsdMode, EqPreset, PcmDspChain, PcmPrecisionPolicy, PcmRatePolicy, PcmStageSpec,
@@ -31,8 +34,15 @@ pub(crate) struct CurrentRoute {
     pub device: Option<String>,
     pub profile: ResolvedProfile,
     pub pcm: Option<pending_pcm_plan::NextPcmPlan>,
+    pub(super) replaygain: Option<pending_replaygain::Publisher>,
     #[cfg(feature = "dsd")]
     pub dsd_fir: Option<pending_dsd_fir::NextDsdFir>,
+}
+
+impl CurrentRoute {
+    pub(crate) fn accepts_global_replaygain(&self) -> bool {
+        self.replaygain.is_some()
+    }
 }
 
 /// Capture immediately after the caller durably saves a relevant settings
@@ -69,6 +79,7 @@ pub(crate) struct PreparedRoute {
     graphic_eq: TrackEqOverrides,
     global_eq: Option<EqPreset>,
     pcm_control: pending_pcm_plan::Control,
+    replaygain_control: Option<pending_replaygain::Control>,
     #[cfg(feature = "dsd")]
     fir_setting: Option<ddb_dsd::PcmPlaybackOptions>,
     #[cfg(feature = "dsd")]
@@ -159,6 +170,7 @@ impl PreparedRoute {
         });
         #[cfg(feature = "dsd")]
         let (dsd_fir, fir_control) = pending_dsd_fir::channel(&Ok(dsd_pcm_fir));
+        let (replaygain, replaygain_control) = pending_replaygain::global_fallback(&profile);
         let current_profile = profile.clone();
         Ok(Self {
             saved_revision: saved.revision.clone(),
@@ -170,6 +182,7 @@ impl PreparedRoute {
             graphic_eq: track_eq,
             global_eq,
             pcm_control,
+            replaygain_control,
             #[cfg(feature = "dsd")]
             fir_setting: dsd_pcm_fir,
             #[cfg(feature = "dsd")]
@@ -179,6 +192,7 @@ impl PreparedRoute {
                 device: options.device,
                 profile: current_profile,
                 pcm: Some(pcm),
+                replaygain,
                 #[cfg(feature = "dsd")]
                 dsd_fir: Some(dsd_fir),
             }),
@@ -250,6 +264,31 @@ impl Publisher {
             .lock()
             .map_err(|_| error("Audio route state is unavailable."))?;
         Ok(shared.owner.clone())
+    }
+
+    /// Only the serialized, successful Preferences Save may publish here.
+    /// Capture the running owner before Save; an intervening handoff, even
+    /// back to the same backend/name, cannot target the new owner.
+    pub(crate) fn publish_replaygain(
+        &self,
+        owner: &Arc<CurrentRoute>,
+        target: Option<ReplayPreferences>,
+    ) -> io::Result<pending_replaygain::Publication> {
+        let shared = self
+            .0
+            .lock()
+            .map_err(|_| error("Audio route state is unavailable."))?;
+        if shared.closed || !Arc::ptr_eq(&shared.owner, owner) {
+            return Err(error(
+                "The running output changed; the saved global ReplayGain was not queued.",
+            ));
+        }
+        let publisher =
+            shared.owner.replaygain.as_ref().ok_or_else(|| {
+                error("The exact device profile owns ReplayGain for this output.")
+            })?;
+        // Route -> ReplayGain. No Core call or audio operation here.
+        publisher.publish(target)
     }
 
     /// Revoke the current offer BEFORE any potentially relevant disk write.
@@ -351,6 +390,7 @@ pub(super) struct Running<'a> {
     pub signal: &'a mut SignalReporter,
     pub profile: &'a mut ResolvedProfile,
     pub replaygain: &'a mut ReplayPreferences,
+    pub replaygain_control: &'a mut Option<pending_replaygain::Control>,
     pub graphic_eq: &'a mut TrackEqOverrides,
     pub global_eq: &'a mut Option<EqPreset>,
     pub pcm_error: &'a mut Option<String>,
@@ -478,6 +518,9 @@ impl Worker {
                 fir,
                 unused_peq,
                 dsp,
+                // A new route owns new desired/admitted state, even when
+                // its logical backend and device name match the old route.
+                mem::replace(running.replaygain_control, next.replaygain_control),
                 // ABX capabilities update last; its previous slot is moved out.
                 abx_edit.install(next.abx),
             );
@@ -644,11 +687,14 @@ mod tests {
         let mut fir_setting = Ok(None);
         #[cfg(feature = "dsd")]
         let mut fir_control = None;
+        let (replaygain_publisher, replaygain_control) = pending_replaygain::channel(replaygain);
+        let mut replaygain_control = Some(replaygain_control);
         let (publisher, worker) = channel(CurrentRoute {
             backend: Output::Alsa,
             device: address,
             profile: resolved.clone(),
             pcm: None,
+            replaygain: Some(replaygain_publisher),
             #[cfg(feature = "dsd")]
             dsd_fir: None,
         });
@@ -662,6 +708,7 @@ mod tests {
                     signal: &mut signal,
                     profile: &mut resolved,
                     replaygain: &mut replaygain,
+                    replaygain_control: &mut replaygain_control,
                     graphic_eq: &mut graphic_eq,
                     global_eq: &mut global_eq,
                     pcm_error: &mut pcm_error,
@@ -722,6 +769,12 @@ mod tests {
         assert_eq!(active.backend, Output::Null);
         assert_eq!(active.device.as_deref(), Some("null"));
         assert!(active.pcm.is_some());
+        assert!(active.accepts_global_replaygain());
+        assert!(publisher.publish_replaygain(&initial, None).is_err());
+        assert_eq!(
+            publisher.publish_replaygain(&active, None)?,
+            pending_replaygain::Publication::Current
+        );
         #[cfg(feature = "dsd")]
         assert!(active.dsd_fir.is_some());
         assert!(bridge.capabilities().map_err(io::Error::other)?.null_output);
