@@ -185,6 +185,20 @@ pub struct SessionFocus {
     pub entry: EntryId,
 }
 
+/// The first visible track and the fraction of its row above the viewport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaylistViewport {
+    pub anchor: EntryId,
+    /// Logical row inset in thousandths, in the range 0..=999.
+    pub row_offset_per_mille: u16,
+}
+
+impl PlaylistViewport {
+    const fn valid_offset(self) -> bool {
+        self.row_offset_per_mille < 1000
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabSnapshot {
     pub id: PlaylistId,
@@ -343,6 +357,29 @@ pub trait Control: Send + Sync {
     /// This is not playback intent and does not consume saved resume state.
     fn startup_focus(&self) -> Option<SessionFocus> {
         None
+    }
+    /// A saved viewport for the exact live playlist revision. This does not
+    /// change marks or focus; a one-shot startup focus takes precedence.
+    fn playlist_viewport(
+        &self,
+        _tab: PlaylistId,
+        _expected_revision: u64,
+    ) -> Option<PlaylistViewport> {
+        None
+    }
+    /// Remember an explicit tab's viewport, not implicitly the current tab.
+    /// Record only a settled user position, not programmatic resets while
+    /// projecting a new model. This does not edit the playlist or emit events.
+    fn set_playlist_viewport(
+        &self,
+        _tab: PlaylistId,
+        _expected_revision: u64,
+        _viewport: Option<PlaylistViewport>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "playlist viewport persistence is unavailable",
+        ))
     }
     /// Sort the same active playlist revision the caller displayed and
     /// return the accepted revision, including a successful no-op.

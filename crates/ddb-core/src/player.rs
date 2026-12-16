@@ -61,6 +61,7 @@ struct Origin {
 #[derive(Clone)]
 struct Tab {
     data: TabSnapshot,
+    viewport: Option<PlaylistViewport>,
     origin: Option<Origin>,
     manual: Vec<EntryId>,
     sort: Option<Sort>,
@@ -86,6 +87,7 @@ impl Tab {
                 entries: Arc::from([]),
                 selected: Arc::from([]),
             },
+            viewport: None,
             origin: None,
             manual: Vec::new(),
             sort: None,
@@ -118,6 +120,20 @@ impl Tab {
         if self.data.selected.as_ref() != selected.as_slice() {
             self.data.selected = selected.into();
         }
+    }
+
+    fn checked_viewport(&self) -> Option<PlaylistViewport> {
+        self.viewport
+            .filter(|viewport| self.accepts_viewport(*viewport))
+    }
+
+    fn accepts_viewport(&self, viewport: PlaylistViewport) -> bool {
+        viewport.valid_offset()
+            && self
+                .data
+                .entries
+                .iter()
+                .any(|row| row.id == viewport.anchor)
     }
 
     fn signature(&self) -> Vec<TrackKey> {
@@ -619,8 +635,10 @@ impl State {
             if let Some(current) = self.tabs.get_mut(id) {
                 let origin = current.origin.take();
                 let revision = current.data.revision;
+                let viewport = current.viewport;
                 *current = saved.clone();
                 current.origin = origin;
+                current.viewport = viewport;
                 current.data.revision = revision.wrapping_add(1);
             }
         }
@@ -2752,6 +2770,42 @@ impl Control for Player {
         let tab = state.tabs.get(&focus.tab)?;
         (!state.closed && state.active == focus.tab && tab.data.selected.contains(&focus.entry))
             .then_some(focus)
+    }
+
+    fn playlist_viewport(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+    ) -> Option<PlaylistViewport> {
+        let state = self.lock();
+        if state.closed {
+            return None;
+        }
+        state
+            .tabs
+            .get(&tab)
+            .filter(|tab| tab.data.revision == expected_revision)?
+            .checked_viewport()
+    }
+
+    fn set_playlist_viewport(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        viewport: Option<PlaylistViewport>,
+    ) -> io::Result<()> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        let tab = state
+            .tabs
+            .get_mut(&tab)
+            .filter(|tab| tab.data.revision == expected_revision)
+            .ok_or_else(|| bad("playlist changed; cannot remember this view"))?;
+        if viewport.is_some_and(|viewport| !tab.accepts_viewport(viewport)) {
+            return Err(bad("playlist viewport has a missing row or invalid inset"));
+        }
+        tab.viewport = viewport;
+        Ok(())
     }
 
     fn recent_history(&self, limit: usize) -> Arc<[RecentTrack]> {

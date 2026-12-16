@@ -50,12 +50,19 @@ struct SaveOrigin {
     tags_dirty: bool,
 }
 #[derive(Serialize, Deserialize)]
+struct SaveViewport {
+    anchor: u64,
+    row_offset_per_mille: u16,
+}
+#[derive(Serialize, Deserialize)]
 struct SaveTab {
     id: u64,
     name: String,
     ids: Vec<u64>,
     tracks: serde_json::Value,
     selected: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    viewport: Option<SaveViewport>,
     manual: Vec<u64>,
     origin: Option<SaveOrigin>,
     locked: bool,
@@ -127,6 +134,10 @@ impl Player {
                     ids: tab.data.entries.iter().map(|row| row.id.0).collect(),
                     tracks: pack_tracks(&rows)?,
                     selected: tab.data.selected.iter().map(|id| id.0).collect(),
+                    viewport: tab.checked_viewport().map(|viewport| SaveViewport {
+                        anchor: viewport.anchor.0,
+                        row_offset_per_mille: viewport.row_offset_per_mille,
+                    }),
                     manual: tab.manual.iter().map(|id| id.0).collect(),
                     locked: tab.locked,
                     duplicate_filter: tab.duplicate_filter,
@@ -249,6 +260,13 @@ impl Player {
             }
             tab.replace(entries);
             tab.select(row.selected.into_iter().map(EntryId));
+            tab.viewport = row
+                .viewport
+                .map(|viewport| PlaylistViewport {
+                    anchor: EntryId(viewport.anchor),
+                    row_offset_per_mille: viewport.row_offset_per_mille,
+                })
+                .filter(|viewport| viewport.valid_offset() && tab_ids.contains(&viewport.anchor));
             tab.origin = row
                 .origin
                 .map(|origin| -> io::Result<_> {
@@ -412,6 +430,174 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn viewport_test_tab(snapshot: &Snapshot, id: PlaylistId) -> &TabSnapshot {
+        snapshot.tabs.iter().find(|tab| tab.id == id).unwrap()
+    }
+
+    #[test]
+    fn playlist_viewports_round_trip_without_overriding_last_played_focus() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        let player = Player::new();
+        let first_tab = player.snapshot().active.unwrap();
+        let second_tab = player.create_tab("Second viewport")?;
+        let third_tab = player.create_tab("Old session shape")?;
+        for tab in [first_tab, second_tab] {
+            player.apply(Command::Insert {
+                tab,
+                at: None,
+                tracks: vec![
+                    ddb_playlist::uri_track("/test/same.flac"),
+                    ddb_playlist::uri_track("/test/same.flac"),
+                ],
+            })?;
+        }
+        let before = player.snapshot();
+        let first = viewport_test_tab(&before, first_tab);
+        let second = viewport_test_tab(&before, second_tab);
+        let played = first.entries[1].id;
+        let first_view = PlaylistViewport {
+            anchor: first.entries[0].id,
+            row_offset_per_mille: 315,
+        };
+        let second_view = PlaylistViewport {
+            anchor: second.entries[1].id,
+            row_offset_per_mille: 805,
+        };
+        let events = player.subscribe(2);
+        assert!(player
+            .set_playlist_viewport(first_tab, first.revision, Some(second_view))
+            .is_err());
+        assert!(player
+            .set_playlist_viewport(
+                second_tab,
+                second.revision,
+                Some(PlaylistViewport {
+                    row_offset_per_mille: 1000,
+                    ..second_view
+                }),
+            )
+            .is_err());
+        player.set_playlist_viewport(first_tab, first.revision, Some(first_view))?;
+        player.set_playlist_viewport(second_tab, second.revision, Some(second_view))?;
+        assert_eq!(player.snapshot(), before);
+        assert!(events.try_recv().is_err());
+
+        player.apply(Command::Select {
+            tab: first_tab,
+            entries: vec![first_view.anchor],
+        })?;
+        player.apply(Command::PlayEntry(played))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48_000, Some(96_000), true));
+        assert!(player.report_position(epoch, 12_345));
+        player.apply(Command::Stop)?;
+        player.apply(Command::Select {
+            tab: second_tab,
+            entries: vec![second.entries[0].id],
+        })?;
+        player.save_session(&file)?;
+
+        let restored = Player::load_session(&file)?;
+        let saved = restored.snapshot();
+        let first = viewport_test_tab(&saved, first_tab);
+        let second = viewport_test_tab(&saved, second_tab);
+        let third = viewport_test_tab(&saved, third_tab);
+        assert_eq!(saved.active, Some(first_tab));
+        assert_eq!(saved.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(
+            restored.startup_focus(),
+            Some(SessionFocus {
+                tab: first_tab,
+                entry: played
+            }),
+        );
+        assert_eq!(first.selected.as_ref(), &[first_view.anchor, played]);
+        assert_eq!(second.selected.as_ref(), &[second.entries[0].id]);
+        assert_eq!(
+            restored.playlist_viewport(first_tab, first.revision),
+            Some(first_view)
+        );
+        assert_eq!(
+            restored.playlist_viewport(second_tab, second.revision),
+            Some(second_view)
+        );
+        assert_eq!(restored.playlist_viewport(third_tab, third.revision), None);
+
+        // Ignore a stale/cross-tab anchor and an invalid offset without
+        // disturbing the rest of the restored session.
+        let mut wire: serde_json::Value = read_json(&file)?;
+        wire["tabs"][0]["viewport"]["anchor"] = serde_json::json!(second_view.anchor.0);
+        wire["tabs"][1]["viewport"]["row_offset_per_mille"] = serde_json::json!(1000);
+        assert!(wire["tabs"][2].get("viewport").is_none());
+        write_json(&file, &wire)?;
+        let restored = Player::load_session(&file)?;
+        let saved = restored.snapshot();
+        for tab in saved.tabs.iter() {
+            assert_eq!(restored.playlist_viewport(tab.id, tab.revision), None);
+        }
+        assert_eq!(
+            restored.startup_focus(),
+            Some(SessionFocus {
+                tab: first_tab,
+                entry: played
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn playlist_viewport_survives_edits_without_retargeting_duplicates() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("/test/same.flac"); 2],
+        })?;
+        let first = player.snapshot();
+        let first = viewport_test_tab(&first, tab);
+        let view = PlaylistViewport {
+            anchor: first.entries[1].id,
+            row_offset_per_mille: 520,
+        };
+        player.set_playlist_viewport(tab, first.revision, Some(view))?;
+        player.apply(Command::Insert {
+            tab,
+            at: Some(first.entries[0].id),
+            tracks: vec![ddb_playlist::uri_track("/test/another.flac")],
+        })?;
+        let revised = player.snapshot();
+        let revised = viewport_test_tab(&revised, tab);
+        assert_eq!(revised.entries[2].id, view.anchor);
+        assert_eq!(player.playlist_viewport(tab, first.revision), None);
+        assert!(player
+            .set_playlist_viewport(tab, first.revision, None)
+            .is_err());
+        assert_eq!(player.playlist_viewport(tab, revised.revision), Some(view));
+
+        player.remove_entries(tab, &[view.anchor])?;
+        let removed = player.snapshot();
+        let removed = viewport_test_tab(&removed, tab);
+        assert_eq!(removed.entries[1].id, first.entries[0].id);
+        assert_eq!(player.playlist_viewport(tab, removed.revision), None);
+        player.apply(Command::Undo)?;
+        let restored = player.snapshot();
+        let restored = viewport_test_tab(&restored, tab);
+        assert_eq!(player.playlist_viewport(tab, restored.revision), Some(view));
+
+        let updated = PlaylistViewport {
+            anchor: first.entries[0].id,
+            row_offset_per_mille: 33,
+        };
+        player.set_playlist_viewport(tab, restored.revision, Some(updated))?;
+        player.apply(Command::Redo)?;
+        let redo = player.snapshot();
+        let redo = viewport_test_tab(&redo, tab);
+        assert_eq!(player.playlist_viewport(tab, redo.revision), Some(updated));
+        Ok(())
+    }
+
     #[test]
     fn startup_focus_restores_the_exact_last_occurrence_without_playback() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
