@@ -379,7 +379,7 @@ fn run(
             let front = front
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
-                .with_bookmarks(playback.bookmarks)
+                .with_bookmarks(playback.bookmarks, playback.bookmark_policy)
                 .with_graphic_equalizer(playback.graphic_equalizer)
                 .with_live_dsp(playback.dsp_live);
             #[cfg(feature = "sleep-inhibition")]
