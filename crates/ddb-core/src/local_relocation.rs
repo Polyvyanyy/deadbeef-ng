@@ -444,7 +444,7 @@ mod tests {
         let moved = player.snapshot();
         assert_eq!(moved.active, before.active);
         assert_eq!(moved.playhead, before.playhead);
-        assert_eq!(moved.queue, [b, a2, a]);
+        assert_eq!(moved.queue.as_ref(), &[b, a2, a]);
         assert_eq!(moved.tabs[0].selected.as_ref(), &[a2]);
         assert_eq!(moved.tabs[0].entries[1], before.tabs[0].entries[1]);
         for row in plan.rows() {
