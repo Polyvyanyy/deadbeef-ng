@@ -67,6 +67,24 @@ pub enum FileRequest {
     NewTab,
     LoadActiveLayout,
     SaveActiveLayout(String),
+    BeginSessionExit {
+        request: u64,
+    },
+    RecoverSessionExitFailure {
+        action: SessionExitAction,
+    },
+    RetrySessionExit {
+        failure: u64,
+    },
+    StayAfterSessionExitFailure {
+        failure: u64,
+    },
+    DiscardSessionExit {
+        failure: u64,
+    },
+    AcknowledgeSessionExit {
+        permit: u64,
+    },
     PreferencesLoad,
     WindowTitlesLoad,
     CueDiscoveryLoad,
@@ -359,9 +377,31 @@ impl Default for CustomPlaylistSortSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionExitAction {
+    Begin { request: u64 },
+    Retry { failure: u64 },
+    Discard { failure: u64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionExitResult {
+    Authorized {
+        permit: u64,
+    },
+    Failure {
+        id: u64,
+        can_retry: bool,
+        reason: String,
+    },
+    Busy,
+    Rejected,
+}
+
 #[derive(Clone, Debug)]
 pub enum FileReply {
     Done,
+    SessionExit(SessionExitResult),
     StatusBarVisible(bool),
     CustomPlaylistSort(CustomPlaylistSortSettings),
     ActiveLayout(Option<String>),
@@ -1558,6 +1598,12 @@ pub trait FileControl: Send + Sync {
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
 
+    /// Reports whether the normal Quit path has an authoritative checkpoint owner.
+    /// Must not do I/O. Standalone frontends without profile storage return false.
+    fn supports_session_exit(&self) -> bool {
+        false
+    }
+
     /// Reports whether this build has checked local metadata reload. Must not perform I/O.
     fn can_reload_metadata(&self) -> bool {
         false
@@ -2111,11 +2157,54 @@ async fn operate(
     Ok(true)
 }
 
+/// GTK-local guard for our native choosers and their continuation. A
+/// portal-backed chooser may not have a GTK toplevel to discover on Quit.
+#[derive(Default)]
+pub(crate) struct WindowFileWork {
+    active: Cell<usize>,
+    exiting: Cell<bool>,
+}
+
+impl WindowFileWork {
+    pub(super) fn start(self: &Rc<Self>) -> Option<WindowFileJob> {
+        if self.exiting.get() {
+            return None;
+        }
+        self.active.set(self.active.get() + 1);
+        Some(WindowFileJob(self.clone()))
+    }
+
+    pub(super) fn try_exit(&self) -> bool {
+        if self.active.get() != 0 || self.exiting.get() {
+            return false;
+        }
+        self.exiting.set(true);
+        true
+    }
+
+    pub(super) fn is_exiting(&self) -> bool {
+        self.exiting.get()
+    }
+
+    pub(super) fn stay(&self) {
+        self.exiting.set(false);
+    }
+}
+
+pub(crate) struct WindowFileJob(Rc<WindowFileWork>);
+
+impl Drop for WindowFileJob {
+    fn drop(&mut self) {
+        self.0.active.set(self.0.active.get() - 1);
+    }
+}
+
 pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     control: Arc<dyn Control>,
     service: Arc<dyn FileControl>,
     notice: &gtk::Label,
+    file_work: Rc<WindowFileWork>,
 ) {
     let relative = Rc::new(Cell::new(false));
     for (action, operation, accelerator) in [
@@ -2134,15 +2223,20 @@ pub(crate) fn install(
         let weak_window = window.downgrade();
         let weak_notice = notice.downgrade();
         let relative = relative.clone();
+        let file_work = file_work.clone();
         command.connect_activate(move |_, _| {
             let (Some(window), Some(notice)) = (weak_window.upgrade(), weak_notice.upgrade())
             else {
+                return;
+            };
+            let Some(job) = file_work.start() else {
                 return;
             };
             let control = control.clone();
             let service = service.clone();
             let relative = relative.clone();
             glib::MainContext::default().spawn_local(async move {
+                let _job = job;
                 match operate(operation, window, control, service, relative).await {
                     Ok(true) => notice.set_label(""),
                     Ok(false) => {}
@@ -2168,9 +2262,13 @@ pub(crate) fn install(
         if paths.is_empty() {
             return false;
         }
+        let Some(job) = file_work.start() else {
+            return false;
+        };
         let service = service.clone();
         let weak_notice = weak_notice.clone();
         glib::MainContext::default().spawn_local(async move {
+            let _job = job;
             if let Err(message) = ask(service, FileRequest::Add(paths)).await {
                 if let Some(notice) = weak_notice.upgrade() {
                     notice.set_label(&message);

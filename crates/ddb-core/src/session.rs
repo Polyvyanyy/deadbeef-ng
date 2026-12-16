@@ -10,6 +10,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[path = "session/close_checkpoint.rs"]
+mod close_checkpoint;
+use close_checkpoint::SessionCapture;
+pub use close_checkpoint::{SessionCheckpointStale, SessionExitReview};
+
+#[cfg(target_os = "linux")]
+#[path = "session/guarded_slot.rs"]
+mod guarded_slot;
+#[cfg(target_os = "linux")]
+pub use guarded_slot::{ExistingSessionSlot, FreshSessionSlot};
+
 pub(super) const MAX_SESSION_TABS: usize = 10_000;
 const SESSION_LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -107,101 +118,81 @@ fn unpack_tracks(value: &serde_json::Value) -> io::Result<Vec<Track>> {
 
 impl Player {
     pub fn save_session(&self, path: &Path) -> io::Result<()> {
-        let (tabs, active, queue, playhead, resume, shuffle, repeat, all_tabs, recent) = {
-            let state = self.lock();
-            (
-                state.tabs.clone(),
-                state.active,
-                state.queue.clone(),
-                state.playhead,
-                state.resume,
-                state.shuffle,
-                state.loop_mode,
-                state.all_tabs,
-                state.recent.clone(),
-            )
+        let session = self.session_checkpoint()?;
+        write_atomic_checked(
+            path,
+            |file| stream_session_json(file, &session, SESSION_LIMIT),
+            || self.try_admit_session_write(),
+            drop,
+        )
+    }
+
+    /// Save the existing file authorized at load, not a freshly resolved
+    /// destination. Refuses changed, missing or relinked paths without
+    /// establishing new authority. This is one final checkpoint, not a
+    /// reusable binding or a filesystem compare-and-swap.
+    #[cfg(target_os = "linux")]
+    pub fn save_existing_session_guarded(&self, slot: &ExistingSessionSlot) -> io::Result<()> {
+        slot.verify()?;
+        let session = self.session_checkpoint()?;
+        slot.replace_checked(
+            |file| stream_session_json(file, &session, SESSION_LIMIT),
+            || self.try_admit_session_write(),
+            drop,
+        )
+    }
+
+    /// Publish an initial Linux checkpoint without overwriting a file that
+    /// appeared after startup. A captured fresh slot authorizes creation only.
+    #[cfg(target_os = "linux")]
+    pub fn save_fresh_session(&self, slot: &FreshSessionSlot) -> io::Result<()> {
+        let session = self.session_checkpoint()?;
+        slot.create_checked(
+            |file| stream_session_json(file, &session, SESSION_LIMIT),
+            || self.try_admit_session_write(),
+            drop,
+        )
+    }
+
+    fn session_checkpoint(&self) -> io::Result<Session> {
+        self.capture_open_session()?.encode()
+    }
+
+    fn capture_open_session(&self) -> io::Result<SessionCapture> {
+        let state = self.lock();
+        Self::ensure_open(&state)?;
+        Ok(SessionCapture::capture(&state))
+    }
+
+    fn try_admit_session_write(&self) -> io::Result<MutexGuard<'_, State>> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Err(io::Error::other(SessionCheckpointStale)),
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
         };
-        let tabs = tabs
-            .values()
-            .map(|tab| -> io::Result<SaveTab> {
-                let rows: Vec<_> = tab
-                    .data
-                    .entries
-                    .iter()
-                    .map(|row| (*row.track).clone())
-                    .collect();
-                Ok(SaveTab {
-                    id: tab.data.id.0,
-                    name: tab.data.title.clone(),
-                    ids: tab.data.entries.iter().map(|row| row.id.0).collect(),
-                    tracks: pack_tracks(&rows)?,
-                    selected: tab.data.selected.iter().map(|id| id.0).collect(),
-                    viewport: tab.checked_viewport().map(|viewport| SaveViewport {
-                        anchor: viewport.anchor.0,
-                        row_offset_per_mille: viewport.row_offset_per_mille,
-                    }),
-                    manual: tab.manual.iter().map(|id| id.0).collect(),
-                    locked: tab.locked,
-                    duplicate_filter: tab.duplicate_filter,
-                    sort: tab.sort.as_ref().map(|s| (s.raw.clone(), s.ascending)),
-                    smart: tab.smart.as_ref().map(|smart| smart.definition.clone()),
-                    origin: tab.origin.as_ref().map(|origin| SaveOrigin {
-                        path: origin.path.clone(),
-                        entries: origin.signature.iter().map(Key::from).collect(),
-                        tags_dirty: origin.tags_dirty,
-                        file_version: origin.file_version.clone(),
-                    }),
-                })
-            })
-            .collect::<io::Result<_>>()?;
-        let history = recent
-            .iter()
-            .map(|entry| -> io::Result<_> {
-                let at = entry
-                    .timestamp
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Ok((
-                    entry.entry.id.0,
-                    at,
-                    pack_tracks(std::slice::from_ref(&entry.entry.track))?,
-                ))
-            })
-            .collect::<io::Result<_>>()?;
-        let current = playhead
-            .entry
-            .map(|entry| ResumePosition {
-                entry,
-                position_frames: playhead.position_frames,
-                length_frames: playhead.length_frames,
-                rate_hz: playhead.rate_hz,
-                paused: playhead.status == PlaybackStatus::Paused,
-            })
-            .or(resume);
-        let session = Session {
-            version: 1,
-            active: active.0,
-            queue: queue.into_iter().map(|id| id.0).collect(),
-            tabs,
-            current: current.map(|saved| (saved.entry.0, saved.position_frames)),
-            current_playback: current.map(|saved| PlaybackHint {
-                rate_hz: saved.rate_hz,
-                length_frames: saved.length_frames,
-                paused: saved.paused,
-            }),
-            gain: playhead.linear_gain,
-            shuffle: shuffle as u8,
-            repeat: repeat as u8,
-            all_tabs,
-            history,
-        };
-        write_limited_session_json(path, &session, SESSION_LIMIT)
+        Self::ensure_open(&state)?;
+        Ok(state)
     }
 
     /// Restore session and per-tab save targets, never start output on load.
     pub fn load_session(path: &Path) -> io::Result<Self> {
-        let session: Session = read_json(path)?;
+        Self::restore_session(read_json(path)?)
+    }
+
+    /// Load an existing session and capture write authority from the very
+    /// same bounded descriptor. A load failure never yields authority to
+    /// save, and a missing file is not a first-run authorization here.
+    #[cfg(target_os = "linux")]
+    pub fn load_existing_session_guarded(path: &Path) -> io::Result<(Self, ExistingSessionSlot)> {
+        let (slot, data) = ExistingSessionSlot::open_read(path)?;
+        let session = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        drop(data);
+        let player = Self::restore_session(session)?;
+        slot.verify()?;
+        Ok((player, slot))
+    }
+
+    fn restore_session(session: Session) -> io::Result<Self> {
         if session.version != 1 || session.tabs.is_empty() || session.tabs.len() > MAX_SESSION_TABS
         {
             return Err(bad("unsupported session data"));
@@ -417,17 +408,20 @@ impl Write for SessionWriter<'_> {
     }
 }
 
+#[cfg(test)]
 fn write_limited_session_json(path: &Path, value: &impl Serialize, limit: u64) -> io::Result<()> {
     // Never replace a usable session with one the loader will reject, even
     // if ordinary marks now occupy a larger share of the existing budget.
-    write_atomic(path, |file| {
-        let mut writer = SessionWriter {
-            file,
-            remaining: limit,
-        };
-        serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
-        writer.write_all(b"\n")
-    })
+    write_atomic(path, |file| stream_session_json(file, value, limit))
+}
+
+fn stream_session_json(file: &mut fs::File, value: &impl Serialize, limit: u64) -> io::Result<()> {
+    let mut writer = SessionWriter {
+        file,
+        remaining: limit,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
+    writer.write_all(b"\n")
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
@@ -440,6 +434,15 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> 
 pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    write_atomic_checked(path, write, || Ok(()), |()| ())
+}
+
+fn write_atomic_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    check: impl FnOnce() -> io::Result<T>,
+    committed: impl FnOnce(T),
 ) -> io::Result<()> {
     let path = if path.exists() {
         fs::canonicalize(path)?
@@ -456,19 +459,39 @@ pub(crate) fn write_atomic(
     }
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    let guard = check()?;
+    finish_session_publish(temp.persist(path), guard, committed)
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+fn finish_session_publish<T>(
+    published: Result<fs::File, tempfile::PersistError>,
+    guard: T,
+    committed: impl FnOnce(T),
+) -> io::Result<()> {
+    match published {
+        Ok(installed) => {
+            committed(guard);
+            drop(installed);
+            Ok(())
+        }
+        Err(err) => {
+            drop(guard);
+            Err(err.into())
+        }
+    }
+}
+
+fn read_session_bytes(reader: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(SESSION_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(SESSION_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > SESSION_LIMIT {
         return Err(bad("session exceeds size limit"));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    Ok(bytes)
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    serde_json::from_slice(&read_session_bytes(fs::File::open(path)?)?).map_err(io::Error::other)
 }
 
 #[cfg(test)]

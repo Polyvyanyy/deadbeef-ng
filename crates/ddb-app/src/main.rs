@@ -49,6 +49,8 @@ mod relocation;
 mod remote;
 #[cfg(feature = "gtk4")]
 mod replaygain_write;
+mod session_exit;
+mod session_startup;
 #[cfg(feature = "hotkeys")]
 mod shortcuts;
 #[cfg(feature = "sleep-inhibition")]
@@ -269,17 +271,15 @@ fn run(
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
     let (selected, audio_options, device_profile, output_binding) =
         preferences::runtime_audio_setup(selection, device.as_deref(), &prefs)?;
-    let (player, state_path) = match state_path {
-        Some(path) => match Player::load_session(&path) {
-            Ok(player) => (player, Some(path)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (Player::new(), Some(path)),
-            Err(err) => {
-                eprintln!("deadbeef-rs: session wasn't loaded: {err}");
-                (Player::new(), None)
-            }
-        },
-        None => (Player::new(), None),
-    };
+    let session_startup::SessionStartup {
+        player,
+        save_target: session_save_target,
+        notice: session_notice,
+    } = session_startup::SessionStartup::load(state_path);
+    let session_exit = Arc::new(session_exit::SessionExit::new(
+        session_save_target,
+        session_notice,
+    ));
     let player = Arc::new(player);
     player.set_stop_after_policy(preferences::stop_after_policy(&prefs));
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
@@ -377,7 +377,9 @@ fn run(
         #[cfg(feature = "gtk4")]
         {
             let bookmark_available = playback.bookmarks.is_some();
-            let front = files::GtkFiles::new(player.clone()).with_startup_output(selected);
+            let front = files::GtkFiles::new(player.clone())
+                .with_startup_output(selected)
+                .with_session_exit(session_exit.clone());
             let front = front
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
@@ -410,8 +412,8 @@ fn run(
             } else {
                 front
             };
-            let front = match (&paths, &state_path) {
-                (Some(paths), Some(_)) => front.with_migration(paths.preferences.clone()),
+            let front = match (&paths, session_exit.has_target()) {
+                (Some(paths), true) => front.with_migration(paths.preferences.clone()),
                 _ => front,
             };
             #[cfg(feature = "medialib")]
@@ -426,13 +428,21 @@ fn run(
                 front
             };
             let front = Arc::new(front);
-            let code = ddb_gtk4::run_with_desktop_settings(
+            let code = ddb_gtk4::run_with_session_notice(
                 player.clone(),
                 stop.clone(),
                 raise,
                 Some(front),
                 preferences::appearance_settings(&prefs),
                 preferences::shortcut_settings(&prefs).bindings,
+                session_notice.map(|notice| match notice {
+                    session_startup::Notice::Unreadable => {
+                        ddb_gtk4::SessionStartupNotice::Unreadable
+                    }
+                    session_startup::Notice::LocationUnavailable => {
+                        ddb_gtk4::SessionStartupNotice::LocationUnavailable
+                    }
+                }),
             );
             if code.value() == 0 {
                 Ok(())
@@ -471,15 +481,33 @@ fn run(
             let _ = desktop.join();
         }
     }
-    if let Some(path) = state_path {
-        if let Err(err) = player.save_session(&path) {
-            eprintln!("deadbeef-rs: could not save playback session: {err}");
-        }
-    }
+    let saved = session_exit.finish_unattended(&player);
     let _ = player.apply(Command::Shutdown);
     signal_hook::low_level::unregister(term);
     signal_hook::low_level::unregister(int);
-    result
+
+    #[cfg(target_os = "linux")]
+    {
+        // The ordinary exit path has already closed GTK. Surface a failed
+        // checkpoint as a failed process exit, retaining its typed cause.
+        // A later pre-close coordinator can instead consume this same result
+        // before exit. Do not try a different or refreshed writer here.
+        match (result, saved) {
+            (Ok(()), Err(err)) => Err(err),
+            (Err(err), Err(save_err)) => {
+                eprintln!("deadbeef-rs: {save_err}");
+                Err(err)
+            }
+            (result, Ok(())) => result,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Err(err) = saved {
+            eprintln!("deadbeef-rs: {err}");
+        }
+        result
+    }
 }
 
 fn serve(server: Server, player: &Player, stop: &AtomicBool, raise: &AtomicBool) {

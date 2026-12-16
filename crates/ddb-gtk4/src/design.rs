@@ -1,6 +1,10 @@
+mod session_exit;
+
 use crate::{
     bookmarks, chrome,
-    files::{ask, FileReply, FileRequest, LegacyReplayGainScope, VisualizationPalette},
+    files::{
+        ask, FileReply, FileRequest, LegacyReplayGainScope, VisualizationPalette, WindowFileWork,
+    },
     history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
@@ -19,6 +23,7 @@ use std::{
     io::Read,
     rc::Rc,
     sync::Arc,
+    task::{Poll, Waker},
     time::Duration,
 };
 
@@ -53,8 +58,12 @@ struct View {
     last_playlist_focus: glib::WeakRef<gtk::ListView>,
     group_sync_pending: Cell<bool>,
     layout_revision: Cell<u64>,
-    pending_layout: RefCell<Option<String>>,
+    written_layout_revision: Cell<u64>,
+    pending_layout: RefCell<Option<(u64, String)>>,
     saving_layout: Cell<bool>,
+    layout_write_error: RefCell<Option<String>>,
+    layout_idle: RefCell<Option<Waker>>,
+    file_work: Rc<WindowFileWork>,
     layout_ready: Cell<bool>,
     startup_selection: RefCell<Option<Rc<StartupSelection>>>,
     jump_pending: Cell<bool>,
@@ -299,6 +308,9 @@ impl View {
     }
 
     fn group_toggled(self: &Rc<Self>, id: u32, active: bool) {
+        if self.file_work.is_exiting() {
+            return;
+        }
         let result = self.editor.borrow_mut().set_grouped(id, active);
         match result {
             Ok(true) => self.persist_layout(),
@@ -368,6 +380,9 @@ impl View {
     }
 
     fn edit(self: &Rc<Self>, action: impl FnOnce(&mut Editor, u32) -> Result<(), &'static str>) {
+        if self.file_work.is_exiting() {
+            return;
+        }
         let picked = self
             .choices
             .upgrade()
@@ -464,23 +479,36 @@ impl View {
     fn persist_layout(self: &Rc<Self>) {
         self.layout_revision
             .set(self.layout_revision.get().wrapping_add(1));
+        self.queue_layout_save();
+    }
+
+    fn note_layout_error(&self, error: String) {
+        self.notice(&format!("Active layout was not saved: {error}"));
+        self.layout_write_error.replace(Some(error));
+    }
+
+    fn queue_layout_save(self: &Rc<Self>) {
         let Some(files) = self.files.clone() else {
             return;
         };
-        let doc = match self.editor.borrow().layout().to_json() {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(doc) => doc,
-                Err(_) => {
-                    self.notice("Active layout was not saved: invalid text");
-                    return;
-                }
-            },
-            Err(reason) => {
-                self.notice(&format!("Active layout was not saved: {reason}"));
+        let revision = self.layout_revision.get();
+        let doc = {
+            let editor = self.editor.borrow();
+            editor
+                .layout()
+                .to_json()
+                .map_err(|reason| reason.to_string())
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+        };
+        let doc = match doc {
+            Ok(doc) => doc,
+            Err(error) => {
+                self.pending_layout.take();
+                self.note_layout_error(error);
                 return;
             }
         };
-        self.pending_layout.replace(Some(doc));
+        self.pending_layout.replace(Some((revision, doc)));
         if self.saving_layout.replace(true) {
             return;
         }
@@ -490,17 +518,67 @@ impl View {
                 let Some(view) = weak.upgrade() else {
                     return;
                 };
-                let Some(doc) = view.pending_layout.borrow_mut().take() else {
+                let Some((revision, doc)) = view.pending_layout.take() else {
                     view.saving_layout.set(false);
+                    if let Some(waiter) = view.layout_idle.take() {
+                        waiter.wake();
+                    }
                     return;
                 };
                 drop(view);
-                let result = ask(files.clone(), FileRequest::SaveActiveLayout(doc)).await;
-                if let (Some(view), Err(reason)) = (weak.upgrade(), result) {
-                    view.notice(&format!("Active layout was not saved: {reason}"));
+                let reply = ask(files.clone(), FileRequest::SaveActiveLayout(doc)).await;
+                if let Some(view) = weak.upgrade() {
+                    match reply {
+                        Ok(FileReply::Done) => {
+                            view.written_layout_revision.set(revision);
+                            if view.layout_revision.get() == revision {
+                                view.layout_write_error.take();
+                            }
+                        }
+                        Ok(_) if view.layout_revision.get() == revision => {
+                            view.note_layout_error("The player did not confirm the write.".into());
+                        }
+                        Err(reason) if view.layout_revision.get() == revision => {
+                            view.note_layout_error(reason);
+                        }
+                        _ => {}
+                    }
                 }
             }
         });
+    }
+
+    async fn wait_for_layout(self: &Rc<Self>, retry: bool) -> Result<(), String> {
+        if retry
+            && !self.saving_layout.get()
+            && self.layout_revision.get() != self.written_layout_revision.get()
+        {
+            self.queue_layout_save();
+        }
+        std::future::poll_fn(|context| {
+            if self.saving_layout.get() {
+                self.layout_idle.replace(Some(context.waker().clone()));
+                return Poll::Pending;
+            }
+            if self.layout_revision.get() == self.written_layout_revision.get() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Ready(Err(self
+                    .layout_write_error
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "The latest layout was not confirmed saved.".into()
+                    })))
+            }
+        })
+        .await
+    }
+
+    fn flush_playlist_viewports(&self) {
+        for target in self.search_targets.borrow().iter() {
+            (target.flush_viewport)();
+        }
     }
 }
 
@@ -595,7 +673,10 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                         split_limit(split_extent(pane), pane.max_position()),
                         weak_view.upgrade(),
                     ) {
-                        if pane.is_mapped() && last_extent.replace(size) == size {
+                        if pane.is_mapped()
+                            && last_extent.replace(size) == size
+                            && !view.file_work.is_exiting()
+                        {
                             view.editor
                                 .borrow_mut()
                                 .adjust_ratio(id, pane.position() as f32 / size as f32);
@@ -681,6 +762,9 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                         view.notice.upgrade().as_ref(),
                         move |expected, change| {
                             let owner = owner.upgrade().ok_or("The playlist has closed.")?;
+                            if owner.file_work.is_exiting() {
+                                return Err("Finish the quit request first.");
+                            }
                             let changed = owner
                                 .editor
                                 .borrow_mut()
@@ -695,6 +779,9 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     let owner = Rc::downgrade(view);
                     pane.install_column_resize(move |expected, index, width| {
                         let owner = owner.upgrade().ok_or("The playlist has closed.")?;
+                        if owner.file_work.is_exiting() {
+                            return Err("Finish the quit request first.");
+                        }
                         let result = owner.editor.borrow_mut().change_columns(
                             panel,
                             expected,
@@ -855,7 +942,7 @@ pub(crate) fn surface(
     files: Option<Arc<dyn crate::files::FileControl>>,
     notice: &gtk::Label,
     text_palette: PlaybackTextPalette,
-    visualization_palette: VisualizationPalette,
+    (visualization_palette, file_work): (VisualizationPalette, Rc<WindowFileWork>),
 ) -> (gtk::Box, impl Fn(&Snapshot)) {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
@@ -958,8 +1045,12 @@ pub(crate) fn surface(
         last_playlist_focus: glib::WeakRef::new(),
         group_sync_pending: Cell::new(false),
         layout_revision: Cell::new(0),
+        written_layout_revision: Cell::new(0),
         pending_layout: RefCell::new(None),
         saving_layout: Cell::new(false),
+        layout_write_error: RefCell::new(None),
+        layout_idle: RefCell::new(None),
+        file_work,
         layout_ready: Cell::new(false),
         startup_selection: RefCell::new(startup_selection),
         jump_pending: Cell::new(false),
@@ -971,6 +1062,13 @@ pub(crate) fn surface(
     let weak = Rc::downgrade(&view);
     input.connect_event(move |_, event| {
         use gtk::gdk::EventType;
+        let view = weak.upgrade();
+        if view
+            .as_ref()
+            .is_some_and(|view| view.file_work.is_exiting())
+        {
+            return glib::Propagation::Stop;
+        }
         if matches!(
             event.event_type(),
             EventType::ButtonPress
@@ -981,7 +1079,7 @@ pub(crate) fn surface(
             if let Some(startup) = &cancel_startup {
                 startup.cancel();
             }
-            if let Some(view) = weak.upgrade() {
+            if let Some(view) = view {
                 view.jump_input.set(view.jump_input.get().wrapping_add(1));
                 view.playback_follow.user_input();
             }
@@ -1020,15 +1118,7 @@ pub(crate) fn surface(
             view.jump_to_current();
         }
     });
-    let closing = Rc::downgrade(&view);
-    window.connect_close_request(move |_| {
-        if let Some(view) = closing.upgrade() {
-            for target in view.search_targets.borrow().iter() {
-                (target.flush_viewport)();
-            }
-        }
-        glib::Propagation::Proceed
-    });
+    session_exit::install(window, &view);
     for (name, legacy) in [("find-playlist", false), ("find-playlist-legacy", true)] {
         let weak = Rc::downgrade(&view);
         chrome::action(window, name, move || {
@@ -1279,8 +1369,12 @@ pub(crate) fn surface(
         let Some(window) = window_ref.upgrade() else {
             return;
         };
+        let Some(job) = load.file_work.start() else {
+            return;
+        };
         let load = load.clone();
         glib::MainContext::default().spawn_local(async move {
+            let _job = job;
             let dialog = gtk::FileDialog::builder()
                 .title("Open layout")
                 .modal(true)
@@ -1323,8 +1417,12 @@ pub(crate) fn surface(
             view.notice("Cannot encode layout");
             return;
         };
+        let Some(job) = view.file_work.start() else {
+            return;
+        };
         let view = view.clone();
         glib::MainContext::default().spawn_local(async move {
+            let _job = job;
             let dialog = gtk::FileDialog::builder()
                 .title("Export layout")
                 .initial_name("layout.json")
