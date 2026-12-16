@@ -1,4 +1,7 @@
-use super::{invalid, item_key, Edit, Metadata, Options, TagSource, MAX_COVER_BYTES};
+#[path = "dsf_ordinals.rs"]
+mod ordinals;
+
+use super::{invalid, item_key, Artwork, Edit, Metadata, Options, TagSource, MAX_COVER_BYTES};
 use id3::{
     frame::{ExtendedText, Picture, PictureType},
     Tag, TagLike, Version,
@@ -91,9 +94,9 @@ fn header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Dsf>> {
     }))
 }
 
-fn read_tag(reader: &mut (impl Read + Seek), dsf: &Dsf) -> io::Result<Tag> {
+fn read_tag_bytes(reader: &mut (impl Read + Seek), dsf: &Dsf) -> io::Result<Vec<u8>> {
     if dsf.metadata == 0 {
-        return Ok(Tag::new());
+        return Ok(Vec::new());
     }
     if dsf.end - dsf.metadata > TAG_MAX {
         return Err(invalid_dsf("DSF ID3 metadata exceeds size limit"));
@@ -118,7 +121,18 @@ fn read_tag(reader: &mut (impl Read + Seek), dsf: &Dsf) -> io::Result<Tag> {
     let mut bytes = Vec::with_capacity((length + 10) as usize);
     bytes.extend(tag_header);
     reader.take(length).read_to_end(&mut bytes)?;
-    Tag::read_from2(io::Cursor::new(bytes)).map_err(id3_err)
+    if bytes.len() != (length + 10) as usize {
+        return Err(invalid_dsf("truncated DSF ID3 metadata"));
+    }
+    Ok(bytes)
+}
+
+fn decode_tag(bytes: &[u8]) -> io::Result<Tag> {
+    if bytes.is_empty() {
+        Ok(Tag::new())
+    } else {
+        Tag::read_from2(io::Cursor::new(bytes)).map_err(id3_err)
+    }
 }
 
 pub(crate) fn sample_rate(reader: &mut (impl Read + Seek)) -> io::Result<Option<u32>> {
@@ -132,8 +146,9 @@ pub(crate) fn read(
     let Some(dsf) = header(reader)? else {
         return Ok(None);
     };
-    let tag = read_tag(reader, &dsf)?;
-    let mut metadata = super::id3_metadata::project(&tag, options);
+    let bytes = read_tag_bytes(reader, &dsf)?;
+    let tag = decode_tag(&bytes)?;
+    let mut metadata = ordinals::project(&bytes, tag, options);
     metadata.sample_rate = Some(dsf.rate);
     metadata.channels = Some(dsf.channels);
     metadata.duration_millis =
@@ -161,61 +176,42 @@ pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
     if at != dsf.payload_end || !matches!(edit.target, None | Some(TagSource::Id3v2)) {
         return Err(invalid("DSF can only update a trailing ID3v2 tag"));
     }
-    let mut tag = read_tag(&mut reader, &dsf)?;
+    let raw = read_tag_bytes(&mut reader, &dsf)?;
+    let mut tag = decode_tag(&raw)?;
+    let mut ordinal = ordinals::Changes::default();
+    let mut other = Vec::new();
     for (key, values) in &edit.tags {
         if key.is_empty() || key.contains('\0') || values.iter().any(|s| s.contains('\0')) {
             return Err(invalid("invalid ID3 text"));
         }
-        let id = item_key(TagType::Id3v2, key);
-        let mapped = id
-            .map_key(TagType::Id3v2, false)
-            .filter(|id| id.len() == 4 && id.starts_with('T'));
-        let upper = key.to_uppercase();
-        if let Some(id) = mapped {
-            tag.remove(id);
-            if !values.is_empty() {
-                tag.set_text_values(id, values.iter().cloned());
-            }
+        if !ordinal.add(key, values)? {
+            other.push((key.as_str(), values.as_slice()));
+        }
+    }
+    let bytes = if ordinal.len == 0 {
+        rewrite_tag(&mut tag, &other, edit.artwork.as_deref())?
+    } else {
+        if dsf.metadata != 0 && dsf.end - dsf.metadata != raw.len() as u64 {
+            return Err(invalid_dsf("unsupported bytes after the DSF ID3 tag"));
+        }
+        let original = if raw.is_empty() {
+            ordinals::empty_bytes()
         } else {
-            let matching: Vec<_> = tag
-                .extended_texts()
-                .filter(|text| text.description.eq_ignore_ascii_case(&upper))
-                .map(|text| text.description.clone())
-                .collect();
-            for name in matching {
-                tag.remove_extended_text(Some(&name), None);
+            &raw
+        };
+        let plan = ordinal.plan(original, &tag)?;
+        if other.is_empty() && edit.artwork.is_none() {
+            if !plan.changed() {
+                return Ok(true);
             }
-            if !values.is_empty() {
-                tag.add_frame(ExtendedText {
-                    description: upper,
-                    value: values.join("\0"),
-                });
-            }
+            // Ordinary ordinal-only edits keep the original ID3 version and
+            // every unrelated raw frame/padding byte, not just parsed values.
+            plan.patch(original)
+        } else {
+            plan.apply(&mut tag)?;
+            rewrite_tag(&mut tag, &other, edit.artwork.as_deref())?
         }
-    }
-    if let Some(art) = &edit.artwork {
-        tag.remove_all_pictures();
-        for picture in art {
-            if picture.bytes.len() > MAX_COVER_BYTES {
-                return Err(invalid("cover image exceeds size limit"));
-            }
-            let checked =
-                lofty::picture::Picture::from_reader(&mut io::Cursor::new(&picture.bytes))
-                    .map_err(super::error)?;
-            let mime = checked
-                .mime_type()
-                .map(|kind| kind.as_str().to_owned())
-                .ok_or_else(|| invalid("missing artwork MIME type"))?;
-            tag.add_frame(Picture {
-                mime_type: mime,
-                picture_type: PictureType::Undefined(picture.picture_type),
-                description: picture.description.clone().unwrap_or_default(),
-                data: checked.into_data(),
-            });
-        }
-    }
-    let mut bytes = Vec::new();
-    tag.write_to(&mut bytes, Version::Id3v24).map_err(id3_err)?;
+    };
     if bytes.len() as u64 > TAG_MAX {
         return Err(invalid("DSF ID3 metadata exceeds size limit"));
     }
@@ -244,6 +240,69 @@ pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
     temp.persist(path)?;
     Ok(true)
 }
+
+fn rewrite_tag(
+    tag: &mut Tag,
+    fields: &[(&str, &[String])],
+    artwork: Option<&[Artwork]>,
+) -> io::Result<Vec<u8>> {
+    for &(key, values) in fields {
+        let id = item_key(TagType::Id3v2, key);
+        let mapped = id
+            .map_key(TagType::Id3v2, false)
+            .filter(|id| id.len() == 4 && id.starts_with('T'));
+        let upper = key.to_uppercase();
+        if let Some(id) = mapped {
+            tag.remove(id);
+            if !values.is_empty() {
+                tag.set_text_values(id, values.iter().cloned());
+            }
+        } else {
+            let matching: Vec<_> = tag
+                .extended_texts()
+                .filter(|text| text.description.eq_ignore_ascii_case(&upper))
+                .map(|text| text.description.clone())
+                .collect();
+            for name in matching {
+                tag.remove_extended_text(Some(&name), None);
+            }
+            if !values.is_empty() {
+                tag.add_frame(ExtendedText {
+                    description: upper,
+                    value: values.join("\0"),
+                });
+            }
+        }
+    }
+    if let Some(art) = artwork {
+        tag.remove_all_pictures();
+        for picture in art {
+            if picture.bytes.len() > MAX_COVER_BYTES {
+                return Err(invalid("cover image exceeds size limit"));
+            }
+            let checked =
+                lofty::picture::Picture::from_reader(&mut io::Cursor::new(&picture.bytes))
+                    .map_err(super::error)?;
+            let mime = checked
+                .mime_type()
+                .map(|kind| kind.as_str().to_owned())
+                .ok_or_else(|| invalid("missing artwork MIME type"))?;
+            tag.add_frame(Picture {
+                mime_type: mime,
+                picture_type: PictureType::Undefined(picture.picture_type),
+                description: picture.description.clone().unwrap_or_default(),
+                data: checked.into_data(),
+            });
+        }
+    }
+    let mut bytes = Vec::new();
+    tag.write_to(&mut bytes, Version::Id3v24).map_err(id3_err)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[path = "dsf_ordinal_tests.rs"]
+mod ordinal_tests;
 
 #[cfg(test)]
 mod tests {
