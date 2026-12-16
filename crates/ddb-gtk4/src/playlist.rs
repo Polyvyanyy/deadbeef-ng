@@ -3,7 +3,9 @@
 mod playlist_selection;
 use crate::{
     files::{
-        AppearanceSettings, PlaybackFollowSettings, PlaylistRowsPalette, PlaylistSelectionPalette,
+        ask, AppearanceSettings, FileControl, FileReply, FileRequest, PlaybackFollowSettings,
+        PlaylistRowsPalette, PlaylistSelectionPalette, TrackActionTarget,
+        TrackMetadataReloadTarget,
     },
     model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
 };
@@ -511,6 +513,8 @@ mod imp {
         pub(super) live_objects: RefCell<HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>>,
         pub(super) marks: playlist_selection::Marks,
         pub(super) player: RefCell<Option<Arc<dyn Control>>>,
+        pub(super) metadata_reload: RefCell<Option<Arc<dyn FileControl>>>,
+        pub(super) reloading_metadata: Cell<bool>,
         pub(super) primary: Cell<Option<EntryId>>,
         pub(super) anchor: Cell<Option<EntryId>>,
         pub(super) fresh: Cell<bool>,
@@ -1176,6 +1180,151 @@ fn visible_queue_removals(
         .collect()
 }
 
+const STALE_RELOAD_NOTICE: &str =
+    "The playlist or marked rows changed. Open Reload Metadata again.";
+
+struct MetadataReloadMenu {
+    projection: glib::WeakRef<Projection>,
+    shown: std::rc::Weak<Results>,
+    marks: gtk::Bitset,
+}
+
+impl MetadataReloadMenu {
+    fn available(projection: &Projection) -> bool {
+        projection.imp().metadata_reload.borrow().is_some()
+    }
+
+    fn capture(projection: &Projection, position: u32, clicked: EntryId) -> Option<Self> {
+        if !Self::available(projection)
+            || !projection.imp().fresh.get()
+            || !projection.is_selected(position)
+        {
+            return None;
+        }
+        let shown = projection.results();
+        if shown.entry(position)?.id != clicked {
+            return None;
+        }
+        Some(Self {
+            projection: projection.downgrade(),
+            shown: Rc::downgrade(&shown),
+            marks: projection.selection(),
+        })
+    }
+
+    fn append(self, menu: &gtk::Box, popup: &gtk::Popover) {
+        let button = gtk::Button::with_label("Reload Metadata");
+        button.set_has_frame(false);
+        let popup = popup.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(projection) = self.projection.upgrade() {
+                if let Err(error) = self.invoke(&projection) {
+                    projection.explain(&error);
+                }
+            }
+            if let Some(popup) = popup.upgrade() {
+                popup.popdown();
+            }
+        });
+        menu.append(&button);
+    }
+
+    fn invoke(&self, projection: &Projection) -> Result<(), String> {
+        let shown = self.shown.upgrade().ok_or(STALE_RELOAD_NOTICE)?;
+        if !projection.imp().fresh.get()
+            || !Rc::ptr_eq(&shown, &projection.results())
+            || !self.marks.equals(&projection.selection())
+        {
+            return Err(STALE_RELOAD_NOTICE.into());
+        }
+        let (tab, revision) = shown
+            .source
+            .tab
+            .zip(shown.source.revision)
+            .ok_or(STALE_RELOAD_NOTICE)?;
+        let player = projection.player().ok_or(STALE_RELOAD_NOTICE)?;
+        checked_tab(&player.snapshot(), tab, revision, &shown.source.entries)
+            .ok_or(STALE_RELOAD_NOTICE)?;
+        if self.marks.size() > MAX_PROPERTIES_SELECTION as u64 {
+            return Err(format!(
+                "Reload Metadata accepts at most {MAX_PROPERTIES_SELECTION} marked tracks."
+            ));
+        }
+        let ids = playlist_selection::ids(&shown, &self.marks, MAX_PROPERTIES_SELECTION)
+            .map_err(|()| STALE_RELOAD_NOTICE)?;
+        let tracks = metadata_reload_tracks(&shown, ids)?;
+        let Some(service) = projection.imp().metadata_reload.borrow().clone() else {
+            return Err("Reload Metadata is unavailable.".into());
+        };
+        if projection.imp().reloading_metadata.replace(true) {
+            return Err("Reload Metadata is already running.".into());
+        }
+        projection.explain("Reloading metadata…");
+        let projection = projection.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(
+                service,
+                FileRequest::TrackMetadataReload(TrackMetadataReloadTarget {
+                    tab,
+                    revision,
+                    tracks,
+                }),
+            )
+            .await;
+            let Some(projection) = projection.upgrade() else {
+                return;
+            };
+            projection.imp().reloading_metadata.set(false);
+            let notice = match result {
+                Ok(FileReply::TrackMetadataReloaded { updated: 0 }) => {
+                    "Track metadata is already current.".into()
+                }
+                Ok(FileReply::TrackMetadataReloaded { updated }) => format!(
+                    "Reloaded metadata for {updated} {}.",
+                    if updated == 1 { "track" } else { "tracks" }
+                ),
+                Ok(_) => "The player did not confirm the metadata reload.".into(),
+                Err(error) => format!("Reload Metadata: {error}"),
+            };
+            projection.explain(&notice);
+        });
+        Ok(())
+    }
+}
+
+fn metadata_reload_tracks(
+    shown: &Results,
+    ids: Vec<EntryId>,
+) -> Result<Vec<TrackActionTarget>, String> {
+    if ids.is_empty() {
+        return Err("Mark one or more visible playlist tracks before reloading metadata.".into());
+    }
+    ids.into_iter()
+        .map(|id| {
+            let entry = shown
+                .positions
+                .get(&id)
+                .and_then(|&position| shown.entry(position))
+                .ok_or(STALE_RELOAD_NOTICE)?;
+            let track = &entry.track;
+            if track.cue.is_some()
+                || track.key.stream.is_some()
+                || track.key.range != Default::default()
+            {
+                return Err(concat!(
+                    "Reload Metadata requires whole local FLAC or DSF files. ",
+                    "CUE and other track ranges cannot be included."
+                )
+                .into());
+            }
+            Ok(TrackActionTarget {
+                entry: id,
+                key: track.key.clone(),
+            })
+        })
+        .collect()
+}
+
 fn row_context(
     cells: &gtk::Box,
     item: &gtk::ListItem,
@@ -1261,10 +1410,9 @@ fn row_context(
             || compare.is_some()
             || gain_batch.is_some();
         if !has_legacy_actions
-            && selection
-                .upgrade()
-                .and_then(|model| QueueMenu::eligible(&model))
-                .is_none()
+            && selection.upgrade().is_none_or(|model| {
+                !MetadataReloadMenu::available(&model) && QueueMenu::eligible(&model).is_none()
+            })
         {
             return;
         }
@@ -1284,7 +1432,10 @@ fn row_context(
         let queue = selection
             .upgrade()
             .and_then(|selection| QueueMenu::capture(&selection, item.position(), entry.id));
-        if !has_legacy_actions && queue.is_none() {
+        let reload = selection.upgrade().and_then(|selection| {
+            MetadataReloadMenu::capture(&selection, item.position(), entry.id)
+        });
+        if !has_legacy_actions && queue.is_none() && reload.is_none() {
             return;
         }
         let conversion = can_convert
@@ -1309,13 +1460,17 @@ fn row_context(
         let has_other_actions = !actions.is_empty()
             || conversion.is_some()
             || compare.is_some()
-            || gain_batch.is_some();
+            || gain_batch.is_some()
+            || reload.is_some();
         let has_track_actions = queue.is_some() || has_other_actions;
         if let Some(queue) = queue {
             queue.append(&menu, &popup);
             if has_other_actions {
                 menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             }
+        }
+        if let Some(reload) = reload {
+            reload.append(&menu, &popup);
         }
         for (title, _, action) in actions {
             let item = gtk::Button::with_label(title);
@@ -2388,6 +2543,11 @@ impl PlaylistPane {
         self.live.model.imp().player.replace(Some(player));
     }
 
+    pub(crate) fn enable_metadata_reload(&self, service: Arc<dyn FileControl>) {
+        let service = service.can_reload_metadata().then_some(service);
+        self.live.model.imp().metadata_reload.replace(service);
+    }
+
     pub(crate) fn remember_viewport(&self, player: Arc<dyn Control>) -> impl Fn() + 'static {
         Viewport::install(player, &self.scroll, &self.live);
         let live = Rc::downgrade(&self.live);
@@ -2904,6 +3064,32 @@ mod tests {
         assert_eq!(projection.item(0).as_ref(), Some(&new_first));
         assert_eq!(new_row.source.entries[0].id, EntryId(2));
         assert_eq!(old_row.source.entries[0].id, EntryId(1));
+    }
+
+    #[test]
+    fn metadata_reload_keeps_distinct_visible_occurrences_and_refuses_ranges() {
+        let whole = row(41, "Shown", "2010", None);
+        let duplicate = Entry {
+            id: EntryId(19),
+            track: whole.track.clone(),
+        };
+        let mut range = row(17, "Shown", "2010", None);
+        Arc::make_mut(&mut range.track).key.range.start = 1;
+        let hidden = row(23, "Hidden", "2010", None);
+        let source = PlaylistSnapshot {
+            tab: Some(PlaylistId(1)),
+            revision: Some(2),
+            entries: Arc::from([whole, hidden, range, duplicate]),
+            name: "Metadata fixture".into(),
+        };
+        let query = Query::compile("album:Shown", Mode::Text).unwrap();
+        let shown = project(source, Some(query), None, || false).unwrap();
+        let targets = metadata_reload_tracks(&shown, vec![EntryId(41), EntryId(19)]).unwrap();
+        assert_eq!(targets[0].entry, EntryId(41));
+        assert_eq!(targets[1].entry, EntryId(19));
+        assert_eq!(targets[0].key, targets[1].key);
+        assert!(metadata_reload_tracks(&shown, vec![EntryId(41), EntryId(17)]).is_err());
+        assert!(metadata_reload_tracks(&shown, vec![EntryId(41), EntryId(23)]).is_err());
     }
 
     #[test]
