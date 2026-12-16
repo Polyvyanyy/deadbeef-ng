@@ -4,6 +4,7 @@ use crate::{
     files::{
         ask, ConversionOptions, ConversionOutput, ConversionPreset, ConversionPresetEdit,
         ConversionRow, DitherSetting, FileControl, FileReply, FileRequest, WavePreset,
+        CONVERSION_CLASSIC_FILENAME_PATTERN, CONVERSION_FILENAME_PATTERN_MAX_BYTES,
     },
 };
 use ddb_core::{Control, TabSnapshot};
@@ -188,6 +189,8 @@ struct Form {
     browse: gtk::Button,
     preset: gtk::DropDown,
     dither: gtk::DropDown,
+    filename: gtk::Entry,
+    classic: gtk::Button,
     preview: gtk::Button,
     convert: gtk::Button,
     cancel: gtk::Button,
@@ -218,11 +221,13 @@ impl Form {
     fn options(&self) -> Option<ConversionOptions> {
         let preset = self.preset();
         let dither = self.effective_dither();
+        let pattern = self.filename.text();
         Some(ConversionOptions {
             rows: self.rows.clone(),
             folder: self.folder.borrow().clone()?,
             preset,
             dither,
+            filename_pattern: (!pattern.is_empty()).then(|| pattern.to_string()),
         })
     }
 
@@ -233,6 +238,8 @@ impl Form {
         self.named.refresh(editable);
         self.browse.set_sensitive(editable);
         self.preset.set_sensitive(editable);
+        self.filename.set_sensitive(editable);
+        self.classic.set_sensitive(editable);
         self.dither
             .set_sensitive(editable && integer_preset(self.preset()));
         self.preview
@@ -246,10 +253,24 @@ impl Form {
             .set_spinning(matches!(*phase, Phase::Previewing | Phase::Running(_)));
     }
 
+    fn release_ticket(&self, ticket: u64) {
+        let service = self.service.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let _ = ask(service, FileRequest::ConverterDiscardPreview { ticket }).await;
+        });
+    }
+
+    fn discard_ready(&self) {
+        let ticket = match *self.phase.borrow() {
+            Phase::Ready(ticket) => ticket,
+            _ => return,
+        };
+        self.phase.replace(Phase::Editing);
+        self.release_ticket(ticket);
+    }
+
     fn invalidate(&self) {
-        if matches!(*self.phase.borrow(), Phase::Ready(_)) {
-            self.phase.replace(Phase::Editing);
-        }
+        self.discard_ready();
         self.details.set_label("");
         self.status.set_label(if self.folder.borrow().is_some() {
             "Preview the output to check what will be written."
@@ -398,7 +419,6 @@ impl Form {
     fn apply_folder(&self, path: PathBuf) {
         self.folder_label.set_label(&path.to_string_lossy());
         self.folder.replace(Some(path));
-        self.phase.replace(Phase::Editing);
         self.invalidate();
     }
 
@@ -452,8 +472,24 @@ impl Form {
         self.refresh();
         let form = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let reply = ask(form.service.clone(), FileRequest::ConverterPreview(options)).await;
+            let reply = ask(
+                form.service.clone(),
+                FileRequest::ConverterPreview(options.clone()),
+            )
+            .await;
             form.phase.replace(Phase::Editing);
+            if !form
+                .window
+                .upgrade()
+                .is_some_and(|window| window.is_visible())
+                || form.options().as_ref() != Some(&options)
+            {
+                if let Ok(FileReply::ConverterPreview { ticket, .. }) = reply {
+                    form.release_ticket(ticket);
+                }
+                form.invalidate();
+                return;
+            }
             match reply {
                 Ok(FileReply::ConverterPreview { ticket, outputs })
                     if outputs.len() == form.rows.len() =>
@@ -463,9 +499,15 @@ impl Form {
                         .set_label("Ready. Choose Convert to write the listed WAV files.");
                     form.phase.replace(Phase::Ready(ticket));
                 }
-                Ok(_) => form.status.set_label(
-                    "The preview does not cover all selected tracks. Nothing was written.",
-                ),
+                Ok(FileReply::ConverterPreview { ticket, .. }) => {
+                    form.release_ticket(ticket);
+                    form.status.set_label(
+                        "The preview does not cover all selected tracks. Nothing was written.",
+                    );
+                }
+                Ok(_) => form
+                    .status
+                    .set_label("The player did not return a WAVE preview."),
                 Err(message) => form.status.set_label(&message),
             }
             form.refresh();
@@ -822,6 +864,25 @@ fn dialog(
     dither.set_tooltip_text(Some(
         "Dither is used only when reducing precision to integer PCM.",
     ));
+    let filename = gtk::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("Automatic (title or filename)")
+        .build();
+    let classic = gtk::Button::with_label("Use Classic format");
+    let caption = label("Filename format");
+    caption.set_mnemonic_widget(Some(&filename));
+    options.attach(&caption, 0, 6, 1, 1);
+    options.attach(&filename, 1, 6, 1, 1);
+    options.attach(&classic, 2, 6, 1, 1);
+    options.attach(
+        &label(&format!(
+            "Optional Title Formatting ({CONVERSION_FILENAME_PATTERN_MAX_BYTES} UTF-8 bytes max). It names the file only; .wav is added automatically."
+        )),
+        1,
+        7,
+        2,
+        1,
+    );
     body.append(&label("Preview shows the effective encoding and dither. Audio byte counts do not include headers."));
     let details = label("");
     details.set_selectable(true);
@@ -885,6 +946,8 @@ fn dialog(
         browse,
         preset,
         dither,
+        filename,
+        classic,
         preview,
         convert,
         cancel,
@@ -926,6 +989,18 @@ fn dialog(
             }
         });
     }
+    let weak = Rc::downgrade(&form);
+    form.filename.connect_changed(move |_| {
+        if let Some(form) = weak.upgrade() {
+            form.invalidate();
+        }
+    });
+    let input = form.filename.downgrade();
+    form.classic.connect_clicked(move |_| {
+        if let Some(input) = input.upgrade() {
+            input.set_text(CONVERSION_CLASSIC_FILENAME_PATTERN);
+        }
+    });
     for (button, click) in [
         (&form.preview, Form::preview as fn(&Rc<Form>)),
         (&form.convert, Form::run),
@@ -949,6 +1024,7 @@ fn dialog(
         if active.request_cancel() {
             glib::Propagation::Stop
         } else {
+            active.discard_ready();
             glib::Propagation::Proceed
         }
     });
@@ -1161,7 +1237,11 @@ mod tests {
                     };
                     Ok(FileReply::ConverterPresetsSaved { entries, selected })
                 }
+                FileRequest::ConverterDiscardPreview { .. } => Ok(FileReply::Done),
                 FileRequest::ConverterPreview(options) => {
+                    if options.filename_pattern.as_deref() == Some("%unterminated") {
+                        return Err("Invalid filename format: unterminated field".into());
+                    }
                     let (ticket, bits) = match options.preset {
                         WavePreset::Pcm16 => (1, Some(16)),
                         WavePreset::Float32 => (2, None),
@@ -1240,6 +1320,18 @@ mod tests {
             assert!(Instant::now() < deadline, "converter UI did not update");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn expect_discard(requests: &mpsc::Receiver<FileRequest>, expected: u64) {
+        let mut discarded = None;
+        drive(|| {
+            discarded = requests.try_recv().ok();
+            discarded.is_some()
+        });
+        assert!(matches!(
+            discarded,
+            Some(FileRequest::ConverterDiscardPreview { ticket }) if ticket == expected
+        ));
     }
 
     #[test]
@@ -1391,9 +1483,10 @@ mod tests {
         assert_eq!(form.dither.selected(), 0);
         assert!(!form.named.edit.is_sensitive() && !form.named.remove.is_sensitive());
         assert!(form.named.copy.is_sensitive());
+        expect_discard(&requests, 1);
         assert!(
             requests.try_recv().is_err(),
-            "selection must not write or trigger conversion"
+            "selection must not write an output"
         );
         form.change_presets(ConversionPresetEdit::Remove { expected: stock() });
         assert!(
@@ -1486,11 +1579,25 @@ mod tests {
                 && options.rows == rows
                 && options.preset == WavePreset::Pcm16
                 && options.dither == DitherSetting::NoiseShaped
+                && options.filename_pattern.is_none()
         ));
         assert!(requests.try_recv().is_err());
 
-        // Change settings after preview. Neither a keyboard activation nor an old
-        // ticket may write an output, and float never carries stale dither.
+        // The explicit Classic choice edits the pattern and revokes the old preview.
+        form.classic.emit_clicked();
+        assert_eq!(form.filename.text(), CONVERSION_CLASSIC_FILENAME_PATTERN);
+        assert!(!form.convert.is_sensitive());
+        expect_discard(&requests, 1);
+        form.filename.set_text("%unterminated");
+        form.preview.emit_clicked();
+        drive(|| form.status.text().starts_with("Invalid filename format"));
+        assert!(!form.convert.is_sensitive());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(FileRequest::ConverterPreview(options))
+                if options.filename_pattern.as_deref() == Some("%unterminated")
+        ));
+        form.filename.set_text("%title%");
         form.preset.set_selected(4);
         assert!(!form.dither.is_sensitive());
         assert!(!form.convert.is_sensitive());
@@ -1507,6 +1614,7 @@ mod tests {
                 && options.rows == rows
                 && options.preset == WavePreset::Float32
                 && options.dither == DitherSetting::Off
+                && options.filename_pattern.as_deref() == Some("%title%")
         ));
         form.convert.emit_clicked();
         drive(|| form.cancel.is_visible() && form.cancel.is_sensitive());

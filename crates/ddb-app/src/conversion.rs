@@ -1,7 +1,11 @@
 //! Authorized, no-overwrite WAVE export. A one-use preview binds exact playlist
 //! entries, immutable source signatures, and the actual destination directory.
 use ddb_converter::{Existing, Outcome, WavJob, WavOutputPlan, WavPreset};
-use ddb_core::{Control, Player};
+use ddb_core::{
+    tf::{Context, Program},
+    Control, Player,
+};
+use ddb_gtk4::files::CONVERSION_FILENAME_PATTERN_MAX_BYTES;
 use ddb_plugin_api::{Decoder, EntryId, Track, TrackKey};
 use std::{
     collections::{HashMap, HashSet},
@@ -49,6 +53,72 @@ struct State {
 struct Input {
     track: Arc<Track>,
     stamp: Stamp,
+}
+
+struct ResolvedRow {
+    track: Arc<Track>,
+    position: usize,
+    total: usize,
+    playlist: String,
+}
+
+fn filename_program(source: Option<&str>) -> io::Result<Option<Program>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if source.len() > CONVERSION_FILENAME_PATTERN_MAX_BYTES {
+        return Err(io::Error::other(format!(
+            "Filename format is limited to {CONVERSION_FILENAME_PATTERN_MAX_BYTES} UTF-8 bytes"
+        )));
+    }
+    if source.trim().is_empty() || source.chars().any(char::is_control) {
+        return Err(io::Error::other(
+            "Use a nonempty, single-line filename format, or clear it for automatic naming",
+        ));
+    }
+    Program::compile(source)
+        .map(Some)
+        .map_err(|error| io::Error::other(format!("Invalid filename format: {error}")))
+}
+
+fn filename_stem(program: Option<&Program>, row: &ResolvedRow, path: &Path) -> io::Result<String> {
+    let track = &row.track;
+    if let Some(program) = program {
+        let rendered = program
+            .render(&Context {
+                track: Some(track),
+                playlist: Some(&row.playlist),
+                list_index: Some(row.position),
+                list_total: Some(row.total),
+                rate: track.sample_rate.unwrap_or_default(),
+                suppress_dynamic: true,
+                ..Context::default()
+            })
+            .map_err(|error| {
+                io::Error::other(format!("Could not render filename format: {error}"))
+            })?;
+        if rendered
+            .text
+            .trim_matches(|ch: char| ch.is_whitespace() || ch == '.')
+            .is_empty()
+        {
+            return Err(io::Error::other(
+                "Filename format produced no usable name for a selected track",
+            ));
+        }
+        // Treat the entire result as text, even if the template or a tag
+        // contains path separators. Only the existing pinned folder is writable.
+        return Ok(ddb_converter::portable_component(&rendered.text));
+    }
+    let title = track
+        .tags
+        .get("title")
+        .and_then(|values| values.first())
+        .map(String::as_str)
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| path.file_stem().and_then(|stem| stem.to_str()))
+        .unwrap_or("Track");
+    Ok(ddb_converter::portable_component(title))
 }
 
 struct Prepared {
@@ -132,10 +202,8 @@ impl Converter {
         rows: Vec<(EntryId, TrackKey)>,
         folder: &Path,
         preset: WavPreset,
+        filename_pattern: Option<&str>,
     ) -> io::Result<(u64, Vec<WavOutputPlan>)> {
-        if rows.is_empty() || rows.len() > MAX_ROWS {
-            return Err(io::Error::other("Select between 1 and 256 playlist rows"));
-        }
         let ticket = {
             let mut state = self
                 .state
@@ -148,13 +216,17 @@ impl Converter {
                 .ok_or_else(|| io::Error::other("Conversion ticket limit reached"))?;
             state.ticket
         };
+        if rows.is_empty() || rows.len() > MAX_ROWS {
+            return Err(io::Error::other("Select between 1 and 256 playlist rows"));
+        }
+        let filename = filename_program(filename_pattern)?;
         let tracks = exact_tracks(player, &rows)?;
         let folder = Dir::read(folder)?;
         let mut inputs = HashMap::with_capacity(rows.len());
         let mut used_names = HashSet::new();
         let mut names = Vec::with_capacity(rows.len());
-        for track in tracks {
-            let path = ddb_vfs::local_path(&track.key.uri)?;
+        for row in tracks {
+            let path = ddb_vfs::local_path(&row.track.key.uri)?;
             if !path.is_absolute() {
                 return Err(io::Error::other(
                     "Only finite local PCM tracks can be exported",
@@ -166,15 +238,8 @@ impl Converter {
                     "The converter requires a regular local media file",
                 ));
             }
-            let title = track
-                .tags
-                .get("title")
-                .and_then(|values| values.first())
-                .map(String::as_str)
-                .filter(|title| !title.trim().is_empty())
-                .or_else(|| path.file_stem().and_then(|stem| stem.to_str()))
-                .unwrap_or("Track");
-            let stem = ddb_converter::portable_component(title);
+            let stem = filename_stem(filename.as_ref(), &row, &path)?;
+            let track = row.track;
             let mut name = format!("{stem}.wav");
             let mut n = 2;
             while !used_names.insert(name.to_lowercase()) {
@@ -215,6 +280,17 @@ impl Converter {
         }
         state.latest = Some(prepared);
         Ok((ticket, preview))
+    }
+
+    pub fn discard_preview(&self, ticket: u64) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Converter unavailable"))?;
+        if state.ticket == ticket {
+            state.latest = None;
+        }
+        Ok(())
     }
 
     pub fn run(&self, player: &Player, ticket: u64, cancel: &AtomicBool) -> io::Result<Summary> {
@@ -314,7 +390,7 @@ impl Prepared {
     }
 }
 
-fn exact_tracks(player: &Player, rows: &[(EntryId, TrackKey)]) -> io::Result<Vec<Arc<Track>>> {
+fn exact_tracks(player: &Player, rows: &[(EntryId, TrackKey)]) -> io::Result<Vec<ResolvedRow>> {
     let snapshot = player.snapshot();
     let mut ids = HashSet::with_capacity(rows.len());
     rows.iter()
@@ -327,9 +403,18 @@ fn exact_tracks(player: &Player, rows: &[(EntryId, TrackKey)]) -> io::Result<Vec
             snapshot
                 .tabs
                 .iter()
-                .flat_map(|tab| tab.entries.iter())
-                .find(|row| row.id == *id && row.track.key == *key)
-                .map(|row| row.track.clone())
+                .find_map(|tab| {
+                    tab.entries
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| row.id == *id && row.track.key == *key)
+                        .map(|(index, row)| ResolvedRow {
+                            track: row.track.clone(),
+                            position: index + 1,
+                            total: tab.entries.len(),
+                            playlist: tab.title.clone(),
+                        })
+                })
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "A selected playlist entry changed")
                 })
@@ -387,7 +472,7 @@ mod tests {
             .collect::<Vec<_>>();
         let converter = Converter::default();
         let (ticket, preview) =
-            converter.preview(&player, rows.clone(), &output, WavPreset::Preserve)?;
+            converter.preview(&player, rows.clone(), &output, WavPreset::Preserve, None)?;
         assert_eq!(fs::read_dir(&output)?.count(), 0);
         assert!(
             matches!(&preview[0], WavOutputPlan::Ready {destination,frames:3,pcm_bytes:6,..} if destination.ends_with("source.wav"))
@@ -406,7 +491,7 @@ mod tests {
             .run(&player, ticket, &AtomicBool::new(false))
             .is_err());
         let refused = converter
-            .preview(&player, rows, &output, WavPreset::Preserve)
+            .preview(&player, rows, &output, WavPreset::Preserve, None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -414,6 +499,98 @@ mod tests {
             "{refused}"
         );
         assert_eq!(fs::read(input)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn filename_program_has_a_byte_limit_and_rejects_blank_or_malformed_patterns() {
+        assert!(filename_program(None).unwrap().is_none());
+        assert!(filename_program(Some("%title%")).unwrap().is_some());
+        for malformed in ["", "  ", "part\nname", "%unterminated"] {
+            assert!(filename_program(Some(malformed)).is_err(), "{malformed:?}");
+        }
+        let max = CONVERSION_FILENAME_PATTERN_MAX_BYTES;
+        assert!(filename_program(Some(&"é".repeat(max / 2))).is_ok());
+        assert!(filename_program(Some(&"é".repeat(max / 2 + 1))).is_err());
+    }
+
+    #[test]
+    fn formatted_names_are_pinned_single_components_and_discard_is_ticket_scoped() -> io::Result<()>
+    {
+        use ddb_gtk4::files::CONVERSION_CLASSIC_FILENAME_PATTERN;
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("original.wav");
+        let output = dir.path().join("output");
+        fs::create_dir(&output)?;
+        fs::write(&input, wave())?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let mut first = ddb_playlist::uri_track(input.to_str().unwrap());
+        first.key.range = ddb_plugin_api::TrackRange::new(0, Some(3))?;
+        first
+            .tags
+            .insert("artist".into(), vec!["Synth/Artist".into()]);
+        first.tags.insert("title".into(), vec!["A/B".into()]);
+        first.tags.insert("track".into(), vec!["7".into()]);
+        let mut second = first.clone();
+        second.key.range = ddb_plugin_api::TrackRange::new(3, Some(8))?;
+        player.apply(ddb_core::Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![first, second],
+        })?;
+        let selected = player.snapshot().tabs[0]
+            .entries
+            .iter()
+            .map(|row| (row.id, row.track.key.clone()))
+            .collect::<Vec<_>>();
+        let converter = Converter::default();
+        let prepare = |pattern| {
+            converter.preview(
+                &player,
+                selected.clone(),
+                &output,
+                WavPreset::Preserve,
+                Some(pattern),
+            )
+        };
+        let pattern = format!("../{CONVERSION_CLASSIC_FILENAME_PATTERN}");
+        let abandoned = prepare(&pattern)?.0;
+        assert!(prepare("%unterminated").is_err());
+        let no_cancel = AtomicBool::new(false);
+        assert!(converter.run(&player, abandoned, &no_cancel).is_err());
+        assert!(prepare("...").is_err());
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+
+        let first_ticket = prepare(&pattern)?.0;
+        let (ticket, preview) = prepare(&pattern)?;
+        converter.discard_preview(first_ticket)?;
+        let expected = [
+            output.join("_07. Synth_Artist - A_B.wav"),
+            output.join("_07. Synth_Artist - A_B (2).wav"),
+        ];
+        for (plan, name) in preview.iter().zip(&expected) {
+            assert!(matches!(plan, WavOutputPlan::Ready {destination, ..} if destination == name));
+        }
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+        let done = converter.run(&player, ticket, &no_cancel)?;
+        assert!(done.failures.is_empty());
+        assert_eq!(done.written, expected);
+        assert_eq!(&fs::read(&expected[0])?[44..], &[1, 0, 2, 0, 3, 0]);
+        assert_eq!(
+            &fs::read(&expected[1])?[44..],
+            &[4, 0, 5, 0, 6, 0, 7, 0, 8, 0],
+        );
+        assert!(
+            prepare(&pattern).is_err(),
+            "confirmed files must not be overwritten"
+        );
+        let (unused, _) = prepare("Never written %title%")?;
+        converter.discard_preview(unused)?;
+        assert!(converter.run(&player, unused, &no_cancel).is_err());
+        assert_eq!(fs::read_dir(&output)?.count(), 2);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        assert_eq!(fs::read(input)?, wave());
         Ok(())
     }
 
@@ -439,6 +616,7 @@ mod tests {
             vec![(row.id, row.track.key.clone())],
             &output,
             WavPreset::Preserve,
+            None,
         )?;
         fs::rename(&input, dir.path().join("old.wav"))?;
         fs::write(&input, bytes)?;
@@ -467,15 +645,21 @@ mod tests {
         let row = &player.snapshot().tabs[0].entries[0];
         let selected = vec![(row.id, row.track.key.clone())];
         let converter = Converter::default();
-        let (ticket, _) =
-            converter.preview(&player, selected.clone(), &output, WavPreset::Preserve)?;
+        let (ticket, _) = converter.preview(
+            &player,
+            selected.clone(),
+            &output,
+            WavPreset::Preserve,
+            None,
+        )?;
         let cancelled = converter.run(&player, ticket, &AtomicBool::new(true))?;
         assert!(
             cancelled.cancelled && cancelled.written.is_empty() && cancelled.failures.is_empty()
         );
         assert_eq!(fs::read_dir(&output)?.count(), 0);
 
-        let (ticket, _) = converter.preview(&player, selected, &output, WavPreset::Preserve)?;
+        let (ticket, _) =
+            converter.preview(&player, selected, &output, WavPreset::Preserve, None)?;
         fs::rename(&output, &prior_output)?;
         fs::create_dir(&output)?;
         assert!(converter
@@ -517,6 +701,7 @@ mod tests {
                 folder: output.clone(),
                 preset: WavePreset::Pcm16,
                 dither: DitherSetting::NoiseShaped,
+                filename_pattern: None,
             }))
             .map_err(io::Error::other)?;
         let FileReply::ConverterPreview { ticket, outputs } = preview else {

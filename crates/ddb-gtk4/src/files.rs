@@ -151,6 +151,10 @@ pub enum FileRequest {
     ConverterPresetEdit(ConversionPresetEdit),
     /// Inspect and stage a WAVE export. Does not create output files.
     ConverterPreview(ConversionOptions),
+    /// Release this exact pending preview without changing any newer ticket.
+    ConverterDiscardPreview {
+        ticket: u64,
+    },
     /// Execute one exact preview after explicit confirmation. Tickets are single-use.
     ConverterRun {
         ticket: u64,
@@ -389,12 +393,17 @@ pub enum ConversionPresetEdit {
     },
 }
 
+pub const CONVERSION_FILENAME_PATTERN_MAX_BYTES: usize = 512;
+pub const CONVERSION_CLASSIC_FILENAME_PATTERN: &str = "[%tracknumber%. ][%artist% - ]%title%";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversionOptions {
     pub rows: Vec<ConversionRow>,
     pub folder: PathBuf,
     pub preset: WavePreset,
     pub dither: DitherSetting,
+    /// None keeps the existing automatic title/filename naming.
+    pub filename_pattern: Option<String>,
 }
 
 /// Predicted audio payload, excluding the WAVE header and any metadata.

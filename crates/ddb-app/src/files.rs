@@ -334,8 +334,13 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .into_iter()
                         .map(|row| (row.entry, row.key))
                         .collect();
-                    let (ticket, outputs) =
-                        self.converter.preview(p, rows, &options.folder, preset)?;
+                    let (ticket, outputs) = self.converter.preview(
+                        p,
+                        rows,
+                        &options.folder,
+                        preset,
+                        options.filename_pattern.as_deref(),
+                    )?;
                     let outputs = outputs
                         .into_iter()
                         .map(|output| {
@@ -376,6 +381,10 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         })
                         .collect::<io::Result<_>>()?;
                     return Ok(FileReply::ConverterPreview { ticket, outputs });
+                }
+                FileRequest::ConverterDiscardPreview { ticket } => {
+                    self.converter.discard_preview(ticket)?;
+                    return Ok(FileReply::Done);
                 }
                 FileRequest::ConverterRun { ticket, cancel } => {
                     let summary = self.converter.run(p, ticket, &cancel)?;
