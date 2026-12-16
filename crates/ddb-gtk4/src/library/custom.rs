@@ -278,7 +278,7 @@ impl Manager {
         self.layout.set_label(&match item {
             Some(ManagedPreset::Custom(row)) => format!("Levels: {}", row.expressions.join("  →  ")),
             Some(ManagedPreset::Stock(row)) if stock::has_folder_tree(&row.expressions) => format!(
-                "Folder tree · {}. Rename or reorder this view, or replace its levels with ordinary Title Formatting. Changing or copying the special folder-tree recipe is unavailable.",
+                "Folder tree · {}. Physical folders stay intact. Remaining expressions sort tracks within each directory; the last labels them. Copying the special folder-tree recipe as a custom preset is not available here.",
                 if row.visible { "shown" } else { "hidden" },
             ),
             Some(ManagedPreset::Stock(row)) => {
@@ -865,9 +865,9 @@ impl Draft {
         let expressions = self.expressions();
         if !self.mode.copies() && !valid_levels(&expressions) {
             match &self.mode {
-                EditMode::ReplaceStock(row, _) if expressions == row.expressions => {}
+                EditMode::ReplaceStock(..) if stock::valid_folder_levels(&expressions) => {}
                 EditMode::ReplaceStock(..) if stock::has_folder_tree(&expressions) => {
-                    self.status.set_label("Editing the special folder hierarchy or its sort is unavailable. Keep the existing expressions to rename this view, or replace them with ordinary Title Formatting.");
+                    self.status.set_label("For a physical folder tree, use exactly %folder_tree% as the first level. Optional following levels sort tracks within each folder; the last labels tracks.");
                     return;
                 }
                 _ => {
@@ -952,7 +952,11 @@ fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Wi
     let add_level = gtk::Button::with_label("Add Grouping Level");
     let mut levels = Vec::new();
     if !copy {
-        body.append(&note("Use one Title Formatting expression per level. The last level labels tracks; earlier levels group them."));
+        body.append(&note(if matches!(&mode, EditMode::ReplaceStock(..)) {
+            "The last expression labels tracks. Earlier expressions normally group them. With %folder_tree% first, physical folders group the files and remaining expressions sort the tracks inside each folder."
+        } else {
+            "Use one Title Formatting expression per level. The last level labels tracks; earlier levels group them."
+        }));
         for index in 0..MAX_LEVELS {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             let caption = gtk::Label::new(None);

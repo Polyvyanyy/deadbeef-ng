@@ -1167,9 +1167,7 @@ impl Panel {
     fn uses_folders(&self) -> bool {
         let view = self.preset.get();
         match self.stock_row(view) {
-            Some(row) => {
-                row.visible && row.tree == LibraryStockTree::Native(LibraryViewPreset::Folders)
-            }
+            Some(row) => row.visible && stock::folder_tree(&row),
             None => view == LibraryViewPreset::Folders,
         }
     }

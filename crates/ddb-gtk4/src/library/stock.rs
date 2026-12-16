@@ -9,8 +9,28 @@ pub(super) fn has_folder_tree(expressions: &[String]) -> bool {
         .any(|level| level.trim().eq_ignore_ascii_case("%folder_tree%"))
 }
 
+pub(super) fn folder_tree(row: &LibraryStockPreset) -> bool {
+    matches!(
+        row.tree,
+        LibraryStockTree::Native(LibraryViewPreset::Folders) | LibraryStockTree::FolderTree
+    )
+}
+
+pub(super) fn valid_folder_levels(expressions: &[String]) -> bool {
+    expressions.len() <= 8
+        && expressions
+            .first()
+            .is_some_and(|level| level == "%folder_tree%")
+        && expressions.get(1..).is_some_and(|levels| {
+            (levels.is_empty() || super::custom::valid_levels(levels))
+                && levels
+                    .iter()
+                    .all(|level| !level.to_ascii_lowercase().contains("%folder_tree%"))
+        })
+}
+
 pub(super) fn can_browse(row: &LibraryStockPreset) -> bool {
-    row.visible && row.tree != LibraryStockTree::FolderTree
+    row.visible
 }
 
 pub(super) fn valid_stock_name(name: &str) -> bool {
@@ -38,29 +58,15 @@ pub(super) fn valid_catalog(catalog: &LibraryStockCatalog) -> bool {
             return false;
         }
         views.push(row.view);
-        match row.tree {
-            LibraryStockTree::Native(source) => {
-                shipped(source)
-                    && if source == LibraryViewPreset::Folders {
-                        row.expressions
-                            .first()
-                            .is_some_and(|level| level == "%folder_tree%")
-                            && row
-                                .expressions
-                                .get(1..)
-                                .is_some_and(super::custom::valid_levels)
-                    } else {
-                        super::custom::valid_levels(&row.expressions)
-                    }
-            }
-            LibraryStockTree::TitleFormat => super::custom::valid_levels(&row.expressions),
-            LibraryStockTree::FolderTree => {
-                row.expressions
-                    .first()
-                    .is_some_and(|level| level == "%folder_tree%")
-                    && row.expressions.get(1..).is_some_and(|levels| {
-                        levels.is_empty() || super::custom::valid_levels(levels)
-                    })
+        if folder_tree(row) {
+            valid_folder_levels(&row.expressions)
+        } else {
+            match row.tree {
+                LibraryStockTree::Native(source) => {
+                    shipped(source) && super::custom::valid_levels(&row.expressions)
+                }
+                LibraryStockTree::TitleFormat => super::custom::valid_levels(&row.expressions),
+                LibraryStockTree::FolderTree => false,
             }
         }
     })
@@ -137,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn structural_folder_recipe_is_not_advertised_as_browsable() {
+    fn structural_folder_recipe_requires_exact_marker_and_uses_folder_path() {
         let row = LibraryStockPreset {
             view: LibraryViewPreset::Folders,
             generation: 2,
@@ -147,7 +153,22 @@ mod tests {
             tree: LibraryStockTree::FolderTree,
         };
         assert!(has_folder_tree(&row.expressions));
-        assert!(!can_browse(&row));
+        assert!(can_browse(&row));
+        assert!(folder_tree(&row));
+        assert!(valid_folder_levels(&row.expressions));
+        assert!(valid_folder_levels(&["%folder_tree%".into()]));
+        assert!(!valid_folder_levels(&[
+            " %folder_tree%".into(),
+            "%title%".into()
+        ]));
+        assert!(!valid_folder_levels(&[
+            "%title%".into(),
+            "%folder_tree%".into()
+        ]));
+        assert!(!valid_folder_levels(&[
+            "%folder_tree%".into(),
+            "$if2(%folder_tree%,%title%)".into()
+        ]));
         assert!(!has_default(&row));
     }
 }
