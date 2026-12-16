@@ -22,6 +22,7 @@ mod files;
 mod front_cover;
 #[cfg(feature = "gtk4")]
 mod graphic_equalizer;
+mod incoming;
 #[cfg(feature = "medialib")]
 mod library;
 #[cfg(feature = "gtk4")]
@@ -593,6 +594,9 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
         player.apply(Command::Play)?;
         return Ok(());
     }
+    let policy = files::incoming_policy()?;
+    let mode = policy.mode(enqueue);
+    let plan = player.plan_incoming_playlist(policy.target, mode)?;
     let mut local = Vec::new();
     let mut remote = Vec::new();
     for uri in paths {
@@ -608,17 +612,10 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
             local.push(path);
         }
     }
-    if remote.is_empty() {
-        files::add(player, local, enqueue)
-    } else if local.is_empty() {
-        files::add_tracks(player, remote, enqueue)
-    } else {
-        let imported =
-            ddb_core::import_media_paths(&local, &Default::default(), &playback::probe)?.tracks;
-        let mut localized = chapters::expand(imported);
-        localized.extend(remote);
-        files::add_tracks(player, localized, enqueue)
-    }
+    let mut tracks = files::read_media_tracks(local)?;
+    tracks.extend(remote);
+    plan.commit(tracks)?;
+    Ok(())
 }
 
 #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]

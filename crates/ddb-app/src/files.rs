@@ -26,7 +26,15 @@ pub fn cue_options() -> io::Result<ImportOptions> {
     }
 }
 
-pub fn add(player: &Player, paths: Vec<PathBuf>, append: bool) -> io::Result<()> {
+pub(crate) fn incoming_policy() -> io::Result<crate::incoming::Settings> {
+    if let Some(path) = CUE_PREFERENCES.get().and_then(Option::as_ref) {
+        crate::incoming::Settings::load(&Preferences::load(path)?)
+    } else {
+        Ok(crate::incoming::Settings::default())
+    }
+}
+
+pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
     let mut files = Vec::new();
     let mut tracks = Vec::new();
     for path in paths {
@@ -48,38 +56,7 @@ pub fn add(player: &Player, paths: Vec<PathBuf>, append: bool) -> io::Result<()>
         }
         tracks.extend(crate::chapters::expand(result.tracks));
     }
-    add_tracks(player, tracks, append)
-}
-
-pub fn add_tracks(player: &Player, tracks: Vec<Track>, append: bool) -> io::Result<()> {
-    let tab = player
-        .snapshot()
-        .active
-        .ok_or_else(|| io::Error::other("no active playlist"))?;
-    if tracks.is_empty() {
-        return Err(io::Error::other("no playable input found"));
-    }
-    if append {
-        player.apply(Command::Insert {
-            tab,
-            at: None,
-            tracks,
-        })
-    } else {
-        player.apply(Command::Replace { tab, tracks })?;
-        let state = player.snapshot();
-        if let Some(id) = state
-            .tabs
-            .iter()
-            .find(|row| row.id == tab)
-            .and_then(|row| row.entries.first())
-            .map(|row| row.id)
-        {
-            player.apply(Command::PlayEntry(id))
-        } else {
-            Ok(())
-        }
-    }
+    Ok(tracks)
 }
 
 #[cfg(feature = "dsd")]

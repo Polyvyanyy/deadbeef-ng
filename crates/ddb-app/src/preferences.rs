@@ -862,8 +862,11 @@ mod gtk_settings {
             let pcm_rate_warning = pcm_rate.as_ref().err().map(|error| {
                 format!("{error}. Select a valid PCM rate policy and save to repair it.")
             });
+            let incoming = crate::incoming::Settings::load(&prefs);
+            let incoming_files_warning = incoming.as_ref().err().map(ToString::to_string);
             Ok(PreferencesSnapshot {
                 values: PreferencesValues {
+                    incoming_files: incoming.unwrap_or_default().model(),
                     pcm_rate: pcm_rate_model(pcm_rate.unwrap_or(PcmRatePolicy::Original)),
                     window_titles: window_titles(&prefs),
                     appearance: appearance_settings(&prefs),
@@ -945,6 +948,7 @@ mod gtk_settings {
                 backends,
                 current_backend: model(Some(self.current)),
                 pcm_rate_warning,
+                incoming_files_warning,
                 dsd_pcm_fir_available: cfg!(feature = "dsd"),
                 bookmarks_available: self.bookmarks_available,
                 medialib_available: cfg!(feature = "medialib"),
@@ -1063,6 +1067,7 @@ mod gtk_settings {
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
+            crate::incoming::Settings::from(values.incoming_files.clone()).store(&mut prefs)?;
             let alias_dop = output == Output::PipeWire
                 && dsd_mode == DsdMode::Dop
                 && device.is_some_and(|id| id.starts_with("hw:"));
