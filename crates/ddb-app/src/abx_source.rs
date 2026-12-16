@@ -45,6 +45,16 @@ impl Prepared {
     pub fn still_current(&self, snapshot: &Snapshot) -> bool {
         bound_to(snapshot, self.epoch, self.gain, &self.entries)
     }
+
+    #[cfg(all(test, feature = "null-output"))]
+    pub(crate) fn route_fixture(snapshot: &Snapshot, session: AbxSession) -> Self {
+        Self {
+            epoch: snapshot.playhead.epoch,
+            gain: snapshot.playhead.linear_gain,
+            session,
+            entries: Vec::new(),
+        }
+    }
 }
 
 struct Source {

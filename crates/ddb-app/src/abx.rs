@@ -11,11 +11,11 @@ use ddb_gtk4::abx_control::{
     AbxState, AbxView,
 };
 use std::{
-    io,
+    io, mem,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, MutexGuard, TryLockError,
     },
     thread,
     time::Duration,
@@ -24,7 +24,6 @@ use std::{
 type ResultView = Result<AbxView, String>;
 type Token = Arc<AtomicBool>;
 
-#[derive(Clone)]
 struct Route {
     kind: Output,
     device: String,
@@ -57,6 +56,22 @@ impl Route {
                 .filter(|name| name.starts_with("hw:"))
                 .ok_or("Choose an explicit ALSA hw: device before comparing")?,
         };
+        let address = device.rsplit('/').next().unwrap_or_default();
+        if address.is_empty()
+            || device.trim() != device
+            || address.trim() != address
+            || address.starts_with('@')
+            || device.len() > 512
+            || device.chars().any(char::is_control)
+            || ["default", "sysdefault", "auto"]
+                .iter()
+                .any(|alias| address.eq_ignore_ascii_case(alias))
+        {
+            return Err("ABX needs an explicit output endpoint".into());
+        }
+        if let Some(preset) = &peq {
+            preset.validate().map_err(|error| error.to_string())?;
+        }
         Ok(Self {
             kind,
             device: device.into(),
@@ -84,8 +99,53 @@ impl Route {
     }
 }
 
-#[derive(Default)]
+/// Unique for each prepared installation; equality is exact identity,
+/// not a device label, wrapping counter, or a Core playback epoch.
+#[derive(Clone)]
+pub(crate) struct RouteRevision(Arc<()>);
+
+impl PartialEq for RouteRevision {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RouteRevision {}
+
+/// Off the final commit path, validate and prepare playback parameters
+/// without resolving or opening any backend. Unavailable routes remain
+/// explicitly unavailable (e.g. a bit-perfect profile), never previous-route
+/// or default fallback.
+pub(crate) struct PreparedRoute {
+    revision: RouteRevision,
+    route: Result<Arc<Route>, String>,
+}
+
+impl PreparedRoute {
+    pub(crate) fn prepare(
+        kind: Output,
+        options: &PlaybackOptions,
+        binding: crate::output_binding::OutputBinding,
+        bit_perfect: bool,
+        peq: Option<PeqPreset>,
+    ) -> Self {
+        let route = if let Some(reason) = binding.refusal() {
+            Err(reason.to_owned())
+        } else {
+            Route::new(kind, options, bit_perfect, peq).map(|mut route| {
+                route.binding = binding;
+                Arc::new(route)
+            })
+        };
+        Self {
+            revision: RouteRevision(Arc::new(())),
+            route,
+        }
+    }
+}
+
 struct Published {
+    route: PreparedRoute,
     owner: Option<Token>,
     result: Option<ResultView>,
 }
@@ -96,6 +156,16 @@ impl Published {
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, token))
     }
+
+    fn current_route(&self, revision: &RouteRevision, token: &Token) -> Result<Arc<Route>, String> {
+        if self.route.revision != *revision {
+            return Err(route_changed());
+        }
+        if !self.is_owner(token) || token.load(Ordering::Acquire) {
+            return Err(inactive());
+        }
+        self.route.route.clone()
+    }
 }
 
 type Shared = Arc<Mutex<Published>>;
@@ -104,18 +174,19 @@ enum Request {
     Begin {
         prepared: Box<Prepared>,
         watch: Watch,
+        revision: RouteRevision,
         token: Token,
         reply: SyncSender<ResultView>,
     },
     Act {
         action: AbxAction,
+        revision: RouteRevision,
         token: Token,
         reply: SyncSender<ResultView>,
     },
 }
 
 pub struct Bridge {
-    route: Result<Arc<Route>, String>,
     player: Arc<Player>,
     shutdown: Arc<AtomicBool>,
     tx: SyncSender<Request>,
@@ -123,7 +194,6 @@ pub struct Bridge {
 }
 
 pub struct Worker {
-    route: Result<Arc<Route>, String>,
     rx: Receiver<Request>,
     published: Shared,
     active: Option<Active>,
@@ -132,9 +202,40 @@ pub struct Worker {
 struct Active {
     playback: AbxPlayback,
     _watch: Watch,
+    revision: RouteRevision,
     token: Token,
     epoch: u64,
     gain: f64,
+}
+
+/// The playback control worker is exclusively idle for the final swap.
+/// Keep this lock only for the in-memory publication, not any I/O or wait.
+#[must_use = "dropping an idle permit leaves the original ABX route selected"]
+pub(crate) struct IdleRoute<'a>(MutexGuard<'a, Published>);
+
+/// The prior route and dialog publication. Drop outside the final locks.
+#[must_use = "drop the retired ABX route outside shared locks"]
+pub(crate) struct RetiredRoute {
+    _route: PreparedRoute,
+    _owner: Option<Token>,
+    _result: Option<ResultView>,
+}
+
+impl IdleRoute<'_> {
+    /// Install last in the caller's final, memory-only output commit.
+    /// Cancel old preparations only on successful publication, never
+    /// while acquiring a permit or aborting a proposed switch.
+    pub(crate) fn install(mut self, prepared: PreparedRoute) -> RetiredRoute {
+        let owner = self.0.owner.take();
+        if let Some(token) = &owner {
+            token.store(true, Ordering::Release);
+        }
+        RetiredRoute {
+            _route: mem::replace(&mut self.0.route, prepared),
+            _owner: owner,
+            _result: self.0.result.take(),
+        }
+    }
 }
 
 // Core changes can occur while the backend is blocking in open/start or
@@ -192,26 +293,21 @@ pub fn connect(
     bit_perfect: bool,
     peq: Option<PeqPreset>,
 ) -> (Arc<Bridge>, Worker) {
-    let route = if let Some(reason) = binding.refusal() {
-        Err(reason.to_owned())
-    } else {
-        Route::new(kind, options, bit_perfect, peq).map(|mut route| {
-            route.binding = binding;
-            Arc::new(route)
-        })
-    };
+    let route = PreparedRoute::prepare(kind, options, binding, bit_perfect, peq);
     let (tx, rx) = mpsc::sync_channel(4);
-    let published = Shared::default();
+    let published = Arc::new(Mutex::new(Published {
+        route,
+        owner: None,
+        result: None,
+    }));
     (
         Arc::new(Bridge {
-            route: route.clone(),
             player,
             shutdown,
             tx,
             published: published.clone(),
         }),
         Worker {
-            route,
             rx,
             published,
             active: None,
@@ -219,12 +315,16 @@ pub fn connect(
     )
 }
 
-fn publish(published: &Shared, token: &Token, result: ResultView) {
+fn publish(published: &Shared, revision: &RouteRevision, token: &Token, result: ResultView) {
     if let Ok(mut state) = published.lock() {
-        if state.is_owner(token) {
+        if state.route.revision == *revision && state.is_owner(token) {
             state.result = Some(result);
         }
     }
+}
+
+fn route_changed() -> String {
+    "The ABX output changed. Start a new comparison on the selected output.".into()
 }
 
 fn inactive() -> String {
@@ -236,7 +336,7 @@ fn stopped() -> String {
 }
 
 impl Bridge {
-    fn claim(&self, token: &Token) -> Result<(), String> {
+    fn claim(&self, token: &Token) -> Result<(RouteRevision, Arc<Route>), String> {
         let mut state = self.published.lock().map_err(|_| inactive())?;
         if token.load(Ordering::Acquire) || state.is_owner(token) {
             return Err(inactive());
@@ -248,9 +348,16 @@ impl Bridge {
         {
             return Err("Close the existing ABX comparison before starting another".into());
         }
+        let route = state.route.route.clone()?;
         state.owner = Some(token.clone());
         state.result = None;
-        Ok(())
+        Ok((state.route.revision.clone(), route))
+    }
+
+    fn route_is_current(&self, revision: &RouteRevision) -> bool {
+        self.published
+            .lock()
+            .is_ok_and(|state| state.route.revision == *revision)
     }
 
     fn request(
@@ -271,7 +378,13 @@ impl Bridge {
 
 impl AbxControl for Bridge {
     fn capabilities(&self) -> Result<AbxCapabilities, String> {
-        let route = self.route.as_ref().map_err(Clone::clone)?;
+        let route = self
+            .published
+            .lock()
+            .map_err(|_| inactive())?
+            .route
+            .route
+            .clone()?;
         Ok(AbxCapabilities {
             device_label: route.device.clone(),
             null_output: route.kind == Output::Null,
@@ -280,8 +393,7 @@ impl AbxControl for Bridge {
     }
 
     fn start(&self, source: AbxSource, excerpt: AbxExcerptRequest, cancel: Token) -> ResultView {
-        let route = self.route.as_ref().map_err(Clone::clone)?;
-        self.claim(&cancel)?;
+        let (revision, route) = self.claim(&cancel)?;
         let result = (|| {
             let prepared = abx_source::prepare(
                 &self.player.snapshot(),
@@ -291,6 +403,9 @@ impl AbxControl for Bridge {
                 &cancel,
             )
             .map_err(|error| error.to_string())?;
+            if !self.route_is_current(&revision) {
+                return Err(route_changed());
+            }
             if !prepared.still_current(&self.player.snapshot()) || cancel.load(Ordering::Acquire) {
                 return Err(stopped());
             }
@@ -305,23 +420,34 @@ impl AbxControl for Bridge {
             self.request(&cancel, |reply| Request::Begin {
                 prepared: Box::new(prepared),
                 watch,
+                revision: revision.clone(),
                 token: cancel.clone(),
                 reply,
             })
         })();
+        let result = if self.route_is_current(&revision) {
+            result
+        } else {
+            Err(route_changed())
+        };
         if let Err(error) = &result {
             cancel.store(true, Ordering::Release);
-            publish(&self.published, &cancel, Err(error.clone()));
+            publish(&self.published, &revision, &cancel, Err(error.clone()));
         }
         result
     }
 
     fn act(&self, cancel: Token, action: AbxAction) -> ResultView {
-        if cancel.load(Ordering::Acquire) {
-            return Err(inactive());
-        }
+        let revision = {
+            let state = self.published.lock().map_err(|_| inactive())?;
+            if !state.is_owner(&cancel) || cancel.load(Ordering::Acquire) {
+                return Err(inactive());
+            }
+            state.route.revision.clone()
+        };
         self.request(&cancel, |reply| Request::Act {
             action,
+            revision,
             token: cancel.clone(),
             reply,
         })
@@ -388,6 +514,35 @@ fn run_action(playback: &mut AbxPlayback, action: AbxAction) -> ResultView {
 }
 
 impl Worker {
+    pub(crate) fn route_revision(&self) -> Result<RouteRevision, String> {
+        let state = self.published.lock().map_err(|_| inactive())?;
+        Ok(state.route.revision.clone())
+    }
+
+    /// Refuse even a paused or exhausted comparison as long as the
+    /// playback worker owns it. The exclusive worker borrow fences
+    /// Begin/Act while the short publication permit is held.
+    pub(crate) fn confirm_idle_route(
+        &mut self,
+        expected: &RouteRevision,
+    ) -> Result<IdleRoute<'_>, String> {
+        if self.active.is_some() {
+            return Err("Close the active ABX comparison before changing the output.".into());
+        }
+        let state = self.published.lock().map_err(|_| inactive())?;
+        if state.route.revision != *expected {
+            return Err(route_changed());
+        }
+        Ok(IdleRoute(state))
+    }
+
+    fn route_for(&self, revision: &RouteRevision, token: &Token) -> Result<Arc<Route>, String> {
+        self.published
+            .lock()
+            .map_err(|_| inactive())?
+            .current_route(revision, token)
+    }
+
     /// True means whole-player playback must remain idle this cycle. The
     /// previous handle must release successfully before we let the normal
     /// owner open any media, even after a terminal output or cancel error.
@@ -410,14 +565,24 @@ impl Worker {
                     .map(|error| error.to_string())
                     .unwrap_or_else(stopped);
                 if let Err(error) = active.playback.stop() {
-                    publish(&self.published, &active.token, Err(error.to_string()));
+                    publish(
+                        &self.published,
+                        &active.revision,
+                        &active.token,
+                        Err(error.to_string()),
+                    );
                     return true;
                 }
-                publish(&self.published, &active.token, Err(err));
+                publish(&self.published, &active.revision, &active.token, Err(err));
                 active.token.store(true, Ordering::Release);
                 self.active = None;
             } else {
-                publish(&self.published, &active.token, view(&active.playback));
+                publish(
+                    &self.published,
+                    &active.revision,
+                    &active.token,
+                    view(&active.playback),
+                );
             }
         }
 
@@ -426,32 +591,33 @@ impl Worker {
                 Request::Begin {
                     prepared,
                     watch,
+                    revision,
                     token,
                     reply,
                 } => {
-                    let result = if self.active.is_some() {
-                        Err("Another ABX comparison still owns the output".into())
-                    } else {
-                        self.begin(player, audio, *prepared, watch, &token)
-                    };
-                    publish(&self.published, &token, result.clone());
+                    let result = self.begin(player, audio, *prepared, watch, &revision, &token);
+                    publish(&self.published, &revision, &token, result.clone());
                     let _ = reply.send(result);
                 }
                 Request::Act {
                     action,
+                    revision,
                     token,
                     reply,
                 } => {
-                    let result = self
-                        .active
-                        .as_mut()
-                        .filter(|active| {
-                            Arc::ptr_eq(&active.token, &token) && !token.load(Ordering::Acquire)
-                        })
-                        .ok_or_else(inactive)
-                        .and_then(|active| run_action(&mut active.playback, action));
+                    let result = self.route_for(&revision, &token).and_then(|_| {
+                        self.active
+                            .as_mut()
+                            .filter(|active| {
+                                active.revision == revision
+                                    && Arc::ptr_eq(&active.token, &token)
+                                    && !token.load(Ordering::Acquire)
+                            })
+                            .ok_or_else(inactive)
+                            .and_then(|active| run_action(&mut active.playback, action))
+                    });
                     if let Ok(value) = result {
-                        publish(&self.published, &token, Ok(value));
+                        publish(&self.published, &revision, &token, Ok(value));
                         if value.state == AbxState::Complete {
                             // Completion has already released the device. Keep
                             // only the blind score in the shared status.
@@ -471,8 +637,16 @@ impl Worker {
         audio: &mut Playback,
         prepared: Prepared,
         watch: Watch,
+        revision: &RouteRevision,
         token: &Token,
     ) -> ResultView {
+        // Reject stale work before touching the normal owner as well as
+        // before constructing the ABX backend. Only this Worker can install
+        // a route, so it cannot change while begin owns &mut self.
+        let route = self.route_for(revision, token)?;
+        if self.active.is_some() {
+            return Err("Another ABX comparison still owns the output".into());
+        }
         let check = |snapshot: &Snapshot| {
             if token.load(Ordering::Acquire) || !prepared.still_current(snapshot) {
                 Err(stopped())
@@ -483,7 +657,6 @@ impl Worker {
         check(&player.snapshot())?;
         audio.stop().map_err(|error| error.to_string())?;
         check(&player.snapshot())?;
-        let route = self.route.as_ref().map_err(Clone::clone)?;
         let output = route.output().map_err(|error| error.to_string())?;
         let playback =
             AbxPlayback::start_cancellable(prepared.session, output, &route.device, token.clone())
@@ -492,6 +665,7 @@ impl Worker {
         self.active = Some(Active {
             playback,
             _watch: watch,
+            revision: revision.clone(),
             token: token.clone(),
             epoch: prepared.epoch,
             gain: prepared.gain,
@@ -534,6 +708,222 @@ mod tests {
         assert!(Route::new(Output::Alsa, &defaults, false, None).is_err());
         assert!(Route::new(Output::Null, &defaults, true, None).is_err());
         assert!(Route::new(Output::Null, &defaults, false, None).is_ok());
+    }
+
+    fn in_memory_session() -> io::Result<ddb_audio::AbxSession> {
+        use ddb_audio::AbxExcerpt;
+        use ddb_plugin_api::{Encoding, Format};
+        let excerpt = |sample| AbxExcerpt {
+            format: Format {
+                rate: 48_000,
+                channels: 1,
+                channel_mask: 4,
+                encoding: Encoding::F32,
+            },
+            samples: vec![sample; 512],
+            integrated_lufs: -24.0,
+        };
+        ddb_audio::AbxSession::prepare(excerpt(0.1), excerpt(0.15), 1)
+    }
+
+    #[test]
+    fn route_swap_rejects_stale_queued_begin_and_act_before_touching_the_output() -> io::Result<()>
+    {
+        use ddb_plugin_api::{AudioOutput, OutputDevice, OutputError, Render, WireFormat};
+
+        struct NoIo;
+        impl AudioOutput for NoIo {
+            fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+                panic!("stale ABX must not enumerate devices")
+            }
+            fn open(&mut self, _: Option<&str>, _: WireFormat) -> Result<(), OutputError> {
+                panic!("stale ABX must not open the main output")
+            }
+            fn start(&mut self, _: Box<dyn Render>) -> Result<(), OutputError> {
+                panic!("stale ABX must not start the main output")
+            }
+            fn set_active(&mut self, _: bool) -> Result<(), OutputError> {
+                panic!("stale ABX must not change the main output")
+            }
+            fn delay_frames(&self) -> u64 {
+                panic!("stale ABX must not inspect the main output")
+            }
+            fn drain(&mut self) -> Result<(), OutputError> {
+                panic!("stale ABX must not drain the main output")
+            }
+            fn stop(&mut self) -> Result<(), OutputError> {
+                panic!("stale Begin must be rejected even before stopping the main output")
+            }
+            fn poll_error(&mut self) -> Option<OutputError> {
+                panic!("stale ABX must not poll the main output")
+            }
+        }
+
+        let player = Arc::new(Player::new());
+        let output = PlaybackOptions::default();
+        let (bridge, mut worker) = connect(
+            player.clone(),
+            Arc::default(),
+            Output::Null,
+            &output,
+            crate::output_binding::OutputBinding::Ordinary,
+            false,
+            None,
+        );
+        let old_token = Token::default();
+        let (old_revision, old_route) = bridge.claim(&old_token).map_err(io::Error::other)?;
+        let weak_old = Arc::downgrade(&old_route);
+        drop(old_route);
+        assert!(worker.route_revision().map_err(io::Error::other)? == old_revision);
+        let view = player.snapshot();
+        let (reply_begin, begin) = mpsc::sync_channel(1);
+        let (reply_act, act) = mpsc::sync_channel(1);
+        bridge
+            .tx
+            .try_send(Request::Begin {
+                prepared: Box::new(Prepared::route_fixture(&view, in_memory_session()?)),
+                watch: Watch(Arc::default()),
+                revision: old_revision.clone(),
+                token: old_token.clone(),
+                reply: reply_begin,
+            })
+            .map_err(|_| io::Error::other("Begin fixture did not enter the queue"))?;
+        bridge
+            .tx
+            .try_send(Request::Act {
+                action: AbxAction::Replay,
+                revision: old_revision.clone(),
+                token: old_token.clone(),
+                reply: reply_act,
+            })
+            .map_err(|_| io::Error::other("Act fixture did not enter the queue"))?;
+
+        // Aborting the overall route transaction must not cancel the old
+        // preparation or publish a change to the stable Bridge.
+        {
+            let _unused = worker
+                .confirm_idle_route(&old_revision)
+                .map_err(io::Error::other)?;
+        }
+        assert!(!old_token.load(Ordering::Acquire));
+        assert!(bridge.capabilities().map_err(io::Error::other)?.null_output);
+        let next = PreparedRoute::prepare(
+            Output::PipeWire,
+            &PlaybackOptions {
+                device: Some("synthetic.sink".into()),
+                ..Default::default()
+            },
+            crate::output_binding::OutputBinding::Ordinary,
+            false,
+            None,
+        );
+        let retired = worker
+            .confirm_idle_route(&old_revision)
+            .map_err(io::Error::other)?
+            .install(next);
+        assert!(weak_old.upgrade().is_some());
+        drop(retired);
+        assert!(weak_old.upgrade().is_none());
+        assert!(old_token.load(Ordering::Acquire));
+        assert!(worker.confirm_idle_route(&old_revision).is_err());
+
+        let capabilities = bridge.capabilities().map_err(io::Error::other)?;
+        assert_eq!(capabilities.device_label, "synthetic.sink");
+        assert!(!capabilities.null_output);
+        let mut audio = Playback::new(Box::new(NoIo), output);
+        assert!(!worker.pulse(&player, &mut audio));
+        assert!(matches!(begin.try_recv(), Ok(Err(error)) if error == route_changed()));
+        assert!(!worker.pulse(&player, &mut audio));
+        assert!(matches!(act.try_recv(), Ok(Err(error)) if error == route_changed()));
+        assert_eq!(player.snapshot(), view);
+
+        let new_token = Token::default();
+        let (new_revision, new_route) = bridge.claim(&new_token).map_err(io::Error::other)?;
+        assert!(new_revision != old_revision);
+        assert_eq!(new_route.device, "synthetic.sink");
+        // Even a result tagged with the new owner token cannot cross a
+        // generation boundary.
+        publish(
+            &bridge.published,
+            &old_revision,
+            &new_token,
+            Err("old outcome".into()),
+        );
+        assert!(bridge
+            .latest(&new_token)
+            .map_err(io::Error::other)?
+            .is_none());
+
+        let unavailable = PreparedRoute::prepare(
+            Output::Null,
+            &PlaybackOptions::default(),
+            crate::output_binding::OutputBinding::Ordinary,
+            true,
+            None,
+        );
+        let retired = worker
+            .confirm_idle_route(&new_revision)
+            .map_err(io::Error::other)?
+            .install(unavailable);
+        drop(retired);
+        assert!(new_token.load(Ordering::Acquire));
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(error) if error.contains("bit-perfect")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn route_switch_refuses_a_playing_or_paused_abx_without_cancelling_it() -> io::Result<()> {
+        let player = Arc::new(Player::new());
+        let (bridge, mut worker) = connect(
+            player.clone(),
+            Arc::default(),
+            Output::Null,
+            &PlaybackOptions::default(),
+            crate::output_binding::OutputBinding::Ordinary,
+            false,
+            None,
+        );
+        let token = Token::default();
+        let (revision, _) = bridge.claim(&token).map_err(io::Error::other)?;
+        let before = player.snapshot();
+        worker.active = Some(Active {
+            playback: AbxPlayback::start_cancellable(
+                in_memory_session()?,
+                Box::new(ddb_output_null::NullOutput::default()),
+                "null",
+                token.clone(),
+            )
+            .map_err(io::Error::other)?,
+            _watch: Watch(Arc::default()),
+            revision: revision.clone(),
+            token: token.clone(),
+            epoch: before.playhead.epoch,
+            gain: before.playhead.linear_gain,
+        });
+        assert!(worker.confirm_idle_route(&revision).is_err());
+        assert_eq!(
+            worker.active.as_ref().unwrap().playback.state(),
+            AbxPlaybackState::Playing
+        );
+        worker
+            .active
+            .as_mut()
+            .unwrap()
+            .playback
+            .pause()
+            .map_err(io::Error::other)?;
+        assert!(worker.confirm_idle_route(&revision).is_err());
+        assert_eq!(
+            worker.active.as_ref().unwrap().playback.state(),
+            AbxPlaybackState::Paused
+        );
+        assert!(!token.load(Ordering::Acquire));
+        assert!(bridge.capabilities().map_err(io::Error::other)?.null_output);
+        assert_eq!(player.snapshot(), before);
+        Ok(())
     }
 
     #[test]
