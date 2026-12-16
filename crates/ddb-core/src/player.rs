@@ -2920,7 +2920,33 @@ impl Player {
         let Some(current) = state.playhead.entry else {
             return false;
         };
+        Self::stop_with_terminal_error(&mut state, current, reason.into());
+        true
+    }
+
+    /// Fail a deferred, not-yet-ready plan only if it still matches the
+    /// exact fresh intent required by report_fresh_plan_ready. A same-epoch
+    /// Pause, accepted seek, or changed occurrence does not get an error
+    /// from the superseded attempt. Never acknowledges readiness or consumes
+    /// any queued entries; explicit Play can retry the same occurrence.
+    pub fn report_fresh_plan_error(
+        &self,
+        epoch: u64,
+        entry: EntryId,
+        key: &TrackKey,
+        reason: impl Into<String>,
+    ) -> bool {
         let reason = reason.into();
+        let mut state = self.lock();
+        if !Self::matches_fresh_plan(&state, epoch, entry, key) {
+            return false;
+        }
+        Self::stop_with_terminal_error(&mut state, entry, reason);
+        true
+    }
+
+    fn stop_with_terminal_error(state: &mut State, entry: EntryId, reason: String) {
+        let epoch = state.playhead.epoch;
         let attempted = state
             .signal_path
             .as_deref()
@@ -2937,9 +2963,8 @@ impl Player {
         });
         state.stop();
         state.signal_path_failure = Some(Arc::new(SignalPathFailure { attempted, reason }));
-        state.terminal_retry = Some(current);
+        state.terminal_retry = Some(entry);
         state.changed();
-        true
     }
 
     /// Preview an uninterrupted sequential continuation without consuming the queue.
@@ -3217,26 +3242,28 @@ impl Player {
         length_frames: Option<u64>,
     ) -> bool {
         let mut state = self.lock();
-        if state.closed
-            || state.playhead.epoch != epoch
-            || state.playhead.entry != Some(entry)
-            || state.playhead.status != PlaybackStatus::Buffering
-            || state.paused_pending
-            || state.restoring_saved
-            || state.playhead.seekable
-            || state.playhead.position_frames != 0
-            || state.latest_seek.is_some()
-            || rate_hz == 0
-            || !state
-                .playing
-                .as_ref()
-                .is_some_and(|row| row.id == entry && &row.track.key == key)
-            || state.entry_matching(entry, key).is_none()
-        {
+        if rate_hz == 0 || !Self::matches_fresh_plan(&state, epoch, entry, key) {
             return false;
         }
         Self::accept_ready(&mut state, rate_hz, length_frames, true);
         true
+    }
+
+    fn matches_fresh_plan(state: &State, epoch: u64, entry: EntryId, key: &TrackKey) -> bool {
+        !state.closed
+            && state.playhead.epoch == epoch
+            && state.playhead.entry == Some(entry)
+            && state.playhead.status == PlaybackStatus::Buffering
+            && !state.paused_pending
+            && !state.restoring_saved
+            && !state.playhead.seekable
+            && state.playhead.position_frames == 0
+            && state.latest_seek.is_none()
+            && state
+                .playing
+                .as_ref()
+                .is_some_and(|row| row.id == entry && &row.track.key == key)
+            && state.entry_matching(entry, key).is_some()
     }
 
     fn accept_ready(state: &mut State, rate_hz: u32, length_frames: Option<u64>, seekable: bool) {
@@ -5144,6 +5171,92 @@ mod tests {
             target: SeekTarget::AbsoluteFrames(0),
         })?;
         assert!(!player.report_fresh_plan_ready(fresh_epoch, ids[2], key, 48_000, None));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_plan_error_rejects_pause_or_seek_and_preserves_exact_terminal_retry() -> io::Result<()>
+    {
+        let (player, tab, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[0]],
+        })?;
+        player.enqueue(&[ids[2], ids[1]])?;
+        let precheck = player.snapshot();
+        let old_epoch = precheck.playhead.epoch;
+        let key = &precheck.playing.as_ref().unwrap().key;
+
+        // Simulate the failed setup returning just after a same-epoch Pause.
+        player.apply(Command::Pause)?;
+        let paused = player.snapshot();
+        let events = player.subscribe(8);
+        assert_eq!(paused.playhead.epoch, old_epoch);
+        assert!(!player.report_fresh_plan_error(old_epoch, ids[0], key, "stale FIR error"));
+        assert_eq!(player.snapshot(), paused);
+        assert!(events.try_recv().is_err());
+
+        player.apply(Command::Play)?;
+        let unpaused_but_pending = player.snapshot();
+        assert_eq!(
+            unpaused_but_pending.playhead.status,
+            PlaybackStatus::Buffering
+        );
+        assert!(!player.report_fresh_plan_error(old_epoch, ids[0], key, "unready pause"));
+        assert_eq!(player.snapshot(), unpaused_but_pending);
+
+        // A same-position accepted seek also retires a fresh setup's authority.
+        assert!(player.report_ready(old_epoch, 44_100, Some(88_200), true));
+        player.apply(Command::Seek {
+            epoch: old_epoch,
+            target: SeekTarget::AbsoluteFrames(0),
+        })?;
+        let sought = player.snapshot();
+        assert_eq!(sought.playhead.epoch, old_epoch);
+        assert_eq!(sought.playhead.position_frames, 0);
+        assert!(!player.report_fresh_plan_error(old_epoch, ids[0], key, "stale pre-seek error"));
+        assert_eq!(player.snapshot(), sought);
+
+        // Only a fresh exact row (not its equal-source duplicate) can issue
+        // the terminal failure. No successful ready/source is fabricated.
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let before = player.snapshot();
+        let epoch = before.playhead.epoch;
+        assert!(!player.report_fresh_plan_error(epoch, ids[2], key, "wrong occurrence"));
+        assert!(!player.report_fresh_plan_error(old_epoch, ids[0], key, "old epoch"));
+        assert_eq!(player.snapshot(), before);
+        let events = player.subscribe(4);
+        assert!(player.report_fresh_plan_error(epoch, ids[0], key, "FIR setup failed"));
+        let stopped = player.snapshot();
+        assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(stopped.playhead.entry, None);
+        let failure = stopped.signal_path_failure.as_ref().unwrap();
+        assert_eq!(failure.attempted.epoch, epoch);
+        assert_eq!(failure.attempted.source, None);
+        assert_eq!(failure.attempted.wire, None);
+        assert_eq!(failure.reason, "FIR setup failed");
+        assert_eq!(stopped.active, before.active);
+        assert_eq!(stopped.tabs, before.tabs);
+        assert_eq!(stopped.queue.as_ref(), &[ids[2], ids[1]]);
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Failure {
+                request_id: RequestId(0),
+                reason: "FIR setup failed".into(),
+            })
+        );
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Changed {
+                version: stopped.version
+            })
+        );
+        assert!(events.try_recv().is_err());
+        player.apply(Command::Play)?;
+        let retry = player.snapshot();
+        assert_eq!(retry.playhead.entry, Some(ids[0]));
+        assert_eq!(retry.queue, stopped.queue);
         Ok(())
     }
 
