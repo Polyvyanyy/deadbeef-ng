@@ -364,20 +364,73 @@ mod tests {
         gtk::init().expect("run in private Xvfb");
         let settings = Arc::new(Probe(Mutex::new(Vec::new())));
         let parent = gtk::ApplicationWindow::builder().build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let focus_anchor = gtk::Button::with_label("Keep the current control focused");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let notice = gtk::Label::new(None);
         row.append(&notice);
-        parent.set_child(Some(&row));
+        let errors = crate::runtime_notice::RuntimeNotice::new(&row, &notice);
+        root.append(&focus_anchor);
+        root.append(errors.widget());
+        root.append(&row);
+        parent.set_child(Some(&root));
         install(&parent, &row, &notice, Some(settings.clone()));
         parent.present();
         let toggle = parent.lookup_action("toggle-status-bar").unwrap();
         drive(|| toggle.is_enabled());
         assert_eq!(toggle.state().and_then(|s| s.get::<bool>()), Some(false));
         assert!(!row.is_visible());
+        assert!(focus_anchor.grab_focus());
+        let focus = gtk::prelude::GtkWindowExt::focus(&parent);
+        let message = find(errors.widget().upcast_ref(), &|widget| {
+            widget.widget_name() == "runtime-error-message"
+        })
+        .and_downcast::<gtk::Label>()
+        .unwrap();
+        let dismiss = find(errors.widget().upcast_ref(), &|widget| {
+            widget.widget_name() == "runtime-error-dismiss"
+        })
+        .and_downcast::<gtk::Button>()
+        .unwrap();
+        let toplevels = gtk::Window::list_toplevels().len();
+        let open_error = "Fixture FLAC failed validation";
+        let decode_error = "Fixture decoder refused the accepted track";
+        let playlist_error = "Fixture playlist could not be read";
+        let visible_error = "Footer already shows this error";
+
+        errors.open_finished(Ok(false));
+        assert!(!message.is_mapped());
+        assert!(notice.label().is_empty());
+        errors.open_finished(Err(open_error.into()));
+        drive(|| message.is_mapped());
+        assert_eq!(message.label(), open_error);
+        assert_eq!(notice.label(), open_error);
+        assert_eq!(gtk::prelude::GtkWindowExt::focus(&parent), focus);
+        assert_eq!(gtk::Window::list_toplevels().len(), toplevels);
+        errors.open_finished(Ok(false));
+        assert_eq!(message.label(), open_error);
+        errors.report(decode_error);
+        assert_eq!(message.label(), decode_error);
+        assert_eq!(notice.label(), decode_error);
+        dismiss.emit_clicked();
+        drive(|| !message.is_mapped());
+        assert_eq!(
+            notice.label(),
+            decode_error,
+            "dismiss does not erase log input"
+        );
+
+        errors.open_finished(Err(playlist_error.into()));
+        drive(|| message.is_mapped());
+        assert_eq!(message.label(), playlist_error);
         toggle.activate(None);
         drive(|| toggle.is_enabled());
         assert!(row.is_visible());
         assert_eq!(toggle.state().and_then(|s| s.get::<bool>()), Some(true));
+        drive(|| !message.is_mapped());
+        errors.report(visible_error);
+        assert!(!message.is_mapped());
+        assert_eq!(notice.label(), visible_error);
         toggle.activate(None);
         drive(|| toggle.is_enabled());
         assert!(
@@ -386,6 +439,12 @@ mod tests {
         );
         assert!(notice.label().contains("fixture cannot save"));
         assert_eq!(*settings.0.lock().unwrap(), [true, false]);
+        row.set_visible(false);
+        assert!(
+            !message.is_mapped(),
+            "hiding the footer must not replay a prior error"
+        );
+        row.set_visible(true);
 
         let log_action = parent.lookup_action("view-log").unwrap();
         notice.set_label("A real fixture notice reached the player");
@@ -403,6 +462,9 @@ mod tests {
         let text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
         assert!(text().contains("fixture cannot save"));
         assert!(text().contains("A real fixture notice reached the player"));
+        for message in [open_error, decode_error, playlist_error, visible_error] {
+            assert_eq!(text().lines().filter(|line| *line == message).count(), 1);
+        }
         let button = |name| {
             find(&content, &|w| {
                 w.downcast_ref::<gtk::Button>()

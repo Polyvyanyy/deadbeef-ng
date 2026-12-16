@@ -1795,6 +1795,20 @@ fn show_copy_problem(window: &gtk::ApplicationWindow, reason: &str) {
         .show(Some(window));
 }
 
+fn open_chooser_result<T>(result: Result<T, glib::Error>) -> Result<Option<T>, String> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error.matches(gtk::DialogError::Dismissed)
+                || error.matches(gtk::DialogError::Cancelled)
+                || error.matches(gio::IOErrorEnum::Cancelled) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("Could not open the file chooser: {error}")),
+    }
+}
+
 async fn operate(
     operation: Operation,
     window: gtk::ApplicationWindow,
@@ -1812,7 +1826,8 @@ async fn operate(
                 .title("Open File(s)…")
                 .modal(true)
                 .build();
-            let Ok(list) = dialog.open_multiple_future(Some(&window)).await else {
+            let Some(list) = open_chooser_result(dialog.open_multiple_future(Some(&window)).await)?
+            else {
                 return Ok(false);
             };
             let paths = (0..list.n_items())
@@ -1826,7 +1841,7 @@ async fn operate(
             if paths.is_empty() {
                 return Ok(false);
             }
-            ask(
+            let FileReply::Done = ask(
                 service,
                 FileRequest::OpenMedia {
                     tab: tab.id,
@@ -1834,7 +1849,10 @@ async fn operate(
                     paths,
                 },
             )
-            .await?;
+            .await?
+            else {
+                return Err("The player did not confirm opening the music files".into());
+            };
         }
         Operation::AddFiles => {
             let dialog = gtk::FileDialog::builder()
@@ -1873,12 +1891,14 @@ async fn operate(
             if let Some(folder) = playlist_picker_folder(&service, None).await {
                 dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
             }
-            let Ok(file) = dialog.open_future(Some(&window)).await else {
+            let Some(file) = open_chooser_result(dialog.open_future(Some(&window)).await)? else {
                 return Ok(false);
             };
             let path = file.path().ok_or("Select a local playlist")?;
             remember_playlist_choice(&service, &path).await;
-            ask(service, FileRequest::OpenPlaylist(path)).await?;
+            let FileReply::Done = ask(service, FileRequest::OpenPlaylist(path)).await? else {
+                return Err("The player did not confirm opening the playlist".into());
+            };
         }
         Operation::Save | Operation::SaveAs | Operation::Close => {
             let tab = active(control.as_ref()).ok_or("No active playlist")?;
@@ -2049,6 +2069,7 @@ pub(crate) fn install(
     control: Arc<dyn Control>,
     service: Arc<dyn FileControl>,
     notice: &gtk::Label,
+    runtime_notice: &Rc<crate::runtime_notice::RuntimeNotice>,
 ) {
     let relative = Rc::new(Cell::new(false));
     for (action, operation, accelerator) in [
@@ -2067,6 +2088,7 @@ pub(crate) fn install(
         let weak_window = window.downgrade();
         let weak_notice = notice.downgrade();
         let relative = relative.clone();
+        let runtime_notice = runtime_notice.clone();
         command.connect_activate(move |_, _| {
             let (Some(window), Some(notice)) = (weak_window.upgrade(), weak_notice.upgrade())
             else {
@@ -2075,8 +2097,14 @@ pub(crate) fn install(
             let control = control.clone();
             let service = service.clone();
             let relative = relative.clone();
+            let runtime_notice = runtime_notice.clone();
             glib::MainContext::default().spawn_local(async move {
-                match operate(operation, window, control, service, relative).await {
+                let outcome = operate(operation, window, control, service, relative).await;
+                if matches!(operation, Operation::OpenMedia | Operation::OpenPlaylist) {
+                    runtime_notice.open_finished(outcome);
+                    return;
+                }
+                match outcome {
                     Ok(true) => notice.set_label(""),
                     Ok(false) => {}
                     Err(message) => notice.set_label(&message),
@@ -2118,6 +2146,23 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_typed_open_cancellation_is_quiet() {
+        for error in [
+            glib::Error::new(gtk::DialogError::Dismissed, "fixture dismiss"),
+            glib::Error::new(gtk::DialogError::Cancelled, "fixture cancel"),
+            glib::Error::new(gio::IOErrorEnum::Cancelled, "fixture Gio cancel"),
+        ] {
+            assert_eq!(open_chooser_result::<()>(Err(error)), Ok(None));
+        }
+        let failure = glib::Error::new(gtk::DialogError::Failed, "fixture cannot open chooser");
+        assert_eq!(
+            open_chooser_result::<()>(Err(failure)),
+            Err("Could not open the file chooser: fixture cannot open chooser".into())
+        );
+        assert_eq!(open_chooser_result(Ok(42)), Ok(Some(42)));
+    }
+
     #[test]
     fn filename_never_carries_directories_or_wrong_format() {
         assert_eq!(

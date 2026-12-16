@@ -39,6 +39,7 @@ mod playlist_edit;
 mod plugins;
 mod preferences;
 mod relocate;
+mod runtime_notice;
 mod signal_path;
 mod smart_playlists;
 mod spectrogram;
@@ -147,11 +148,19 @@ pub fn run_with_desktop_settings(
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .hexpand(true)
             .build();
+        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let runtime_notice = runtime_notice::RuntimeNotice::new(&status_bar, &notice);
         let hotkeys = hotkeys::Runtime::new(shortcuts.clone());
         let window_titles = window_title::Runtime::default();
         if let Some(files) = &files {
             window_titles.load(files.clone());
-            files::install(&window, control.clone(), files.clone(), &notice);
+            files::install(
+                &window,
+                control.clone(),
+                files.clone(),
+                &notice,
+                &runtime_notice,
+            );
             if files.can_relocate_local() {
                 relocate::install(&window, files.clone());
             }
@@ -189,7 +198,7 @@ pub fn run_with_desktop_settings(
             appearance_runtime.visual(),
         );
         panel.append(&layout);
-        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        panel.append(runtime_notice.widget());
         status_bar.add_css_class("ddb-status");
         status_bar.append(&status);
         status_bar.append(&gtk::Label::new(Some("|")));
@@ -224,7 +233,7 @@ pub fn run_with_desktop_settings(
             }
             for event in events.try_iter().take(64) {
                 if let Event::Failure { reason, .. } = event {
-                    notice.set_label(&reason);
+                    runtime_notice.report(&reason);
                 }
             }
             let state = player.snapshot();
