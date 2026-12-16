@@ -35,6 +35,8 @@ use crate::bookmarks::{
     Requester as BookmarkRequester, Requests as BookmarkRequests,
 };
 
+#[cfg(feature = "gtk4")]
+pub(crate) mod pending_dither;
 #[cfg(all(feature = "gtk4", feature = "dsd"))]
 pub(crate) mod pending_dsd_fir;
 #[cfg(feature = "gtk4")]
@@ -180,7 +182,7 @@ pub fn start(
         (None, None)
     };
     #[cfg(feature = "gtk4")]
-    let (output_routes, route_worker, replaygain_control) = if let Some(initial) =
+    let (output_routes, route_worker, replaygain_control, dither_control) = if let Some(initial) =
         route::initial_owner(kind, &options, &output_binding, &profile).filter(|_| !headless)
     {
         let (replaygain, replaygain_control) = match initial {
@@ -189,18 +191,30 @@ pub fn start(
             // updates still wait for an actually applied named route.
             route::InitialOwner::OrdinaryDefault => (None, None),
         };
+        let (dither_publisher, dither_control) = if initial == route::InitialOwner::Pinned {
+            let (publisher, control) = pending_dither::channel(dither);
+            (Some(publisher), Some(control))
+        } else {
+            (None, None)
+        };
         let (publisher, worker) = route::channel(route::CurrentRoute {
             backend: kind,
             device: options.device.clone(),
             profile: profile.clone(),
             pcm: next_pcm_plan.clone(),
             replaygain,
+            dither: dither_publisher,
             #[cfg(feature = "dsd")]
             dsd_fir: next_dsd_fir.clone(),
         });
-        (Some(publisher), Some(worker), replaygain_control)
+        (
+            Some(publisher),
+            Some(worker),
+            replaygain_control,
+            dither_control,
+        )
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
     let output = output(
         kind,
@@ -393,6 +407,8 @@ pub fn start(
                     route_worker,
                     #[cfg(feature = "gtk4")]
                     replaygain_control,
+                    #[cfg(feature = "gtk4")]
+                    dither_control,
                     headless,
                     #[cfg(feature = "gtk4")]
                     visual,
@@ -869,6 +885,8 @@ struct LoopSettings {
     route_worker: Option<route::Worker>,
     #[cfg(feature = "gtk4")]
     replaygain_control: Option<pending_replaygain::Control>,
+    #[cfg(feature = "gtk4")]
+    dither_control: Option<pending_dither::Control>,
     headless: bool,
     #[cfg(feature = "gtk4")]
     visual: Option<crate::visualization::Feed>,
@@ -910,6 +928,8 @@ fn drive(
         route_worker,
         #[cfg(feature = "gtk4")]
         mut replaygain_control,
+        #[cfg(feature = "gtk4")]
+        mut dither_control,
         headless,
         #[cfg(feature = "gtk4")]
         mut visual,
@@ -924,7 +944,7 @@ fn drive(
     #[cfg(all(feature = "gtk4", feature = "dsd"))]
     let mut reconsider_dsd_fir = None;
     #[cfg(feature = "gtk4")]
-    let mut reconsider_replaygain = None;
+    let mut reconsider_pcm_processing = None;
     let mut paused = false;
     let mut gain = None;
     let mut position = None;
@@ -968,7 +988,7 @@ fn drive(
         #[cfg(all(feature = "gtk4", feature = "dsd"))]
         let retry_dsd_fir = reconsider_dsd_fir.take();
         #[cfg(feature = "gtk4")]
-        let retry_replaygain = reconsider_replaygain.take();
+        let retry_pcm_processing = reconsider_pcm_processing.take();
         #[cfg(feature = "gtk4")]
         if let Some(edit) = eq_edits.as_ref().and_then(|edits| edits.latest()) {
             use ddb_audio::GlobalEqualizerUpdate as Update;
@@ -1017,6 +1037,8 @@ fn drive(
         let mut dsd_fir_admission = None;
         #[cfg(feature = "gtk4")]
         let mut replaygain_admission = None;
+        #[cfg(feature = "gtk4")]
+        let mut dither_admission = None;
         #[cfg(feature = "gtk4")]
         let mut dsp_runtime = None;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -1322,26 +1344,36 @@ fn drive(
                         && head.status == PlaybackStatus::Buffering;
 
                     #[cfg(feature = "gtk4")]
-                    if let Some(owner) = replaygain_control.as_ref().filter(|_| {
-                        (new_pcm_intent
-                            || retry_replaygain
-                                .as_ref()
-                                .is_some_and(|(epoch, entry, key)| {
-                                    *epoch == head.epoch && *entry == id && key == &track.key
-                                }))
-                            && fresh_whole_pcm
-                            && matches!(segments.as_slice(), [only]
-                                if only.entry == id && only.range == track.key.range)
-                            && signal.mode == DsdMode::Auto
-                            && !profile.is_exact_profile()
-                            && !head.seekable
-                            && decoder.format() == format
-                            && decoder.position() == 0
-                            && current_initial_pcm_intent(player, head, track)
-                    }) {
-                        // The old stream already acknowledged audio.stop().
-                        // Share this ordinary PCM plan's one ready decision.
-                        replaygain_admission = Some(owner.prepare()?);
+                    let new_or_reconsidered_pcm = new_pcm_intent
+                        || retry_pcm_processing
+                            .as_ref()
+                            .is_some_and(|(epoch, entry, key)| {
+                                *epoch == head.epoch && *entry == id && key == &track.key
+                            });
+                    #[cfg(feature = "gtk4")]
+                    let fresh_processing_intent = new_or_reconsidered_pcm
+                        && fresh_whole_pcm
+                        && matches!(segments.as_slice(), [only]
+                            if only.entry == id && only.range == track.key.range)
+                        && signal.mode == DsdMode::Auto
+                        && !head.seekable
+                        && decoder.format() == format
+                        && decoder.position() == 0
+                        && current_initial_pcm_intent(player, head, track);
+
+                    #[cfg(feature = "gtk4")]
+                    if fresh_processing_intent {
+                        // The old stream has already acknowledged audio.stop().
+                        // These candidates share the same fresh Core receipt.
+                        if let Some(owner) = replaygain_control
+                            .as_ref()
+                            .filter(|_| !profile.is_exact_profile())
+                        {
+                            replaygain_admission = Some(owner.prepare()?);
+                        }
+                        if let Some(owner) = &dither_control {
+                            dither_admission = Some(owner.prepare(&mut audio)?);
+                        }
                     }
                     // Configure the whole lookahead plan before it can decode a
                     // frame. Waiting for a visible CUE transition is too late.
@@ -1379,7 +1411,7 @@ fn drive(
                     #[cfg(feature = "gtk4")]
                     if let Some(owner) = pcm_plan_control.as_mut().filter(|owner| {
                         owner.adopted()
-                            && new_pcm_intent
+                            && new_or_reconsidered_pcm
                             && fresh_whole_pcm
                             && !head.seekable
                             && decoder.format() == format
@@ -1431,7 +1463,9 @@ fn drive(
                             return Ok(());
                         }
                         #[cfg(feature = "gtk4")]
-                        if replaygain_admission.is_some_and(pending_replaygain::Admission::pending)
+                        if (replaygain_admission
+                            .is_some_and(pending_replaygain::Admission::pending)
+                            || dither_admission.is_some())
                             && !current_initial_pcm_intent(player, head, track)
                         {
                             epoch = None;
@@ -1493,64 +1527,90 @@ fn drive(
                     #[cfg(not(all(feature = "gtk4", feature = "dsd")))]
                     let changing_dsd_fir = false;
                     #[cfg(feature = "gtk4")]
-                    let changing_replaygain =
-                        replaygain_admission.is_some_and(pending_replaygain::Admission::pending);
+                    let replaygain_claimed = replaygain_admission.is_some();
                     #[cfg(not(feature = "gtk4"))]
-                    let changing_replaygain = false;
-                    let ready = || {
-                        if changing_pcm_plan || changing_replaygain {
+                    let replaygain_claimed = false;
+                    #[cfg(feature = "gtk4")]
+                    let dither_claimed = dither_admission.is_some();
+                    #[cfg(not(feature = "gtk4"))]
+                    let dither_claimed = false;
+                    let core_ready = || {
+                        if changing_pcm_plan || replaygain_claimed || dither_claimed {
                             player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
                         } else {
                             player.report_ready(head.epoch, rate, len, seekable)
                         }
                     };
+
                     #[cfg(feature = "gtk4")]
-                    let rg_ready = if let (Some(owner), Some(admission)) =
-                        (&replaygain_control, replaygain_admission)
-                    {
+                    let mut accept_pcm_and_dither = || -> io::Result<bool> {
                         use pending_replaygain::Completion;
-                        match owner.accept(admission, ready)? {
-                            Completion::Committed => Some(true),
-                            Completion::Superseded => {
-                                reconsider_replaygain = Some((head.epoch, id, track.key.clone()));
-                                Some(false)
+                        let accept_pcm = || {
+                            if let (Some(owner), Some(admission)) =
+                                (&replaygain_control, replaygain_admission)
+                            {
+                                owner.accept(admission, core_ready)
+                            } else if core_ready() {
+                                Ok(Completion::Committed)
+                            } else {
+                                Ok(Completion::CoreChanged)
                             }
-                            Completion::CoreChanged => Some(false),
+                        };
+                        // Short Dither -> ReplayGain -> Core order. No device
+                        // or route operation is permitted in these receipts.
+                        let complete = if let (Some(owner), Some(admission)) =
+                            (&dither_control, &dither_admission)
+                        {
+                            owner
+                                .complete(admission, || {
+                                    let complete = accept_pcm()?;
+                                    Ok((complete == Completion::Committed, complete))
+                                })?
+                                .unwrap_or(Completion::Superseded)
+                        } else {
+                            accept_pcm()?
+                        };
+                        Ok(match complete {
+                            Completion::Committed => true,
+                            Completion::Superseded => {
+                                reconsider_pcm_processing =
+                                    Some((head.epoch, id, track.key.clone()));
+                                false
+                            }
+                            Completion::CoreChanged => false,
                             Completion::BaselineFailure => unreachable!("not an open failure"),
+                        })
+                    };
+                    // A fresh DSD conversion and native whole PCM are
+                    // mutually exclusive; each may acknowledge Core once.
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    let ready = if let (Some(owner), Some(admission)) =
+                        (&dsd_fir_control, dsd_fir_admission)
+                    {
+                        use pending_dsd_fir::Completion;
+                        match owner.accept(admission, || {
+                            player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
+                        })? {
+                            Completion::Committed => true,
+                            Completion::Superseded => {
+                                reconsider_dsd_fir = Some((head.epoch, id, track.key.clone()));
+                                false
+                            }
+                            Completion::CoreChanged => false,
                         }
                     } else {
-                        None
+                        accept_pcm_and_dither()?
                     };
+                    #[cfg(all(feature = "gtk4", not(feature = "dsd")))]
+                    let ready = accept_pcm_and_dither()?;
                     #[cfg(not(feature = "gtk4"))]
-                    let rg_ready = None;
-                    let ready = if let Some(ready) = rg_ready {
-                        ready
-                    } else {
-                        #[cfg(all(feature = "gtk4", feature = "dsd"))]
-                        let ready = if let (Some(owner), Some(admission)) =
-                            (&dsd_fir_control, dsd_fir_admission)
-                        {
-                            use pending_dsd_fir::Completion;
-                            match owner.accept(admission, || {
-                                player
-                                    .report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
-                            })? {
-                                Completion::Committed => true,
-                                Completion::Superseded => {
-                                    reconsider_dsd_fir = Some((head.epoch, id, track.key.clone()));
-                                    false
-                                }
-                                Completion::CoreChanged => false,
-                            }
-                        } else {
-                            ready()
-                        };
-                        #[cfg(not(all(feature = "gtk4", feature = "dsd")))]
-                        let ready = ready();
-                        ready
-                    };
+                    let ready = core_ready();
                     if !ready {
-                        if changing_pcm_plan || changing_dsd_fir || rg_ready.is_some() {
+                        if changing_pcm_plan
+                            || changing_dsd_fir
+                            || replaygain_claimed
+                            || dither_claimed
+                        {
                             // No saved policy can be consumed by a racing
                             // Pause, superseding Save or stale Core plan.
                             epoch = None;
@@ -1579,6 +1639,10 @@ fn drive(
                     let accepted_replaygain = replaygain_admission
                         .take()
                         .is_some_and(pending_replaygain::Admission::pending);
+                    #[cfg(feature = "gtk4")]
+                    let accepted_dither = dither_admission
+                        .take()
+                        .is_some_and(|admission| admission.pending());
                     if let Some(format) = source_format {
                         player.report_decoded_source_with_bitrate(
                             head.epoch,
@@ -1608,7 +1672,7 @@ fn drive(
                         return Ok(());
                     }
                     #[cfg(feature = "gtk4")]
-                    if admitted_this_turn || accepted_replaygain {
+                    if admitted_this_turn || accepted_replaygain || accepted_dither {
                         // Observe newly accepted Core control before the
                         // first poll, which can start a backend worker.
                         return Ok(());
@@ -1870,19 +1934,45 @@ fn drive(
                 continue;
             }
             #[cfg(feature = "gtk4")]
-            if let (Some(owner), Some(admission), Some(entry), Some(track)) = (
-                &replaygain_control,
-                replaygain_admission.take(),
+            if let (true, Some(entry), Some(track)) = (
+                replaygain_admission.is_some() || dither_admission.is_some(),
                 head.entry,
                 snapshot.playing.as_ref(),
             ) {
                 use pending_replaygain::Completion;
-                let decision = owner.reject(admission, || {
-                    let reason = format!(
-                        "The next PCM plan with the saved global ReplayGain could not start: {error}. Playback stopped without advancing the queue."
-                    );
-                    player.report_fresh_plan_error(head.epoch, entry, &track.key, reason)
+                let dither_pending = dither_admission
+                    .as_ref()
+                    .is_some_and(pending_dither::Admission::pending);
+                let reason = selected_alsa_busy.clone().unwrap_or_else(|| {
+                    format!(
+                        "The next PCM plan could not start: {error}. Playback stopped without advancing the queue."
+                    )
                 });
+                let fail = || player.report_fresh_plan_error(head.epoch, entry, &track.key, reason);
+                let fail_pcm = || {
+                    if let (Some(owner), Some(admission)) =
+                        (&replaygain_control, replaygain_admission)
+                    {
+                        owner.reject(admission, dither_pending, fail)
+                    } else if !dither_pending {
+                        Ok(Completion::BaselineFailure)
+                    } else if fail() {
+                        Ok(Completion::Committed)
+                    } else {
+                        Ok(Completion::CoreChanged)
+                    }
+                };
+                // Even on open failure, an obsolete processing proposal cannot
+                // terminally stop or advance a newer Core intent. The failed
+                // operation never admits the previously staged dither mode.
+                let decision =
+                    if let (Some(owner), Some(admission)) = (&dither_control, &dither_admission) {
+                        owner
+                            .complete(admission, || Ok((false, fail_pcm()?)))
+                            .map(|state| state.unwrap_or(Completion::Superseded))
+                    } else {
+                        fail_pcm()
+                    };
                 let handled = match decision {
                     Ok(Completion::BaselineFailure) => false,
                     Ok(Completion::Committed) => {
@@ -1890,18 +1980,19 @@ fn drive(
                         true
                     }
                     Ok(Completion::Superseded) => {
-                        reconsider_replaygain = Some((head.epoch, entry, track.key.clone()));
+                        reconsider_pcm_processing = Some((head.epoch, entry, track.key.clone()));
                         true
                     }
                     Ok(Completion::CoreChanged) => true,
                     Err(error) => {
-                        eprintln!("deadbeef-rs: could not finish the saved global ReplayGain plan: {error}");
+                        eprintln!(
+                            "deadbeef-rs: could not finish the saved PCM processing plan: {error}"
+                        );
                         true
                     }
                 };
                 if handled {
-                    // No plan audio has been submitted. Do not route an
-                    // obsolete attempt through generic failure/advance.
+                    // No plan audio has been submitted; release outside locks.
                     let _ = audio.stop();
                     epoch = None;
                     if let (Some(owner), Some(uncommitted)) =
@@ -1911,7 +2002,16 @@ fn drive(
                             eprintln!("deadbeef-rs: PCM plan rollback failed: {error}");
                         }
                     }
-                    owner.discard(admission);
+                    if let (Some(owner), Some(admission)) =
+                        (&replaygain_control, replaygain_admission.take())
+                    {
+                        owner.discard(admission);
+                    }
+                    if let Some(admission) = dither_admission.take() {
+                        if let Err(error) = admission.rollback(&mut audio) {
+                            eprintln!("deadbeef-rs: dither rollback failed: {error}");
+                        }
+                    }
                     continue;
                 }
             }
@@ -1992,6 +2092,12 @@ fn drive(
         #[cfg(feature = "gtk4")]
         if let (Some(owner), Some(admission)) = (&replaygain_control, replaygain_admission) {
             owner.discard(admission);
+        }
+        #[cfg(feature = "gtk4")]
+        if let Some(admission) = dither_admission {
+            if let Err(error) = admission.rollback(&mut audio) {
+                eprintln!("deadbeef-rs: dither rollback failed: {error}");
+            }
         }
         // Stage only after authoritative Pause/Seek/Stop and this poll. The
         // next loop services any newly accepted control before decoding again.
@@ -2110,6 +2216,7 @@ fn drive(
                         profile: &mut profile,
                         replaygain: &mut replaygain,
                         replaygain_control: &mut replaygain_control,
+                        dither_control: &mut dither_control,
                         graphic_eq: &mut graphic_eq,
                         global_eq: &mut global_eq,
                         pcm_error: &mut pcm_policy_error,
@@ -2636,6 +2743,8 @@ mod playback_start_tests {
                             route_worker: None,
                             #[cfg(feature = "gtk4")]
                             replaygain_control: None,
+                            #[cfg(feature = "gtk4")]
+                            dither_control: None,
                             headless: true,
                             #[cfg(feature = "gtk4")]
                             visual: None,
@@ -3316,6 +3425,8 @@ mod playback_start_tests {
                     route_worker: None,
                     #[cfg(feature = "gtk4")]
                     replaygain_control: None,
+                    #[cfg(feature = "gtk4")]
+                    dither_control: None,
                     headless: true,
                     #[cfg(feature = "gtk4")]
                     visual: None,

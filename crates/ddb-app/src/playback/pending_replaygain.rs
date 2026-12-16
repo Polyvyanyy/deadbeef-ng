@@ -120,15 +120,16 @@ impl Control {
         admission: Admission,
         ready: impl FnOnce() -> bool,
     ) -> io::Result<Completion> {
-        self.complete(admission, false, ready)
+        self.complete(admission, false, false, ready)
     }
 
     pub(super) fn reject(
         &self,
         admission: Admission,
+        other_policy_changed: bool,
         fail: impl FnOnce() -> bool,
     ) -> io::Result<Completion> {
-        self.complete(admission, true, fail)
+        self.complete(admission, true, other_policy_changed, fail)
     }
 
     /// The inner callback is the single short exact Core decision. Never
@@ -137,6 +138,7 @@ impl Control {
         &self,
         admission: Admission,
         failed: bool,
+        other_policy_changed: bool,
         commit: impl FnOnce() -> bool,
     ) -> io::Result<Completion> {
         let mut state = lock(&self.0)?;
@@ -147,7 +149,7 @@ impl Control {
         if state.revision != admission.revision {
             return Ok(Completion::Superseded);
         }
-        if failed && !admission.pending {
+        if failed && !(admission.pending || other_policy_changed) {
             // With no unapplied RG change, preserve the standard open
             // error handling, including the existing ALSA busy behavior.
             return Ok(Completion::BaselineFailure);
@@ -201,7 +203,9 @@ mod tests {
         assert_eq!(publisher.publish(None)?, Publication::Current);
         assert_eq!(publisher.publish(Some(changed))?, Publication::Deferred);
         assert_eq!(
-            control.reject(attempt, || panic!("old source could consume the row"))?,
+            control.reject(attempt, false, || panic!(
+                "old source could consume the row"
+            ))?,
             Completion::Superseded
         );
 
@@ -232,14 +236,22 @@ mod tests {
         let (publisher, control) = channel(original);
         let baseline = control.prepare()?;
         assert_eq!(
-            control.reject(baseline, || panic!("ordinary open error was changed"))?,
+            control.reject(baseline, false, || panic!(
+                "ordinary open error was changed"
+            ))?,
             Completion::BaselineFailure
         );
         assert_eq!(publisher.publish(Some(disabled))?, Publication::Deferred);
         let first = control.prepare()?;
-        assert_eq!(control.reject(first, || false)?, Completion::CoreChanged);
+        assert_eq!(
+            control.reject(first, false, || false)?,
+            Completion::CoreChanged
+        );
         let retry = control.prepare()?;
-        assert_eq!(control.reject(retry, || true)?, Completion::Committed);
+        assert_eq!(
+            control.reject(retry, false, || true)?,
+            Completion::Committed
+        );
         let retry = control.prepare()?;
         assert_eq!(retry.setting(), disabled);
         assert!(retry.setting().for_playback(ShuffleMode::None).is_none());

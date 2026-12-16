@@ -4,8 +4,8 @@
 #[cfg(feature = "dsd")]
 use super::pending_dsd_fir;
 use super::{
-    next_pcm_route_is_pinned, output, pending_pcm_plan, pending_replaygain, peq_preset,
-    SignalReporter,
+    next_pcm_route_is_pinned, output, pending_dither, pending_pcm_plan, pending_replaygain,
+    peq_preset, SignalReporter,
 };
 use crate::{abx, dsp_live, output_binding::OutputBinding, preferences::ReplayPreferences};
 use ddb_audio::{
@@ -64,6 +64,7 @@ pub(crate) struct CurrentRoute {
     pub profile: ResolvedProfile,
     pub pcm: Option<pending_pcm_plan::NextPcmPlan>,
     pub(super) replaygain: Option<pending_replaygain::Publisher>,
+    pub(super) dither: Option<pending_dither::Publisher>,
     #[cfg(feature = "dsd")]
     pub dsd_fir: Option<pending_dsd_fir::NextDsdFir>,
 }
@@ -71,6 +72,10 @@ pub(crate) struct CurrentRoute {
 impl CurrentRoute {
     pub(crate) fn accepts_global_replaygain(&self) -> bool {
         self.replaygain.is_some()
+    }
+
+    pub(crate) fn accepts_dither(&self) -> bool {
+        self.dither.is_some()
     }
 }
 
@@ -109,6 +114,7 @@ pub(crate) struct PreparedRoute {
     global_eq: Option<EqPreset>,
     pcm_control: pending_pcm_plan::Control,
     replaygain_control: Option<pending_replaygain::Control>,
+    dither_control: pending_dither::Control,
     #[cfg(feature = "dsd")]
     fir_setting: Option<ddb_dsd::PcmPlaybackOptions>,
     #[cfg(feature = "dsd")]
@@ -200,6 +206,7 @@ impl PreparedRoute {
         #[cfg(feature = "dsd")]
         let (dsd_fir, fir_control) = pending_dsd_fir::channel(&Ok(dsd_pcm_fir));
         let (replaygain, replaygain_control) = pending_replaygain::global_fallback(&profile);
+        let (dither, dither_control) = pending_dither::channel(dither);
         let current_profile = profile.clone();
         Ok(Self {
             saved_revision: saved.revision.clone(),
@@ -212,6 +219,7 @@ impl PreparedRoute {
             global_eq,
             pcm_control,
             replaygain_control,
+            dither_control,
             #[cfg(feature = "dsd")]
             fir_setting: dsd_pcm_fir,
             #[cfg(feature = "dsd")]
@@ -222,6 +230,7 @@ impl PreparedRoute {
                 profile: current_profile,
                 pcm: Some(pcm),
                 replaygain,
+                dither: Some(dither),
                 #[cfg(feature = "dsd")]
                 dsd_fir: Some(dsd_fir),
             }),
@@ -320,6 +329,29 @@ impl Publisher {
             }
         })?;
         // Route -> ReplayGain. No Core call or audio operation here.
+        publisher.publish(target)
+    }
+
+    /// Only a saved setting for this actual owner may enter its mailbox.
+    /// None cancels a pending proposal, while Some(Off) requests no dither.
+    pub(crate) fn publish_dither(
+        &self,
+        owner: &Arc<CurrentRoute>,
+        target: Option<DitherMode>,
+    ) -> io::Result<pending_dither::Publication> {
+        let shared = self
+            .0
+            .lock()
+            .map_err(|_| error("Audio route state is unavailable."))?;
+        if shared.closed || !Arc::ptr_eq(&shared.owner, owner) {
+            return Err(error(
+                "The running output changed; saved dither was not queued.",
+            ));
+        }
+        let publisher = shared.owner.dither.as_ref().ok_or_else(|| {
+            error("Live dither settings require an applied named ordinary output.")
+        })?;
+        // Route -> Dither. Neither side calls audio, Core or settings I/O.
         publisher.publish(target)
     }
 
@@ -423,6 +455,7 @@ pub(super) struct Running<'a> {
     pub profile: &'a mut ResolvedProfile,
     pub replaygain: &'a mut ReplayPreferences,
     pub replaygain_control: &'a mut Option<pending_replaygain::Control>,
+    pub dither_control: &'a mut Option<pending_dither::Control>,
     pub graphic_eq: &'a mut TrackEqOverrides,
     pub global_eq: &'a mut Option<EqPreset>,
     pub pcm_error: &'a mut Option<String>,
@@ -553,6 +586,7 @@ impl Worker {
                 // A new route owns new desired/admitted state, even when
                 // its logical backend and device name match the old route.
                 mem::replace(running.replaygain_control, next.replaygain_control),
+                running.dither_control.replace(next.dither_control),
                 // ABX capabilities update last; its previous slot is moved out.
                 abx_edit.install(next.abx),
             );
@@ -749,12 +783,14 @@ mod tests {
         #[cfg(feature = "dsd")]
         let mut fir_control = None;
         let mut replaygain_control = None;
+        let mut dither_control = None;
         let (publisher, worker) = channel(CurrentRoute {
             backend: Output::Alsa,
             device: None,
             profile: resolved.clone(),
             pcm: None,
             replaygain: None,
+            dither: None,
             #[cfg(feature = "dsd")]
             dsd_fir: None,
         });
@@ -765,6 +801,10 @@ mod tests {
         assert!(initial.dsd_fir.is_none());
         assert!(!initial.accepts_global_replaygain());
         assert!(publisher.publish_replaygain(&initial, None).is_err());
+        assert!(!initial.accepts_dither());
+        assert!(publisher
+            .publish_dither(&initial, Some(DitherMode::Tpdf))
+            .is_err());
         let saved = publisher.mark_saved()?;
         let mut pulse = || {
             worker.pulse(
@@ -775,6 +815,7 @@ mod tests {
                     profile: &mut resolved,
                     replaygain: &mut replaygain,
                     replaygain_control: &mut replaygain_control,
+                    dither_control: &mut dither_control,
                     graphic_eq: &mut graphic_eq,
                     global_eq: &mut global_eq,
                     pcm_error: &mut pcm_error,
@@ -870,6 +911,21 @@ mod tests {
         assert_eq!(stops.load(Ordering::Relaxed), 3);
         assert_eq!(player.snapshot(), before);
         assert_eq!(audio.negotiated_format(), None);
+        assert!(active.accepts_dither());
+        assert!(publisher.publish_dither(&initial, None).is_err());
+        assert_eq!(
+            publisher.publish_dither(&active, Some(DitherMode::NoiseShaped))?,
+            pending_dither::Publication::Deferred
+        );
+        assert_eq!(
+            audio.dither_mode(),
+            DitherMode::Tpdf,
+            "publication alone is not activation"
+        );
+        assert_eq!(
+            publisher.publish_dither(&active, None)?,
+            pending_dither::Publication::Current
+        );
         assert_eq!(signal.backend, Output::Null);
         assert!(signal.last.is_none());
         assert_eq!(resolved, active.profile);
