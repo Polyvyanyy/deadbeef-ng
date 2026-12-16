@@ -771,10 +771,13 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     prefs.invalidate_saved_output()?;
-                    prefs.save_device_profile(backend, device, profile, dop_confirmed)?;
+                    prefs.save_device_profile(backend, device.clone(), profile, dop_confirmed)?;
                     if let Some(sender) = &self.live_dsp {
                         sender.invalidate();
                     }
+                    return Ok(FileReply::DeviceProfileSaved(
+                        prefs.device_profile_save_effect(backend, &device),
+                    ));
                 }
                 FileRequest::DeviceProfileRemove { backend, device } => {
                     let prefs = self
@@ -782,10 +785,13 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     prefs.invalidate_saved_output()?;
-                    prefs.remove_device_profile(backend, device)?;
+                    prefs.remove_device_profile(backend, device.clone())?;
                     if let Some(sender) = &self.live_dsp {
                         sender.invalidate();
                     }
+                    return Ok(FileReply::DeviceProfileSaved(
+                        prefs.device_profile_save_effect(backend, &device),
+                    ));
                 }
                 FileRequest::DeviceProfileImportPeq { path } => {
                     let profile = crate::preferences::Settings::import_device_peq(&path)?;

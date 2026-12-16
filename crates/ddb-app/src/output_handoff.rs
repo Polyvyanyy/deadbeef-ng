@@ -8,8 +8,8 @@ use crate::{
     preferences,
 };
 use ddb_cli::Output;
-use ddb_core::{config::Preferences, PlaybackStatus, Player};
-use ddb_gtk4::files::{AudioBackend, OutputApplyStatus, SavedOutputOffer};
+use ddb_core::{config::Preferences, device_profiles::ResolvedProfile, PlaybackStatus, Player};
+use ddb_gtk4::files::{AudioBackend, DeviceProfileSaveEffect, OutputApplyStatus, SavedOutputOffer};
 use std::{
     io,
     path::Path,
@@ -39,6 +39,7 @@ fn logical_device(backend: Output, device: Option<&str>) -> Option<&str> {
 struct Pending {
     offer: SavedOutputOffer,
     revision: SavedRevision,
+    profile: ResolvedProfile,
     preferences: Arc<Preferences>,
 }
 
@@ -107,10 +108,13 @@ impl OutputHandoff {
             return Ok(false);
         };
         let current = self.publisher.current()?;
-        if current.backend == target.backend
+        let same_endpoint = current.backend == target.backend
             && logical_device(current.backend, current.device.as_deref())
-                == Some(target.device.as_str())
-        {
+                == Some(target.device.as_str());
+        let exact_profile_changed = (current.profile.is_exact_profile()
+            || target.profile.is_exact_profile())
+            && current.profile != target.profile;
+        if same_endpoint && !exact_profile_changed {
             return Ok(false);
         }
         let mut state = self.offers()?;
@@ -139,11 +143,46 @@ impl OutputHandoff {
         let old = state.pending.replace(Arc::new(Pending {
             offer,
             revision,
+            profile: target.profile,
             preferences: Arc::new(prefs.clone()),
         }));
         drop(state);
         drop(old);
         Ok(true)
+    }
+
+    /// Changing an inactive profile never switches the current device. A
+    /// changed active ordinary profile can be prepared on that same endpoint
+    /// only if it is also the explicitly saved selection.
+    pub(crate) fn offer_profile(
+        &self,
+        prefs: &Preferences,
+        backend: AudioBackend,
+        device: &str,
+    ) -> io::Result<DeviceProfileSaveEffect> {
+        let current = self.publisher.current()?;
+        if model(current.backend) != backend
+            || logical_device(current.backend, current.device.as_deref()) != Some(device)
+        {
+            let _ = self.offer_saved(prefs)?;
+            return Ok(DeviceProfileSaveEffect::WhenSelected);
+        }
+        let Some(target) = preferences::saved_sound_target(prefs)? else {
+            return Ok(DeviceProfileSaveEffect::StoredOnly);
+        };
+        if target.backend != current.backend || target.device != device {
+            // Preserve, but never replace, a separately saved selection.
+            let _ = self.offer_saved(prefs)?;
+            return Ok(DeviceProfileSaveEffect::StoredOnly);
+        }
+        if target.profile == current.profile {
+            return Ok(DeviceProfileSaveEffect::CurrentUnchanged);
+        }
+        Ok(if self.offer_saved(prefs)? {
+            DeviceProfileSaveEffect::ApplyAfterStop
+        } else {
+            DeviceProfileSaveEffect::StoredOnly
+        })
     }
 
     pub(crate) fn status(&self, stopped: bool) -> io::Result<OutputApplyStatus> {
@@ -153,6 +192,7 @@ impl OutputHandoff {
             if model(current.backend) == offer.backend
                 && logical_device(current.backend, current.device.as_deref())
                     == Some(offer.device.as_str())
+                && current.profile == pending.profile
             {
                 return None;
             }

@@ -763,7 +763,7 @@ pub(crate) fn runtime_audio_setup(
 mod gtk_settings {
     use super::*;
     use crate::output_handoff::OutputHandoff;
-    use ddb_core::{PlaybackStatus, Player};
+    use ddb_core::{device_profiles::DeviceKey, PlaybackStatus, Player};
     use ddb_gtk4::files::OutputApplyStatus;
     use ddb_gtk4::files::{
         AppearanceSettings, AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting,
@@ -1465,6 +1465,39 @@ mod gtk_settings {
     }
 
     impl LiveContext {
+        fn for_current_profile(&self, backend: Output, device: Option<&str>) -> Self {
+            let mut result = self.clone();
+            let kind = match backend {
+                Output::PipeWire => OutputBackend::PipeWire,
+                Output::Alsa => OutputBackend::Alsa,
+                Output::Null => return result,
+            };
+            if self.backend != backend
+                || self.device_backend != backend
+                || self.device.as_deref() != device
+                || self.dsd != DsdMode::Auto
+            {
+                return result;
+            }
+            let Some(key) = device.and_then(|id| DeviceKey::new(kind, id).ok()) else {
+                return result;
+            };
+            let mut scoped = DeviceProfiles::default();
+            if let Some(profile) = self.profiles.get(&key) {
+                if scoped.set_profile(key.clone(), profile.clone()).is_err()
+                    || scoped
+                        .set_dop_confirmed(&key, self.profiles.dop_confirmed(&key))
+                        .is_err()
+                {
+                    return result;
+                }
+            }
+            // An inactive device's independently saved profile cannot affect
+            // this exact ordinary owner; grants on the active key stay exact.
+            result.profiles = scoped;
+            result
+        }
+
         fn without_widening(&self) -> Self {
             let mut copy = self.clone();
             copy.pcm_precision.widen_8_to_16 = false;
@@ -1666,7 +1699,9 @@ mod gtk_settings {
         let Some(device) = (match (backend, saved.device) {
             (Output::Null, None) => Some("null".to_owned()),
             (Output::Null, Some(id)) if id == "null" => Some(id),
-            (Output::PipeWire, Some(id)) if named_pipewire_sink(&id) && !id.starts_with("hw:") => {
+            (Output::PipeWire, Some(id))
+                if named_pipewire_sink(&id) && !id.starts_with("hw:") && !id.ends_with('/') =>
+            {
                 Some(id)
             }
             (Output::Alsa, Some(id))
@@ -1890,6 +1925,20 @@ mod gtk_settings {
                     pending: None,
                 })
             }
+        }
+
+        pub(crate) fn device_profile_save_effect(
+            &self,
+            backend: AudioBackend,
+            device: &str,
+        ) -> ddb_gtk4::files::DeviceProfileSaveEffect {
+            use ddb_gtk4::files::DeviceProfileSaveEffect;
+            let Some(handoff) = &self.output_handoff else {
+                return DeviceProfileSaveEffect::StoredOnly;
+            };
+            Preferences::load(&self.path)
+                .and_then(|prefs| handoff.offer_profile(&prefs, backend, device))
+                .unwrap_or(DeviceProfileSaveEffect::StoredOnly)
         }
 
         pub(crate) fn apply_saved_output(
@@ -2618,8 +2667,16 @@ mod gtk_settings {
             } else {
                 None
             };
+            let scoped_profile = |context: &LiveContext| {
+                owner.map_or_else(
+                    || context.clone(),
+                    |owner| context.for_current_profile(owner.backend, owner.device.as_deref()),
+                )
+            };
             let matches_running = saved_context.as_ref().is_some_and(|saved| {
-                running_context.as_ref() == Some(saved) && prior_context.as_ref() == Some(saved)
+                let saved = scoped_profile(saved);
+                running_context.as_ref().map(&scoped_profile).as_ref() == Some(&saved)
+                    && prior_context.as_ref().map(&scoped_profile).as_ref() == Some(&saved)
             });
             let live_attempt = if before_rack.rack == values.dsp.rack
                 && before_rack.bs2b == values.dsp.bs2b
@@ -2667,6 +2724,7 @@ mod gtk_settings {
             let after = self.snapshot(&prefs, false).values;
             let after_precision = pcm_precision_policy(&prefs).ok();
             let live_key = |context: &LiveContext| {
+                let context = scoped_profile(context);
                 let key = if next_pcm_plan.is_some() {
                     context.without_pcm_format()
                 } else {
@@ -3994,6 +4052,53 @@ mod gtk_settings {
             assert_eq!(options.dsd_mode, DsdMode::Auto);
             assert_eq!(profile.profile().pre_roll_ms, 0);
             assert!(!profile.is_exact_profile());
+            Ok(())
+        }
+
+        #[cfg(feature = "pipewire")]
+        #[test]
+        fn ordinary_owner_key_ignores_other_profiles_but_preserves_its_own_grant() -> io::Result<()>
+        {
+            use ddb_core::device_profiles::DeviceProfile;
+            let mut prefs = Preferences::default();
+            prefs.set(Some("output"), "backend", "pipewire".into());
+            prefs.set(Some("output"), "device_backend", "pipewire".into());
+            prefs.set(Some("output"), "device", "sink.a".into());
+            let owner_key = DeviceKey::new(OutputBackend::PipeWire, "sink.a")?;
+            let other_key = DeviceKey::new(OutputBackend::PipeWire, "sink.b")?;
+            let initial =
+                live_context(&prefs)?.for_current_profile(Output::PipeWire, Some("sink.a"));
+            let mut profiles = DeviceProfiles::default();
+            profiles.set_profile(
+                other_key,
+                DeviceProfile {
+                    pre_roll_ms: 137,
+                    ..Default::default()
+                },
+            )?;
+            profiles.write_preferences(&mut prefs)?;
+            let other_saved = live_context(&prefs)?;
+            assert_eq!(
+                other_saved.for_current_profile(Output::PipeWire, Some("sink.a")),
+                initial
+            );
+            assert_eq!(
+                other_saved.for_current_profile(Output::PipeWire, Some("sink.b")),
+                other_saved
+            );
+            profiles.set_profile(owner_key.clone(), DeviceProfile::default())?;
+            profiles.write_preferences(&mut prefs)?;
+            let current_saved =
+                live_context(&prefs)?.for_current_profile(Output::PipeWire, Some("sink.a"));
+            assert_ne!(current_saved, initial); // exact profile vs global fallback
+            profiles.set_dop_confirmed(&owner_key, true)?;
+            profiles.write_preferences(&mut prefs)?;
+            assert_ne!(
+                live_context(&prefs)?.for_current_profile(Output::PipeWire, Some("sink.a")),
+                current_saved
+            );
+            prefs.set(Some("output"), "device", "sink.a/".into());
+            assert!(saved_sound_target(&prefs)?.is_none());
             Ok(())
         }
 
