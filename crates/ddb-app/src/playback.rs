@@ -1032,7 +1032,7 @@ fn drive(
                         applied_seek = Some((head.epoch, sequence));
                     }
                     if restored != head.position_frames {
-                        player.report_position(head.epoch, restored);
+                        player.report_rebased_position(head.epoch, restored);
                     }
                     #[cfg(feature = "gtk4")]
                     if let Some(reply) = resume_reply.take() {
