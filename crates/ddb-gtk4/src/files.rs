@@ -1748,7 +1748,10 @@ async fn save_conflicted_playlist_copy(
     if let Some(folder) = path.parent() {
         dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
     }
-    let basename = path.file_stem().and_then(|name| name.to_str()).unwrap_or("Playlist");
+    let basename = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Playlist");
     dialog.set_initial_name(Some(&default_name(&format!("{basename}-copy"), "json")));
     let Ok(file) = dialog.save_future(Some(window)).await else {
         return false;

@@ -1402,10 +1402,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         request.relative,
                         request.allow_loss,
                     ) {
-                        if let Some(conflict) = error
-                            .get_ref()
-                            .and_then(|reason| reason.downcast_ref::<ddb_core::PlaylistSaveConflict>())
-                        {
+                        if let Some(conflict) = error.get_ref().and_then(|reason| {
+                            reason.downcast_ref::<ddb_core::PlaylistSaveConflict>()
+                        }) {
                             return Ok(FileReply::SaveConflict(conflict.clone()));
                         }
                         return Err(error);
@@ -1583,6 +1582,85 @@ mod tests {
     }
 
     #[test]
+    fn linked_save_reports_external_conflict_and_only_allows_a_new_recovery_file() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let old = folder.path().join("stored.m3u8");
+        let existing = folder.path().join("existing.json");
+        let copy = folder.path().join("recovered.json");
+        let a = ddb_playlist::uri_track("/music/a.flac");
+        let b = ddb_playlist::uri_track("/music/b.flac");
+        let external = ddb_playlist::uri_track("/music/external.flac");
+        ddb_playlist::save(&old, &[a], false, false)?;
+        std::fs::write(&existing, b"leave this file alone")?;
+        let player = Arc::new(Player::new());
+        let tab = player.open_playlist(&old)?;
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![b],
+        })?;
+        let service = GtkFiles::new(player.clone());
+        let before = player.snapshot();
+        let rev = before.tabs[0].revision;
+        let mut request = SaveRequest {
+            tab,
+            revision: rev,
+            expected_origin: player.playlist_path(tab),
+            destination: None,
+            relative: false,
+            allow_loss: false,
+        };
+        ddb_playlist::save(&old, &[external], false, false)?;
+        let external_bytes = std::fs::read(&old)?;
+        let FileReply::SaveConflict(conflict) = service
+            .execute(FileRequest::Save(request.clone()))
+            .map_err(io::Error::other)?
+        else {
+            panic!("external replacement must report a playlist save conflict");
+        };
+        assert_eq!(conflict.path(), old.as_path());
+        assert_eq!(player.snapshot(), before);
+        assert!(player.playlist_dirty(tab)?);
+
+        request.destination = Some(old.clone());
+        assert!(matches!(
+            service.execute(FileRequest::Save(request)),
+            Ok(FileReply::SaveConflict(_))
+        ));
+        assert!(service
+            .execute(FileRequest::SaveConflictCopy {
+                review: conflict.review().clone(),
+                destination: existing.clone(),
+            })
+            .is_err());
+        assert_eq!(std::fs::read(&existing)?, b"leave this file alone");
+        assert_eq!(player.snapshot(), before);
+        assert_eq!(std::fs::read(&old)?, external_bytes);
+        assert!(matches!(
+            service.execute(FileRequest::SaveConflictCopy {
+                review: conflict.review().clone(),
+                destination: copy.clone(),
+            }),
+            Ok(FileReply::Done)
+        ));
+        assert_eq!(std::fs::read(&old)?, external_bytes);
+        let written = ddb_playlist::load(&copy)?;
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0].key.uri, "/music/a.flac");
+        assert_eq!(written[1].key.uri, "/music/b.flac");
+        assert_eq!(player.playlist_path(tab).as_deref(), Some(copy.as_path()));
+        let recovered = player.snapshot();
+        assert_eq!(recovered.tabs[0].entries, before.tabs[0].entries);
+        assert!(!player.playlist_dirty(tab)?);
+        player.apply(Command::Undo)?;
+        assert!(player.playlist_dirty(tab)?);
+        player.apply(Command::Redo)?;
+        assert!(!player.playlist_dirty(tab)?);
+        assert_eq!(ddb_playlist::load(&copy)?, written);
+        Ok(())
+    }
+
+    #[test]
     fn gtk_save_actions_preserve_sources_and_never_silently_discard_subtracks() {
         let folder = tempfile::tempdir().unwrap();
         let original = folder.path().join("stored.json");
@@ -1607,6 +1685,7 @@ mod tests {
         let mut request = SaveRequest {
             tab,
             revision: rev,
+            expected_origin: None,
             destination: Some(lossy.clone()),
             relative: false,
             allow_loss: false,
