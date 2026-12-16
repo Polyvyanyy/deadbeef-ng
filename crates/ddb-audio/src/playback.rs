@@ -2785,6 +2785,34 @@ impl Playback {
             .is_some_and(|session| session.convolver.is_some())
     }
 
+    /// The configured dither policy, not evidence that the current wire or
+    /// any submitted samples were dithered.
+    pub fn dither_mode(&self) -> DitherMode {
+        self.effects.dither
+    }
+
+    /// Change the dither policy for a new stream, on the control side only.
+    ///
+    /// This does not seek, stop, open, probe, or allocate. A loaded, paused,
+    /// corked, or preparing session returns `WouldBlock` without changing
+    /// the policy, even when the requested mode equals the current one.
+    /// In a stopped player, selecting the existing mode is a no-op.
+    /// Session construction still bypasses dither for float, exact PCM and
+    /// DSD transport, and the quantizer only runs where conversion needs it.
+    pub fn configure_dither_for_next_stream(&mut self, mode: DitherMode) -> io::Result<()> {
+        if self.current.status != PlaybackStatus::Stopped
+            || self.session.is_some()
+            || self.paused_at.is_some()
+            || self.released
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.effects.dither != mode {
+            self.effects.dither = mode;
+        }
+        Ok(())
+    }
+
     /// Set the mode for integer narrowing. Unmodified PCM already representable
     /// at the sink, float output, exact PCM and DSD transport ignore it.
     pub fn set_dither_mode(&mut self, mode: DitherMode) -> Result<(), PlaybackError> {
@@ -3735,6 +3763,87 @@ mod tests {
     }
 
     #[test]
+    fn next_stream_dither_configuration_is_stopped_only_and_has_no_backend_calls() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                pause_release: Duration::ZERO,
+                ..PlaybackOptions::default()
+            },
+        );
+        let counters = || {
+            let trace = trace.lock().unwrap();
+            (
+                trace.opens,
+                trace.stops,
+                trace.requests.len(),
+                trace.seeks.len(),
+            )
+        };
+        let untouched = playback.current;
+        assert_eq!(playback.dither_mode(), DitherMode::Off);
+        for mode in [DitherMode::Tpdf, DitherMode::Tpdf] {
+            playback.configure_dither_for_next_stream(mode).unwrap();
+            assert_eq!(playback.dither_mode(), mode);
+            assert_eq!(playback.current, untouched);
+            assert_eq!(counters(), (0, 0, 0, 0));
+        }
+
+        playback
+            .play(
+                EntryId(1),
+                Box::new(Synthetic {
+                    pos: 0,
+                    trace: trace.clone(),
+                }),
+                TrackRange::new(0, Some(600)).unwrap(),
+            )
+            .unwrap();
+        let rejected_without_side_effect = |playback: &mut Playback, status| {
+            let before = counters();
+            let cursor = playback.current;
+            assert_eq!(cursor.status, status);
+            for mode in [DitherMode::NoiseShaped, DitherMode::Tpdf] {
+                assert_eq!(
+                    playback
+                        .configure_dither_for_next_stream(mode)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::WouldBlock,
+                );
+                assert_eq!(playback.current, cursor);
+                assert_eq!(playback.dither_mode(), DitherMode::Tpdf);
+                assert_eq!(counters(), before);
+            }
+        };
+        rejected_without_side_effect(&mut playback, PlaybackStatus::Buffering);
+        for _ in 0..200 {
+            if playback.poll().unwrap().status == PlaybackStatus::Playing {
+                break;
+            }
+        }
+        rejected_without_side_effect(&mut playback, PlaybackStatus::Playing);
+        playback.pause().unwrap();
+        assert!(!playback.released);
+        rejected_without_side_effect(&mut playback, PlaybackStatus::Paused);
+        playback.poll().unwrap();
+        assert!(playback.released);
+        rejected_without_side_effect(&mut playback, PlaybackStatus::Paused);
+
+        playback.stop().unwrap();
+        let stopped = playback.current;
+        let before = counters();
+        playback
+            .configure_dither_for_next_stream(DitherMode::Off)
+            .unwrap();
+        assert_eq!(playback.dither_mode(), DitherMode::Off);
+        assert_eq!(playback.current, stopped);
+        assert_eq!(counters(), before);
+    }
+
+    #[test]
     fn explicit_integer_narrowing_uses_dither_only_when_selected() {
         let render = |mode| {
             let output = Harness::default();
@@ -3746,7 +3855,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            playback.set_dither_mode(mode).unwrap();
+            playback.configure_dither_for_next_stream(mode).unwrap();
             playback
                 .play(
                     EntryId(1),
@@ -4548,7 +4657,9 @@ mod tests {
                     },
                 )
                 .unwrap();
-            playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
+            playback
+                .configure_dither_for_next_stream(DitherMode::NoiseShaped)
+                .unwrap();
             playback
                 .configure_pcm_dsp_chain(
                     PcmDspChain::new(vec![
@@ -4780,7 +4891,9 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
+        playback
+            .configure_dither_for_next_stream(DitherMode::NoiseShaped)
+            .unwrap();
         playback
             .set_convolver(Some(
                 FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
