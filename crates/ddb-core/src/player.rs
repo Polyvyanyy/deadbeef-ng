@@ -9,6 +9,9 @@ pub use incoming_playlist::{
 #[path = "local_relocation.rs"]
 mod local_relocation;
 pub use local_relocation::{LocalRelocationPlan, LocalRelocationRow, LocalRelocationScope};
+#[cfg(target_os = "linux")]
+#[path = "local_trash.rs"]
+pub mod local_trash;
 #[path = "migration_apply.rs"]
 mod migration_apply;
 #[cfg(target_os = "linux")]
