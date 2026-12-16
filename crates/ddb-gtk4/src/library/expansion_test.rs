@@ -152,6 +152,16 @@ impl FileControl for Probe {
     }
 }
 
+fn preset_key(row: &gtk::TreeListRow) -> Option<LibraryPresetKey> {
+    let item = row.item().and_downcast::<glib::BoxedAnyObject>()?;
+    let value = item.borrow::<PresetRow>();
+    match &*value {
+        PresetRow::Node(node, _) => Some(node.key.clone()),
+        _ => None,
+    }
+}
+
+#[track_caller]
 fn settle(mut ready: impl FnMut() -> bool) {
     let context = glib::MainContext::default();
     let end = Instant::now() + Duration::from_secs(8);
@@ -245,12 +255,20 @@ fn same_scope_revision_rebuild_restores_exact_scoped_expanded_branches_without_s
         parent: Some(album("2")),
         filter: String::new(),
     };
-    settle(|| has(&root_request(71, "")) && tree().is_some_and(|t| t != fresh && t.n_items() == 1));
+    let category_key = LibraryPresetKey::Category(Some("Aster".into()));
+    let has_category = |model: &gtk::TreeListModel| {
+        model.n_items() == 1
+            && model.child_row(0).as_ref().and_then(preset_key).as_ref() == Some(&category_key)
+    };
+    // The worker records a request before its reply reaches the GTK model.
+    // Both the Loading placeholder and a real category are a one-row root.
+    // Never send the expansion to a transient, nonexpandable message.
+    settle(|| has(&root_request(71, "")) && tree().is_some_and(|t| t != fresh && has_category(&t)));
     let presets = tree().unwrap();
     let category = presets.child_row(0).unwrap();
     assert!(!category.is_expanded());
     category.set_expanded(true);
-    settle(|| category.child_row(1).is_some());
+    settle(|| category.child_row(1).as_ref().and_then(preset_key).as_ref() == Some(&album("2")));
     category.child_row(1).unwrap().set_expanded(true);
     settle(|| has(&album_request(71)));
 
@@ -266,12 +284,12 @@ fn same_scope_revision_rebuild_restores_exact_scoped_expanded_branches_without_s
     search.set_text("changed");
     settle(|| {
         has(&root_request(72, "changed"))
-            && tree().is_some_and(|t| t != rebuilt && t.n_items() == 1)
+            && tree().is_some_and(|t| t != rebuilt && has_category(&t))
     });
     let filtered = tree().unwrap();
     assert!(!filtered.child_row(0).unwrap().is_expanded());
     search.set_text("");
-    settle(|| tree().is_some_and(|t| t != filtered && t.n_items() == 1));
+    settle(|| tree().is_some_and(|t| t != filtered && has_category(&t)));
     assert!(!tree().unwrap().child_row(0).unwrap().is_expanded());
     assert_eq!(probe.selects.load(Ordering::Relaxed), 0);
     window.close();
