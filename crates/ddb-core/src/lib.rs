@@ -586,8 +586,9 @@ pub mod tf;
 
 pub use player::{
     CrossFileCueCompletion, HistoryEntry, IncomingPlaylist, IncomingPlaylistApplied,
-    IncomingPlaylistMode, IncomingPlaylistTarget, OriginalOrder, Player, SmartTabSnapshot,
-    SmartTabToken, StopAfter, StopAfterPolicy,
+    IncomingPlaylistMode, IncomingPlaylistTarget, LocalRelocationPlan, LocalRelocationRow,
+    LocalRelocationScope, OriginalOrder, Player, SmartTabSnapshot, SmartTabToken, StopAfter,
+    StopAfterPolicy,
 };
 pub use recent_history::{HistoryTarget, RecentTrack};
 

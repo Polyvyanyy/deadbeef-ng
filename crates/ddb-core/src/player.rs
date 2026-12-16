@@ -6,6 +6,9 @@ mod incoming_playlist;
 pub use incoming_playlist::{
     IncomingPlaylist, IncomingPlaylistApplied, IncomingPlaylistMode, IncomingPlaylistTarget,
 };
+#[path = "local_relocation.rs"]
+mod local_relocation;
+pub use local_relocation::{LocalRelocationPlan, LocalRelocationRow, LocalRelocationScope};
 #[path = "migration_apply.rs"]
 mod migration_apply;
 #[cfg(target_os = "linux")]
@@ -321,6 +324,7 @@ fn sort_parts(s: &str) -> Vec<Part> {
 struct Edit {
     before: BTreeMap<PlaylistId, Tab>,
     after: BTreeMap<PlaylistId, Tab>,
+    relocates_media: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -751,13 +755,25 @@ impl State {
     }
 
     fn remember(&mut self, before: impl IntoIterator<Item = (PlaylistId, Tab)>) {
+        self.remember_edit(before, false);
+    }
+
+    fn remember_edit(
+        &mut self,
+        before: impl IntoIterator<Item = (PlaylistId, Tab)>,
+        relocates_media: bool,
+    ) {
         self.note_view_intent();
         let before: BTreeMap<_, _> = before.into_iter().collect();
         let after = before
             .keys()
             .filter_map(|id| self.tabs.get(id).map(|tab| (*id, tab.clone())))
             .collect();
-        self.undo.push_back(Edit { before, after });
+        self.undo.push_back(Edit {
+            before,
+            after,
+            relocates_media,
+        });
         if self.undo.len() > UNDO_LIMIT {
             self.undo.pop_front();
         }
@@ -765,14 +781,27 @@ impl State {
         self.order.clear();
     }
 
-    fn restore_edit(&mut self, redo: bool) {
+    fn restore_edit(&mut self, redo: bool) -> io::Result<()> {
+        let pending = if redo {
+            self.redo.back()
+        } else {
+            self.undo.back()
+        };
+        if pending.is_some_and(|edit| edit.relocates_media)
+            && (self.playhead.status != PlaybackStatus::Stopped || self.playing.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stop playback before undoing or redoing relocation",
+            ));
+        }
         let transaction = if redo {
             self.redo.pop_back()
         } else {
             self.undo.pop_back()
         };
         let Some(transaction) = transaction else {
-            return;
+            return Ok(());
         };
         self.note_view_intent();
         let changes = if redo {
@@ -797,6 +826,7 @@ impl State {
             self.redo.push_back(transaction);
         }
         self.order.clear();
+        Ok(())
     }
 
     fn insert(
@@ -1607,8 +1637,8 @@ impl State {
                 self.active = tab;
                 self.note_view_intent();
             }
-            Command::Undo => self.restore_edit(false),
-            Command::Redo => self.restore_edit(true),
+            Command::Undo => self.restore_edit(false)?,
+            Command::Redo => self.restore_edit(true)?,
             Command::Shutdown => {
                 self.closed = true;
                 self.stop();
