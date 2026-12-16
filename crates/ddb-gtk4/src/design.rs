@@ -27,6 +27,7 @@ struct SearchTarget {
     entry: glib::WeakRef<gtk::SearchEntry>,
     list: glib::WeakRef<gtk::ListView>,
     group: gtk::CheckButton,
+    find_mode: Rc<dyn Fn(bool) -> bool>,
     flush_viewport: Box<dyn Fn()>,
 }
 
@@ -97,6 +98,36 @@ impl View {
             .upgrade()
             .filter(|list| list.is_mapped())
             .or(first)
+    }
+
+    fn find_playlist(&self, legacy: bool) {
+        let Some(list) = self.playlist_with_focus() else {
+            return;
+        };
+        let search = self.search_targets.borrow().iter().find_map(|target| {
+            if target.list.upgrade().as_ref() != Some(&list) {
+                return None;
+            }
+            Some((
+                target.bar.upgrade()?,
+                target.entry.upgrade()?,
+                target.find_mode.clone(),
+            ))
+        });
+        // Release the target registry borrow before GTK dispatches focus.
+        if let Some((bar, entry, configure)) = search.filter(|(bar, _, _)| bar.is_mapped()) {
+            if !configure(legacy) {
+                self.notice("Wait for the active playlist before using Find.");
+                return;
+            }
+            bar.set_search_mode(true);
+            if legacy {
+                entry.select_region(0, -1);
+            }
+            if entry.grab_focus() {
+                self.last_playlist_focus.set(Some(&list));
+            }
+        }
     }
 
     fn jump_to_current(self: &Rc<Self>) {
@@ -682,6 +713,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                         entry: pane.search.downgrade(),
                         list: pane.view.downgrade(),
                         group: pane.grouping.clone(),
+                        find_mode: Rc::new(pane.find_mode()),
                         flush_viewport: Box::new(flush_viewport),
                     });
                     pane.widget.upcast()
@@ -943,28 +975,14 @@ pub(crate) fn surface(
         }
         glib::Propagation::Proceed
     });
-    let find = gio::SimpleAction::new("find-playlist", None);
-    let weak = Rc::downgrade(&view);
-    find.connect_activate(move |_, _| {
-        let Some(view) = weak.upgrade() else {
-            return;
-        };
-        let Some(list) = view.playlist_with_focus() else {
-            return;
-        };
-        let search = view.search_targets.borrow().iter().find_map(|target| {
-            if target.list.upgrade().as_ref() != Some(&list) {
-                return None;
+    for (name, legacy) in [("find-playlist", false), ("find-playlist-legacy", true)] {
+        let weak = Rc::downgrade(&view);
+        chrome::action(window, name, move || {
+            if let Some(view) = weak.upgrade() {
+                view.find_playlist(legacy);
             }
-            Some((target.bar.upgrade()?, target.entry.upgrade()?))
         });
-        // Release the target registry borrow before GTK dispatches focus.
-        if let Some((bar, entry)) = search.filter(|(bar, _)| bar.is_mapped()) {
-            bar.set_search_mode(true);
-            entry.grab_focus();
-        }
-    });
-    window.add_action(&find);
+    }
     if let Some(app) = window.application() {
         app.set_accels_for_action("win.find-playlist", &["<Control>f"]);
     }

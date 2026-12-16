@@ -240,7 +240,7 @@ pub fn menu(
         &[
             ("Undo", "win.undo-playlist"),
             ("Redo", "win.redo-playlist"),
-            ("Find…", "win.find-playlist"),
+            ("Find…", "win.find-playlist-legacy"),
         ],
     );
     section(

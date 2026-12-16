@@ -712,7 +712,10 @@ impl Projection {
             if !text.is_empty()
                 || matches!(
                     notice.text().as_str(),
-                    MARKS_LIMIT_NOTICE | MARKS_STALE_NOTICE | TOOL_SELECTION_NOTICE
+                    MARKS_LIMIT_NOTICE
+                        | MARKS_STALE_NOTICE
+                        | TOOL_SELECTION_NOTICE
+                        | FIND_MARKS_HINT
                 )
             {
                 notice.set_label(text);
@@ -1820,6 +1823,16 @@ const TOOL_SELECTION_NOTICE: &str = "This tool accepts at most 128 marked tracks
 const MARKS_LIMIT_NOTICE: &str =
     "Playlist marks exceed the supported limit or could not be allocated.";
 const MARKS_STALE_NOTICE: &str = "Playlist changed before selection could be saved.";
+const FIND_MARKS_HINT: &str = "Find marks the current results when you close the search.";
+
+struct FindSelection {
+    tab: PlaylistId,
+    revision: u64,
+    entries: Arc<[Entry]>,
+    expected_marks: Arc<[EntryId]>,
+    edited: bool,
+    request: Option<u64>,
+}
 
 struct Live {
     source: PlaylistModel,
@@ -1832,6 +1845,7 @@ struct Live {
     query: RefCell<String>,
     mode: Cell<Mode>,
     active: Cell<bool>,
+    find_selection: RefCell<Option<FindSelection>>,
     grouping: Option<GroupFormats>,
     grouped: Cell<bool>,
     status: glib::WeakRef<gtk::Label>,
@@ -1860,6 +1874,100 @@ fn checked_tab<'a>(
 }
 
 impl Live {
+    fn cancel_find_selection(&self) {
+        if self.find_selection.take().is_some() {
+            self.model.explain("");
+        }
+    }
+
+    fn configure_find(&self, legacy: bool) -> bool {
+        self.cancel_find_selection();
+        if !legacy {
+            return true;
+        }
+        if !self.model.imp().fresh.get() || self.view.upgrade().is_none_or(|view| !view.is_mapped())
+        {
+            return false;
+        }
+        let data = self.model.results();
+        let Some((tab, revision)) = data.source.tab.zip(data.source.revision) else {
+            return false;
+        };
+        let Some(expected_marks) = self.saved_marks(&data) else {
+            return false;
+        };
+        self.find_selection.replace(Some(FindSelection {
+            tab,
+            revision,
+            entries: data.source.entries.clone(),
+            expected_marks,
+            edited: false,
+            request: None,
+        }));
+        self.model.explain(FIND_MARKS_HINT);
+        true
+    }
+
+    fn finish_find_selection(&self, text: &str) {
+        let Some(find) = self.find_selection.take() else {
+            return;
+        };
+        self.model.explain("");
+        if !find.edited || text.trim().is_empty() {
+            return;
+        }
+        let show = self.model.results();
+        let generation = self.generation.load(Ordering::Relaxed);
+        if find.request != Some(generation)
+            || self.ready.get() != Some(generation)
+            || !self.active.get()
+            || !self.model.imp().fresh.get()
+            || self.view.upgrade().is_none_or(|view| !view.is_mapped())
+            || text != self.query.borrow().as_str()
+            || !show.filtered
+            || show.source.tab != Some(find.tab)
+            || show.source.revision != Some(find.revision)
+            || !Arc::ptr_eq(&show.source.entries, &find.entries)
+        {
+            self.model
+                .explain("Find did not change marks: the current results are not ready.");
+            return;
+        }
+        let Some(player) = self.model.player() else {
+            return;
+        };
+        let state = player.snapshot();
+        if !checked_tab(&state, find.tab, find.revision, &find.entries)
+            .is_some_and(|tab| tab.selected.as_ref() == find.expected_marks.as_ref())
+        {
+            self.model.explain(MARKS_STALE_NOTICE);
+            return;
+        }
+        let positions = self.model.selectable_positions();
+        let Ok(marks) = playlist_selection::ids(&show, &positions, MAX_PLAYLIST_SELECTION_MARKS)
+        else {
+            self.model.explain(MARKS_LIMIT_NOTICE);
+            return;
+        };
+
+        // Explicit Find replaces this playlist's marks with its exact result
+        // set, including a valid zero-result query. Ordinary filtered marking
+        // continues to preserve old marks on rows hidden by its query.
+        if player
+            .replace_playlist_marks(find.tab, find.revision, &find.expected_marks, &marks)
+            .is_err()
+        {
+            self.model.explain(MARKS_STALE_NOTICE);
+            return;
+        }
+
+        // Seed this pane before hiding the bar. Its full projection will remap
+        // exact occurrence IDs without changing another pane's filter.
+        let muted = self.model.imp().writing_marks_muted.replace(true);
+        self.model.apply_marks(positions, false);
+        self.model.imp().writing_marks_muted.set(muted);
+    }
+
     fn saved_marks(&self, data: &Results) -> Option<Arc<[EntryId]>> {
         let player = self.model.player()?;
         let state = player.snapshot();
@@ -1868,6 +1976,7 @@ impl Live {
     }
 
     fn accept_marks(&self, proposed: &gtk::Bitset) -> bool {
+        self.cancel_find_selection();
         let Some(player) = self.model.player() else {
             // Unconnected previews and isolated tests use the same native model.
             return true;
@@ -2379,8 +2488,15 @@ impl PlaylistPane {
         row.append(&search);
         row.append(&status);
         row.append(&mode);
+        // The visibility notification also fires for programmatic hides.
+        // Handle user dismissal explicitly instead of committing from it.
+        let close_search = gtk::Button::from_icon_name("window-close-symbolic");
+        close_search.add_css_class("flat");
+        close_search.set_tooltip_text(Some("Close search"));
+        close_search.update_property(&[gtk::accessible::Property::Label("Close search")]);
+        row.append(&close_search);
         let search_bar = gtk::SearchBar::builder()
-            .show_close_button(true)
+            .show_close_button(false)
             .child(&row)
             .build();
         search_bar.connect_entry(&search);
@@ -2411,6 +2527,7 @@ impl PlaylistPane {
             query: RefCell::new(String::new()),
             mode: Cell::new(Mode::Text),
             active: Cell::new(false),
+            find_selection: RefCell::new(None),
             grouped: Cell::new(settings.initially_grouped()),
             grouping: settings
                 .grouping
@@ -2485,6 +2602,7 @@ impl PlaylistPane {
         let weak = Rc::downgrade(&live);
         let subscription = source.connect_items_changed(move |_, _, _, _| {
             if let Some(live) = weak.upgrade() {
+                live.cancel_find_selection();
                 live.refresh();
             }
         });
@@ -2493,13 +2611,34 @@ impl PlaylistPane {
         });
         live.connected.replace(vec![subscription, playback]);
         let request = live.clone();
+        search.connect_changed(move |_| {
+            if let Some(find) = request.find_selection.borrow_mut().as_mut() {
+                // search-changed is debounced. A close in that interval must
+                // not transfer the previous query's results.
+                find.edited = true;
+                find.request = None;
+            }
+        });
+        let request = live.clone();
         search.connect_search_changed(move |search| {
-            request.query.replace(search.text().to_string());
+            let text = search.text();
+            request.query.replace(text.to_string());
             request.refresh();
+            if request.active.get() && !text.trim().is_empty() {
+                if let Some(find) = request.find_selection.borrow_mut().as_mut() {
+                    if find.edited {
+                        find.request = Some(request.generation.load(Ordering::Relaxed));
+                    }
+                }
+            }
         });
         let request = live.clone();
         search_bar.connect_search_mode_enabled_notify(move |bar| {
-            request.active.set(bar.is_search_mode());
+            let active = bar.is_search_mode();
+            request.active.set(active);
+            if !active {
+                request.cancel_find_selection();
+            }
             // An empty search has the same projection on either side of the
             // toggle. Keep any pending source or viewport update intact.
             let has_query = !request.query.borrow().trim().is_empty();
@@ -2507,6 +2646,69 @@ impl PlaylistPane {
                 request.refresh();
             }
         });
+        let weak = Rc::downgrade(&live);
+        let bar = search_bar.downgrade();
+        let entry = search.downgrade();
+        close_search.connect_clicked(move |_| {
+            if let (Some(live), Some(bar), Some(entry)) =
+                (weak.upgrade(), bar.upgrade(), entry.upgrade())
+            {
+                if bar.is_search_mode() {
+                    live.finish_find_selection(&entry.text());
+                    bar.set_search_mode(false);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&live);
+        let bar = search_bar.downgrade();
+        let entry = search.downgrade();
+        let dismissal = gtk::EventControllerKey::new();
+        dismissal.set_propagation_phase(gtk::PropagationPhase::Capture);
+        dismissal.connect_key_pressed(move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            let (Some(live), Some(bar), Some(entry)) =
+                (weak.upgrade(), bar.upgrade(), entry.upgrade())
+            else {
+                return glib::Propagation::Proceed;
+            };
+            let armed = live.find_selection.borrow().is_some();
+            if bar.is_search_mode() && armed {
+                live.finish_find_selection(&entry.text());
+                bar.set_search_mode(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        widget.add_controller(dismissal);
+
+        let weak = Rc::downgrade(&live);
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_leave(move |_| {
+            if let Some(live) = weak.upgrade() {
+                live.cancel_find_selection();
+            }
+        });
+        widget.add_controller(focus);
+
+        let weak = Rc::downgrade(&live);
+        let manual = gtk::EventControllerLegacy::new();
+        manual.set_propagation_phase(gtk::PropagationPhase::Capture);
+        manual.connect_event(move |_, event| {
+            if matches!(
+                event.event_type(),
+                gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin
+            ) {
+                if let Some(live) = weak.upgrade() {
+                    live.cancel_find_selection();
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        view.add_controller(manual);
+
         let request = live.clone();
         mode.connect_selected_notify(move |picker| {
             let modes = [Mode::Text, Mode::Fuzzy, Mode::Glob, Mode::Regex];
@@ -2563,6 +2765,14 @@ impl PlaylistPane {
             scroll,
             live,
         })
+    }
+
+    pub(crate) fn find_mode(&self) -> impl Fn(bool) -> bool + 'static {
+        let weak = Rc::downgrade(&self.live);
+        move |legacy| {
+            weak.upgrade()
+                .is_some_and(|live| live.configure_find(legacy))
+        }
     }
 
     pub(crate) fn remember_marks(&self, player: Arc<dyn Control>) {
@@ -3925,6 +4135,185 @@ mod tests {
         assert_eq!(activations.get(), 0);
         allocations.assert_bounded();
         window.close();
+    }
+
+    #[test]
+    fn legacy_find_marks_only_the_ready_scoped_results_on_user_dismissal() {
+        use ddb_core::{Command, Control, PlaybackStatus, Player};
+
+        if std::env::var("DDB_TEST_LEGACY_FIND_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let player = Arc::new(Player::new());
+        let tab_id = player.snapshot().active.unwrap();
+        let duplicate = row(1, "Encore", "2020", None).track;
+        let decoy = row(2, "Elsewhere", "2020", None).track;
+        player
+            .apply(Command::Insert {
+                tab: tab_id,
+                at: None,
+                tracks: vec![(*duplicate).clone(), (*duplicate).clone(), (*decoy).clone()],
+            })
+            .unwrap();
+        let tab = || player.snapshot().tabs[0].clone();
+        let entries = tab().entries;
+        let [first, second, other] = [entries[0].id, entries[1].id, entries[2].id];
+        assert_ne!(first, second);
+        assert_eq!(entries[0].track.key, entries[1].track.key);
+        player
+            .replace_playlist_marks(tab_id, tab().revision, &[], &[other])
+            .unwrap();
+
+        let source = PlaylistModel::default();
+        let pane = PlaylistPane::new(&source, &PlaylistSettings::classic(), |_| {
+            panic!("finding tracks is not playback");
+        })
+        .unwrap();
+        pane.remember_marks(player.clone());
+        let window = gtk::Window::builder()
+            .default_width(900)
+            .default_height(440)
+            .child(&pane.widget)
+            .build();
+        window.present();
+        let live = &pane.live;
+        let settle_unfiltered = || {
+            await_gtk(|| live.model.imp().fresh.get() && !live.model.results().filtered);
+        };
+        source.replace_tab(&tab());
+        await_gtk(|| pane.view.is_mapped());
+        settle_unfiltered();
+        let find = pane.find_mode();
+        let close = pane
+            .search_bar
+            .child()
+            .and_downcast::<gtk::Box>()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        let escape = {
+            let controllers = pane.widget.observe_controllers();
+            let controller = (0..controllers.n_items())
+                .find_map(|i| {
+                    controllers
+                        .item(i)
+                        .and_downcast::<gtk::EventControllerKey>()
+                })
+                .unwrap();
+            move || {
+                assert!(controller.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[
+                        &gtk::gdk::Key::Escape,
+                        &0_u32,
+                        &gtk::gdk::ModifierType::empty(),
+                    ],
+                ));
+            }
+        };
+        let open = |legacy, text: &str, count| {
+            assert!(find(legacy));
+            pane.search_bar.set_search_mode(true);
+            assert!(pane.search.grab_focus());
+            pane.search.set_text(text);
+            await_gtk(|| {
+                live.model.imp().fresh.get()
+                    && live.query.borrow().as_str() == text
+                    && live.model.results().filtered
+                    && live.model.results().matched == count
+            });
+        };
+        let marks = || tab().selected;
+
+        assert!(find(true));
+        pane.search_bar.set_search_mode(true);
+        assert!(pane.search.grab_focus());
+        escape();
+        settle_unfiltered();
+        assert_eq!(&*marks(), &[other], "empty Find leaves existing marks");
+
+        open(false, "album:Encore", 2);
+        close.emit_clicked();
+        settle_unfiltered();
+        assert_eq!(&*marks(), &[other]);
+
+        open(true, "album:Encore ", 2);
+        assert_eq!(&*marks(), &[other], "typing alone does not commit marks");
+        escape();
+        assert!(!pane.search_bar.is_search_mode());
+        settle_unfiltered();
+        assert_eq!(&*marks(), &[first, second]);
+        assert_eq!(
+            PlaylistPane::marked_for_edit(&pane.view, &entries).unwrap(),
+            [first, second],
+            "the Crop/Remove path gets only the exact matching occurrences"
+        );
+
+        open(true, "album:NoSuchAlbum", 0);
+        close.emit_clicked();
+        settle_unfiltered();
+        assert!(marks().is_empty());
+        assert!(PlaylistPane::marked_for_edit(&pane.view, &entries).is_err());
+
+        open(true, "album:Encore", 2);
+        pane.search_bar.set_search_mode(false);
+        settle_unfiltered();
+        assert!(
+            marks().is_empty(),
+            "native/programmatic hide is not consent"
+        );
+
+        open(true, "album:Encore ", 2);
+        pane.search.set_text("album:StillPending");
+        close.emit_clicked();
+        settle_unfiltered();
+        assert!(marks().is_empty(), "close must not use a superseded query");
+
+        open(true, "album:Encore", 2);
+        let selected = live.model.results().positions[&second];
+        assert!(live.model.select_item(selected, true));
+        close.emit_clicked();
+        settle_unfiltered();
+        assert_eq!(&*marks(), &[second], "manual result selection wins");
+
+        assert!(find(true));
+        pane.search_bar.set_search_mode(true);
+        assert!(pane.search.grab_focus());
+        let invalid = r#"album:"Unclosed"#;
+        pane.search.set_text(invalid);
+        await_gtk(|| {
+            live.query.borrow().as_str() == invalid
+                && live
+                    .status
+                    .upgrade()
+                    .is_some_and(|status| status.label() == "unterminated search quote or escape")
+        });
+        close.emit_clicked();
+        settle_unfiltered();
+        assert_eq!(&*marks(), &[second], "invalid Find leaves existing marks");
+
+        open(true, "album:Encore ", 2);
+        player
+            .replace_playlist_marks(tab_id, tab().revision, &[second], &[other])
+            .unwrap();
+        close.emit_clicked();
+        settle_unfiltered();
+        assert_eq!(
+            &*marks(),
+            &[other],
+            "a stale marks receipt cannot overwrite"
+        );
+
+        open(true, "album:Encore", 2);
+        window.close();
+        assert_eq!(
+            &*marks(),
+            &[other],
+            "closing the player is not Find dismissal"
+        );
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
     }
 
     #[test]
