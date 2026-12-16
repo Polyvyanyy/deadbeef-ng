@@ -3,6 +3,7 @@ use crate::{
     config::Preferences,
     migration::{parse_equalizer_preset, EqualizerPresetFormat},
 };
+pub use ddb_plugin_api::SUPER_EQ_BAND_HZ;
 use ddb_plugin_api::{TrackKey, TrackRange};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io};
@@ -13,7 +14,7 @@ const KEY: &str = "track_supereq_v1";
 const MAX_OVERRIDES: usize = 1024;
 const MAX_URI_BYTES: usize = 4096;
 
-pub const SUPER_EQ_BANDS: usize = 18;
+pub const SUPER_EQ_BANDS: usize = SUPER_EQ_BAND_HZ.len();
 pub const SUPER_EQ_GAIN_MIN_DB: f64 = -60.0;
 pub const SUPER_EQ_GAIN_MAX_DB: f64 = 24.0;
 
