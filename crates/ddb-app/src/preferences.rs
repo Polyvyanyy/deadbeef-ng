@@ -1372,6 +1372,7 @@ mod gtk_settings {
         resume: bool,
         next_widening: bool,
         next_pcm_format: bool,
+        replaygain_note: Option<&'static str>,
         pcm_format_unavailable: bool,
         #[cfg(feature = "dsd")]
         next_dsd_fir: bool,
@@ -1425,6 +1426,9 @@ mod gtk_settings {
             }
             if self.output_offer_unavailable {
                 append("The output settings were saved, but Apply Saved Output is unavailable. The running output was not switched.");
+            }
+            if let Some(note) = self.replaygain_note {
+                append(note);
             }
             if self.resume {
                 append("Resume settings apply on the next launch.");
@@ -2629,10 +2633,11 @@ mod gtk_settings {
                 .output_handoff
                 .as_ref()
                 .map(OutputHandoff::live_selection);
-            let owner = match &live {
-                Some(Ok((owner, _))) => Some(owner.as_ref()),
+            let owner_ref = match &live {
+                Some(Ok((owner, _))) => Some(owner),
                 _ => None,
             };
+            let owner = owner_ref.map(std::sync::Arc::as_ref);
             let startup_owner = live.is_none()
                 || (owner.is_some()
                     && self
@@ -2667,11 +2672,18 @@ mod gtk_settings {
             } else {
                 None
             };
+            let live_replaygain = owner.is_some_and(|owner| owner.accepts_global_replaygain());
             let scoped_profile = |context: &LiveContext| {
-                owner.map_or_else(
+                let mut scoped = owner.map_or_else(
                     || context.clone(),
                     |owner| context.for_current_profile(owner.backend, owner.device.as_deref()),
-                )
+                );
+                // A global fallback is independently admitted on the next
+                // matching stream, not part of the running endpoint identity.
+                if live_replaygain || owner.is_some_and(|owner| owner.profile.is_exact_profile()) {
+                    scoped.replaygain = ReplayPreferences::load(&Preferences::default());
+                }
+                scoped
             };
             let matches_running = saved_context.as_ref().is_some_and(|saved| {
                 let saved = scoped_profile(saved);
@@ -2824,6 +2836,39 @@ mod gtk_settings {
             // Publish only to the fenced running owner before making the new
             // offer visible. The offer carries this whole snapshot but opens
             // no device; a concurrent Apply cannot overtake these publications.
+            use crate::playback::pending_replaygain::Publication as GainPublication;
+            let gain_changed = prior_context.as_ref().map(|context| context.replaygain)
+                != saved_context.as_ref().map(|context| context.replaygain);
+            let gain_delivery =
+                self.output_handoff
+                    .as_ref()
+                    .zip(owner_ref)
+                    .and_then(|(handoff, owner)| {
+                        owner.accepts_global_replaygain().then(|| {
+                            let desired = saved_context
+                                .as_ref()
+                                .filter(|context| compatible && context.dsd == DsdMode::Auto)
+                                .map(|context| context.replaygain);
+                            (
+                                desired.is_some(),
+                                handoff.publish_replaygain(owner, desired),
+                            )
+                        })
+                    });
+            if gain_changed {
+                effects.replaygain_note = match gain_delivery {
+                    Some((true, Ok(GainPublication::Deferred))) => Some(
+                        "ReplayGain applies to the next eligible new local PCM stream. The current stream is unchanged.",
+                    ),
+                    Some((true, Ok(GainPublication::Current))) => Some(
+                        "The saved global ReplayGain settings are already current.",
+                    ),
+                    _ if owner.is_some_and(|owner| owner.profile.is_exact_profile()) => Some(
+                        "Global ReplayGain saved. The selected device profile retains its own settings.",
+                    ),
+                    _ => Some("Global ReplayGain saved, but it is not live for the current output."),
+                };
+            }
             #[cfg(feature = "dsd")]
             let saved_fir = dsd_pcm_fir(&prefs).ok();
             #[cfg(feature = "dsd")]

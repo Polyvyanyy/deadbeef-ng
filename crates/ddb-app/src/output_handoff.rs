@@ -90,6 +90,14 @@ impl OutputHandoff {
         Ok((current, prefs))
     }
 
+    pub(crate) fn publish_replaygain(
+        &self,
+        owner: &Arc<CurrentRoute>,
+        target: Option<preferences::ReplayPreferences>,
+    ) -> io::Result<crate::playback::pending_replaygain::Publication> {
+        self.publisher.publish_replaygain(owner, target)
+    }
+
     /// Run before a potentially relevant preferences commit. Neither an
     /// in-flight old preparation nor an old saved ticket may cross the write.
     pub(crate) fn invalidate(&self) -> io::Result<()> {
