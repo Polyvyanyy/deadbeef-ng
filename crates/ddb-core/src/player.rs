@@ -56,6 +56,52 @@ fn all_queue_entries_exist(
     }
 }
 
+/// Keep stored marks in playlist order so exact saved IDs compare directly.
+fn normalize_checked_marks(rows: &[Entry], marks: &[EntryId]) -> io::Result<Arc<[EntryId]>> {
+    if marks.len() > rows.len() {
+        return Err(bad("more playlist marks than live rows"));
+    }
+    if marks.is_empty() {
+        return Ok(Arc::from([]));
+    }
+    // GTK Select All, Invert and contiguous ranges normally arrive in row
+    // order. A subsequence check needs no per-row table or temporary IDs.
+    let mut remaining = marks.iter();
+    let mut next = remaining.next();
+    for row in rows {
+        if next == Some(&row.id) {
+            next = remaining.next();
+            if next.is_none() {
+                return Ok(Arc::from(marks));
+            }
+        }
+    }
+
+    // Reprojection may submit a different order. Validate distinct exact
+    // occurrence IDs first, then recover playlist order in one linear pass.
+    let mut wanted = HashSet::new();
+    wanted.try_reserve(marks.len()).map_err(io::Error::other)?;
+    if marks.iter().copied().any(|id| !wanted.insert(id)) {
+        return Err(bad("duplicate occurrence in playlist marks"));
+    }
+    let mut selected = Vec::new();
+    selected
+        .try_reserve_exact(wanted.len())
+        .map_err(io::Error::other)?;
+    for row in rows {
+        if wanted.remove(&row.id) {
+            selected.push(row.id);
+            if wanted.is_empty() {
+                break;
+            }
+        }
+    }
+    if !wanted.is_empty() {
+        return Err(bad("playlist mark does not belong to the active playlist"));
+    }
+    Ok(selected.into())
+}
+
 #[derive(Clone)]
 struct Origin {
     path: PathBuf,
@@ -2830,8 +2876,7 @@ impl Control for Player {
         expected: &[EntryId],
         marks: &[EntryId],
     ) -> io::Result<()> {
-        if expected.len() > MAX_EXPLICIT_PLAYLIST_MARKS || marks.len() > MAX_EXPLICIT_PLAYLIST_MARKS
-        {
+        if marks.len() > MAX_PLAYLIST_SELECTION_MARKS {
             return Err(bad("too many explicit playlist marks"));
         }
         let mut state = self.lock();
@@ -2852,24 +2897,9 @@ impl Control for Player {
             return Ok(());
         }
 
-        let mut wanted: HashSet<_> = marks.iter().copied().collect();
-        if wanted.len() != marks.len() {
-            return Err(bad("duplicate occurrence in playlist marks"));
-        }
-        let mut selected = Vec::with_capacity(wanted.len());
-        for row in tab.data.entries.iter() {
-            if wanted.is_empty() {
-                break;
-            }
-            if wanted.remove(&row.id) {
-                selected.push(row.id);
-            }
-        }
-        if !wanted.is_empty() {
-            return Err(bad("playlist mark does not belong to the active playlist"));
-        }
-        if selected.as_slice() != expected {
-            tab.data.selected = selected.into();
+        let selected = normalize_checked_marks(&tab.data.entries, marks)?;
+        if selected.as_ref() != expected {
+            tab.data.selected = selected;
             state.startup_focus = None;
             state.changed();
         }
@@ -3110,7 +3140,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_marks_are_bounded_and_persist_for_locked_and_smart_tabs() -> io::Result<()> {
+    fn checked_marks_beyond_the_tool_budget_persist_for_locked_and_smart_tabs() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");
         let player = Player::new();
@@ -3129,12 +3159,14 @@ mod tests {
         let revision = before.tabs[0].revision;
         let ids: Vec<_> = before.tabs[0].entries.iter().map(|row| row.id).collect();
         assert!(control
-            .replace_playlist_marks(tab, revision, &[], &ids)
-            .is_err());
-        assert!(control
             .replace_playlist_marks(tab, revision, &ids, &[])
             .is_err());
-        let locked_marks = &ids[..MAX_EXPLICIT_PLAYLIST_MARKS];
+        let mut too_many_for_tab = ids.clone();
+        too_many_for_tab.push(ids[0]);
+        assert!(control
+            .replace_playlist_marks(tab, revision, &[], &too_many_for_tab)
+            .is_err());
+        let locked_marks = ids.as_slice();
         control.replace_playlist_marks(tab, revision, &[], locked_marks)?;
         assert_eq!(control.snapshot().tabs[0].revision, revision);
         assert_eq!(control.snapshot().tabs[0].selected.as_ref(), locked_marks);
@@ -3168,6 +3200,91 @@ mod tests {
         );
         assert_eq!(snap.playhead.status, PlaybackStatus::Stopped);
         assert_eq!(snap.queue.as_ref(), &[]);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_large_marks_survive_crop_undo_and_saved_session_without_changing_active_tab(
+    ) -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = control.snapshot().active.unwrap();
+        let other = player.create_tab("Other")?;
+        // Identical sources deliberately make URI matching useless.
+        let other_id = insert_named(&player, other, &["/test/same.flac"])[0];
+        const MANY: usize = 100_000;
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track("/test/same.flac"); MANY],
+        })?;
+        let before = control.snapshot();
+        let rows = &before.tabs[0];
+        let revision = rows.revision;
+        let ids: Vec<_> = rows.entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(before.active, Some(other));
+        assert!(control
+            .replace_playlist_marks(tab, revision, &[], &ids)
+            .is_err());
+        assert_eq!(control.snapshot(), before);
+
+        player.apply(Command::Select {
+            tab,
+            entries: vec![],
+        })?;
+        let undo = player.lock().undo.len();
+        let reversed: Vec<_> = ids.iter().rev().copied().collect();
+        // Canonical fast path, then the unordered path must compare as a no-op.
+        control.replace_playlist_marks(tab, revision, &[], &ids)?;
+        let all = control.snapshot();
+        assert_eq!(all.tabs[0].selected.as_ref(), ids.as_slice());
+        control.replace_playlist_marks(tab, revision, &all.tabs[0].selected, &reversed)?;
+        assert_eq!(control.snapshot(), all);
+        assert_eq!(player.lock().undo.len(), undo);
+
+        let mut foreign = reversed;
+        foreign[0] = other_id;
+        assert!(control
+            .replace_playlist_marks(tab, revision, &ids, &foreign)
+            .is_err());
+        assert_eq!(control.snapshot(), all);
+
+        let keep = &ids[..MANY - 1];
+        control.replace_playlist_marks(tab, revision, &ids, keep)?;
+        player.apply(Command::EditPlaylistSelection {
+            tab,
+            revision,
+            marked: keep.to_vec(),
+            disposition: PlaylistSelectionDisposition::KeepMarked,
+        })?;
+        let cropped = control.snapshot();
+        assert_eq!(cropped.tabs[0].entries.len(), MANY - 1);
+        assert_eq!(cropped.tabs[0].selected.as_ref(), keep);
+        assert_eq!(player.lock().undo.len(), undo + 1);
+        assert!(control
+            .replace_playlist_marks(tab, revision, keep, &ids)
+            .is_err());
+
+        player.apply(Command::Undo)?;
+        let restored = control.snapshot();
+        assert_eq!(restored.tabs[0].entries.as_ref(), rows.entries.as_ref());
+        assert_eq!(restored.tabs[0].selected.as_ref(), keep);
+        assert_ne!(restored.tabs[0].revision, revision);
+        player.apply(Command::Select {
+            tab: other,
+            entries: vec![other_id],
+        })?;
+        player.save_session(&path)?;
+
+        let reloaded = Player::load_session(&path)?.snapshot();
+        assert_eq!(reloaded.active, Some(other));
+        assert_eq!(reloaded.tabs[0].entries.as_ref(), rows.entries.as_ref());
+        assert_eq!(reloaded.tabs[0].selected.as_ref(), keep);
+        assert_eq!(reloaded.tabs[1].selected.as_ref(), &[other_id]);
+        assert!(reloaded.playhead.entry.is_none());
+        assert!(reloaded.queue.is_empty());
         Ok(())
     }
 

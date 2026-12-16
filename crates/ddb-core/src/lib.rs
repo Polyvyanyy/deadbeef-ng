@@ -98,10 +98,11 @@ pub enum PlaylistSort {
     OriginalOrder,
 }
 
-/// Upper bound for explicit occurrence IDs in a playlist membership edit.
+/// Upper bound for newly marked occurrence IDs in a Core view or membership edit.
 pub const MAX_PLAYLIST_SELECTION_MARKS: usize = 1_000_000;
 
-/// Upper bound for both sides of a checked explicit view-mark transaction.
+/// Small selection budget for existing eager views and selected-track tools.
+/// This is not the limit on ordinary playlist marks in the player.
 pub const MAX_EXPLICIT_PLAYLIST_MARKS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -431,6 +432,7 @@ pub trait Control: Send + Sync {
     /// the observed structural revision and its ordered marks equal
     /// `expected`. That slice comes unchanged from the caller's snapshot;
     /// new marks may be unordered, but may not repeat or name foreign rows.
+    /// An update can mark up to [MAX_PLAYLIST_SELECTION_MARKS] live rows.
     /// A no-op keeps the current selection and emits no change notification.
     fn replace_playlist_marks(
         &self,

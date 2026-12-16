@@ -193,7 +193,7 @@ impl Player {
             all_tabs,
             history,
         };
-        write_json(path, &session)
+        write_limited_session_json(path, &session, SESSION_LIMIT)
     }
 
     /// Restore session and per-tab save targets, never start output on load.
@@ -391,6 +391,39 @@ impl Player {
     }
 }
 
+struct SessionWriter<'a> {
+    file: &'a mut fs::File,
+    remaining: u64,
+}
+
+impl Write for SessionWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(bad("session exceeds size limit"));
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn write_limited_session_json(path: &Path, value: &impl Serialize, limit: u64) -> io::Result<()> {
+    // Never replace a usable session with one the loader will reject, even
+    // if ordinary marks now occupy a larger share of the existing budget.
+    write_atomic(path, |file| {
+        let mut writer = SessionWriter {
+            file,
+            remaining: limit,
+        };
+        serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
+        writer.write_all(b"\n")
+    })
+}
+
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     write_atomic(path, |file| {
         serde_json::to_writer(&mut *file, value).map_err(io::Error::other)?;
@@ -437,6 +470,28 @@ mod tests {
     use super::*;
     fn viewport_test_tab(snapshot: &Snapshot, id: PlaylistId) -> &TabSnapshot {
         snapshot.tabs.iter().find(|tab| tab.id == id).unwrap()
+    }
+
+    #[test]
+    fn oversized_session_write_never_replaces_its_readable_predecessor() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let initial = serde_json::json!({"version": 1, "selected": [5, 7]});
+        let size = serde_json::to_vec(&initial)
+            .map_err(io::Error::other)?
+            .len() as u64;
+        write_limited_session_json(&path, &initial, size + 1)?;
+        let before = fs::read(&path)?;
+        assert_eq!(before.len() as u64, size + 1);
+        assert_eq!(read_json::<serde_json::Value>(&path)?, initial);
+
+        // Also check the trailing newline budget: no JSON that only just
+        // fits is permitted to put an extra byte past the reader's cap.
+        assert!(write_limited_session_json(&path, &initial, size).is_err());
+        let larger = serde_json::json!({"version": 1, "selected": [5, 7, 9]});
+        assert!(write_limited_session_json(&path, &larger, size + 1).is_err());
+        assert_eq!(fs::read(&path)?, before);
+        Ok(())
     }
 
     #[test]
