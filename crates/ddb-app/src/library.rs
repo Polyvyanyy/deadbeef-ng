@@ -1,4 +1,6 @@
 //! Own the local library state and its background scans.
+mod presets;
+
 use crate::{
     playback,
     smart_playlists::{Drafts, Reconciler},
@@ -35,6 +37,7 @@ pub struct MediaLibrary {
     roots_revision: AtomicU64,
     selection: Mutex<Option<PlaylistId>>,
     pub drafts: Mutex<Drafts>,
+    preset_query: Mutex<Option<presets::PresetCache>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -84,6 +87,7 @@ impl MediaLibrary {
             roots_revision: AtomicU64::new(0),
             selection: Mutex::new(selection),
             drafts: Mutex::default(),
+            preset_query: Mutex::default(),
         });
         let worker = library.clone();
         let _ = std::thread::Builder::new()
@@ -255,7 +259,13 @@ impl MediaLibrary {
                         .then_some(key)
                 }))
             }
+            LibraryGroupKey::Preset { view, node } => {
+                self.select_tree_preset(&index, view, &selection.filter, node)?
+            }
         };
+        if !Arc::ptr_eq(&index, &lock(&self.index)) {
+            return Err(presets::library_changed());
+        }
         if tracks.is_empty() {
             return Err(io::Error::other(
                 "This library selection has no matching tracks.",
@@ -507,6 +517,7 @@ mod tests {
             roots_revision: AtomicU64::new(0),
             selection: Mutex::new(None),
             drafts: Mutex::default(),
+            preset_query: Mutex::default(),
         };
         let player = Player::new();
         let default = player.snapshot().active.unwrap();
@@ -589,6 +600,7 @@ mod tests {
             roots_revision: AtomicU64::new(0),
             selection: Mutex::new(None),
             drafts: Mutex::default(),
+            preset_query: Mutex::default(),
         });
         let player = Arc::new(Player::new());
         let service = crate::files::GtkFiles::new(player.clone()).with_library(library.clone());

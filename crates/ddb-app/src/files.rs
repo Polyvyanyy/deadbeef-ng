@@ -836,6 +836,40 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryPresetViewLoad => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return library.load_view_preset().map(FileReply::LibraryPresetView);
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryPresetViewSave(view) => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return library
+                        .save_view_preset(view)
+                        .map(FileReply::LibraryPresetView);
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryPresetChildren {
+                    view,
+                    filter,
+                    parent,
+                    revision,
+                    offset,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    let (revision, nodes) =
+                        library.preset_children(view, &filter, parent, revision, offset)?;
+                    return Ok(FileReply::LibraryPresetChildren { revision, nodes });
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryArtwork(selection) => {
                     let library = self
                         .library
@@ -855,6 +889,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryRescan
                 | FileRequest::LibraryRevision
                 | FileRequest::LibraryGroups { .. }
+                | FileRequest::LibraryPresetViewLoad
+                | FileRequest::LibraryPresetViewSave(_)
+                | FileRequest::LibraryPresetChildren { .. }
                 | FileRequest::LibraryArtwork(_)
                 | FileRequest::LibrarySelect { .. } => {
                     return Err(io::Error::other("media library is unavailable"));
