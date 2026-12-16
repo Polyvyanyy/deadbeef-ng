@@ -133,7 +133,9 @@ impl Player {
             &plan.destination,
             Destination::Active(observed) if observed.id == tab && observed.revision == revision
         ) {
-            return Err(bad("the playlist changed while choosing files; open them again"));
+            return Err(bad(
+                "the playlist changed while choosing files; open them again",
+            ));
         }
         Ok(plan)
     }
@@ -200,19 +202,18 @@ impl IncomingPlaylist<'_> {
                 // Match the in-window legacy clear+add queue scope, without
                 // affecting unrelated entries. Playlist Undo does not undo
                 // this independent playback-queue edit.
-                let removed = if self.mode == IncomingPlaylistMode::Replace
-                    && !state.queue.is_empty()
-                {
-                    state
-                        .editable(id)?
-                        .data
-                        .entries
-                        .iter()
-                        .map(|entry| entry.id)
-                        .collect::<HashSet<_>>()
-                } else {
-                    HashSet::new()
-                };
+                let removed =
+                    if self.mode == IncomingPlaylistMode::Replace && !state.queue.is_empty() {
+                        state
+                            .editable(id)?
+                            .data
+                            .entries
+                            .iter()
+                            .map(|entry| entry.id)
+                            .collect::<HashSet<_>>()
+                    } else {
+                        HashSet::new()
+                    };
                 state.insert(id, None, tracks, replace)?;
                 state.queue.retain(|entry| !removed.contains(entry));
                 id

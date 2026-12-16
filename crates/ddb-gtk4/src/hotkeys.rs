@@ -508,7 +508,9 @@ impl Runtime {
                 if permitted
                     && owner
                         .lookup_action(action.trim_start_matches("win."))
-                        .is_some_and(|action| action.is_enabled() && action.parameter_type().is_none())
+                        .is_some_and(|action| {
+                            action.is_enabled() && action.parameter_type().is_none()
+                        })
                     && gtk::prelude::WidgetExt::activate_action(&owner, action, None).is_ok()
                 {
                     return glib::Propagation::Stop;
@@ -522,9 +524,10 @@ impl Runtime {
 
 fn active_marks_or_tab(player: &dyn Control, require_marks: bool) -> bool {
     let state = player.snapshot();
-    state.tabs.iter().any(|tab| {
-        Some(tab.id) == state.active && (!require_marks || !tab.selected.is_empty())
-    })
+    state
+        .tabs
+        .iter()
+        .any(|tab| Some(tab.id) == state.active && (!require_marks || !tab.selected.is_empty()))
 }
 
 fn classify_focus(mut focus: Option<gtk::Widget>) -> Option<bool> {

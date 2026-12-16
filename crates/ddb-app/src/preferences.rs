@@ -2763,6 +2763,48 @@ mod gtk_settings {
     mod tests {
         use super::*;
 
+        #[test]
+        fn classic_view_preferences_persist_and_reject_invalid_sort_without_rewriting(
+        ) -> io::Result<()> {
+            use ddb_core::SortDirection;
+            use ddb_gtk4::files::CustomPlaylistSortSettings;
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("preferences.json");
+            let mut prefs = Preferences::default();
+            prefs.set(Some("unrelated"), "keep", "sentinel".into());
+            prefs.save(&path)?;
+            let service = Settings::new(path.clone(), Output::Null);
+            assert!(service.status_bar_visible()?);
+            assert_eq!(
+                service.load_custom_playlist_sort()?,
+                CustomPlaylistSortSettings::default()
+            );
+            service.save_status_bar_visible(false)?;
+            let sort = CustomPlaylistSortSettings {
+                expression: "%album% - %tracknumber%".into(),
+                direction: SortDirection::Descending,
+            };
+            service.save_custom_playlist_sort(sort.clone())?;
+            let before = std::fs::read(&path)?;
+            for expression in ["", "$if("] {
+                assert!(service
+                    .save_custom_playlist_sort(CustomPlaylistSortSettings {
+                        expression: expression.into(),
+                        direction: SortDirection::Ascending,
+                    })
+                    .is_err());
+            }
+            assert_eq!(std::fs::read(&path)?, before);
+            let restarted = Settings::new(path.clone(), Output::Null);
+            assert!(!restarted.status_bar_visible()?);
+            assert_eq!(restarted.load_custom_playlist_sort()?, sort);
+            assert_eq!(
+                Preferences::load(&path)?.components["unrelated"]["keep"],
+                "sentinel"
+            );
+            Ok(())
+        }
+
         #[cfg(feature = "alsa")]
         #[test]
         fn window_title_formats_save_as_one_validated_pair_without_changing_other_fields(

@@ -245,6 +245,7 @@ fn binding_dialog(
 ) {
     let body = page();
     let action = gtk::DropDown::from_strings(&HotkeyAction::ALL.map(HotkeyAction::label));
+    action.set_enable_search(true);
     let context = gtk::DropDown::from_strings(&HotkeyContext::ALL.map(HotkeyContext::label));
     if let Some(binding) = existing {
         action.set_selected(
@@ -280,7 +281,7 @@ fn binding_dialog(
     line.append(&record);
     body.append(&line);
     let status = note(
-        "Use Ctrl or Alt with a letter, digit, arrow, Space or Enter; or choose a function key.",
+        "Use Ctrl or Alt with a letter, digit, arrow, Space or Enter, or choose a function key. Shortcuts work only in the player; the context can further restrict when they run.",
     );
     body.append(&status);
 
