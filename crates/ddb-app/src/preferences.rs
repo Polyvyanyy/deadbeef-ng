@@ -850,6 +850,55 @@ mod gtk_settings {
         snapshot
     }
 
+    const SELECTION_PALETTE: &str = "selection_palette";
+
+    fn selection_palette(prefs: &Preferences) -> ddb_gtk4::files::PlaylistSelectionPalette {
+        use ddb_gtk4::files::PlaylistSelectionPalette as Palette;
+        let Some(saved) = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(SELECTION_PALETTE))
+        else {
+            return Palette::ThemeDefault;
+        };
+        let Some(pair) = saved.as_array().filter(|pair| pair.len() == 2) else {
+            return Palette::InvalidSaved;
+        };
+        let (Some(foreground), Some(background)) = (pair[0].as_str(), pair[1].as_str()) else {
+            return Palette::InvalidSaved;
+        };
+        match Palette::parse_pair(foreground, background) {
+            Ok(value @ Palette::Custom(_)) => value,
+            _ => Palette::InvalidSaved,
+        }
+    }
+
+    fn store_selection_palette(
+        prefs: &mut Preferences,
+        value: ddb_gtk4::files::PlaylistSelectionPalette,
+    ) -> io::Result<()> {
+        use ddb_gtk4::files::PlaylistSelectionPalette as Palette;
+        match value {
+            Palette::ThemeDefault => {
+                if let Some(settings) = prefs.components.get_mut("appearance") {
+                    settings.remove(SELECTION_PALETTE);
+                }
+            }
+            Palette::InvalidSaved if selection_palette(prefs) == Palette::InvalidSaved => {}
+            Palette::InvalidSaved => return Err(error("Reload changed playlist colors")),
+            Palette::Custom(colors) => prefs.set(
+                Some("appearance"),
+                SELECTION_PALETTE,
+                vec![
+                    colors.foreground().canonical_hex(),
+                    colors.background().canonical_hex(),
+                ]
+                .into(),
+            ),
+        }
+        Ok(())
+    }
+
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
         let playlist_density = settings
@@ -866,6 +915,7 @@ mod gtk_settings {
                 _ => PlaylistDensity::Normal,
             },
             alternating_rows,
+            selection_palette: selection_palette(prefs),
         }
     }
 
@@ -1355,6 +1405,7 @@ mod gtk_settings {
                     values.window_titles.stopped,
                 );
             }
+            store_selection_palette(&mut prefs, values.appearance.selection_palette)?;
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),
@@ -1748,6 +1799,7 @@ mod gtk_settings {
             values.appearance = AppearanceSettings {
                 playlist_density: PlaylistDensity::Compact,
                 alternating_rows: true,
+                ..AppearanceSettings::default()
             };
             settings.save(values.clone())?;
             let saved = Preferences::load(&path)?;
@@ -1762,6 +1814,32 @@ mod gtk_settings {
                 "not-a-boolean".into(),
             );
             assert_eq!(appearance_settings(&unknown), AppearanceSettings::default());
+            Ok(())
+        }
+
+        #[test]
+        fn chosen_colors_persist_together_and_an_invalid_pair_is_not_silently_erased(
+        ) -> io::Result<()> {
+            use ddb_gtk4::files::PlaylistSelectionPalette as Palette;
+            let mut prefs = Preferences::default();
+            assert_eq!(selection_palette(&prefs), Palette::ThemeDefault);
+            let pair = Palette::parse_pair("#fefefe", "#142540").map_err(io::Error::other)?;
+            store_selection_palette(&mut prefs, pair)?;
+            assert_eq!(selection_palette(&prefs), pair);
+            prefs.set(
+                Some("appearance"),
+                SELECTION_PALETTE,
+                vec!["bad", "#123456"].into(),
+            );
+            assert_eq!(selection_palette(&prefs), Palette::InvalidSaved);
+            store_selection_palette(&mut prefs, Palette::InvalidSaved)?;
+            assert_eq!(
+                prefs.components["appearance"][SELECTION_PALETTE][0].as_str(),
+                Some("bad")
+            );
+            store_selection_palette(&mut prefs, Palette::ThemeDefault)?;
+            assert_eq!(selection_palette(&prefs), Palette::ThemeDefault);
+            assert!(store_selection_palette(&mut prefs, Palette::InvalidSaved).is_err());
             Ok(())
         }
 
