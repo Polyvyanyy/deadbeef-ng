@@ -708,44 +708,84 @@ mod tests {
         assert_eq!(invalid.value(), Ok(PlaybackBarsPalette::ThemeDefault));
         assert!(!invalid.warning.is_visible());
 
+        let app = gtk::Application::builder()
+            .application_id("io.github.deadbeef_rs.bar_palette_test")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let test_scale = |orientation, class| {
+            let scale = gtk::Scale::with_range(orientation, 0.0, 1.0, 0.01);
+            assert!(scale.has_origin());
+            scale.set_size_request(110, 68);
+            scale.set_draw_value(false);
+            scale.set_value(0.56);
+            if let Some(class) = class {
+                scale.add_css_class(class);
+            }
+            scale
+        };
         let window_for = |surface, palette| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            let controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            let labels = match surface {
+            let scales = match surface {
                 BarsSurface::Transport => {
-                    controls.add_css_class("ddb-transport");
-                    [Some(SEEK_BAR_CLASS), Some(VOLUME_BAR_CLASS), None]
-                }
-                BarsSurface::GraphicEqualizer => [Some(EQ_BAR_CLASS), None, Some(VOLUME_BAR_CLASS)],
-            };
-            let scales = labels.map(|class| {
-                let orientation = if class == Some(EQ_BAR_CLASS) {
-                    gtk::Orientation::Vertical
-                } else {
-                    gtk::Orientation::Horizontal
-                };
-                let scale = gtk::Scale::with_range(orientation, 0.0, 1.0, 0.01);
-                assert!(scale.has_origin());
-                scale.set_size_request(220, 68);
-                scale.set_value(0.56);
-                if let Some(class) = class {
-                    scale.add_css_class(class);
-                }
-                controls.append(&scale);
-                scale
-            });
-            root.append(&controls);
-            match surface {
-                BarsSurface::Transport => decorate(
-                    &root,
-                    AppearanceSettings {
-                        bar_palette: palette,
+                    // The real toolbar uses an enabled, populated seek range,
+                    // horizontal allocation and scales without value labels.
+                    let transport =
+                        crate::chrome::Transport::new(std::sync::Arc::new(ddb_core::Player::new()));
+                    transport.refresh(&ddb_core::Snapshot {
+                        playhead: ddb_core::Playhead {
+                            status: ddb_core::PlaybackStatus::Playing,
+                            seekable: true,
+                            volume_writable: true,
+                            position_frames: 560,
+                            length_frames: Some(1000),
+                            linear_gain: 0.56,
+                            rate_hz: 1000,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                ),
-                BarsSurface::GraphicEqualizer => attach_bars(&root, palette, surface),
-            }
-            let window = gtk::Window::builder().child(&root).build();
+                    });
+                    let marked = |class| {
+                        std::iter::successors(transport.widget.first_child(), |child| {
+                            child.next_sibling()
+                        })
+                        .find(|child| child.has_css_class(class))
+                        .and_downcast::<gtk::Scale>()
+                        .expect("the production toolbar must contain its marked scale")
+                    };
+                    let seek = marked(SEEK_BAR_CLASS);
+                    let volume = marked(VOLUME_BAR_CLASS);
+                    let unmarked = test_scale(gtk::Orientation::Horizontal, None);
+                    transport.widget.append(&unmarked);
+                    root.append(&transport.widget);
+                    decorate(
+                        &root,
+                        AppearanceSettings {
+                            bar_palette: palette,
+                            ..Default::default()
+                        },
+                    );
+                    [seek, volume, unmarked]
+                }
+                BarsSurface::GraphicEqualizer => {
+                    let marked = test_scale(gtk::Orientation::Vertical, Some(EQ_BAR_CLASS));
+                    let unmarked = test_scale(gtk::Orientation::Horizontal, None);
+                    let wrong_role =
+                        test_scale(gtk::Orientation::Horizontal, Some(VOLUME_BAR_CLASS));
+                    for scale in [&marked, &unmarked, &wrong_role] {
+                        root.append(scale);
+                    }
+                    attach_bars(&root, palette, surface);
+                    [marked, unmarked, wrong_role]
+                }
+            };
+            let window = gtk::ApplicationWindow::builder()
+                .application(&app)
+                .default_width(660)
+                .default_height(240)
+                .child(&root)
+                .build();
+            crate::chrome::style(&window);
             window.present();
             (window, scales)
         };
@@ -759,37 +799,58 @@ mod tests {
             PlaybackBarsPalette::InvalidSaved,
         );
 
-        let rendered = |window: &gtk::Window, scale: &gtk::Scale| -> Option<[bool; 2]> {
+        let rendered = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3]| {
             let renderer = window.renderer()?;
-            if !scale.is_mapped() || scale.width() <= 0 || scale.height() <= 0 {
+            let root = window.child()?;
+            if !root.is_mapped() || root.width() <= 0 || root.height() <= 0 {
                 return None;
             }
+            // Snapshot the actual parent surface, then sample each allocated
+            // scale's own region. A cropped widget paintable is not a
+            // substitute for the toolbar's rendered layout and style context.
+            let viewport =
+                gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
             let snapshot = gtk::Snapshot::new();
-            gtk::WidgetPaintable::new(Some(scale)).snapshot(
+            gtk::WidgetPaintable::new(Some(&root)).snapshot(
                 &snapshot,
-                f64::from(scale.width()),
-                f64::from(scale.height()),
+                f64::from(root.width()),
+                f64::from(root.height()),
             );
-            let image = renderer.render_texture(snapshot.to_node()?, None);
+            let image = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
             let mut downloader = gdk::TextureDownloader::new(&image);
             downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
             let (bytes, stride) = downloader.download_bytes();
-            let width = usize::try_from(image.width()).ok()?.checked_mul(4)?;
-            let mut colors = [false; 2];
-            for pixel in bytes
-                .chunks_exact(stride)
-                .flat_map(|row| row[..width].chunks_exact(4))
-            {
-                colors[0] |= pixel == [0x20, 0xe9, 0x80, 0xff];
-                colors[1] |= pixel == [0x2c, 0x07, 0x51, 0xff];
-            }
-            Some(colors)
+            let width = usize::try_from(image.width()).ok()?;
+            let height = usize::try_from(image.height()).ok()?;
+            let data: &[u8] = bytes.as_ref();
+            Some(scales.each_ref().map(|scale| {
+                if !scale.is_mapped() || !scale.has_origin() || !scale.is_sensitive() {
+                    return None;
+                }
+                let bounds = scale.compute_bounds(&root)?;
+                let x0 = bounds.x().floor().max(0.0) as usize;
+                let x1 = ((bounds.x() + bounds.width()).ceil() as usize).min(width);
+                let y0 = bounds.y().floor().max(0.0) as usize;
+                let y1 = ((bounds.y() + bounds.height()).ceil() as usize).min(height);
+                if x0 >= x1 || y0 >= y1 {
+                    return None;
+                }
+                let mut colors = [false; 2];
+                for y in y0..y1 {
+                    let offset = y * stride;
+                    for pixel in data.get(offset + x0 * 4..offset + x1 * 4)?.chunks_exact(4) {
+                        colors[0] |= pixel == [0x20, 0xe9, 0x80, 0xff];
+                        colors[1] |= pixel == [0x2c, 0x07, 0x51, 0xff];
+                    }
+                }
+                Some(colors)
+            }))
         };
 
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let inspect = |window, scales: &[gtk::Scale; 3]| {
-            [0, 1, 2].map(|index| rendered(window, &scales[index]))
+        let inspect = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3]| {
+            rendered(window, scales).unwrap_or([None; 3])
         };
         let all = || {
             [
