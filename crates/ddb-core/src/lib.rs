@@ -510,6 +510,11 @@ pub trait Control: Send + Sync {
             "checked playlist selection is unavailable",
         ))
     }
+    /// Read-only eligibility for a playlist's context menu. This is not an
+    /// authorization; recheck the exact rows and revision when invoked.
+    fn can_edit_playback_queue(&self, _tab: PlaylistId, _expected_revision: u64) -> bool {
+        false
+    }
     /// Apply a playback queue action to exact visible rows of the active
     /// ordinary playlist. The caller supplies distinct EntryIds in captured
     /// view order. Repeated actions may queue the same occurrence again.

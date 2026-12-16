@@ -622,6 +622,25 @@ impl State {
             .collect()
     }
 
+    fn checked_playback_queue_tab(&self, id: PlaylistId, revision: u64) -> io::Result<&Tab> {
+        if self.active != id {
+            return Err(bad(
+                "the active playlist changed; open its queue action again",
+            ));
+        }
+        let tab = self
+            .tabs
+            .get(&id)
+            .filter(|tab| tab.data.revision == revision)
+            .ok_or_else(|| bad("playlist changed; open its queue action again"))?;
+        if tab.smart.is_some() {
+            return Err(bad(
+                "playback queue actions are unavailable for a dynamic playlist",
+            ));
+        }
+        Ok(tab)
+    }
+
     fn editable(&self, id: PlaylistId) -> io::Result<&Tab> {
         let tab = self
             .tabs
@@ -3085,6 +3104,14 @@ impl Control for Player {
         Ok(())
     }
 
+    fn can_edit_playback_queue(&self, tab: PlaylistId, expected_revision: u64) -> bool {
+        let state = self.lock();
+        !state.closed
+            && state
+                .checked_playback_queue_tab(tab, expected_revision)
+                .is_ok()
+    }
+
     fn edit_playback_queue(
         &self,
         tab: PlaylistId,
@@ -3097,21 +3124,7 @@ impl Control for Player {
         }
         let mut state = self.lock();
         Self::ensure_open(&state)?;
-        if state.active != tab {
-            return Err(bad(
-                "the active playlist changed; open its queue action again",
-            ));
-        }
-        let target = state
-            .tabs
-            .get(&tab)
-            .filter(|tab| tab.data.revision == expected_revision)
-            .ok_or_else(|| bad("playlist changed; open its queue action again"))?;
-        if target.smart.is_some() {
-            return Err(bad(
-                "playback queue actions are unavailable for a dynamic playlist",
-            ));
-        }
+        let target = state.checked_playback_queue_tab(tab, expected_revision)?;
         if visible.len() > target.data.entries.len() {
             return Err(bad("a queued row no longer belongs to this playlist"));
         }
@@ -3996,6 +4009,9 @@ mod tests {
         })?;
         let baseline = control.snapshot();
         let revision = baseline.tabs[1].revision;
+        assert!(control.can_edit_playback_queue(tab, revision));
+        assert!(!control.can_edit_playback_queue(other, other_revision));
+        assert!(!control.can_edit_playback_queue(tab, revision.wrapping_add(1)));
         let history = player.history();
         let undo = player.lock().undo.len();
 
@@ -4099,6 +4115,7 @@ mod tests {
         player.refresh_smart_tab(&token, 1, &[Arc::new(track)])?;
         let dynamic = control.snapshot();
         let view = dynamic.tabs.iter().find(|tab| tab.id == smart).unwrap();
+        assert!(!control.can_edit_playback_queue(smart, view.revision));
         assert!(control
             .edit_playback_queue(smart, view.revision, &[view.entries[0].id], PlayLater)
             .is_err());
