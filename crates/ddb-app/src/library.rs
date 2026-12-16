@@ -255,6 +255,16 @@ impl MediaLibrary {
         }
         let mut custom = None;
         let tracks = match selection.key {
+            LibraryGroupKey::CustomFolder { scope, node } => {
+                return self.select_custom_folder(
+                    player,
+                    &index,
+                    scope,
+                    *node,
+                    &selection.filter,
+                    play,
+                );
+            }
             LibraryGroupKey::Stock { scope, node } => {
                 return self.select_stock(player, &index, scope, *node, &selection.filter, play);
             }

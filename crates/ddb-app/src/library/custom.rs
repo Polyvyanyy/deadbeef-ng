@@ -1,18 +1,22 @@
 //! Profile persistence and exact request scopes for custom library trees.
-use super::{lock, stock, MediaLibrary};
+mod recipe;
+
+use super::{folders::FolderPath, lock, stock, MediaLibrary};
 use ddb_core::{
     config::Preferences,
     tf::{Context, ContextInput, Program},
+    Player,
 };
 use ddb_gtk4::files::{
-    LibraryCustomEdit as Edit, LibraryCustomPreset as UiPreset, LibraryPresetKey as UiKey,
+    LibraryCustomEdit as Edit, LibraryCustomFolderScope as Scope, LibraryCustomPreset as UiPreset,
+    LibraryCustomTree as UiTree, LibraryFolderTrack, LibraryGroupKey, LibraryPresetKey as UiKey,
     LibraryPresetNode as UiNode, LibraryViewPreset as View,
 };
 use ddb_medialib::{
-    CustomKey, CustomPath, CustomPreset, CustomPresets, CustomQuery, Library, MAX_CUSTOM_LEVELS,
-    MAX_CUSTOM_PAGE, MAX_CUSTOM_PRESETS,
+    CustomKey, CustomPath, CustomPreset, CustomQuery, Library, MAX_CUSTOM_PAGE, MAX_CUSTOM_PRESETS,
 };
-use ddb_plugin_api::Track;
+use ddb_plugin_api::{Track, TrackKey};
+use recipe::{FolderPlan, Recipe, ORDINARY_VERSION, STRUCTURAL_VERSION};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -24,33 +28,25 @@ use std::{
 const COMPONENT: &str = "medialib";
 const CATALOG: &str = "custom_query_presets";
 const VIEW: &str = "tree_preset";
-const VERSION: u64 = 1;
 
 #[derive(Clone)]
 pub(super) struct Record {
     id: u64,
     generation: u64,
-    definition: CustomPreset,
-    programs: Arc<[Program]>,
+    name: String,
+    recipe: Recipe,
 }
 
 impl Record {
-    fn new(
-        id: u64,
-        generation: u64,
-        name: impl Into<String>,
-        expressions: Vec<String>,
-    ) -> io::Result<Self> {
+    fn new(id: u64, generation: u64, name: String, recipe: Recipe) -> io::Result<Self> {
         if id == 0 || generation == 0 {
             return Err(invalid("Invalid library query preset identity"));
         }
-        let definition = CustomPreset::new(name, expressions)?;
-        let programs = compile(&definition)?;
         Ok(Self {
             id,
             generation,
-            definition,
-            programs: programs.into(),
+            name,
+            recipe,
         })
     }
 
@@ -58,22 +54,35 @@ impl Record {
         UiPreset {
             id: self.id,
             generation: self.generation,
-            name: self.definition.name().into(),
-            expressions: self.definition.expressions().to_vec(),
+            name: self.name.clone(),
+            expressions: self.recipe.expressions(),
+            tree: if self.recipe.wire_kind().is_some() {
+                UiTree::FolderTree
+            } else {
+                UiTree::TitleFormat
+            },
         }
     }
 
     fn wire(&self) -> Value {
-        json!({
+        let mut row = json!({
             "id": self.id,
             "generation": self.generation,
-            "name": self.definition.name(),
-            "expressions": self.definition.expressions(),
-        })
+            "name": self.name,
+        });
+        if let Some(kind) = self.recipe.wire_kind() {
+            row["kind"] = kind.into();
+        }
+        if !matches!(self.recipe, Recipe::NativeFolder) {
+            row["expressions"] = self.recipe.expressions().into();
+        }
+        row
     }
 
-    fn render(&self, level: usize, track: &Track) -> io::Result<Option<String>> {
-        render_level(&self.programs, level, track)
+    fn same_definition(&self, expected: &Self) -> bool {
+        self.name == expected.name
+            && self.recipe.wire_kind() == expected.recipe.wire_kind()
+            && self.recipe.expressions() == expected.recipe.expressions()
     }
 }
 
@@ -91,6 +100,7 @@ pub(super) struct CustomCache {
 }
 
 struct Catalog {
+    version: u64,
     next_id: u64,
     rows: Vec<Record>,
 }
@@ -99,14 +109,17 @@ impl Catalog {
     fn load(prefs: &Preferences) -> io::Result<Self> {
         let Some(value) = item(prefs, CATALOG) else {
             return Ok(Self {
+                version: ORDINARY_VERSION,
                 next_id: 1,
                 rows: Vec::new(),
             });
         };
         let malformed = || invalid("Invalid saved library query presets");
-        if value.get("version").and_then(Value::as_u64) != Some(VERSION) {
-            return Err(malformed());
-        }
+        let version = value
+            .get("version")
+            .and_then(Value::as_u64)
+            .filter(|&version| version == ORDINARY_VERSION || version == STRUCTURAL_VERSION)
+            .ok_or_else(malformed)?;
         let next_id = value
             .get("next_id")
             .and_then(Value::as_u64)
@@ -134,23 +147,27 @@ impl Catalog {
                     .get("name")
                     .and_then(Value::as_str)
                     .ok_or_else(malformed)?;
-                let expressions = row
-                    .get("expressions")
-                    .and_then(Value::as_array)
-                    .filter(|values| values.len() <= MAX_CUSTOM_LEVELS)
-                    .ok_or_else(malformed)?
-                    .iter()
-                    .map(|value| value.as_str().map(str::to_owned).ok_or_else(malformed))
-                    .collect::<io::Result<Vec<_>>>()?;
-                Record::new(id, generation, name, expressions)
+                let recipe = Recipe::load(name, row, version)?;
+                Record::new(id, generation, name.into(), recipe)
             })
             .collect::<io::Result<Vec<_>>>()?;
         Self::check_definitions(&rows)?;
-        Ok(Self { next_id, rows })
+        Ok(Self {
+            version,
+            next_id,
+            rows,
+        })
     }
 
     fn check_definitions(rows: &[Record]) -> io::Result<()> {
-        CustomPresets::new(rows.iter().map(|row| row.definition.clone()).collect()).map(|_| ())
+        let mut names = HashSet::new();
+        if rows
+            .iter()
+            .any(|row| !names.insert(row.name.to_ascii_lowercase()))
+        {
+            return Err(invalid("Duplicate library query preset name"));
+        }
+        Ok(())
     }
 
     fn inventory(&self) -> Vec<UiPreset> {
@@ -168,7 +185,7 @@ impl Catalog {
             .ok_or_else(stale)
     }
 
-    fn append(&mut self, name: String, expressions: Vec<String>) -> io::Result<()> {
+    fn append(&mut self, name: String, recipe: Recipe) -> io::Result<()> {
         if self.rows.len() >= MAX_CUSTOM_PRESETS {
             return Err(invalid("Too many custom library query presets"));
         }
@@ -176,15 +193,24 @@ impl Catalog {
             .next_id
             .checked_add(1)
             .ok_or_else(|| invalid("Library query preset identifiers are exhausted"))?;
-        self.rows
-            .push(Record::new(self.next_id, 1, name, expressions)?);
+        self.promote(&recipe);
+        self.rows.push(Record::new(self.next_id, 1, name, recipe)?);
         self.next_id = next;
         Ok(())
     }
 
+    fn promote(&mut self, recipe: &Recipe) {
+        if recipe.wire_kind().is_some() {
+            self.version = STRUCTURAL_VERSION;
+        }
+    }
+
     fn apply(&mut self, edit: Edit) -> io::Result<bool> {
         match edit {
-            Edit::Add { name, expressions } => self.append(name, expressions)?,
+            Edit::Add { name, expressions } => {
+                let recipe = Recipe::from_editor(&name, expressions)?;
+                self.append(name, recipe)?;
+            }
             Edit::Replace {
                 id,
                 generation,
@@ -193,15 +219,20 @@ impl Catalog {
             } => {
                 let index = self.exact(id, generation)?;
                 let original = &self.rows[index];
-                if original.definition.name() == name.as_str()
-                    && original.definition.expressions() == expressions.as_slice()
-                {
+                let same_recipe = original.recipe.expressions() == expressions;
+                if original.name == name && same_recipe {
                     return Ok(false);
                 }
                 let next = generation
                     .checked_add(1)
                     .ok_or_else(|| invalid("Library query preset generation is exhausted"))?;
-                self.rows[index] = Record::new(id, next, name, expressions)?;
+                let recipe = if same_recipe {
+                    original.recipe.renamed(&name)?
+                } else {
+                    Recipe::from_editor(&name, expressions)?
+                };
+                self.promote(&recipe);
+                self.rows[index] = Record::new(id, next, name, recipe)?;
             }
             Edit::Copy {
                 id,
@@ -209,7 +240,8 @@ impl Catalog {
                 name,
             } => {
                 let index = self.exact(id, generation)?;
-                self.append(name, self.rows[index].definition.expressions().to_vec())?;
+                let recipe = self.rows[index].recipe.renamed(&name)?;
+                self.append(name, recipe)?;
             }
             Edit::Remove { id, generation } => {
                 let index = self.exact(id, generation)?;
@@ -240,7 +272,7 @@ impl Catalog {
             Some(COMPONENT),
             CATALOG,
             json!({
-                "version": VERSION,
+                "version": self.version,
                 "next_id": self.next_id,
                 "presets": self.rows.iter().map(Record::wire).collect::<Vec<_>>(),
             }),
@@ -379,7 +411,7 @@ pub(super) fn custom_names(prefs: &Preferences) -> io::Result<Vec<String>> {
     Ok(Catalog::load(prefs)?
         .rows
         .into_iter()
-        .map(|row| row.definition.name().into())
+        .map(|row| row.name)
         .collect())
 }
 
@@ -397,7 +429,7 @@ fn check_stock_names(prefs: &Preferences, catalog: &Catalog) -> io::Result<()> {
         stock
             .rows()
             .iter()
-            .any(|stock| stock.visible && stock.name.eq_ignore_ascii_case(row.definition.name()))
+            .any(|stock| stock.visible && stock.name.eq_ignore_ascii_case(&row.name))
     }) {
         return Err(invalid("Duplicate library query preset name"));
     }
@@ -407,10 +439,12 @@ fn check_stock_names(prefs: &Preferences, catalog: &Catalog) -> io::Result<()> {
 pub(super) fn append_custom_duplicate(
     prefs: &mut Preferences,
     name: String,
-    expressions: Vec<String>,
+    stock_recipe: &stock::Recipe,
 ) -> io::Result<()> {
     let mut catalog = Catalog::load(prefs)?;
-    catalog.apply(Edit::Add { name, expressions })?;
+    let recipe = Recipe::from_stock(&name, stock_recipe)?;
+    catalog.append(name, recipe)?;
+    Catalog::check_definitions(&catalog.rows)?;
     check_stock_names(prefs, &catalog)?;
     catalog.store(prefs)
 }
@@ -469,7 +503,7 @@ impl MediaLibrary {
     ) -> io::Result<T> {
         let _guard = lock(&self.custom_access);
         let record = self.custom_record(expected.id, Some(expected.generation))?;
-        if record.definition != expected.definition {
+        if !record.same_definition(expected) {
             return Err(stale());
         }
         run()
@@ -487,13 +521,14 @@ impl MediaLibrary {
             self.custom_record(id, generation)?
         };
         let owner = QueryOwner::Custom(record.id);
+        let (definition, programs) = record.recipe.title_plan()?;
         if let Some(query) =
-            self.cached_custom_tree(index, owner, record.generation, &record.definition, filter)
+            self.cached_custom_tree(index, owner, record.generation, definition, filter)
         {
             return Ok((record, query));
         }
-        let query = Arc::new(index.query_custom(&record.definition, filter, |ix, track| {
-            record.render(ix, track)
+        let query = Arc::new(index.query_custom(definition, filter, |ix, track| {
+            render_level(programs, ix, track)
         })?);
         self.with_current_index(index, || {
             self.with_custom_record(&record, || {
@@ -538,6 +573,80 @@ impl MediaLibrary {
             generation,
             query,
         });
+    }
+
+    fn custom_folder_record(&self, scope: Scope) -> io::Result<Record> {
+        let _guard = lock(&self.custom_access);
+        let record = self.custom_record(scope.id, Some(scope.generation))?;
+        record.recipe.folder_plan()?;
+        Ok(record)
+    }
+
+    pub(crate) fn custom_folder_tracks(
+        &self,
+        scope: Scope,
+        root: &Path,
+        path: &Path,
+        filter: &str,
+        revision: u64,
+        offset: usize,
+    ) -> io::Result<(u64, Vec<LibraryFolderTrack>)> {
+        let record = self.custom_folder_record(scope)?;
+        let index = self.index();
+        if index.revision() != revision {
+            return Err(super::presets::library_changed());
+        }
+        let folder = FolderPath { root, path, filter };
+        let tracks = match record.recipe.folder_plan()? {
+            FolderPlan::Native => self.folder_tracks(root, path, filter, revision, offset)?.1,
+            FolderPlan::Formatted(format) => {
+                self.formatted_folder_tracks(&index, folder, format, offset)?
+            }
+        };
+        self.with_folder_scope(folder, || {
+            self.with_current_index(&index, || {
+                self.with_custom_record(&record, || Ok((revision, tracks)))
+            })
+        })
+    }
+
+    pub(super) fn select_custom_folder(
+        &self,
+        player: &Player,
+        index: &Arc<Library>,
+        scope: Scope,
+        node: LibraryGroupKey,
+        filter: &str,
+        play: bool,
+    ) -> io::Result<()> {
+        let record = self.custom_folder_record(scope)?;
+        let (root, path, track): (_, _, Option<TrackKey>) = match node {
+            LibraryGroupKey::Folder { root, path } => (root, path, None),
+            LibraryGroupKey::FolderTrack { root, path, track } => (root, path, Some(track)),
+            _ => return Err(invalid("This row is not part of the custom folder recipe")),
+        };
+        let folder = FolderPath {
+            root: &root,
+            path: &path,
+            filter,
+        };
+        let tracks = match (record.recipe.folder_plan()?, track) {
+            (FolderPlan::Native, None) => self.select_folder(index, &root, &path, filter)?,
+            (FolderPlan::Native, Some(track)) => {
+                self.select_folder_track(index, &root, &path, filter, &track)?
+            }
+            (FolderPlan::Formatted(format), None) => {
+                self.select_formatted_folder(index, folder, format)?
+            }
+            (FolderPlan::Formatted(format), Some(track)) => {
+                self.select_formatted_leaf(index, folder, format, &track)?
+            }
+        };
+        self.with_folder_scope(folder, || {
+            self.with_current_index(index, || {
+                self.with_custom_record(&record, || self.publish_selection(player, tracks, play))
+            })
+        })
     }
 
     pub(super) fn custom_children(
@@ -758,6 +867,84 @@ mod tests {
     }
 
     #[test]
+    fn structural_duplicates_upgrade_once_and_keep_v1_title_rows_unchanged() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preferences.json");
+        let title = edit_catalog(&path, add("Normal", &["%artist%", "%title%"]))?.remove(0);
+        let original = Preferences::load(&path)?;
+        let original_catalog = item(&original, CATALOG).unwrap();
+        assert_eq!(original_catalog["version"], ORDINARY_VERSION);
+        assert_eq!(title.tree, UiTree::TitleFormat);
+
+        let mut prefs = original.clone();
+        append_custom_duplicate(
+            &mut prefs,
+            "Native folder copy".into(),
+            &stock::Recipe::NativeDefault(stock::Slot::Folders),
+        )?;
+        let formatted = stock::Recipe::checked(vec![
+            stock::FOLDER_MARKER.into(),
+            "%tracknumber%".into(),
+            "%title%".into(),
+        ])?;
+        append_custom_duplicate(&mut prefs, "Formatted folder copy".into(), &formatted)?;
+        let updated = item(&prefs, CATALOG).unwrap();
+        assert_eq!(updated["version"], STRUCTURAL_VERSION);
+        assert_eq!(updated["presets"][0], original_catalog["presets"][0]);
+        assert!(updated["presets"][1].get("expressions").is_none());
+        assert_eq!(
+            updated["presets"][2]["expressions"],
+            json!(formatted.expressions())
+        );
+        prefs.save(&path)?;
+
+        let inventory = Catalog::load(&Preferences::load(&path)?)?.inventory();
+        assert_eq!(inventory[0], title);
+        assert_eq!(inventory[1].tree, UiTree::FolderTree);
+        assert_eq!(inventory[2].tree, UiTree::FolderTree);
+        assert_eq!(inventory[2].expressions, formatted.expressions());
+        let copied = edit_catalog(
+            &path,
+            Edit::Copy {
+                id: inventory[1].id,
+                generation: inventory[1].generation,
+                name: "Second native copy".into(),
+            },
+        )?;
+        let copied = copied.last().unwrap();
+        let after = Preferences::load(&path)?;
+        assert!(matches!(
+            Catalog::load(&after)?
+                .get(copied.id)?
+                .recipe
+                .folder_plan()?,
+            FolderPlan::Native
+        ));
+        let kept = edit_catalog(
+            &path,
+            Edit::Reset {
+                expected: Catalog::load(&after)?
+                    .rows
+                    .iter()
+                    .map(|row| (row.id, row.generation))
+                    .collect(),
+            },
+        )?;
+        assert!(kept.is_empty());
+        let cleared = Preferences::load(&path)?;
+        assert_eq!(
+            item(&cleared, CATALOG).unwrap()["version"],
+            STRUCTURAL_VERSION
+        );
+        let next = edit_catalog(&path, add("New after reset", &["%title%"]))?.remove(0);
+        assert_eq!(
+            (next.id, next.generation, next.tree),
+            (5, 1, UiTree::TitleFormat)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_definitions_and_generation_overflow_do_not_mutate_the_profile() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("preferences.json");
@@ -794,15 +981,14 @@ mod tests {
         assert_eq!(save_view(&path, View::Genres)?, View::Genres);
         assert_eq!(usable_view(&Preferences::load(&path)?), View::Genres);
 
-        let missing_or_literal = Record::new(
-            1,
-            1,
+        let missing_or_literal = Recipe::from_editor(
             "Labels",
             vec!["%nonexistent_library_fixture_tag%".into(), "'<?>'".into()],
         )?;
+        let (_, programs) = missing_or_literal.title_plan()?;
         let track = ddb_playlist::uri_track("/synthetic/row.flac");
-        assert_eq!(missing_or_literal.render(0, &track)?, None);
-        assert_eq!(missing_or_literal.render(1, &track)?, Some("<?>".into()));
+        assert_eq!(render_level(programs, 0, &track)?, None);
+        assert_eq!(render_level(programs, 1, &track)?, Some("<?>".into()));
         assert!(decode_key(UiKey::Custom {
             generation: 0,
             parts: vec![],

@@ -23,8 +23,8 @@ const COMPONENT: &str = "medialib";
 const CATALOG: &str = "stock_query_overlays";
 const ACTIVE_VIEW: &str = "tree_preset";
 const VERSION: u64 = 1;
-const FOLDER_MARKER: &str = "%folder_tree%";
-const FOLDER_DEFAULT_LEAF: &str = "[%tracknumber%. ]%title%";
+pub(super) const FOLDER_MARKER: &str = "%folder_tree%";
+pub(super) const FOLDER_DEFAULT_LEAF: &str = "[%tracknumber%. ]%title%";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Slot {
@@ -81,7 +81,7 @@ impl Slot {
         }
     }
 
-    fn template(self) -> Vec<String> {
+    pub(super) fn template(self) -> Vec<String> {
         // These are recipes for editing. An untouched preset keeps the native
         // indexed tree instead of being implicitly recompiled as a custom tree.
         let album = [
@@ -113,7 +113,7 @@ pub(super) enum Recipe {
 }
 
 impl Recipe {
-    fn checked(expressions: Vec<String>) -> io::Result<Self> {
+    pub(super) fn checked(expressions: Vec<String>) -> io::Result<Self> {
         if expressions.is_empty() || expressions.len() > MAX_CUSTOM_LEVELS {
             return Err(invalid("Invalid library query level count"));
         }
@@ -580,13 +580,6 @@ fn slot(view: View) -> io::Result<Slot> {
     Slot::from_view(view).ok_or_else(|| invalid("This is not a shipped library preset"))
 }
 
-fn unavailable_folder_duplicate() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Folder-tree presets cannot be copied to the custom title-format catalog",
-    )
-}
-
 fn ui_catalog(catalog: &Catalog) -> UiCatalog {
     UiCatalog {
         revision: catalog.revision,
@@ -653,14 +646,8 @@ fn edit_prefs(path: &Path, revision: u64, edit: UiEdit) -> io::Result<UiCatalog>
             name,
         } => {
             let draft = saved.duplicate(revision, slot(view)?, generation, name)?;
-            if matches!(
-                draft.recipe,
-                Recipe::FolderTree(_) | Recipe::NativeDefault(Slot::Folders)
-            ) {
-                return Err(unavailable_folder_duplicate());
-            }
             let mut next = previous.clone();
-            custom::append_custom_duplicate(&mut next, draft.name, draft.recipe.expressions())?;
+            custom::append_custom_duplicate(&mut next, draft.name, &draft.recipe)?;
             custom::save_checked(path, &previous, &next)?;
             return Ok(ui_catalog(&saved));
         }

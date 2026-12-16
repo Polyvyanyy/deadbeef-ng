@@ -945,6 +945,23 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .map(FileReply::LibraryCustomPresets);
                 }
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryCustomFolderTracks {
+                    scope,
+                    root,
+                    path,
+                    filter,
+                    revision,
+                    offset,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    let (revision, tracks) =
+                        library.custom_folder_tracks(scope, &root, &path, &filter, revision, offset)?;
+                    return Ok(FileReply::LibraryFolderTracks { revision, tracks });
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryStockCatalog => {
                     let library = self
                         .library
@@ -1072,6 +1089,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryGroups { .. }
                 | FileRequest::LibraryCustomPresets
                 | FileRequest::LibraryCustomEdit(_)
+                | FileRequest::LibraryCustomFolderTracks { .. }
                 | FileRequest::LibraryStockCatalog
                 | FileRequest::LibraryStockEdit { .. }
                 | FileRequest::LibraryStockChildren { .. }

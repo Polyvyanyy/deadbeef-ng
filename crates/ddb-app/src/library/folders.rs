@@ -384,8 +384,8 @@ mod tests {
     use super::*;
     use ddb_core::{config::Paths, Control, Player};
     use ddb_gtk4::files::{
-        LibraryGroupKey, LibrarySelection, LibraryStockEdit, LibraryStockScope, LibraryStockTree,
-        LibraryViewPreset,
+        LibraryCustomEdit, LibraryCustomFolderScope, LibraryCustomTree, LibraryGroupKey,
+        LibrarySelection, LibraryStockEdit, LibraryStockScope, LibraryStockTree, LibraryViewPreset,
     };
     use ddb_plugin_api::TrackRange;
     use std::sync::{atomic::AtomicU64, Mutex};
@@ -570,6 +570,50 @@ mod tests {
             edited[1].key
         );
 
+        library.edit_stock_catalog(
+            catalog.revision,
+            LibraryStockEdit::Duplicate {
+                view,
+                generation: scope.generation,
+                name: "Edited folders duplicate".into(),
+            },
+        )?;
+        let duplicate = library.custom_presets()?.remove(0);
+        assert_eq!(duplicate.tree, LibraryCustomTree::FolderTree);
+        let duplicate_scope = LibraryCustomFolderScope {
+            id: duplicate.id,
+            generation: duplicate.generation,
+        };
+        assert_eq!(
+            library
+                .custom_folder_tracks(duplicate_scope, &root, &folder, filter, revision, 0)?
+                .1,
+            edited,
+        );
+        assert_eq!(
+            library
+                .custom_folder_tracks(duplicate_scope, &root, &folder, filter, revision, 1)?
+                .1,
+            edited[1..],
+        );
+        let duplicate_selection = LibrarySelection {
+            revision,
+            filter: filter.into(),
+            key: LibraryGroupKey::CustomFolder {
+                scope: duplicate_scope,
+                node: Box::new(LibraryGroupKey::FolderTrack {
+                    root: root.clone(),
+                    path: folder.clone(),
+                    track: edited[0].key.clone(),
+                }),
+            },
+        };
+        library.select(&player, duplicate_selection.clone(), false)?;
+        assert_eq!(
+            player.snapshot().tabs[1].entries[0].track.key,
+            edited[0].key
+        );
+
         let catalog = library.edit_stock_catalog(
             catalog.revision,
             LibraryStockEdit::RestoreDefault {
@@ -590,6 +634,54 @@ mod tests {
             .stock_folder_tracks(fresh_scope, &root, &folder, filter, revision, 0)?
             .1;
         assert_eq!(default, tracks);
+
+        // Stock Restore must not change either the typed snapshot or page
+        // ordering of the independent structural copy.
+        assert_eq!(
+            library
+                .custom_folder_tracks(duplicate_scope, &root, &folder, filter, revision, 0)?
+                .1,
+            edited,
+        );
+        library.edit_custom_presets(LibraryCustomEdit::Replace {
+            id: duplicate.id,
+            generation: duplicate.generation,
+            name: "Renamed folder copy".into(),
+            expressions: duplicate.expressions,
+        })?;
+        let mut stale = duplicate_selection;
+        stale.filter = "missing".into();
+        assert!(library.select(&player, stale.clone(), true).is_err());
+        stale.filter = filter.into();
+        assert!(library.select(&player, stale, true).is_err());
+        assert!(player.snapshot().playing.is_none());
+
+        library.edit_stock_catalog(
+            catalog.revision,
+            LibraryStockEdit::Duplicate {
+                view,
+                generation: restored.generation,
+                name: "Native folder duplicate".into(),
+            },
+        )?;
+        let native = library.custom_presets()?.remove(1);
+        assert_eq!(native.tree, LibraryCustomTree::FolderTree);
+        assert_eq!(
+            library
+                .custom_folder_tracks(
+                    LibraryCustomFolderScope {
+                        id: native.id,
+                        generation: native.generation
+                    },
+                    &root,
+                    &folder,
+                    filter,
+                    revision,
+                    0,
+                )?
+                .1,
+            default,
+        );
         Ok(())
     }
 
