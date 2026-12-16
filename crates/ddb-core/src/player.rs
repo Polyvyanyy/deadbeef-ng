@@ -2772,6 +2772,59 @@ impl Control for Player {
             .then_some(focus)
     }
 
+    fn replace_playlist_marks(
+        &self,
+        tab: PlaylistId,
+        revision: u64,
+        expected: &[EntryId],
+        marks: &[EntryId],
+    ) -> io::Result<()> {
+        if expected.len() > MAX_EXPLICIT_PLAYLIST_MARKS || marks.len() > MAX_EXPLICIT_PLAYLIST_MARKS
+        {
+            return Err(bad("too many explicit playlist marks"));
+        }
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if state.active != tab {
+            return Err(bad(
+                "the active playlist changed; select its current rows again",
+            ));
+        }
+        // Marking a row is view state, not a playlist edit. Locked and
+        // dynamic playlists are eligible for the same exact-view check.
+        let tab = state
+            .tabs
+            .get_mut(&tab)
+            .filter(|tab| tab.data.revision == revision && tab.data.selected.as_ref() == expected)
+            .ok_or_else(|| bad("playlist rows or marks changed; select the current rows again"))?;
+        if expected == marks {
+            return Ok(());
+        }
+
+        let mut wanted: HashSet<_> = marks.iter().copied().collect();
+        if wanted.len() != marks.len() {
+            return Err(bad("duplicate occurrence in playlist marks"));
+        }
+        let mut selected = Vec::with_capacity(wanted.len());
+        for row in tab.data.entries.iter() {
+            if wanted.is_empty() {
+                break;
+            }
+            if wanted.remove(&row.id) {
+                selected.push(row.id);
+            }
+        }
+        if !wanted.is_empty() {
+            return Err(bad("playlist mark does not belong to the active playlist"));
+        }
+        if selected.as_slice() != expected {
+            tab.data.selected = selected.into();
+            state.startup_focus = None;
+            state.changed();
+        }
+        Ok(())
+    }
+
     fn playlist_viewport(
         &self,
         tab: PlaylistId,
@@ -2822,6 +2875,137 @@ impl Control for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_marks_do_not_change_transport_or_undo() -> io::Result<()> {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = control.snapshot().active.unwrap();
+        let ids = insert_named(&player, tab, &["same.flac", "same.flac", "third.flac"]);
+        let other = player.create_tab("Other")?;
+        let foreign = insert_named(&player, other, &["same.flac"])[0];
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[0], ids[2]],
+        })?;
+        player.enqueue(&[foreign, ids[1]])?;
+        player.apply(Command::PlayEntry(ids[0]))?;
+
+        let focus = SessionFocus { tab, entry: ids[0] };
+        player.lock().startup_focus = Some(focus);
+        let before = control.snapshot();
+        let revision = before.tabs[0].revision;
+        let expected = before.tabs[0].selected.as_ref();
+        assert_eq!(expected, &[ids[0], ids[2]]);
+        let undo_sizes = {
+            let state = player.lock();
+            (state.undo.len(), state.redo.len())
+        };
+        let events = control.subscribe(8);
+        for (scope, stamp, read, write) in [
+            (other, before.tabs[1].revision, &[][..], &[foreign][..]),
+            (tab, revision.wrapping_add(1), expected, &[ids[1]][..]),
+            (tab, revision, &[ids[2], ids[0]][..], &[ids[1]][..]),
+            (tab, revision, &[ids[0], ids[0]][..], &[ids[1]][..]),
+            (tab, revision, expected, &[ids[1], ids[1]][..]),
+            (tab, revision, expected, &[ids[1], foreign][..]),
+        ] {
+            assert!(control
+                .replace_playlist_marks(scope, stamp, read, write)
+                .is_err());
+        }
+        control.replace_playlist_marks(tab, revision, expected, &[ids[2], ids[0]])?;
+        assert_eq!(control.snapshot(), before);
+        assert_eq!(control.startup_focus(), Some(focus));
+        assert!(events.try_recv().is_err());
+
+        control.replace_playlist_marks(tab, revision, expected, &[ids[1], ids[0]])?;
+        let mut wanted = before.as_ref().clone();
+        wanted.version = wanted.version.wrapping_add(1);
+        let mut tabs = wanted.tabs.to_vec();
+        tabs[0].selected = vec![ids[0], ids[1]].into();
+        wanted.tabs = tabs.into();
+        assert_eq!(control.snapshot().as_ref(), &wanted);
+        // The focused row is still among the marks. A real edit must clear
+        // the one-shot token, not merely hide it until the row is reselected.
+        assert!(control.startup_focus().is_none());
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::Changed {
+                version: wanted.version
+            }
+        );
+        assert!(events.try_recv().is_err());
+        assert!(control
+            .replace_playlist_marks(tab, revision, expected, &[])
+            .is_err());
+        let state = player.lock();
+        assert_eq!((state.undo.len(), state.redo.len()), undo_sizes);
+        assert_eq!(state.startup_focus, None);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_marks_are_bounded_and_persist_for_locked_and_smart_tabs() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = control.snapshot().active.unwrap();
+        let tracks = (0..=MAX_EXPLICIT_PLAYLIST_MARKS)
+            .map(|n| ddb_playlist::uri_track(format!("/test/tape-{n}.flac")))
+            .collect();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks,
+        })?;
+        player.set_playlist_rules(tab, true, false)?;
+        let before = control.snapshot();
+        let revision = before.tabs[0].revision;
+        let ids: Vec<_> = before.tabs[0].entries.iter().map(|row| row.id).collect();
+        assert!(control
+            .replace_playlist_marks(tab, revision, &[], &ids)
+            .is_err());
+        assert!(control
+            .replace_playlist_marks(tab, revision, &ids, &[])
+            .is_err());
+        let locked_marks = &ids[..MAX_EXPLICIT_PLAYLIST_MARKS];
+        control.replace_playlist_marks(tab, revision, &[], locked_marks)?;
+        assert_eq!(control.snapshot().tabs[0].revision, revision);
+        assert_eq!(control.snapshot().tabs[0].selected.as_ref(), locked_marks);
+
+        let smart = player.create_smart_tab(crate::smart_playlist::Definition::new(
+            "Jazz",
+            r#"genre HAS "Jazz""#,
+        )?)?;
+        let token = player.smart_tab(smart).unwrap().token;
+        let mut track = ddb_playlist::uri_track("/test/jazz.flac");
+        track.tags.insert("genre".into(), vec!["Jazz".into()]);
+        player.refresh_smart_tab(&token, 1, &[Arc::new(track)])?;
+        let snap = control.snapshot();
+        let smart_tab = snap.tabs.iter().find(|row| row.id == smart).unwrap();
+        let marked = smart_tab.entries[0].id;
+        control.replace_playlist_marks(smart, smart_tab.revision, &[], &[marked])?;
+        player.save_session(&path)?;
+
+        let restored = Player::load_session(&path)?;
+        let snap = restored.snapshot();
+        assert_eq!(snap.active, Some(smart));
+        assert_eq!(snap.tabs[0].selected.as_ref(), locked_marks);
+        assert_eq!(
+            snap.tabs
+                .iter()
+                .find(|row| row.id == smart)
+                .unwrap()
+                .selected
+                .as_ref(),
+            &[marked],
+        );
+        assert_eq!(snap.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(snap.queue.as_ref(), &[]);
+        Ok(())
+    }
 
     #[test]
     fn checked_header_sort_accepts_only_the_active_revision_and_reports_noops() -> io::Result<()> {

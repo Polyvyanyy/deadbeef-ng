@@ -101,6 +101,9 @@ pub enum PlaylistSort {
 /// Upper bound for explicit occurrence IDs in a playlist membership edit.
 pub const MAX_PLAYLIST_SELECTION_MARKS: usize = 1_000_000;
 
+/// Upper bound for both sides of a checked explicit view-mark transaction.
+pub const MAX_EXPLICIT_PLAYLIST_MARKS: usize = 128;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaylistSelectionDisposition {
     RemoveMarked,
@@ -357,6 +360,23 @@ pub trait Control: Send + Sync {
     /// ready. Never overrides explicit marks or starts or resumes playback.
     fn startup_focus(&self) -> Option<SessionFocus> {
         None
+    }
+    /// Replace explicit view marks only if this is still the active tab at
+    /// the observed structural revision and its ordered marks equal
+    /// `expected`. That slice comes unchanged from the caller's snapshot;
+    /// new marks may be unordered, but may not repeat or name foreign rows.
+    /// A no-op keeps the current selection and emits no change notification.
+    fn replace_playlist_marks(
+        &self,
+        _tab: PlaylistId,
+        _revision: u64,
+        _expected: &[EntryId],
+        _marks: &[EntryId],
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "checked playlist selection is unavailable",
+        ))
     }
     /// A saved viewport for the exact live playlist revision. This does not
     /// change marks or focus; a one-shot startup focus takes precedence.
