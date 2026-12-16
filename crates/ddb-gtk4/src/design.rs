@@ -1026,6 +1026,7 @@ pub(crate) fn surface(
         window,
         notice,
         view.player.clone(),
+        view.files.clone(),
         move |operation| {
             let view = mark_edit.upgrade().ok_or("The playlist has closed.")?;
             let snapshot = view.player.snapshot();

@@ -1,4 +1,6 @@
 //! Edit menu commands act on the displayed playlist, not on file-manager selection.
+#[path = "custom_sort.rs"]
+mod custom_sort;
 use crate::{chrome, playlist::SelectionEdit};
 use ddb_core::{
     Command, Control, PlaylistSelectionDisposition, PlaylistSort, SortDirection, TabSnapshot,
@@ -70,6 +72,7 @@ pub(crate) fn append_sort(parent: &gio::Menu) {
     for (caption, action) in [
         ("Date", "win.sort-playlist-date"),
         ("Random", "win.sort-playlist-random"),
+        ("Custom…", "win.sort-playlist-custom"),
     ] {
         options.append(Some(caption), Some(action));
     }
@@ -181,9 +184,11 @@ pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     notice: &gtk::Label,
     player: Arc<dyn Control>,
+    files: Option<Arc<dyn crate::files::FileControl>>,
     adjust_selection: impl Fn(SelectionEdit) -> Result<(), String> + 'static,
     marked_scope: impl Fn() -> Result<(TabSnapshot, Vec<EntryId>), String> + 'static,
 ) {
+    custom_sort::install(window, notice, player.clone(), files);
     let parent = window.downgrade();
     let clear_notice = notice.downgrade();
     let clear_player = player.clone();
