@@ -1956,6 +1956,35 @@ impl PlaylistOpenScope {
     }
 }
 
+/// A one-use authorization for the same player's still-stopped transport.
+/// It does not reserve the player, a route, or a backend.
+#[must_use = "dropping this intent leaves the selected output unchanged"]
+pub struct StoppedOutputIntent<'a> {
+    player: &'a Player,
+    epoch: u64,
+}
+
+impl StoppedOutputIntent<'_> {
+    /// Recheck and publish in one serialized section without issuing a
+    /// playback command. The caller must already have prepared its new owner
+    /// and verified release of its old backend outside all Core locks.
+    ///
+    /// Publish only in-memory state here: do not reenter Core, do I/O, open
+    /// or stop an output, wait on workers, or drop prepared or retired owners.
+    /// Keep the prepared owner in a caller-owned slot until success, and
+    /// return retired ownership to the caller to drop outside the lock.
+    pub fn commit<T>(self, publish: impl FnOnce() -> T) -> io::Result<T> {
+        let state = self.player.lock();
+        if let Err(error) = Player::check_stopped_output_epoch(&state, self.epoch) {
+            drop(state);
+            return Err(error);
+        }
+        let committed = publish();
+        drop(state);
+        Ok(committed)
+    }
+}
+
 pub struct Player {
     state: Mutex<State>,
 }
@@ -1983,6 +2012,44 @@ impl Player {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "player has shut down",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Capture the exact stopped epoch requested by the caller. There is no
+    /// request allocation, notification or reservation. A later Stop (even
+    /// while already stopped), or a start followed by Stop, invalidates it.
+    pub fn capture_stopped_output_intent(
+        &self,
+        expected_epoch: u64,
+    ) -> io::Result<StoppedOutputIntent<'_>> {
+        Self::check_stopped_output_epoch(&self.lock(), expected_epoch)?;
+        Ok(StoppedOutputIntent {
+            player: self,
+            epoch: expected_epoch,
+        })
+    }
+
+    fn check_stopped_output_epoch(state: &State, expected_epoch: u64) -> io::Result<()> {
+        Self::ensure_open(state)?;
+        if state.playhead.epoch != expected_epoch {
+            return Err(bad(
+                "playback changed since the output change was requested",
+            ));
+        }
+        if state.playhead.status != PlaybackStatus::Stopped
+            || state.playhead.entry.is_some()
+            || state.playing.is_some()
+            || state.playhead.position_frames != 0
+            || state.playhead.seekable
+            || state.paused_pending
+            || state.restoring_saved
+            || state.latest_seek.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stop playback before applying the selected output",
             ));
         }
         Ok(())
@@ -5057,6 +5124,126 @@ mod tests {
         assert_eq!(player.snapshot(), prior);
         player.apply(Command::Redo)?;
         assert_eq!(player.snapshot().tabs[0].entries, initially);
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_output_intent_serializes_one_pure_commit_without_changing_core() -> io::Result<()> {
+        use std::cell::Cell;
+
+        struct DropCheck<'a> {
+            player: &'a Player,
+            drops_outside_lock: &'a Cell<usize>,
+        }
+
+        impl Drop for DropCheck<'_> {
+            fn drop(&mut self) {
+                assert!(self.player.state.try_lock().is_ok());
+                self.drops_outside_lock
+                    .set(self.drops_outside_lock.get() + 1);
+            }
+        }
+
+        let (player, tab, ids) = loaded();
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[2]],
+        })?;
+        player.enqueue(&[ids[2], ids[1]])?;
+        let before = player.snapshot();
+        let request = player.lock().request_id;
+        let events = player.subscribe(4);
+        let epoch = before.playhead.epoch;
+        let drops = Cell::new(0);
+        let mut prepared = Some("new output");
+        let mut selected = "old output";
+        let mut publications = 0;
+        let selected_owner = DropCheck {
+            player: &player,
+            drops_outside_lock: &drops,
+        };
+        let stopped = player.capture_stopped_output_intent(epoch)?;
+        let retired = stopped.commit(|| {
+            publications += 1;
+            selected = prepared
+                .take()
+                .expect("the prepared owner was still available");
+            selected_owner
+        })?;
+        assert_eq!(publications, 1);
+        assert_eq!(selected, "new output");
+        assert!(prepared.is_none());
+        assert_eq!(drops.get(), 0);
+        assert_eq!(player.snapshot(), before);
+        assert_eq!(player.lock().request_id, request);
+        assert!(events.try_recv().is_err());
+        drop(retired);
+        assert_eq!(drops.get(), 1);
+
+        // Also ensure rejecting a caller-owned pending preparation retains
+        // it without moving or dropping it under Core's lock.
+        let stopped = player.capture_stopped_output_intent(epoch)?;
+        player.apply(Command::Stop)?;
+        let mut still_pending = Some(DropCheck {
+            player: &player,
+            drops_outside_lock: &drops,
+        });
+        assert!(stopped.commit(|| still_pending.take().unwrap()).is_err());
+        assert!(still_pending.is_some());
+        assert_eq!(drops.get(), 1);
+        drop(still_pending);
+        assert_eq!(drops.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_output_intent_rejects_new_transport_epochs_and_shutdown() -> io::Result<()> {
+        let (player, _, ids) = loaded();
+        let stopped_epoch = player.snapshot().playhead.epoch;
+        assert!(matches!(
+            player.capture_stopped_output_intent(stopped_epoch.wrapping_add(1)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        for commands in [
+            vec![Command::Stop],
+            vec![Command::PlayEntry(ids[2]), Command::Stop],
+        ] {
+            let old = player.snapshot();
+            assert_eq!(old.playhead.status, PlaybackStatus::Stopped);
+            let intent = player.capture_stopped_output_intent(old.playhead.epoch)?;
+            for command in commands {
+                player.apply(command)?;
+            }
+            let newer = player.snapshot();
+            let events = player.subscribe(4);
+            assert_eq!(newer.playhead.status, PlaybackStatus::Stopped);
+            assert_ne!(newer.playhead.epoch, old.playhead.epoch);
+            assert!(matches!(
+                intent.commit::<()>(|| panic!("a newer Stop supersedes this output Apply")),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput
+            ));
+            assert_eq!(player.snapshot(), newer);
+            assert!(events.try_recv().is_err());
+        }
+
+        player.apply(Command::PlayEntry(ids[0]))?;
+        assert!(matches!(
+            player.capture_stopped_output_intent(player.snapshot().playhead.epoch),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        player.apply(Command::Stop)?;
+        let intent = player.capture_stopped_output_intent(player.snapshot().playhead.epoch)?;
+        player.apply(Command::Shutdown)?;
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+        assert!(matches!(
+            intent.commit::<()>(|| panic!("shutdown is not a stopped playback authorization")),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert!(matches!(
+            player.capture_stopped_output_intent(player.snapshot().playhead.epoch),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
         Ok(())
     }
 

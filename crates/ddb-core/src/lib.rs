@@ -622,7 +622,7 @@ pub use player::{
     CrossFileCueCompletion, HistoryEntry, IncomingPlaylist, IncomingPlaylistApplied,
     IncomingPlaylistMode, IncomingPlaylistTarget, LocalRelocationPlan, LocalRelocationRow,
     LocalRelocationScope, OriginalOrder, Player, SmartTabSnapshot, SmartTabToken, StopAfter,
-    StopAfterPolicy,
+    StopAfterPolicy, StoppedOutputIntent,
 };
 pub use player::{PlaylistSaveConflict, PlaylistSaveCopyReview};
 pub use recent_history::{HistoryTarget, RecentTrack};
