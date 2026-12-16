@@ -180,13 +180,15 @@ pub fn start(
         (None, None)
     };
     #[cfg(feature = "gtk4")]
-    let (output_routes, route_worker, replaygain_control) = if !headless
-        && options.dsd_mode == DsdMode::Auto
-        && !profile.profile().bit_perfect
-        && matches!(&output_binding, OutputBinding::Ordinary)
-        && next_pcm_route_is_pinned(kind, options.device.as_deref())
+    let (output_routes, route_worker, replaygain_control) = if let Some(initial) =
+        route::initial_owner(kind, &options, &output_binding, &profile).filter(|_| !headless)
     {
-        let (replaygain, replaygain_control) = pending_replaygain::global_fallback(&profile);
+        let (replaygain, replaygain_control) = match initial {
+            route::InitialOwner::Pinned => pending_replaygain::global_fallback(&profile),
+            // This owner may only release its old output. Endpoint-scoped
+            // updates still wait for an actually applied named route.
+            route::InitialOwner::OrdinaryDefault => (None, None),
+        };
         let (publisher, worker) = route::channel(route::CurrentRoute {
             backend: kind,
             device: options.device.clone(),

@@ -27,6 +27,35 @@ fn error(reason: &'static str) -> io::Error {
     io::Error::other(reason)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InitialOwner {
+    Pinned,
+    OrdinaryDefault,
+}
+
+/// Which already selected output may acknowledge release for a handoff.
+/// A platform default is a valid old owner, not a permissible new target.
+pub(super) fn initial_owner(
+    backend: Output,
+    options: &PlaybackOptions,
+    binding: &OutputBinding,
+    profile: &ResolvedProfile,
+) -> Option<InitialOwner> {
+    if options.dsd_mode != DsdMode::Auto
+        || profile.profile().bit_perfect
+        || !matches!(binding, OutputBinding::Ordinary)
+    {
+        return None;
+    }
+    if next_pcm_route_is_pinned(backend, options.device.as_deref()) {
+        Some(InitialOwner::Pinned)
+    } else if matches!(backend, Output::PipeWire | Output::Alsa) && options.device.is_none() {
+        Some(InitialOwner::OrdinaryDefault)
+    } else {
+        None
+    }
+}
+
 /// The selection committed by the playback owner, not proof of an open stream.
 /// Future preference saves must use its publishers, not the retired ones.
 pub(crate) struct CurrentRoute {
@@ -283,10 +312,13 @@ impl Publisher {
                 "The running output changed; the saved global ReplayGain was not queued.",
             ));
         }
-        let publisher =
-            shared.owner.replaygain.as_ref().ok_or_else(|| {
+        let publisher = shared.owner.replaygain.as_ref().ok_or_else(|| {
+            if shared.owner.profile.is_exact_profile() {
                 error("The exact device profile owns ReplayGain for this output.")
-            })?;
+            } else {
+                error("Global ReplayGain requires an applied named ordinary output.")
+            }
+        })?;
         // Route -> ReplayGain. No Core call or audio operation here.
         publisher.publish(target)
     }
@@ -563,6 +595,7 @@ mod tests {
         player: Arc<Player>,
         stops: Arc<AtomicUsize>,
         race: Arc<AtomicBool>,
+        fail_stop: AtomicBool,
     }
 
     impl AudioOutput for OldOutput {
@@ -586,6 +619,11 @@ mod tests {
         }
         fn stop(&mut self) -> Result<(), OutputError> {
             self.stops.fetch_add(1, Ordering::Relaxed);
+            if self.fail_stop.swap(false, Ordering::AcqRel) {
+                return Err(OutputError::Busy(
+                    "synthetic default did not release".into(),
+                ));
+            }
             if self.race.swap(false, Ordering::AcqRel) {
                 assert!(
                     self.player.try_command(Command::Stop).is_ok(),
@@ -630,8 +668,34 @@ mod tests {
     }
 
     #[test]
-    fn a_second_stop_rejects_the_prepared_route_and_later_apply_commits_only_the_owner(
-    ) -> io::Result<()> {
+    fn system_default_is_only_an_old_ordinary_owner() -> io::Result<()> {
+        let profile = profile()?;
+        for backend in [Output::PipeWire, Output::Alsa] {
+            let mut options = PlaybackOptions::default();
+            assert_eq!(
+                initial_owner(backend, &options, &OutputBinding::Ordinary, &profile),
+                Some(InitialOwner::OrdinaryDefault)
+            );
+            assert!(!next_pcm_route_is_pinned(backend, None));
+            for id in ["default", "sysdefault", "auto", "hw:0,0"] {
+                options.device = Some(id.into());
+                assert_eq!(
+                    initial_owner(backend, &options, &OutputBinding::Ordinary, &profile),
+                    None
+                );
+            }
+            options.device = None;
+            options.dsd_mode = DsdMode::Native;
+            assert_eq!(
+                initial_owner(backend, &options, &OutputBinding::Ordinary, &profile),
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_output_must_release_at_the_exact_stop_before_switching() -> io::Result<()> {
         let player = Arc::new(Player::new());
         let tab = player.snapshot().active.unwrap();
         let track = ddb_playlist::uri_track("/synthetic/exact.flac");
@@ -650,20 +714,17 @@ mod tests {
 
         let stops = Arc::new(AtomicUsize::new(0));
         let race = Arc::new(AtomicBool::new(true));
-        let address = Some("hw:CARD=Synthetic,DEV=0".to_owned());
-        let options = PlaybackOptions {
-            device: address.clone(),
-            ..Default::default()
-        };
+        let options = PlaybackOptions::default();
         let mut audio = Playback::new(
             Box::new(OldOutput {
                 player: player.clone(),
                 stops: stops.clone(),
                 race,
+                fail_stop: AtomicBool::new(true),
             }),
             options.clone(),
         );
-        let mut signal = SignalReporter::new(Output::Alsa, DsdMode::Auto, address.clone());
+        let mut signal = SignalReporter::new(Output::Alsa, DsdMode::Auto, None);
         let (bridge, abx) = abx::connect(
             player.clone(),
             Arc::default(),
@@ -687,18 +748,23 @@ mod tests {
         let mut fir_setting = Ok(None);
         #[cfg(feature = "dsd")]
         let mut fir_control = None;
-        let (replaygain_publisher, replaygain_control) = pending_replaygain::channel(replaygain);
-        let mut replaygain_control = Some(replaygain_control);
+        let mut replaygain_control = None;
         let (publisher, worker) = channel(CurrentRoute {
             backend: Output::Alsa,
-            device: address,
+            device: None,
             profile: resolved.clone(),
             pcm: None,
-            replaygain: Some(replaygain_publisher),
+            replaygain: None,
             #[cfg(feature = "dsd")]
             dsd_fir: None,
         });
         let initial = publisher.current()?;
+        assert!(initial.device.is_none());
+        assert!(initial.pcm.is_none());
+        #[cfg(feature = "dsd")]
+        assert!(initial.dsd_fir.is_none());
+        assert!(!initial.accepts_global_replaygain());
+        assert!(publisher.publish_replaygain(&initial, None).is_err());
         let saved = publisher.mark_saved()?;
         let mut pulse = || {
             worker.pulse(
@@ -725,6 +791,29 @@ mod tests {
             )
         };
 
+        let paused = publisher.request(
+            &saved,
+            player.snapshot().playhead.epoch,
+            null_route(&saved)?,
+        )?;
+        player.apply(Command::PlayEntry(rows[1].id))?;
+        player.apply(Command::Pause)?;
+        pulse();
+        assert!(paused.try_recv().map_err(io::Error::other)?.is_err());
+        assert_eq!(stops.load(Ordering::Relaxed), 0);
+        assert!(Arc::ptr_eq(&publisher.current()?, &initial));
+        player.apply(Command::Stop)?;
+
+        let refused = publisher.request(
+            &saved,
+            player.snapshot().playhead.epoch,
+            null_route(&saved)?,
+        )?;
+        pulse();
+        assert!(refused.try_recv().map_err(io::Error::other)?.is_err());
+        assert_eq!(stops.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&publisher.current()?, &initial));
+
         let queued = publisher.request(
             &saved,
             player.snapshot().playhead.epoch,
@@ -732,7 +821,7 @@ mod tests {
         )?;
         pulse();
         assert!(queued.try_recv().map_err(io::Error::other)?.is_err());
-        assert_eq!(stops.load(Ordering::Relaxed), 1);
+        assert_eq!(stops.load(Ordering::Relaxed), 2);
         assert!(Arc::ptr_eq(&publisher.current()?, &initial));
         assert!(!bridge.capabilities().map_err(io::Error::other)?.null_output);
 
@@ -757,7 +846,7 @@ mod tests {
         assert!(publisher
             .request(&latest, player.snapshot().playhead.epoch, stale_recipe)
             .is_err());
-        assert_eq!(stops.load(Ordering::Relaxed), 1);
+        assert_eq!(stops.load(Ordering::Relaxed), 2);
         let before = player.snapshot();
         let applied = publisher.request(&latest, before.playhead.epoch, null_route(&latest)?)?;
         pulse();
@@ -778,7 +867,7 @@ mod tests {
         #[cfg(feature = "dsd")]
         assert!(active.dsd_fir.is_some());
         assert!(bridge.capabilities().map_err(io::Error::other)?.null_output);
-        assert_eq!(stops.load(Ordering::Relaxed), 2);
+        assert_eq!(stops.load(Ordering::Relaxed), 3);
         assert_eq!(player.snapshot(), before);
         assert_eq!(audio.negotiated_format(), None);
         assert_eq!(signal.backend, Output::Null);
