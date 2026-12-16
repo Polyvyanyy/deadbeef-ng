@@ -1,6 +1,6 @@
 use crate::{
     pcm_dsp_chain::PcmDspOrder, timeline, AudioProducer, AudioRender, LivePcmDspUpdate,
-    PcmDspChain, PcmDspSnapshot, PcmPostEqChain, PcmPostEqSnapshot, PcmPrecision,
+    PcmDspChain, PcmDspSnapshot, PcmPlanFormat, PcmPostEqChain, PcmPostEqSnapshot, PcmPrecision,
     PcmPrecisionPolicy, PcmRatePolicy, PcmStageKind, PcmStageSpec, VisualRead,
 };
 use ddb_dsp::{
@@ -573,6 +573,9 @@ struct Session {
     gap_pending: u64,
     active_segment: usize,
     wire: WireFormat,
+    // A one-plan format request pins the accepted wire, not another opportunity
+    // to negotiate the requested depth through a different container on seek.
+    pin_pcm_wire: bool,
     producer: AudioProducer,
     render: Option<AudioRender>,
     baseline: u64,
@@ -723,6 +726,7 @@ impl Session {
             gap_pending: 0,
             active_segment: 0,
             wire,
+            pin_pcm_wire: false,
             producer,
             render: Some(render),
             baseline: initial,
@@ -1654,11 +1658,19 @@ impl Playback {
         self.last_output_failure
     }
 
-    fn negotiate(&mut self, input: Format) -> Result<WireFormat, OutputError> {
+    fn negotiate(
+        &mut self,
+        input: Format,
+        pcm_plan_format: Option<PcmPlanFormat>,
+    ) -> Result<WireFormat, OutputError> {
         let mut unsupported = None;
+        let rate = pcm_plan_format.map_or(self.pcm_rate_policy, PcmPlanFormat::rate);
+        let precision = pcm_plan_format.map_or(self.pcm_precision_policy, |p| {
+            p.precision_on(self.pcm_precision_policy)
+        });
         let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
             Format {
-                rate: self.pcm_rate_policy.target_hz(input.rate),
+                rate: rate.target_hz(input.rate),
                 ..input
             }
         } else {
@@ -1667,7 +1679,7 @@ impl Playback {
         let precision = if self.effects.bit_perfect {
             None
         } else {
-            self.pcm_precision_policy.explicit_target(input.encoding)
+            precision.explicit_target(input.encoding)
         };
         for candidate in candidates(input, self.options.dsd_mode, precision) {
             if self.effects.bit_perfect
@@ -1738,7 +1750,60 @@ impl Playback {
         decoder: Box<dyn Decoder>,
         plan: &[PlaybackSegment],
     ) -> Result<(), PlaybackStartError> {
-        self.play_segments_inner(decoder, plan, None)
+        self.play_segments_inner(decoder, plan, None, None)
+    }
+
+    /// Start one new whole PCM program at zero on the already chosen logical
+    /// endpoint. This does not replace an active/paused program or update
+    /// the playback defaults. A later seek or uncork after release must use
+    /// the same accepted wire without renegotiating a substitute.
+    ///
+    /// The caller must verify a pinned endpoint and original, unconverted
+    /// PCM provenance. Compare the supplied original decoder format from
+    /// before any conversion with the decoder being handed to this method.
+    /// This is not proof of hardware identity or the output graph's clock.
+    pub fn play_segments_with_pcm_format(
+        &mut self,
+        decoder: Box<dyn Decoder>,
+        plan: &[PlaybackSegment],
+        original_pcm: Format,
+        pair: PcmPlanFormat,
+    ) -> Result<(), PlaybackStartError> {
+        if self.session.is_some() || self.current.status != PlaybackStatus::Stopped {
+            return Err(PlaybackError::Output(OutputError::Busy(
+                "stop playback before starting a new PCM format plan".into(),
+            ))
+            .into());
+        }
+        if !self.options.device.as_deref().is_some_and(|id| {
+            !id.trim().is_empty()
+                && id.trim() == id
+                && !id.starts_with('@')
+                && !id.ends_with('/')
+                && !["auto", "default", "sysdefault"]
+                    .iter()
+                    .any(|alias| id.eq_ignore_ascii_case(alias))
+        }) {
+            return Err(PlaybackError::Output(OutputError::Unavailable(
+                "select an explicit endpoint for a new PCM format plan".into(),
+            ))
+            .into());
+        }
+        if self.effects.bit_perfect
+            || self.options.dsd_mode != DsdMode::Auto
+            || original_pcm.encoding == Encoding::DsdMsb
+            || decoder.format() != original_pcm
+            || decoder.position() != 0
+            || !matches!(
+                plan,
+                [one] if one.range == TrackRange::default() && one.pregap_frames == 0
+            )
+        {
+            return Err(
+                invalid("a new PCM format needs a fresh ordinary whole PCM program").into(),
+            );
+        }
+        self.play_segments_inner(decoder, plan, None, Some(pair))
     }
 
     /// Start a plan at an explicit seek coordinate in its first range.
@@ -1752,7 +1817,7 @@ impl Playback {
         plan: &[PlaybackSegment],
         absolute: u64,
     ) -> Result<(), PlaybackError> {
-        self.play_segments_inner(decoder, plan, Some(absolute))
+        self.play_segments_inner(decoder, plan, Some(absolute), None)
             .map_err(PlaybackStartError::into_playback_error)
     }
 
@@ -1761,6 +1826,7 @@ impl Playback {
         mut decoder: Box<dyn Decoder>,
         plan: &[PlaybackSegment],
         explicit_start: Option<u64>,
+        pcm_plan_format: Option<PcmPlanFormat>,
     ) -> Result<(), PlaybackStartError> {
         let segments: Vec<_> = plan.iter().map(|p| (p.entry, p.range)).collect();
         let pregaps: Vec<_> = plan.iter().map(|p| p.pregap_frames).collect();
@@ -1792,7 +1858,7 @@ impl Playback {
         self.stop()?;
         let source = decoder.format();
         let wire = self
-            .negotiate(source)
+            .negotiate(source, pcm_plan_format)
             .map_err(PlaybackStartError::OutputNegotiation)?;
         let epoch = self.current.epoch;
         self.current.entry = Some(first_id);
@@ -1817,6 +1883,7 @@ impl Playback {
                 return Err(error.into());
             }
         };
+        session.pin_pcm_wire = pcm_plan_format.is_some();
         if explicit_start.is_some() {
             session.set_explicit_cursor(0, absolute);
         }
@@ -2093,7 +2160,15 @@ impl Playback {
         if resume_tail.is_none() || decoder.position() != absolute {
             decoder.seek(absolute)?;
         }
-        let wire = self.negotiate(decoder.format())?;
+        let wire = if old.pin_pcm_wire {
+            if decoder.format() != old.source {
+                return Err(invalid("the PCM decoder format changed during seek"));
+            }
+            self.output.open(self.options.device.as_deref(), old.wire)?;
+            old.wire
+        } else {
+            self.negotiate(decoder.format(), None)?
+        };
         if resume_tail.is_some() && wire != old.wire {
             self.stop()?;
             return Err(invalid(
@@ -2115,6 +2190,7 @@ impl Playback {
                 return Err(error);
             }
         };
+        next.pin_pcm_wire = old.pin_pcm_wire;
         next.set_explicit_cursor(at, absolute);
         if let Some(gap) = resume_pregap {
             next.stage_pregap(gap.frames);
@@ -2210,7 +2286,8 @@ impl Playback {
     }
 
     /// Legacy immediate fixed-rate control. A change to eligible active PCM
-    /// reopens the output from the same source position. Prefer
+    /// reopens the output from the same source position unless the current
+    /// plan pins its own accepted format. Prefer
     /// `configure_pcm_rate_policy` for saved settings that must not reopen it.
     pub fn set_rate_override(&mut self, rate: Option<u32>) -> Result<(), PlaybackError> {
         let policy = rate.map_or(PcmRatePolicy::Original, PcmRatePolicy::Fixed);
@@ -2221,7 +2298,9 @@ impl Playback {
         self.pcm_rate_policy = policy;
         if !self.effects.bit_perfect
             && self.session.as_ref().is_some_and(|s| {
-                !s.wire.is_passthrough() && s.wire.rate != policy.target_hz(s.source.rate)
+                !s.pin_pcm_wire
+                    && !s.wire.is_passthrough()
+                    && s.wire.rate != policy.target_hz(s.source.rate)
             })
         {
             self.seek(self.current.absolute_frames)?;
@@ -2231,8 +2310,15 @@ impl Playback {
 
     /// Disable all PCM modifications, leaving device-side transparency to
     /// the selected backend (direct ALSA hw device or an exclusive graph).
+    /// A PCM plan that pins an accepted wire must stop before changing mode.
     pub fn set_bit_perfect(&mut self, exact: bool) -> Result<(), PlaybackError> {
         if self.effects.bit_perfect != exact {
+            if self.session.as_ref().is_some_and(|s| s.pin_pcm_wire) {
+                return Err(OutputError::Busy(
+                    "stop playback before changing bit-perfect for a pinned PCM plan".into(),
+                )
+                .into());
+            }
             self.effects.bit_perfect = exact;
             if self.session.is_some() {
                 self.seek(self.current.absolute_frames)?;
@@ -2899,8 +2985,10 @@ mod tests {
         reject_rate: Option<u32>,
         reject_encoding: Option<WireEncoding>,
         reject_integer_bits: Option<u8>,
+        reject_after_open: bool,
         expected_device: Option<&'static str>,
         fail_open: Option<OutputError>,
+        fail_stop: Option<OutputError>,
         fail_after_start: Option<OutputError>,
         observed: OutputDiagnostics,
         observed_alsa_route: Option<AlsaRoute>,
@@ -2938,7 +3026,8 @@ mod tests {
             if let Some(error) = &self.fail_open {
                 return Err(error.clone());
             }
-            if self.reject_rate == Some(requested.rate)
+            if (self.reject_after_open && trace.opens != 0)
+                || self.reject_rate == Some(requested.rate)
                 || self.reject_encoding == Some(requested.encoding)
                 || self
                     .reject_integer_bits
@@ -2971,6 +3060,9 @@ mod tests {
         }
         fn stop(&mut self) -> Result<(), OutputError> {
             self.trace.lock().unwrap().stops += 1;
+            if let Some(error) = self.fail_stop.take() {
+                return Err(error);
+            }
             self.source = None;
             self.active = false;
             Ok(())
@@ -3212,6 +3304,279 @@ mod tests {
             self.at += count;
             Ok(count)
         }
+    }
+
+    fn whole_pcm_for_plan() -> Box<dyn Decoder> {
+        Box::new(IntegerPcm {
+            valid_bits: 16,
+            samples: vec![0x1234_0000; 500],
+            at: 0,
+        })
+    }
+
+    fn single_whole(entry: u64) -> [PlaybackSegment; 1] {
+        [PlaybackSegment {
+            entry: EntryId(entry),
+            range: TrackRange::default(),
+            pregap_frames: 0,
+        }]
+    }
+
+    fn explicit_plan_playback(output: Harness) -> Playback {
+        Playback::new(
+            Box::new(output),
+            PlaybackOptions {
+                device: Some("fixture".into()),
+                ..PlaybackOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn next_pcm_format_pair_applies_once_and_retains_exact_wire_on_seek_and_resume() {
+        let output = Harness {
+            expected_device: Some("fixture"),
+            ..Harness::default()
+        };
+        let trace = output.trace.clone();
+        let mut playback = explicit_plan_playback(output);
+        playback
+            .configure_pcm_precision_policy(PcmPrecisionPolicy {
+                widen_16_to_24: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let pair =
+            PcmPlanFormat::new(PcmRatePolicy::Fixed(96_000), Some(PcmPrecision::S32)).unwrap();
+        let original = whole_pcm_for_plan().format();
+        playback
+            .play_segments_with_pcm_format(whole_pcm_for_plan(), &single_whole(1), original, pair)
+            .unwrap();
+        let accepted = playback.negotiated_format().unwrap();
+        assert_eq!(
+            (accepted.rate, accepted.encoding),
+            (96_000, WireEncoding::S32Le)
+        );
+        assert_eq!(playback.current.rate_hz, 48_000);
+
+        {
+            let initial = trace.lock().unwrap();
+            assert_eq!(initial.requests.as_slice(), &[accepted]);
+        }
+        let initial = playback.current;
+        let stopped = trace.lock().unwrap().stops;
+        assert!(matches!(
+            playback.play_segments_with_pcm_format(
+                whole_pcm_for_plan(),
+                &single_whole(2),
+                original,
+                PcmPlanFormat::default(),
+            ),
+            Err(PlaybackStartError::Other(PlaybackError::Output(
+                OutputError::Busy(_)
+            )))
+        ));
+        assert!(matches!(
+            playback.set_bit_perfect(true),
+            Err(PlaybackError::Output(OutputError::Busy(_)))
+        ));
+        assert!(matches!(
+            playback.change_device(Some("other".into())),
+            Err(PlaybackError::Output(OutputError::Busy(_)))
+        ));
+        // The legacy setter can update its baseline, not the already
+        // accepted plan, and must not cause a surprise seek/open.
+        playback.set_rate_override(Some(44_100)).unwrap();
+        assert_eq!(playback.current, initial);
+        {
+            let still_active = trace.lock().unwrap();
+            assert_eq!(still_active.stops, stopped);
+            assert_eq!(still_active.requests.as_slice(), &[accepted]);
+        }
+
+        playback.seek(77).unwrap();
+        assert_eq!(playback.current.position_frames, 77);
+        assert_eq!(playback.negotiated_format(), Some(accepted));
+        playback.pause().unwrap(); // Buffering pause releases this handle.
+        assert_eq!(playback.negotiated_format(), None);
+        playback.resume().unwrap();
+        assert_eq!(playback.current.position_frames, 77);
+        assert_eq!(playback.negotiated_format(), Some(accepted));
+        {
+            let actual = trace.lock().unwrap();
+            assert_eq!(actual.requests.as_slice(), &[accepted; 3]);
+            assert!(actual
+                .devices
+                .iter()
+                .all(|device| device.as_deref() == Some("fixture")));
+        }
+
+        playback.stop().unwrap();
+        playback
+            .play_segments(whole_pcm_for_plan(), &single_whole(3))
+            .unwrap();
+        let baseline = playback.negotiated_format().unwrap();
+        assert_eq!(
+            (baseline.rate, baseline.encoding),
+            (44_100, WireEncoding::S24PackedLe)
+        );
+    }
+
+    #[test]
+    fn next_pcm_format_never_renegotiates_the_accepted_24_bit_container_on_reopen() {
+        let output = Harness {
+            reject_encoding: Some(WireEncoding::S24PackedLe),
+            reject_after_open: true,
+            expected_device: Some("fixture"),
+            ..Harness::default()
+        };
+        let trace = output.trace.clone();
+        let mut playback = explicit_plan_playback(output);
+        let pair =
+            PcmPlanFormat::new(PcmRatePolicy::Fixed(96_000), Some(PcmPrecision::S24)).unwrap();
+        let original = whole_pcm_for_plan().format();
+        playback
+            .play_segments_with_pcm_format(whole_pcm_for_plan(), &single_whole(1), original, pair)
+            .unwrap();
+        let accepted = playback.negotiated_format().unwrap();
+        assert_eq!(
+            (accepted.rate, accepted.encoding),
+            (96_000, WireEncoding::S24Le)
+        );
+        assert_eq!(
+            trace.lock().unwrap().requests.as_slice(),
+            &[
+                WireFormat {
+                    encoding: WireEncoding::S24PackedLe,
+                    ..accepted
+                },
+                accepted
+            ]
+        );
+
+        let result = playback.seek(77);
+        assert!(matches!(
+            result,
+            Err(PlaybackError::Output(OutputError::Unsupported(wire))) if wire == accepted
+        ));
+        let actual = trace.lock().unwrap();
+        assert_eq!(actual.opens, 1);
+        assert_eq!(actual.requests.len(), 3);
+        assert_eq!(actual.requests[2], accepted);
+        assert!(actual
+            .devices
+            .iter()
+            .all(|device| device.as_deref() == Some("fixture")));
+    }
+
+    #[test]
+    fn next_pcm_format_release_failure_and_unsupport_are_distinct() {
+        let pair =
+            PcmPlanFormat::new(PcmRatePolicy::Fixed(96_000), Some(PcmPrecision::S24)).unwrap();
+        let original = whole_pcm_for_plan().format();
+        let output = Harness {
+            fail_stop: Some(OutputError::Busy("old output still held".into())),
+            reject_integer_bits: Some(24),
+            expected_device: Some("fixture"),
+            ..Harness::default()
+        };
+        let trace = output.trace.clone();
+        let mut playback = explicit_plan_playback(output);
+
+        assert!(matches!(
+            playback.play_segments_with_pcm_format(
+                whole_pcm_for_plan(),
+                &single_whole(1),
+                original,
+                pair,
+            ),
+            Err(PlaybackStartError::Other(PlaybackError::Output(
+                OutputError::Busy(_)
+            )))
+        ));
+        assert!(trace.lock().unwrap().requests.is_empty());
+        assert!(matches!(
+            playback.play_segments_with_pcm_format(
+                whole_pcm_for_plan(), &single_whole(1), original, pair,
+            ),
+            Err(PlaybackStartError::OutputNegotiation(OutputError::Unsupported(wire)))
+                if wire.rate == 96_000 && wire.encoding == WireEncoding::S24Le
+        ));
+        let actual = trace.lock().unwrap();
+        assert_eq!(actual.opens, 0);
+        assert_eq!(actual.requests.len(), 2);
+        assert!(actual.requests.iter().all(|request| {
+            request.rate == 96_000 && integer_wire_bits(request.encoding) == Some(24)
+        }));
+        assert!(actual
+            .devices
+            .iter()
+            .all(|device| device.as_deref() == Some("fixture")));
+    }
+
+    #[test]
+    fn next_pcm_format_refuses_unpinned_non_pcm_segmented_and_strict_plans() {
+        let pair = PcmPlanFormat::default();
+        let original = whole_pcm_for_plan().format();
+        let raw = Dsd64 { octet: 0 };
+        let dsd_format = raw.format();
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        assert!(matches!(
+            playback.play_segments_with_pcm_format(
+                whole_pcm_for_plan(),
+                &single_whole(1),
+                original,
+                pair,
+            ),
+            Err(PlaybackStartError::Other(PlaybackError::Output(
+                OutputError::Unavailable(_)
+            )))
+        ));
+        playback.change_device(Some("fixture".into())).unwrap();
+        let mut segment = single_whole(1);
+        segment[0].range.end = Some(100);
+        for (decoder, plan, source) in [
+            (whole_pcm_for_plan(), segment, original),
+            (
+                Box::new(raw) as Box<dyn Decoder>,
+                single_whole(1),
+                dsd_format,
+            ),
+            // A caller who supplies original DSD provenance cannot
+            // accidentally use the ordinary PCM rate/depth overlay.
+            (whole_pcm_for_plan(), single_whole(1), dsd_format),
+        ] {
+            assert!(matches!(
+                playback.play_segments_with_pcm_format(decoder, &plan, source, pair),
+                Err(PlaybackStartError::Other(PlaybackError::Decode(error)))
+                    if error.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+
+        for mode in [DsdMode::Native, DsdMode::Dop] {
+            playback.options.dsd_mode = mode;
+            assert!(matches!(
+                playback.play_segments_with_pcm_format(
+                    whole_pcm_for_plan(), &single_whole(1), original, pair,
+                ),
+                Err(PlaybackStartError::Other(PlaybackError::Decode(error)))
+                    if error.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+        playback.options.dsd_mode = DsdMode::Auto;
+        playback.set_bit_perfect(true).unwrap();
+        assert!(matches!(
+            playback.play_segments_with_pcm_format(
+                whole_pcm_for_plan(), &single_whole(1), original, pair,
+            ),
+            Err(PlaybackStartError::Other(PlaybackError::Decode(error)))
+                if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        let actual = trace.lock().unwrap();
+        assert!(actual.requests.is_empty());
+        assert_eq!(actual.stops, 0);
     }
 
     #[test]

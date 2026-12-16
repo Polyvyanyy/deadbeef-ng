@@ -6,6 +6,7 @@ mod abx_playback;
 mod abx_prepare;
 mod live_visual;
 mod pcm_dsp_chain;
+mod pcm_plan_format;
 mod pcm_precision;
 mod pcm_rate;
 mod timeline;
@@ -32,6 +33,7 @@ pub use pcm_dsp_chain::{
     LivePcmDspUpdate, PcmDspChain, PcmDspSnapshot, PcmPostEqChain, PcmPostEqSnapshot, PcmStageKind,
     PcmStageSpec,
 };
+pub use pcm_plan_format::PcmPlanFormat;
 pub use pcm_precision::{PcmPrecision, PcmPrecisionPolicy};
 pub use pcm_rate::PcmRatePolicy;
 pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};
