@@ -832,6 +832,7 @@ pub enum LibraryViewPreset {
     Folders,
     Artists,
     Genres,
+    Albums,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

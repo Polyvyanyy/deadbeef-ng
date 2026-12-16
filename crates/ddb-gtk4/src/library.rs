@@ -258,10 +258,11 @@ fn cover_grid(
         .upcast()
 }
 
-const PRESETS: [(&str, LibraryViewPreset); 3] = [
+const PRESETS: [(&str, LibraryViewPreset); 4] = [
     ("Folders", LibraryViewPreset::Folders),
     ("Artists", LibraryViewPreset::Artists),
     ("Genres", LibraryViewPreset::Genres),
+    ("Albums", LibraryViewPreset::Albums),
 ];
 
 enum PresetRow {
@@ -332,11 +333,20 @@ impl PresetBranch {
     }
 }
 
-fn child_of(parent: Option<&LibraryPresetKey>, node: &LibraryPresetNode) -> bool {
+fn child_of(
+    view: LibraryViewPreset,
+    parent: Option<&LibraryPresetKey>,
+    node: &LibraryPresetNode,
+) -> bool {
     use LibraryPresetKey::{Album, Category, Track};
+    let categorized = matches!(view, LibraryViewPreset::Artists | LibraryViewPreset::Genres);
+    let albums = view == LibraryViewPreset::Albums;
     match (parent, &node.key) {
-        (None, Category(_)) => true,
-        (Some(Category(expected)), Album { category, .. }) => expected == category,
+        (None, Category(_)) => categorized && node.expandable,
+        (None, Album { category: None, .. }) => albums && node.expandable,
+        (Some(Category(expected)), Album { category, .. }) => {
+            categorized && expected == category && node.expandable
+        }
         (
             Some(Album {
                 category,
@@ -352,7 +362,8 @@ fn child_of(parent: Option<&LibraryPresetKey>, node: &LibraryPresetNode) -> bool
                 ..
             },
         ) => {
-            category == target_category
+            (categorized || (albums && category.is_none()))
+                && category == target_category
                 && artist == target_artist
                 && title == target_title
                 && disc == target_disc
@@ -421,7 +432,7 @@ impl PresetTree {
                     if nodes.len() <= PAGE
                         && nodes
                             .iter()
-                            .all(|node| child_of(branch.parent.as_ref(), node)) =>
+                            .all(|node| child_of(tree.view, branch.parent.as_ref(), node)) =>
                 {
                     if expected.is_some_and(|expected| expected != revision)
                         || tree
@@ -1088,6 +1099,7 @@ mod tests {
 
     #[test]
     fn library_preset_keys_preserve_the_exact_parent_album_and_disc() {
+        use LibraryViewPreset::{Albums, Genres};
         let album = |disc: &str| LibraryPresetKey::Album {
             category: Some("Jazz".into()),
             title: Some("Live".into()),
@@ -1110,9 +1122,65 @@ mod tests {
             track_count: 1,
             expandable: false,
         };
-        assert!(child_of(Some(&album("2")), &row));
-        assert!(!child_of(Some(&album("1")), &row));
-        assert!(!child_of(None, &row));
+        assert!(child_of(Genres, Some(&album("2")), &row));
+        assert!(!child_of(Genres, Some(&album("1")), &row));
+        assert!(!child_of(Genres, None, &row));
+        assert!(!child_of(Albums, Some(&album("2")), &row));
+    }
+
+    #[test]
+    fn albums_preset_accepts_only_album_branches_at_root_and_their_exact_leaves() {
+        use LibraryPresetKey::{Album, Category, Track};
+        use LibraryViewPreset::{Albums, Artists, Folders, Genres};
+        let album = |category: Option<&str>, artist: &str, disc: &str| Album {
+            category: category.map(str::to_owned),
+            artist: Some(artist.into()),
+            title: Some("Live".into()),
+            disc: Some(disc.into()),
+        };
+        let branch = LibraryPresetNode {
+            key: album(None, "Aster", "2"),
+            title: "Aster · Live (Disc 2)".into(),
+            track_count: 1,
+            expandable: true,
+        };
+        assert!(child_of(Albums, None, &branch));
+        for view in [Folders, Artists, Genres] {
+            assert!(!child_of(view, None, &branch));
+        }
+        let mut invalid = branch.clone();
+        invalid.expandable = false;
+        assert!(!child_of(Albums, None, &invalid));
+        invalid.expandable = true;
+        invalid.key = album(Some("Jazz"), "Aster", "2");
+        assert!(!child_of(Albums, None, &invalid));
+        invalid.key = Category(None);
+        assert!(!child_of(Albums, None, &invalid));
+        assert!(!child_of(Albums, Some(&invalid.key), &branch));
+
+        let mut leaf = LibraryPresetNode {
+            key: Track {
+                category: None,
+                artist: Some("Aster".into()),
+                title: Some("Live".into()),
+                disc: Some("2".into()),
+                track: ddb_plugin_api::TrackKey {
+                    uri: "/synthetic/disc2.flac".into(),
+                    stream: None,
+                    range: Default::default(),
+                },
+            },
+            title: "Track".into(),
+            track_count: 1,
+            expandable: false,
+        };
+        assert!(child_of(Albums, Some(&branch.key), &leaf));
+        assert!(!child_of(Albums, None, &leaf));
+        for sibling in [album(None, "Birch", "2"), album(None, "Aster", "1")] {
+            assert!(!child_of(Albums, Some(&sibling), &leaf));
+        }
+        leaf.expandable = true;
+        assert!(!child_of(Albums, Some(&branch.key), &leaf));
     }
 
     #[test]
