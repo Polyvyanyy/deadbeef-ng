@@ -396,7 +396,7 @@ fn run(
             } else {
                 front
             };
-            let front = match (&paths, &state_path) {
+            let front = match (&paths, &session_save_target) {
                 (Some(paths), Some(_)) => front.with_migration(paths.preferences.clone()),
                 _ => front,
             };
