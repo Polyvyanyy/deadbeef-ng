@@ -1,7 +1,7 @@
 use crate::{
-    pcm_post_eq::PostEqOrder, timeline, AudioProducer, AudioRender, PcmPostEqChain,
-    PcmPostEqSnapshot, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy, PcmStageKind, PcmStageSpec,
-    VisualRead,
+    pcm_dsp_chain::PcmDspOrder, timeline, AudioProducer, AudioRender, PcmDspChain, PcmDspSnapshot,
+    PcmPostEqChain, PcmPostEqSnapshot, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy,
+    PcmStageKind, PcmStageSpec, VisualRead,
 };
 use ddb_dsp::{
     Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
@@ -456,7 +456,7 @@ struct Session {
     peq: Option<ParametricEq>,
     bs2b: Option<Bs2bCrossfeed>,
     convolver: Option<FirConvolver>,
-    post_eq_order: PostEqOrder,
+    dsp_order: PcmDspOrder,
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
@@ -606,7 +606,7 @@ impl Session {
             peq,
             bs2b,
             convolver,
-            post_eq_order: effects.post_eq_order,
+            dsp_order: effects.dsp_order,
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
@@ -636,9 +636,13 @@ impl Session {
             || self.tempo.is_some()
     }
 
-    fn pcm_post_eq_snapshot(&self, epoch: u64) -> PcmPostEqSnapshot {
-        let mut prepared = [None; 3];
-        let actual = self.post_eq_order.0.into_iter().filter(|kind| match kind {
+    fn prepared_dsp_order<const N: usize>(
+        &self,
+        stages: &[PcmStageKind],
+    ) -> [Option<PcmStageKind>; N] {
+        let mut prepared = [None; N];
+        let actual = stages.iter().copied().filter(|kind| match kind {
+            PcmStageKind::GraphicEq => self.eq.is_some(),
             PcmStageKind::ParametricEq => self.peq.is_some(),
             PcmStageKind::Fir => self.convolver.is_some(),
             PcmStageKind::Bs2b => self.bs2b.is_some(),
@@ -646,6 +650,26 @@ impl Session {
         for (slot, kind) in prepared.iter_mut().zip(actual) {
             *slot = Some(kind);
         }
+        prepared
+    }
+
+    fn pcm_dsp_snapshot(&self, epoch: u64) -> PcmDspSnapshot {
+        let prepared = self.prepared_dsp_order(&self.dsp_order.stages);
+        PcmDspSnapshot {
+            epoch,
+            wire: self.wire,
+            prepared,
+            submitted: if self.submitted_frames == 0 {
+                [None; 4]
+            } else {
+                prepared
+            },
+        }
+    }
+
+    fn pcm_post_eq_snapshot(&self, epoch: u64) -> PcmPostEqSnapshot {
+        let after_eq = &self.dsp_order.stages[self.dsp_order.graphic_index.map_or(0, |i| i + 1)..];
+        let prepared = self.prepared_dsp_order(after_eq);
         PcmPostEqSnapshot {
             epoch,
             wire: self.wire,
@@ -1071,15 +1095,23 @@ impl Session {
     }
 
     fn process_float(&mut self) -> io::Result<()> {
+        self.process_float_from(0)
+    }
+
+    fn process_float_from(&mut self, first_stage: usize) -> io::Result<()> {
         let channels = self.source.channels as usize;
-        if let Some(eq) = &mut self.eq {
-            eq.process(&mut self.pcm);
-        }
-        let skip = self.eq_delay.min(self.pcm.len() / channels);
-        self.eq_delay -= skip;
-        let valid = &mut self.pcm[skip * channels..];
-        for stage in self.post_eq_order.0 {
+        let mut skip_samples = 0;
+        for stage in self.dsp_order.stages.into_iter().skip(first_stage) {
+            let valid = &mut self.pcm[skip_samples..];
             match stage {
+                PcmStageKind::GraphicEq => {
+                    if let Some(eq) = &mut self.eq {
+                        eq.process(valid);
+                        let skip_frames = self.eq_delay.min(valid.len() / channels);
+                        self.eq_delay -= skip_frames;
+                        skip_samples += skip_frames * channels;
+                    }
+                }
                 PcmStageKind::ParametricEq => {
                     if let Some(peq) = &mut self.peq {
                         peq.process(valid);
@@ -1097,6 +1129,7 @@ impl Session {
                 }
             }
         }
+        let valid = &mut self.pcm[skip_samples..];
         let samples = if let Some(tempo) = &mut self.tempo {
             tempo.push(valid, &mut self.tempo_samples)?;
             &self.tempo_samples
@@ -1118,10 +1151,14 @@ impl Session {
 
     fn finish(&mut self) -> io::Result<()> {
         self.dsd.finish(self.wire, &mut self.output);
-        if let Some(eq) = &self.eq {
+        if let (Some(eq), Some(graphic_index)) = (&self.eq, self.dsp_order.graphic_index) {
+            // Drain only the delay introduced by SuperEQ. Fabricating input
+            // for earlier stages would leak their tail into the media and
+            // mutate their state. Subsequent stages still process the delayed
+            // real frames normally.
             self.pcm
                 .resize(eq.latency_frames() * self.source.channels as usize, 0.0);
-            self.process_float()?;
+            self.process_float_from(graphic_index)?;
         }
         if let Some(tempo) = &mut self.tempo {
             tempo.finish(&mut self.tempo_samples)?;
@@ -1209,7 +1246,7 @@ struct Effects {
     peq: Option<PeqPreset>,
     bs2b: Option<Bs2bPreset>,
     convolver: Option<FirImpulse>,
-    post_eq_order: PostEqOrder,
+    dsp_order: PcmDspOrder,
     dither: DitherMode,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
@@ -1218,12 +1255,13 @@ struct Effects {
 
 impl Effects {
     fn needs_eq(&self) -> bool {
-        self.reserve_global_eq
-            || self.eq_default != EqPreset::default()
-            || self
-                .eq_per_track
-                .values()
-                .any(|p| *p != EqPreset::default())
+        self.dsp_order.graphic_index.is_some()
+            && (self.reserve_global_eq
+                || self.eq_default != EqPreset::default()
+                || self
+                    .eq_per_track
+                    .values()
+                    .any(|p| *p != EqPreset::default()))
     }
 }
 
@@ -1333,7 +1371,17 @@ impl Playback {
             .map(|session| session.pcm_processing(self.current.epoch))
     }
 
-    /// Prepared and submitted post-EQ stages in actual order. Raw transports
+    /// Prepared and submitted stages in the full ordered PCM DSP chain.
+    /// Raw transports and released sessions have no snapshot.
+    pub fn pcm_dsp_snapshot(&self) -> Option<PcmDspSnapshot> {
+        if self.released {
+            return None;
+        }
+        let session = self.session.as_ref().filter(|s| !s.wire.is_passthrough())?;
+        Some(session.pcm_dsp_snapshot(self.current.epoch))
+    }
+
+    /// Prepared and submitted stages following the graphic EQ anchor. Raw transports
     /// and released sessions have no snapshot. Strict PCM stages are empty.
     pub fn pcm_post_eq_snapshot(&self) -> Option<PcmPostEqSnapshot> {
         if self.released {
@@ -2069,17 +2117,22 @@ impl Playback {
         }
     }
 
-    /// Replace the next plan's post-EQ chain while stopped. This does not
-    /// open, probe, or stop an output, change epoch, or alter SuperEQ.
-    /// PCM format-specific incompatibilities are handled during preparation,
-    /// just as with the individual stage setters.
+    /// Compatibility entry point for stages after the legacy fixed SuperEQ.
+    /// See `configure_pcm_dsp_chain` for explicit placement or bypass.
     pub fn configure_pcm_post_eq_chain(
         &mut self,
         chain: PcmPostEqChain,
     ) -> Result<(), PlaybackError> {
+        self.configure_pcm_dsp_chain(chain.into())
+    }
+
+    /// Configure the next plan's order while stopped, without opening the
+    /// output or changing epoch. Custom chains without GraphicEq bypass
+    /// SuperEQ; re-adding it reuses the stored global/per-entry settings.
+    pub fn configure_pcm_dsp_chain(&mut self, chain: PcmDspChain) -> Result<(), PlaybackError> {
         if self.session.is_some() || self.current.status != PlaybackStatus::Stopped {
             return Err(invalid(
-                "stop playback before configuring the next post-EQ chain",
+                "stop playback before configuring the next PCM DSP chain",
             ));
         }
         let order = chain.order();
@@ -2087,7 +2140,7 @@ impl Playback {
         for stage in chain.into_stages() {
             match stage {
                 PcmStageSpec::ParametricEq(preset) if !preset.is_bypass() => peq = Some(preset),
-                PcmStageSpec::ParametricEq(_) => {}
+                PcmStageSpec::GraphicEq | PcmStageSpec::ParametricEq(_) => {}
                 PcmStageSpec::Fir(impulse) => convolver = Some(impulse),
                 PcmStageSpec::Bs2b(preset) => bs2b = Some(preset),
             }
@@ -2095,7 +2148,7 @@ impl Playback {
         self.effects.peq = peq;
         self.effects.convolver = convolver;
         self.effects.bs2b = bs2b;
-        self.effects.post_eq_order = order;
+        self.effects.dsp_order = order;
         Ok(())
     }
 
@@ -3137,6 +3190,15 @@ mod tests {
             },
         );
         audio
+            .configure_pcm_dsp_chain(
+                PcmDspChain::new(vec![
+                    PcmStageSpec::Fir(FirImpulse::from_samples(48_000, 1, vec![1.0]).unwrap()),
+                    PcmStageSpec::GraphicEq,
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+        audio
             .configure_global_equalizer(Some(EqPreset::default()))
             .unwrap();
         let first = EntryId(10);
@@ -3160,6 +3222,15 @@ mod tests {
             .unwrap();
         let transport = audio.transport_epoch();
         let wire = audio.negotiated_format().unwrap();
+        assert_eq!(
+            audio.pcm_dsp_snapshot().unwrap().prepared,
+            [
+                Some(PcmStageKind::Fir),
+                Some(PcmStageKind::GraphicEq),
+                None,
+                None
+            ]
+        );
         let preset = EqPreset {
             preamp_db: 20.0 * 2_f64.log10(),
             ..Default::default()
@@ -3650,9 +3721,10 @@ mod tests {
                 .unwrap();
             playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
             playback
-                .configure_pcm_post_eq_chain(
-                    PcmPostEqChain::new(vec![
+                .configure_pcm_dsp_chain(
+                    PcmDspChain::new(vec![
                         PcmStageSpec::Fir(FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap()),
+                        PcmStageSpec::GraphicEq,
                         PcmStageSpec::ParametricEq(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()),
                     ])
                     .unwrap(),
@@ -3673,6 +3745,7 @@ mod tests {
             };
             assert_eq!(playback.negotiated_format(), Some(wire));
             assert!(playback.pcm_post_eq_snapshot().is_none());
+            assert!(playback.pcm_dsp_snapshot().is_none());
             assert_eq!(
                 playback.pcm_processing().unwrap().prepared,
                 PcmStages::default()
@@ -4332,7 +4405,7 @@ mod tests {
         let stage = |kind| match kind {
             Fir => PcmStageSpec::Fir(impulse.clone()),
             Bs2b => PcmStageSpec::Bs2b(Bs2bPreset::Default),
-            PcmStageKind::ParametricEq => unreachable!(),
+            PcmStageKind::GraphicEq | PcmStageKind::ParametricEq => unreachable!(),
         };
         let format = Format {
             rate: 48_000,
@@ -4354,7 +4427,7 @@ mod tests {
                         bs2b.prepare(format).unwrap();
                         bs2b.process(&mut samples);
                     }
-                    PcmStageKind::ParametricEq => unreachable!(),
+                    PcmStageKind::GraphicEq | PcmStageKind::ParametricEq => unreachable!(),
                 }
             }
             samples
@@ -4448,8 +4521,12 @@ mod tests {
         audio.set_convolver(Some(impulse)).unwrap();
         let peq = PeqPreset::parse_apo("Preamp: -6 dB").unwrap();
         audio
-            .configure_pcm_post_eq_chain(
-                PcmPostEqChain::new(vec![PcmStageSpec::ParametricEq(peq)]).unwrap(),
+            .configure_pcm_dsp_chain(
+                PcmDspChain::new(vec![
+                    PcmStageSpec::ParametricEq(peq),
+                    PcmStageSpec::GraphicEq,
+                ])
+                .unwrap(),
             )
             .unwrap();
         let load = |audio: &mut Playback| {
@@ -4468,6 +4545,7 @@ mod tests {
         };
         audio.set_bit_perfect(true).unwrap();
         load(&mut audio);
+        assert_eq!(audio.pcm_dsp_snapshot().unwrap().prepared, [None; 4]);
         assert_eq!(audio.pcm_post_eq_snapshot().unwrap().prepared, [None; 3]);
         wait_eof(&mut audio);
         {
@@ -4479,9 +4557,15 @@ mod tests {
         audio.set_bit_perfect(false).unwrap();
         load(&mut audio);
         assert_eq!(
-            audio.pcm_post_eq_snapshot().unwrap().prepared,
-            [Some(PcmStageKind::ParametricEq), None, None]
+            audio.pcm_dsp_snapshot().unwrap().prepared,
+            [
+                Some(PcmStageKind::ParametricEq),
+                Some(PcmStageKind::GraphicEq),
+                None,
+                None
+            ]
         );
+        assert_eq!(audio.pcm_post_eq_snapshot().unwrap().prepared, [None; 3]);
         assert_eq!(audio.effects.eq_per_track.get(&EntryId(1)), Some(&eq));
         audio.stop().unwrap();
         audio
@@ -4490,6 +4574,179 @@ mod tests {
         load(&mut audio);
         assert_eq!(audio.pcm_post_eq_snapshot().unwrap().prepared, [None; 3]);
         assert_eq!(audio.effects.eq_per_track.get(&EntryId(1)), Some(&eq));
+    }
+
+    #[test]
+    fn explicit_remove_bypasses_graphic_eq_and_readd_restores_saved_presets() {
+        let sink = Harness {
+            quantum_frames: Some(128),
+            ..Default::default()
+        };
+        let trace = sink.trace.clone();
+        let mut audio = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let entry = EntryId(41);
+        let global = EqPreset {
+            preamp_db: 20.0 * 2_f64.log10(),
+            ..Default::default()
+        };
+        let track = EqPreset {
+            preamp_db: -20.0 * 2_f64.log10(),
+            ..Default::default()
+        };
+        audio.configure_global_equalizer(Some(global)).unwrap();
+        audio.set_equalizer(Some(entry), track).unwrap();
+        audio
+            .configure_pcm_dsp_chain(PcmDspChain::new(Vec::new()).unwrap())
+            .unwrap();
+        let load = |audio: &mut Playback, entry| {
+            audio
+                .play(
+                    entry,
+                    Box::new(FloatPcm {
+                        rate: 48_000,
+                        channels: 1,
+                        samples: vec![0.25; 256],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+        };
+        load(&mut audio, entry);
+        let epoch = audio.transport_epoch();
+        assert_eq!(audio.pcm_dsp_snapshot().unwrap().prepared, [None; 4]);
+        // Saving an override while a plan excludes EQ must not seek or insert
+        // the removed stage.
+        audio.set_equalizer(Some(entry), track).unwrap();
+        assert_eq!(audio.transport_epoch(), epoch);
+        wait_eof(&mut audio);
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.wire, [0.25_f32.to_le_bytes(); 256].concat());
+        }
+        assert_eq!(audio.effects.eq_default, global);
+        assert_eq!(audio.effects.eq_per_track.get(&entry), Some(&track));
+
+        audio
+            .configure_pcm_dsp_chain(PcmDspChain::new(vec![PcmStageSpec::GraphicEq]).unwrap())
+            .unwrap();
+        for (entry, gain) in [(entry, 0.125), (EntryId(42), 0.5)] {
+            load(&mut audio, entry);
+            assert_eq!(
+                audio.pcm_dsp_snapshot().unwrap().prepared,
+                [Some(PcmStageKind::GraphicEq), None, None, None]
+            );
+            wait_eof(&mut audio);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.wire.len(), 256 * 4);
+            assert!(trace.wire.chunks_exact(4).all(|bytes| {
+                let sample = f32::from_le_bytes(bytes.try_into().unwrap());
+                (sample - gain).abs() < 1e-6
+            }));
+        }
+        assert_eq!(trace.lock().unwrap().opens, 3);
+    }
+
+    #[test]
+    fn movable_graphic_eq_flush_starts_at_its_input_and_keeps_exact_media_frames() {
+        const FRAMES: usize = BLOCK + 17;
+        let format = Format {
+            rate: 48_000,
+            channels: 1,
+            channel_mask: 0,
+            encoding: Encoding::F32,
+        };
+        let mut input = vec![0.0; FRAMES];
+        input[BLOCK - 1] = -0.25; // Phase/history across a source-block boundary.
+        input[FRAMES - 2] = 0.125;
+        input[FRAMES - 1] = 0.75; // FIR would emit it only if wrongly flushed.
+        let impulse = FirImpulse::from_samples(48_000, 1, vec![0.0, 1.0]).unwrap();
+        let mut preset = EqPreset {
+            preamp_db: -6.0,
+            ..Default::default()
+        };
+        preset.bands_db[8] = 12.0;
+
+        let reference = |flush_through_pre_fir: bool| {
+            let mut eq = SuperEq::new(preset);
+            eq.keep_latency(true);
+            eq.prepare(format).unwrap();
+            let delay = eq.latency_frames();
+            assert!(delay > 0);
+            let mut fir = FirConvolver::new(impulse.clone());
+            fir.prepare(format).unwrap();
+            let mut samples = input.clone();
+            if flush_through_pre_fir {
+                samples.resize(FRAMES + delay, 0.0);
+            }
+            fir.process(&mut samples);
+            if !flush_through_pre_fir {
+                samples.resize(FRAMES + delay, 0.0);
+            }
+            eq.process(&mut samples);
+            samples[delay..].to_vec()
+        };
+        let want = reference(false);
+        let leaked = reference(true);
+        assert!(want[FRAMES - 20..]
+            .iter()
+            .zip(&leaked[FRAMES - 20..])
+            .any(|(&a, &b)| (a - b).abs() > 1e-4));
+
+        let sink = Harness {
+            quantum_frames: Some(127),
+            ..Default::default()
+        };
+        let trace = sink.trace.clone();
+        let mut audio = Playback::new(Box::new(sink), PlaybackOptions::default());
+        audio.configure_global_equalizer(Some(preset)).unwrap();
+        audio
+            .configure_pcm_dsp_chain(
+                PcmDspChain::new(vec![PcmStageSpec::Fir(impulse), PcmStageSpec::GraphicEq])
+                    .unwrap(),
+            )
+            .unwrap();
+        audio
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: format.rate,
+                    channels: format.channels,
+                    samples: input,
+                    at: 0,
+                }),
+                TrackRange::default(),
+            )
+            .unwrap();
+        let initial = audio.pcm_dsp_snapshot().unwrap();
+        assert_eq!(
+            initial.prepared,
+            [
+                Some(PcmStageKind::Fir),
+                Some(PcmStageKind::GraphicEq),
+                None,
+                None
+            ]
+        );
+        assert_eq!(initial.submitted, [None; 4]);
+        for _ in 0..4 {
+            audio.poll().unwrap();
+        }
+        assert_eq!(
+            audio.pcm_dsp_snapshot().unwrap().submitted,
+            initial.prepared
+        );
+        wait_eof(&mut audio);
+        assert_eq!(audio.poll().unwrap().absolute_frames, FRAMES as u64);
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 1);
+        assert_eq!(trace.wire.len(), FRAMES * 4);
+        let output = trace
+            .wire
+            .chunks_exact(4)
+            .map(|raw| f32::from_le_bytes(raw.try_into().unwrap()));
+        assert!(output.zip(want).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
     #[test]
