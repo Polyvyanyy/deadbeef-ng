@@ -1182,6 +1182,10 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub(crate) fn converter_presets_path(&self) -> PathBuf {
+            self.path.with_file_name("wave-presets")
+        }
+
         pub fn load_graphic_equalizer(&self) -> io::Result<ddb_core::track_eq::GlobalSuperEq> {
             ddb_core::track_eq::GlobalSuperEq::from_preferences(&Preferences::load(&self.path)?)
         }

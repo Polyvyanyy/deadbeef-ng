@@ -11,6 +11,8 @@ mod bookmarks;
 mod chapters;
 #[cfg(feature = "gtk4")]
 mod conversion;
+#[cfg(feature = "gtk4")]
+mod conversion_presets;
 mod cross_file_cue;
 #[cfg(feature = "gtk4")]
 mod cue_reload;

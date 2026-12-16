@@ -321,6 +321,23 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     let rows = p.paste_playlist(&target, &preview)?.len();
                     return Ok(FileReply::ClipboardPasted { rows });
                 }
+                FileRequest::ConverterPresets => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preset storage is unavailable"))?;
+                    return crate::conversion_presets::load(&prefs.converter_presets_path())
+                        .map(FileReply::ConverterPresets);
+                }
+                FileRequest::ConverterPresetEdit(action) => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preset storage is unavailable"))?;
+                    let (entries, selected) =
+                        crate::conversion_presets::edit(&prefs.converter_presets_path(), action)?;
+                    return Ok(FileReply::ConverterPresetsSaved { entries, selected });
+                }
                 FileRequest::ConverterPreview(options) => {
                     use ddb_converter::{DitherMode, WavOutputPlan, WavPreset};
                     use ddb_gtk4::files::{ConversionOutput, DitherSetting, WavePreset};
