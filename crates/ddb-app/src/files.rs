@@ -102,6 +102,7 @@ pub struct GtkFiles {
     bookmarks: Option<crate::bookmarks::Requester>,
     converter: crate::conversion::Converter,
     cue_reload: crate::cue_reload::CueReloader,
+    relocation: crate::relocation::Relocator,
     #[cfg(target_os = "linux")]
     front_cover: crate::front_cover::CoverEditor,
     startup_output: Option<ddb_cli::Output>,
@@ -132,6 +133,7 @@ impl GtkFiles {
             bookmarks: None,
             converter: crate::conversion::Converter::default(),
             cue_reload: crate::cue_reload::CueReloader::default(),
+            relocation: crate::relocation::Relocator::default(),
             #[cfg(target_os = "linux")]
             front_cover: crate::front_cover::CoverEditor::default(),
             startup_output: None,
@@ -215,6 +217,14 @@ impl GtkFiles {
 impl ddb_gtk4::files::FileControl for GtkFiles {
     fn abx(&self) -> Option<std::sync::Arc<dyn ddb_gtk4::abx_control::AbxControl>> {
         self.abx.clone().map(|service| service as _)
+    }
+
+    fn can_reload_metadata(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    fn can_relocate_local(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     fn can_convert(&self) -> bool {
@@ -464,6 +474,29 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     control.submit(request)?;
                     return Ok(FileReply::Done);
                 }
+                FileRequest::TrackMetadataReload(target) => {
+                    let updated = crate::metadata_reload::reload(p, &target)?;
+                    return Ok(FileReply::TrackMetadataReloaded { updated });
+                }
+                FileRequest::RelocatePreview {
+                    source,
+                    destination,
+                    all_playlists,
+                } => {
+                    let (ticket, occurrences, playlists) =
+                        self.relocation
+                            .preview(p, &source, &destination, all_playlists)?;
+                    return Ok(FileReply::RelocatePreview {
+                        ticket,
+                        occurrences,
+                        playlists,
+                    });
+                }
+                FileRequest::RelocateApply { ticket } => {
+                    let occurrences = self.relocation.apply(p, ticket)?;
+                    return Ok(FileReply::Relocated { occurrences });
+                }
+                FileRequest::RelocateDiscard { ticket } => self.relocation.discard(ticket)?,
                 FileRequest::TrackPropertiesLoad { entries } => {
                     return Ok(FileReply::TrackProperties(crate::track_properties::load(
                         p, entries,

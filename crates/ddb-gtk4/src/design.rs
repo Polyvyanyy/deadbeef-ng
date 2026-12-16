@@ -606,6 +606,9 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             ) {
                 Ok(pane) => {
                     pane.remember_marks(view.player.clone());
+                    if let Some(files) = &view.files {
+                        pane.enable_metadata_reload(files.clone());
+                    }
                     let flush_viewport = pane.remember_viewport(view.player.clone());
                     let owner = Rc::downgrade(view);
                     let list = pane.view.downgrade();

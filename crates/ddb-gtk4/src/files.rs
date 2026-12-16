@@ -30,6 +30,18 @@ pub enum FileRequest {
         tab: PlaylistId,
     },
     OpenPlaylist(PathBuf),
+    RelocatePreview {
+        source: PathBuf,
+        destination: PathBuf,
+        all_playlists: bool,
+    },
+    RelocateApply {
+        ticket: u64,
+    },
+    RelocateDiscard {
+        ticket: u64,
+    },
+    TrackMetadataReload(TrackMetadataReloadTarget),
     PlaylistPickerFolder,
     RememberPlaylistPickerFolder(PathBuf),
     Add(Vec<PathBuf>),
@@ -323,6 +335,17 @@ pub enum FileReply {
     },
     DeviceProfilePeq(PeqProfile),
     TrackProperties(TrackPropertiesSnapshot),
+    RelocatePreview {
+        ticket: u64,
+        occurrences: usize,
+        playlists: usize,
+    },
+    Relocated {
+        occurrences: usize,
+    },
+    TrackMetadataReloaded {
+        updated: usize,
+    },
     TrackPropertiesSaved {
         updated: usize,
         failures: Vec<String>,
@@ -826,6 +849,13 @@ pub struct TrackPropertiesSnapshot {
 pub struct TrackActionTarget {
     pub entry: EntryId,
     pub key: TrackKey,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackMetadataReloadTarget {
+    pub tab: PlaylistId,
+    pub revision: u64,
+    pub tracks: Vec<TrackActionTarget>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1335,6 +1365,16 @@ pub trait FileControl: Send + Sync {
 
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
+
+    /// Reports whether this build has checked local metadata reload. Must not perform I/O.
+    fn can_reload_metadata(&self) -> bool {
+        false
+    }
+
+    /// Reports whether local relocation is connected. Must not perform I/O.
+    fn can_relocate_local(&self) -> bool {
+        false
+    }
 
     /// Reports whether this build has a WAVE preview/run service. Must not perform I/O.
     fn can_convert(&self) -> bool {

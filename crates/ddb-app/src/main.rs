@@ -28,6 +28,8 @@ mod incoming;
 #[cfg(feature = "medialib")]
 mod library;
 #[cfg(feature = "gtk4")]
+mod metadata_reload;
+#[cfg(feature = "gtk4")]
 mod migration;
 mod network;
 mod output_binding;
@@ -35,6 +37,8 @@ mod playback;
 #[cfg(feature = "gtk4")]
 mod plugin_inventory;
 mod preferences;
+#[cfg(feature = "gtk4")]
+mod relocation;
 #[cfg(feature = "remote-api")]
 mod remote;
 #[cfg(feature = "gtk4")]
