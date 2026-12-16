@@ -494,6 +494,20 @@ pub enum PcmRateSetting {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcmPrecisionOverride {
+    S16,
+    S24,
+    S32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcmPrecisionSetting {
+    pub widen_8_to_16: bool,
+    pub widen_16_to_24: bool,
+    pub override_precision: Option<PcmPrecisionOverride>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayGainSourceSetting {
     PlaybackOrder,
     Track,
@@ -590,6 +604,7 @@ pub struct PreferencesValues {
     pub backend: AudioBackend,
     pub device: Option<String>,
     pub pcm_rate: PcmRateSetting,
+    pub pcm_precision: PcmPrecisionSetting,
     pub dsd: DsdSetting,
     /// None selects the existing automatic DSD-to-PCM route.
     pub dsd_pcm_fir: Option<PcmFirSetting>,
@@ -631,6 +646,7 @@ pub struct PreferencesSnapshot {
     pub values: PreferencesValues,
     /// A persisted PCM policy that must be repaired via an explicit Save.
     pub pcm_rate_warning: Option<String>,
+    pub pcm_precision_warning: Option<String>,
     pub incoming_files_warning: Option<String>,
     pub backends: Vec<AudioBackend>,
     pub current_backend: AudioBackend,

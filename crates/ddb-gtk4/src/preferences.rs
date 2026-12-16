@@ -9,6 +9,7 @@ use crate::{
         PreferencesValues, ReplayGainProcessingSetting, ReplayGainSourceSetting,
     },
     incoming_files_preferences::IncomingEditor,
+    pcm_precision_preferences::PrecisionEditor,
     pcm_rate_preferences::RateEditor,
     plugins,
 };
@@ -677,6 +678,7 @@ struct Form {
     profile_button: gtk::Button,
     profile_loading: Cell<bool>,
     pcm_rate: RateEditor,
+    pcm_precision: PrecisionEditor,
     dsd: gtk::DropDown,
     dsd_note: gtk::Label,
     fir: Option<dsd_fir::FirPanel>,
@@ -846,6 +848,7 @@ impl Form {
                 Some(value.to_owned())
             },
             pcm_rate,
+            pcm_precision: self.pcm_precision.value(),
             dsd,
             dsd_pcm_fir: dsd_fir::saved_value(self.fir.as_ref(), dsd, self.original.dsd_pcm_fir),
             pipewire_dop_confirmed: self.effective_backend() == AudioBackend::PipeWire
@@ -1078,6 +1081,12 @@ fn build(
     audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     audio.append(&pcm_rate.widget);
     audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let pcm_precision = PrecisionEditor::new(
+        snapshot.values.pcm_precision,
+        snapshot.pcm_precision_warning.as_deref(),
+    );
+    audio.append(&pcm_precision.widget);
+    audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     audio.append(&heading("Per-device profile"));
     audio.append(&note("Select PipeWire or ALSA and a stable device ID to edit a separate profile. Use a named PipeWire sink or ALSA hw:CARD=name,DEV=n."));
     let profile_button = gtk::Button::with_label("Edit Device Profile…");
@@ -1200,6 +1209,7 @@ fn build(
         profile_button: profile_button.clone(),
         profile_loading: Cell::new(false),
         pcm_rate,
+        pcm_precision,
         dsd: dsd.clone(),
         dsd_note,
         fir,
@@ -1363,6 +1373,7 @@ fn build(
             match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
                 Ok(FileReply::Done) => {
                     form.pcm_rate.clear_warning();
+                    form.pcm_precision.clear_warning();
                     form.playback.incoming.clear_warning();
                     title_runtime.saved(&titles);
                     let titles_changed = titles != form.original.window_titles;
@@ -1557,6 +1568,7 @@ mod tests {
             backend: AudioBackend::Null,
             device: None,
             pcm_rate: PcmRateSetting::Original,
+            pcm_precision: Default::default(),
             dsd: DsdSetting::Auto,
             dsd_pcm_fir: None,
             pipewire_dop_confirmed: false,
@@ -1589,6 +1601,7 @@ mod tests {
             PreferencesSnapshot {
                 values: seed.clone(),
                 pcm_rate_warning: None,
+                pcm_precision_warning: None,
                 incoming_files_warning: None,
                 backends: vec![
                     AudioBackend::Auto,
@@ -1793,6 +1806,27 @@ mod tests {
         family_44.set_text("88200");
         family_48.set_text("44100"); // 48 kHz sources may target another family.
 
+        let precision = descendants::<gtk::Box>(&sound)
+            .into_iter()
+            .find(|panel| panel.widget_name() == "pcm-precision-settings")
+            .unwrap();
+        let override_depth = descendants::<gtk::DropDown>(precision.upcast_ref()).remove(0);
+        let widen_8 = check_button(precision.upcast_ref(), "Widen 8-bit PCM to 16-bit");
+        let widen_16 = check_button(precision.upcast_ref(), "Widen 16-bit PCM to 24-bit");
+        assert_eq!(override_depth.model().unwrap().n_items(), 4);
+        assert_eq!(override_depth.selected(), 0);
+        assert!(!widen_8.is_active() && !widen_16.is_active());
+        widen_8.set_active(true);
+        widen_16.set_active(true);
+        for index in 1..=3 {
+            override_depth.set_selected(index);
+            assert!(!widen_8.is_sensitive() && !widen_16.is_sensitive());
+            assert!(widen_8.is_active() && widen_16.is_active());
+        }
+        override_depth.set_selected(0);
+        assert!(widen_8.is_sensitive() && widen_16.is_sensitive());
+        override_depth.set_selected(2);
+
         let playback = notebook.nth_page(Some(1)).unwrap();
         let incoming_panel = descendants::<gtk::Box>(&playback)
             .into_iter()
@@ -1979,6 +2013,11 @@ mod tests {
                 hz_44100_family: 88_200,
                 hz_48000_family: 44_100,
             },
+            pcm_precision: crate::files::PcmPrecisionSetting {
+                widen_8_to_16: true,
+                widen_16_to_24: true,
+                override_precision: Some(crate::files::PcmPrecisionOverride::S24),
+            },
             dsd: DsdSetting::Dop,
             pipewire_dop_confirmed: true,
             resume_previous: true,
@@ -2038,6 +2077,18 @@ mod tests {
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);
         assert_eq!(reloaded.value().ok(), Some(expected.pcm_rate));
+        let mock_precision_warning =
+            "Stored PCM bit depth is invalid. Check these settings and save.";
+        let reloaded = PrecisionEditor::new(saved.pcm_precision, Some(mock_precision_warning));
+        assert_eq!(reloaded.value(), expected.pcm_precision);
+        let warning = descendants::<gtk::Label>(reloaded.widget.upcast_ref())
+            .into_iter()
+            .find(|label| label.label() == mock_precision_warning)
+            .unwrap();
+        assert!(warning.is_visible());
+        reloaded.clear_warning();
+        assert!(!warning.is_visible());
+
         let incoming = IncomingEditor::new(&saved.incoming_files, None);
         assert_eq!(incoming.value().ok(), Some(expected.incoming_files));
         let new_playlist = IncomingFilesSettings {
