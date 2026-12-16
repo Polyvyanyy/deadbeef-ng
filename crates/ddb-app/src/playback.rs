@@ -948,7 +948,7 @@ fn drive(
                         track,
                         natural_epoch == Some(head.epoch),
                     );
-                    if let Some(tail) = resume_from_tail {
+                    if let Some(tail) = resume_from_tail.as_ref() {
                         let program = tail
                             .program(metadata.as_ref())
                             .filter(|program| {
