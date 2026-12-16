@@ -183,6 +183,8 @@ pub enum FileRequest {
     LibraryRevision,
     LibraryPresetViewLoad,
     LibraryPresetViewSave(LibraryViewPreset),
+    LibraryCustomPresets,
+    LibraryCustomEdit(LibraryCustomEdit),
     LibraryPresetChildren {
         view: LibraryViewPreset,
         filter: String,
@@ -326,6 +328,7 @@ pub enum FileReply {
     },
     LibraryGroups(LibraryPage),
     LibraryPresetView(LibraryViewPreset),
+    LibraryCustomPresets(Vec<LibraryCustomPreset>),
     LibraryPresetChildren {
         revision: u64,
         nodes: Vec<LibraryPresetNode>,
@@ -860,6 +863,41 @@ pub enum LibraryViewPreset {
     Artists,
     Genres,
     Albums,
+    Custom(u64),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryCustomPreset {
+    pub id: u64,
+    pub generation: u64,
+    pub name: String,
+    pub expressions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LibraryCustomEdit {
+    Add {
+        name: String,
+        expressions: Vec<String>,
+    },
+    Replace {
+        id: u64,
+        generation: u64,
+        name: String,
+        expressions: Vec<String>,
+    },
+    Copy {
+        id: u64,
+        generation: u64,
+        name: String,
+    },
+    Remove {
+        id: u64,
+        generation: u64,
+    },
+    Reset {
+        expected: Vec<(u64, u64)>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -877,6 +915,11 @@ pub enum LibraryPresetKey {
         title: Option<String>,
         disc: Option<String>,
         track: TrackKey,
+    },
+    Custom {
+        generation: u64,
+        parts: Vec<Option<String>>,
+        track: Option<TrackKey>,
     },
 }
 

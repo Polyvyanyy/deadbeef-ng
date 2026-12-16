@@ -1,6 +1,7 @@
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, LibraryFolderTrack, LibraryGroup, LibraryGroupKey,
-    LibraryPresetKey, LibraryPresetNode, LibrarySelection, LibraryViewPreset,
+    ask, FileControl, FileReply, FileRequest, LibraryCustomPreset, LibraryFolderTrack,
+    LibraryGroup, LibraryGroupKey, LibraryPresetKey, LibraryPresetNode, LibrarySelection,
+    LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -10,6 +11,8 @@ use std::{
     rc::{Rc, Weak},
     sync::Arc,
 };
+
+mod custom;
 
 const PAGE: usize = 512;
 
@@ -600,7 +603,7 @@ impl PresetBranch {
         }
     }
 
-    fn add_page(self: &Rc<Self>, nodes: Vec<LibraryPresetNode>) {
+    fn add_page(self: &Rc<Self>, nodes: Vec<LibraryPresetNode>, page_size: usize) {
         self.tail(None);
         let count = nodes.len();
         let rows: Vec<_> = nodes
@@ -615,8 +618,8 @@ impl PresetBranch {
             self.store.splice(offset, 0, &rows);
             self.loaded.set(offset.saturating_add(count as u32));
         }
-        self.finished.set(count < PAGE);
-        if count == PAGE {
+        self.finished.set(count < page_size);
+        if count == page_size {
             self.tail(Some(PresetRow::More(Rc::downgrade(self), "Load more…")));
         } else if self.loaded.get() == 0 {
             self.tail(Some(PresetRow::Message("No matching music")));
@@ -674,6 +677,7 @@ struct PresetTree {
     service: Arc<dyn FileControl>,
     generation: u64,
     view: LibraryViewPreset,
+    custom_shape: Option<(u64, usize)>,
     filter: String,
     revision: Cell<Option<u64>>,
 }
@@ -685,6 +689,24 @@ fn row_item(row: Option<glib::Object>) -> Option<glib::BoxedAnyObject> {
 }
 
 impl PresetTree {
+    fn page_size(&self) -> usize {
+        if matches!(self.view, LibraryViewPreset::Custom(_)) {
+            custom::PAGE
+        } else {
+            PAGE
+        }
+    }
+
+    fn accepts(&self, parent: Option<&LibraryPresetKey>, node: &LibraryPresetNode) -> bool {
+        if matches!(self.view, LibraryViewPreset::Custom(_)) {
+            self.custom_shape.is_some_and(|(generation, levels)| {
+                custom::child_of(generation, levels, parent, node)
+            })
+        } else {
+            child_of(self.view, parent, node)
+        }
+    }
+
     fn current(&self) -> Option<Rc<Panel>> {
         self.panel.upgrade().filter(|panel| {
             panel.generation.get() == self.generation
@@ -724,10 +746,10 @@ impl PresetTree {
             };
             match result {
                 Ok(FileReply::LibraryPresetChildren { revision, nodes })
-                    if nodes.len() <= PAGE
+                    if nodes.len() <= tree.page_size()
                         && nodes
                             .iter()
-                            .all(|node| child_of(tree.view, branch.parent.as_ref(), node)) =>
+                            .all(|node| tree.accepts(branch.parent.as_ref(), node)) =>
                 {
                     if expected.is_some_and(|expected| expected != revision)
                         || tree
@@ -740,7 +762,7 @@ impl PresetTree {
                     }
                     tree.revision.set(Some(revision));
                     panel.rendered_revision.set(Some(revision));
-                    branch.add_page(nodes);
+                    branch.add_page(nodes, tree.page_size());
                     panel.notice("");
                 }
                 Ok(_) => {
@@ -788,6 +810,7 @@ impl PresetTree {
             service: panel.service.clone(),
             generation,
             view: panel.preset.get(),
+            custom_shape: panel.custom_shape(panel.preset.get()),
             filter,
             revision: Cell::new(None),
         });
@@ -924,10 +947,20 @@ impl PresetTree {
     }
 }
 
+struct PresetControls {
+    picker: glib::WeakRef<gtk::DropDown>,
+    edit: glib::WeakRef<gtk::Button>,
+    previous: glib::WeakRef<gtk::Button>,
+    next: glib::WeakRef<gtk::Button>,
+}
+
 struct Panel {
     service: Arc<dyn FileControl>,
     albums: bool,
     preset: Cell<LibraryViewPreset>,
+    inventory: RefCell<Vec<LibraryCustomPreset>>,
+    preset_controls: Option<PresetControls>,
+    preset_editor: glib::WeakRef<gtk::Window>,
     saving_preset: Cell<bool>,
     pending_preset: Cell<Option<LibraryViewPreset>>,
     restoring_preset: Cell<bool>,
@@ -1043,50 +1076,146 @@ impl Panel {
         });
     }
 
-    fn load_preset(
+    fn custom_shape(&self, view: LibraryViewPreset) -> Option<(u64, usize)> {
+        let LibraryViewPreset::Custom(id) = view else {
+            return None;
+        };
+        self.inventory
+            .borrow()
+            .iter()
+            .find(|preset| preset.id == id)
+            .map(|preset| (preset.generation, preset.expressions.len()))
+    }
+
+    fn displayed_mode(&self, index: u32) -> Option<LibraryViewPreset> {
+        let index = index as usize;
+        if let Some(&(_, mode)) = PRESETS.get(index) {
+            return Some(mode);
+        }
+        self.inventory
+            .borrow()
+            .get(index.checked_sub(PRESETS.len())?)
+            .map(|preset| LibraryViewPreset::Custom(preset.id))
+    }
+
+    fn update_preset_pager(&self) {
+        if let Some(controls) = &self.preset_controls {
+            let show = self.preset.get() == LibraryViewPreset::Folders;
+            for button in [controls.previous.upgrade(), controls.next.upgrade()]
+                .into_iter()
+                .flatten()
+            {
+                button.set_visible(show);
+            }
+        }
+    }
+
+    fn sync_picker(&self, rebuild: bool) {
+        let Some(picker) = self
+            .preset_controls
+            .as_ref()
+            .and_then(|controls| controls.picker.upgrade())
+        else {
+            return;
+        };
+        let inventory = self.inventory.borrow();
+        let current = self.preset.get();
+        let index = match current {
+            LibraryViewPreset::Custom(id) => inventory
+                .iter()
+                .position(|preset| preset.id == id)
+                .map(|index| PRESETS.len() + index),
+            _ => PRESETS.iter().position(|&(_, mode)| mode == current),
+        };
+        self.restoring_preset.set(true);
+        if rebuild {
+            let labels = gtk::StringList::new(&PRESETS.map(|(name, _)| name));
+            for preset in inventory.iter() {
+                labels.append(&preset.name);
+            }
+            picker.set_model(Some(&labels));
+        }
+        picker.set_selected(index.unwrap_or(0) as u32);
+        self.restoring_preset.set(false);
+    }
+
+    fn use_preset(self: &Rc<Self>, view: LibraryViewPreset, save: bool) {
+        if self.preset.replace(view) == view {
+            return;
+        }
+        self.update_preset_pager();
+        self.offset.set(0);
+        self.refresh();
+        if save {
+            self.pending_preset.set(Some(view));
+            self.save_preset();
+        }
+    }
+
+    fn install_inventory(
         self: &Rc<Self>,
-        picker: &gtk::DropDown,
-        prev: &gtk::Button,
-        next: &gtk::Button,
-    ) {
+        inventory: Vec<LibraryCustomPreset>,
+    ) -> Result<(), &'static str> {
+        if !custom::valid_inventory(&inventory) {
+            return Err("The player did not return a valid query preset inventory.");
+        }
+        let active = self.preset.get();
+        let before = self.custom_shape(active);
+        self.inventory.replace(inventory);
+        let after = self.custom_shape(active);
+        if matches!(active, LibraryViewPreset::Custom(_)) {
+            if after.is_none() {
+                // App repairs the persisted view atomically with Remove/Reset.
+                // Also prevent an already queued request from resurrecting it.
+                if self.pending_preset.get() == Some(active) {
+                    self.pending_preset.set(None);
+                }
+                self.use_preset(LibraryViewPreset::Folders, false);
+            } else if before != after {
+                self.offset.set(0);
+                self.refresh();
+            }
+        }
+        self.sync_picker(true);
+        Ok(())
+    }
+
+    fn load_preset(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        let picker = picker.downgrade();
-        let prev = prev.downgrade();
-        let next = next.downgrade();
         let service = self.service.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = ask(service, FileRequest::LibraryPresetViewLoad).await;
-            let (Some(this), Some(picker)) = (weak.upgrade(), picker.upgrade()) else {
+            let inventory = ask(service.clone(), FileRequest::LibraryCustomPresets).await;
+            let saved = ask(service, FileRequest::LibraryPresetViewLoad).await;
+            let Some(this) = weak.upgrade() else {
                 return;
             };
-            this.restoring_preset.set(true);
-            match result {
+            let warning = match inventory {
+                Ok(FileReply::LibraryCustomPresets(entries)) => this.install_inventory(entries).err().map(str::to_owned),
+                Ok(_) => Some("The player did not return its custom library presets.".into()),
+                Err(error) => Some(format!("Could not load custom library presets: {error}")),
+            };
+            match saved {
                 Ok(FileReply::LibraryPresetView(view)) => {
-                    picker.set_selected(
-                        PRESETS
-                            .iter()
-                            .position(|&(_, mode)| mode == view)
-                            .unwrap_or(0) as u32,
-                    );
-                    if this.preset.replace(view) != view {
-                        this.offset.set(0);
-                        this.refresh();
+                    if matches!(view, LibraryViewPreset::Custom(_)) && this.custom_shape(view).is_none() {
+                        this.preset_notice("The saved query preset is unavailable. Showing Folders; the saved preference was not changed.");
+                    } else {
+                        this.use_preset(view, false);
+                        this.preset_notice(warning.as_deref().unwrap_or_default());
                     }
                 }
                 Ok(_) => this.preset_notice("The saved library view was not available."),
-                Err(error) => {
-                    this.preset_notice(&format!("Could not restore library view: {error}"))
+                Err(error) => this.preset_notice(&format!("Could not restore library view: {error}")),
+            }
+            this.sync_picker(false);
+            this.update_preset_pager();
+            if let Some(controls) = &this.preset_controls {
+                if let Some(picker) = controls.picker.upgrade() {
+                    picker.set_sensitive(true);
+                }
+                if let Some(edit) = controls.edit.upgrade() {
+                    edit.set_sensitive(true);
                 }
             }
-            this.restoring_preset.set(false);
-            let pages = this.preset.get() == LibraryViewPreset::Folders;
-            if let Some(prev) = prev.upgrade() {
-                prev.set_visible(pages);
-            }
-            if let Some(next) = next.upgrade() {
-                next.set_visible(pages);
-            }
-            picker.set_sensitive(true);
         });
     }
 
@@ -1252,6 +1381,16 @@ pub fn panel(
     for button in [&add, &refresh, &prev, &next] {
         tools.append(button);
     }
+    let edit_presets = (!albums).then(|| {
+        let edit = gtk::Button::from_icon_name("document-edit-symbolic");
+        edit.set_sensitive(false);
+        edit.set_tooltip_text(Some("Edit Library Query Presets…"));
+        edit.update_property(&[gtk::accessible::Property::Label(
+            "Edit Library Query Presets",
+        )]);
+        tools.append(&edit);
+        edit
+    });
     panel.append(&tools);
     let notice = gtk::Label::builder().xalign(0.0).wrap(true).build();
     panel.append(&notice);
@@ -1273,6 +1412,17 @@ pub fn panel(
         service,
         albums,
         preset: Cell::new(LibraryViewPreset::Folders),
+        inventory: RefCell::default(),
+        preset_controls: picker
+            .as_ref()
+            .zip(edit_presets.as_ref())
+            .map(|(picker, edit)| PresetControls {
+                picker: picker.downgrade(),
+                edit: edit.downgrade(),
+                previous: prev.downgrade(),
+                next: next.downgrade(),
+            }),
+        preset_editor: glib::WeakRef::new(),
         saving_preset: Cell::new(false),
         pending_preset: Cell::new(None),
         restoring_preset: Cell::new(false),
@@ -1288,31 +1438,35 @@ pub fn panel(
     state.refresh();
     if let Some(picker) = picker {
         let update = state.clone();
-        let previous = prev.downgrade();
-        let following = next.downgrade();
         picker.connect_selected_notify(move |picker| {
             if update.restoring_preset.get() {
                 return;
             }
-            let Some(&(_, selected)) = PRESETS.get(picker.selected() as usize) else {
+            if let Some(selected) = update.displayed_mode(picker.selected()) {
+                update.use_preset(selected, true);
+            }
+        });
+        state.load_preset();
+    }
+    if let Some(edit) = edit_presets {
+        let update = state.clone();
+        let window = window.downgrade();
+        edit.connect_clicked(move |_| {
+            let Some(window) = window.upgrade() else {
                 return;
             };
-            if update.preset.replace(selected) == selected {
-                return;
+            if let Some(previous) = update
+                .preset_editor
+                .upgrade()
+                .filter(gtk::prelude::WidgetExt::is_visible)
+            {
+                previous.present();
+            } else {
+                let editor = custom::manager(&window, &update);
+                update.preset_editor.set(Some(&editor));
+                editor.present();
             }
-            let folders = selected == LibraryViewPreset::Folders;
-            if let Some(previous) = previous.upgrade() {
-                previous.set_visible(folders);
-            }
-            if let Some(following) = following.upgrade() {
-                following.set_visible(folders);
-            }
-            update.offset.set(0);
-            update.refresh();
-            update.pending_preset.set(Some(selected));
-            update.save_preset();
         });
-        state.load_preset(&picker, &prev, &next);
     }
     let visible = Rc::downgrade(&state);
     glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
@@ -1591,6 +1745,9 @@ mod tests {
         impl FileControl for Probe {
             fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
                 match request {
+                    FileRequest::LibraryCustomPresets => {
+                        Ok(FileReply::LibraryCustomPresets(Vec::new()))
+                    }
                     FileRequest::LibraryPresetViewLoad => {
                         Ok(FileReply::LibraryPresetView(LibraryViewPreset::Artists))
                     }
