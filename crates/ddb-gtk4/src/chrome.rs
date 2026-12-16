@@ -13,6 +13,20 @@ const CSS: &str = "
 .ddb-menu > item { padding: 2px 8px; min-height: 19px; }
 .ddb-transport { padding: 2px 5px; }
 .ddb-transport button { min-height: 25px; min-width: 26px; padding: 2px; }
+.ddb-transport > button:hover:not(:disabled) {
+    background-image: none;
+    background-color: alpha(currentColor, 0.17);
+}
+.ddb-transport > button:active:not(:disabled) {
+    background-image: none;
+    background-color: alpha(currentColor, 0.32);
+}
+.ddb-transport > button:focus-visible:not(:disabled) {
+    outline-style: solid;
+    outline-width: 2px;
+    outline-color: alpha(currentColor, 0.82);
+    outline-offset: -2px;
+}
 .ddb-transport scale { padding: 0 4px; }
 .ddb-tabs { padding: 0 4px; border-bottom: 1px solid alpha(currentColor, 0.18); }
 .ddb-tabs .ddb-tab { min-height: 22px; padding: 1px 10px; border-radius: 5px 5px 0 0; }
