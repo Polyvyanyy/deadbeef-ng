@@ -286,6 +286,7 @@ pub enum FileReply {
     },
     Loss(usize),
     Preferences(Box<PreferencesSnapshot>),
+    PreferencesSaved(String),
     WindowTitles(crate::window_title::TitleFormats),
     CueDiscovery(CueDiscoverySettings),
     Hotkeys(HotkeysSnapshot),

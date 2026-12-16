@@ -1386,19 +1386,23 @@ fn build(
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
             match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
-                Ok(FileReply::Done) => {
+                Ok(reply @ (FileReply::Done | FileReply::PreferencesSaved(_))) => {
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
                     form.appearance.acknowledge_palettes(saved_appearance);
                     form.playback.incoming.clear_warning();
                     title_runtime.saved(&titles);
                     let titles_changed = titles != form.original.window_titles;
-                    form.status.set_label(match (titles_changed, incoming_changed) {
-                        (false, false) => "Saved. Restart DeaDBeeF to apply changes.",
-                        (true, false) => "Saved. Window titles apply now. Other changes may require restarting DeaDBeeF.",
-                        (false, true) => "Saved. Incoming files settings apply to future opens. Audio changes require a restart.",
-                        (true, true) => "Saved. Window titles and incoming files settings apply now. Audio changes require a restart.",
-                    });
+                    if let FileReply::PreferencesSaved(dsp_status) = reply {
+                        form.status.set_label(&format!("Saved. {dsp_status} Other changes may require a restart."));
+                    } else {
+                        form.status.set_label(match (titles_changed, incoming_changed) {
+                            (false, false) => "Saved. Restart DeaDBeeF to apply changes.",
+                            (true, false) => "Saved. Window titles apply now. Other changes may require restarting DeaDBeeF.",
+                            (false, true) => "Saved. Incoming files settings apply to future opens. Audio changes require a restart.",
+                            (true, true) => "Saved. Window titles and incoming files settings apply now. Audio changes require a restart.",
+                        });
+                    }
                 }
                 Ok(_) => form
                     .status

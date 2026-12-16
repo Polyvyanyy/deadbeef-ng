@@ -1062,6 +1062,19 @@ mod gtk_settings {
             .collect()
     }
 
+    pub(crate) enum SavedRack {
+        NotChanged,
+        RestartRequired,
+        Eligible(crate::dsp_live::Replacement),
+    }
+
+    fn live_context(
+        prefs: &Preferences,
+    ) -> [Option<&std::collections::BTreeMap<String, serde_json::Value>>; 4] {
+        ["output", "replaygain", "device_profiles", "dsd_pcm"]
+            .map(|component| prefs.components.get(component))
+    }
+
     pub struct Settings {
         path: PathBuf,
         current: Output,
@@ -1389,6 +1402,14 @@ mod gtk_settings {
         }
 
         pub fn save(&self, values: PreferencesValues) -> io::Result<()> {
+            self.save_with_live_rack(values, false).map(|_| ())
+        }
+
+        pub(crate) fn save_with_live_rack(
+            &self,
+            values: PreferencesValues,
+            permit_live_attempt: bool,
+        ) -> io::Result<SavedRack> {
             values.window_titles.validate().map_err(error)?;
             let output = output_kind(requested(values.backend))?;
             let device = values.device.as_deref().filter(|name| !name.is_empty());
@@ -1414,6 +1435,12 @@ mod gtk_settings {
                 .map(|id| crate::output_binding::preference_endpoint(output, id))
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
+            let before_rack = dsp_settings_snapshot(&prefs);
+            let prior_context = if permit_live_attempt {
+                live_context(&prefs).map(|value| value.cloned())
+            } else {
+                Default::default()
+            };
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
             store_pcm_precision_policy(&mut prefs, configured_pcm_precision(values.pcm_precision));
             crate::incoming::Settings::from(values.incoming_files.clone()).store(&mut prefs)?;
@@ -1490,11 +1517,16 @@ mod gtk_settings {
                 current_dsp.fir_wav.as_deref(),
                 values.dsp.fir_wav.as_deref(),
             )?;
-            if values.dsp.fir_wav != current_dsp.fir_wav {
-                if let Some(path) = &values.dsp.fir_wav {
-                    crate::dsp_settings::parse_impulse(path)?;
-                }
-            }
+            let checked_impulse = if values.dsp.fir_wav != current_dsp.fir_wav {
+                values
+                    .dsp
+                    .fir_wav
+                    .as_deref()
+                    .map(crate::dsp_settings::parse_impulse)
+                    .transpose()?
+            } else {
+                None
+            };
             let wav = values
                 .dsp
                 .fir_wav
@@ -1670,7 +1702,50 @@ mod gtk_settings {
                     values.prevent_sleep_while_playing.into(),
                 );
             }
-            prefs.save(&self.path)
+            let live_attempt = if before_rack.rack == values.dsp.rack
+                && before_rack.bs2b == values.dsp.bs2b
+                && before_rack.fir_wav == values.dsp.fir_wav
+            {
+                SavedRack::NotChanged
+            } else if !permit_live_attempt
+                || prior_context
+                    .iter()
+                    .map(Option::as_ref)
+                    .ne(live_context(&prefs))
+            {
+                SavedRack::RestartRequired
+            } else {
+                use crate::dsp_settings::{Rack, RackStage};
+                let prepare = || -> io::Result<_> {
+                    let rack = Rack::load(&prefs)?;
+                    let settings = crate::dsp_settings::Settings::load(&prefs);
+                    let fir_is_listed = rack
+                        .as_ref()
+                        .is_none_or(|rack| rack.stages().contains(&RackStage::Fir));
+                    let fir = if !fir_is_listed {
+                        None
+                    } else if let Some(impulse) = checked_impulse {
+                        Some(impulse)
+                    } else {
+                        settings
+                            .fir_wav
+                            .as_deref()
+                            .map(crate::dsp_settings::parse_impulse)
+                            .transpose()?
+                    };
+                    Ok(crate::dsp_live::Replacement {
+                        rack,
+                        fir,
+                        bs2b: settings.bs2b,
+                    })
+                };
+                match prepare() {
+                    Ok(replacement) => SavedRack::Eligible(replacement),
+                    Err(_) => SavedRack::RestartRequired,
+                }
+            };
+            prefs.save(&self.path)?;
+            Ok(live_attempt)
         }
 
         pub(crate) fn converter_presets_path(&self) -> PathBuf {
@@ -2428,6 +2503,8 @@ mod gtk_settings {
     }
 }
 
+#[cfg(feature = "gtk4")]
+pub(crate) use gtk_settings::SavedRack;
 #[cfg(feature = "gtk4")]
 pub use gtk_settings::{appearance_settings, shortcut_settings, Settings};
 #[cfg(feature = "gtk4")]

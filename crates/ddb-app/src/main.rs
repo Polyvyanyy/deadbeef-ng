@@ -16,6 +16,8 @@ mod conversion_presets;
 mod cross_file_cue;
 #[cfg(feature = "gtk4")]
 mod cue_reload;
+#[cfg(feature = "gtk4")]
+mod dsp_live;
 mod dsp_settings;
 mod files;
 #[cfg(all(feature = "gtk4", target_os = "linux"))]
@@ -368,7 +370,8 @@ fn run(
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
                 .with_bookmarks(playback.bookmarks)
-                .with_graphic_equalizer(playback.graphic_equalizer);
+                .with_graphic_equalizer(playback.graphic_equalizer)
+                .with_live_dsp(playback.dsp_live);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
             let front = if let Some(paths) = &paths {
