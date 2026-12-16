@@ -178,6 +178,23 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
+    /// Invalidate old live attempts after a newer preference transaction
+    /// that must not touch the running engine. No new job is scheduled.
+    pub(crate) fn invalidate(&self) {
+        let Ok(mut pending) = self.mailbox.pending.lock() else {
+            return;
+        };
+        if pending.closed {
+            return;
+        }
+        // Also supersede any request already taken by the playback owner.
+        // Its completion is compared to this revision before application.
+        self.mailbox.latest.fetch_add(1, Ordering::AcqRel);
+        if let Some(edit) = pending.edit.take() {
+            let _ = edit.reply.try_send(Delivery::Superseded);
+        }
+    }
+
     /// Publish only after the independent preference transaction succeeds.
     /// The caller may nonblockingly poll the returned one-shot receiver.
     pub(crate) fn submit(
@@ -480,6 +497,34 @@ mod tests {
         assert_eq!(latest.try_recv(), Ok(Delivery::Unavailable));
         let closed = sender.submit(1, Some(EntryId(9)), automatic());
         assert_eq!(closed.try_recv(), Ok(Delivery::Unavailable));
+    }
+
+    #[test]
+    fn newer_restart_only_save_invalidates_pending_and_taken_requests_without_a_job() {
+        let player = Arc::new(Player::new());
+        let (sender, worker) = channel(&player, None, false).unwrap();
+        let waiting = sender.submit(1, Some(EntryId(9)), automatic());
+        sender.invalidate();
+        assert_eq!(waiting.try_recv(), Ok(Delivery::Superseded));
+        assert!(worker.mailbox.pending.lock().unwrap().edit.is_none());
+
+        let in_flight = sender.submit(1, Some(EntryId(9)), automatic());
+        let taken = worker.mailbox.pending.lock().unwrap().edit.take().unwrap();
+        assert_eq!(
+            worker.mailbox.latest.load(Ordering::Acquire),
+            taken.revision
+        );
+        sender.invalidate();
+        assert!(worker.mailbox.pending.lock().unwrap().edit.is_none());
+        assert_ne!(
+            worker.mailbox.latest.load(Ordering::Acquire),
+            taken.revision
+        );
+        // Only the playback owner can finish a taken request.
+        assert!(matches!(
+            in_flight.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
     }
 
     #[test]
