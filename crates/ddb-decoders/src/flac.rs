@@ -6,7 +6,7 @@ use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 fn bad() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid FLAC frame or metadata")
 }
-fn get<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
+fn get<const N: usize>(r: &mut (impl Read + ?Sized)) -> io::Result<[u8; N]> {
     let mut b = [0; N];
     r.read_exact(&mut b)?;
     Ok(b)
@@ -128,6 +128,78 @@ pub fn native_flac(source: &mut dyn Media) -> io::Result<bool> {
     Ok(header.starts_with(b"fLaC") && header[4] & 0x7f == 0 && header[5..8] == [0, 0, 34])
 }
 
+/// Source properties declared by native FLAC STREAMINFO. The PCM encoding
+/// carries the original valid sample precision, not output-device precision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlacSourceInfo {
+    pub format: Format,
+    pub total_frames: Option<u64>,
+}
+
+/// Read only native FLAC's mandatory first metadata block, restoring the
+/// original cursor even on refusal. A successful inspection does not verify
+/// FLAC metadata beyond STREAMINFO, frame integrity, or playback.
+pub fn inspect_native_flac_source(source: &mut dyn Media) -> io::Result<Option<FlacSourceInfo>> {
+    if !source.is_seekable() {
+        return Ok(None);
+    }
+    let at = source.stream_position()?;
+    let result = (|| {
+        source.rewind()?;
+        match get::<4>(source) {
+            Ok(magic) if &magic == b"fLaC" => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let [kind, a, b, c] = get(source)?;
+        if kind & 0x7f != 0 || [a, b, c] != [0, 0, 34] {
+            return Err(bad());
+        }
+        Ok(Some(stream_info(get(source)?)?.source))
+    })();
+    source.seek(SeekFrom::Start(at))?;
+    result
+}
+
+struct StreamInfo {
+    source: FlacSourceInfo,
+    max_block: usize,
+    md5: [u8; 16],
+}
+
+fn stream_info(b: [u8; 34]) -> io::Result<StreamInfo> {
+    let min_block = usize::from(u16::from_be_bytes([b[0], b[1]]));
+    let max_block = usize::from(u16::from_be_bytes([b[2], b[3]]));
+    if min_block < 16 || max_block < min_block {
+        return Err(bad());
+    }
+    let fields = u64::from_be_bytes(b[10..18].try_into().map_err(|_| bad())?);
+    let rate = (fields >> 44) as u32;
+    let channels = ((fields >> 41) & 7) as u16 + 1;
+    let valid_bits = ((fields >> 36) & 31) as u8 + 1;
+    if valid_bits < 4 {
+        return Err(bad());
+    }
+    let samples = fields & ((1u64 << 36) - 1);
+    let channel_masks = [4, 3, 7, 0x33, 0x37, 0x3f, 0x70f, 0x63f];
+    let format = Format {
+        rate,
+        channels,
+        channel_mask: channel_masks[usize::from(channels) - 1],
+        encoding: Encoding::S32 { valid_bits },
+    };
+    format.validate()?;
+    Ok(StreamInfo {
+        source: FlacSourceInfo {
+            format,
+            total_frames: (samples != 0).then_some(samples),
+        },
+        max_block,
+        md5: b[18..].try_into().map_err(|_| bad())?,
+    })
+}
+
 pub struct Flac {
     r: BufReader<Box<dyn Media>>,
     format: Format,
@@ -175,32 +247,11 @@ impl Flac {
                 .ok_or_else(bad)?;
             match tag & 127 {
                 0 if pos == 4 && n == 34 => {
-                    let b = get::<34>(&mut r)?;
-                    stream_md5.copy_from_slice(&b[18..]);
-                    let min_block = usize::from(u16::from_be_bytes([b[0], b[1]]));
-                    let max_block = usize::from(u16::from_be_bytes([b[2], b[3]]));
-                    if min_block < 16 || max_block < min_block {
-                        return Err(bad());
-                    }
-                    fixed_block = max_block;
-                    let v = u64::from_be_bytes(b[10..18].try_into().map_err(|_| bad())?);
-                    let rate = (v >> 44) as u32;
-                    let channels = ((v >> 41) & 7) as u16 + 1;
-                    let valid_bits = ((v >> 36) & 31) as u8 + 1;
-                    if valid_bits < 4 {
-                        return Err(bad());
-                    }
-                    let samples = v & ((1u64 << 36) - 1);
-                    total = (samples != 0).then_some(samples);
-                    let chan = [4, 3, 7, 0x33, 0x37, 0x3f, 0x70f, 0x63f];
-                    let spec = Format {
-                        rate,
-                        channels,
-                        channel_mask: chan[usize::from(channels) - 1],
-                        encoding: Encoding::S32 { valid_bits },
-                    };
-                    spec.validate()?;
-                    format = Some(spec);
+                    let info = stream_info(get(&mut r)?)?;
+                    stream_md5 = info.md5;
+                    fixed_block = info.max_block;
+                    total = info.source.total_frames;
+                    format = Some(info.source.format);
                 }
                 0 => return Err(bad()),
                 3 if seek_index && n % 18 == 0 && index.is_empty() => {

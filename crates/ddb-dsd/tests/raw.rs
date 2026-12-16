@@ -51,6 +51,66 @@ fn riff(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn dsf_source_properties_distinguish_storage_bits_from_canonical_format() -> std::io::Result<()> {
+    use ddb_dsd::inspect_dsf_source;
+    use ddb_plugin_api::BitOrder;
+
+    struct HeaderOnly(Bytes);
+    impl Read for HeaderOnly {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            assert!(self.0.stream_position()? + dst.len() as u64 <= 92);
+            self.0.read(dst)
+        }
+    }
+    impl Seek for HeaderOnly {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+    impl Media for HeaderOnly {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            self.0.byte_len()
+        }
+    }
+
+    for rate in [2_822_400_u32, 5_644_800, 11_289_600] {
+        for (bps, order) in [(1_u32, BitOrder::LsbFirst), (8, BitOrder::MsbFirst)] {
+            let mut file = le16_samples();
+            file[56..60].copy_from_slice(&rate.to_le_bytes());
+            file[60..64].copy_from_slice(&bps.to_le_bytes());
+            let mut media = HeaderOnly(Bytes(Cursor::new(file)));
+            media.seek(SeekFrom::Start(5))?;
+            let info = inspect_dsf_source(&mut media)?.unwrap();
+            assert_eq!(info.format.rate, rate);
+            assert_eq!((info.format.channels, info.format.channel_mask), (2, 3));
+            assert_eq!(info.format.encoding, Encoding::DsdMsb);
+            assert_eq!(info.storage_bit_order, order);
+            assert_eq!(info.total_bits_per_channel, 17);
+            assert_eq!(info.bits_per_sample(), 1);
+            assert_eq!(info.nominal_payload_bits_per_second(), u64::from(rate) * 2);
+            assert_eq!(media.stream_position()?, 5);
+        }
+    }
+    let mut wrong_packing = le16_samples();
+    wrong_packing[60..64].copy_from_slice(&2u32.to_le_bytes());
+    let mut bad = Bytes(Cursor::new(wrong_packing));
+    bad.seek(SeekFrom::Start(7))?;
+    assert_eq!(
+        inspect_dsf_source(&mut bad).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(bad.stream_position()?, 7);
+    let mut not_dsf = Bytes(Cursor::new(b"FRM8".to_vec()));
+    not_dsf.seek(SeekFrom::Start(1))?;
+    assert_eq!(inspect_dsf_source(&mut not_dsf)?, None);
+    assert_eq!(not_dsf.stream_position()?, 1);
+    Ok(())
+}
+
+#[test]
 fn dsf_unpacks_blocks_and_seeks_to_an_individual_bit() {
     let data = le16_samples();
     let mut d = DsdFactory

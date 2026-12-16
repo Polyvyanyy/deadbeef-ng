@@ -72,6 +72,45 @@ fn wide_flac() -> (Vec<u8>, Vec<i32>) {
 }
 
 #[test]
+fn native_flac_source_properties_use_only_streaminfo_and_restore_cursor() -> std::io::Result<()> {
+    use ddb_decoders::inspect_native_flac_source;
+
+    let (original, _) = wide_flac();
+    for (valid_bits, rate, total) in [
+        (16_u8, 44_100_u32, 32_u64),
+        (24, 96_000, 0),
+        (32, 192_000, 41),
+    ] {
+        // No audio or later metadata are provided. The helper must stay
+        // bounded to the 42 bytes containing the mandatory STREAMINFO.
+        let mut streaminfo = original[..42].to_vec();
+        let fields =
+            (u64::from(rate) << 44) | (1 << 41) | (u64::from(valid_bits - 1) << 36) | total;
+        streaminfo[18..26].copy_from_slice(&fields.to_be_bytes());
+        streaminfo[4] = 0; // A subsequent metadata block is not inspected.
+        let mut media = Bytes(Cursor::new(streaminfo));
+        media.seek(SeekFrom::Start(7))?;
+        let info = inspect_native_flac_source(&mut media)?.unwrap();
+        assert_eq!(info.format.rate, rate);
+        assert_eq!((info.format.channels, info.format.channel_mask), (2, 3));
+        assert_eq!(info.format.encoding, Encoding::S32 { valid_bits });
+        assert_eq!(info.total_frames, (total != 0).then_some(total));
+        assert_eq!(media.stream_position()?, 7);
+    }
+
+    let mut bad = Bytes(Cursor::new(original[..37].to_vec()));
+    bad.seek(SeekFrom::Start(10))?;
+    assert!(inspect_native_flac_source(&mut bad).is_err());
+    assert_eq!(bad.stream_position()?, 10);
+
+    let mut not_flac = Bytes(Cursor::new(b"OggS".to_vec()));
+    not_flac.seek(SeekFrom::Start(2))?;
+    assert_eq!(inspect_native_flac_source(&mut not_flac)?, None);
+    assert_eq!(not_flac.stream_position()?, 2);
+    Ok(())
+}
+
+#[test]
 fn flac_32bit_33bit_side_and_exact_seek() {
     let (file, expected) = wide_flac();
     let mut d = PcmFactory

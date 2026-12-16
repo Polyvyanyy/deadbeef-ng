@@ -4,7 +4,7 @@ mod dff_dst;
 mod dst;
 mod raw;
 mod wire;
-pub use raw::DsdFactory;
+pub use raw::{inspect_dsf_source, DsdFactory, DsfSourceInfo};
 pub use wire::{pack, transport_format};
 mod fir;
 mod sacd;

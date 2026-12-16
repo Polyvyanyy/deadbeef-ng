@@ -1,5 +1,5 @@
 use crate::dff_dst::DffDst;
-use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
+use ddb_plugin_api::{AudioMut, BitOrder, Decoder, DecoderFactory, Encoding, Format, Media};
 use std::io::{self, ErrorKind, Read, SeekFrom};
 
 fn invalid(message: &str) -> io::Error {
@@ -71,6 +71,62 @@ struct Descriptor {
     start: u64,
     bits: u64,
     packing: Packing,
+}
+
+/// Physical DSF source properties. The format describes the decoder's
+/// canonical MSB-first samples; the on-disk packing can differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DsfSourceInfo {
+    pub format: Format,
+    pub total_bits_per_channel: u64,
+    pub storage_bit_order: BitOrder,
+}
+
+impl DsfSourceInfo {
+    /// Each DSD sample is one bit; a storage octet contains eight samples.
+    pub const fn bits_per_sample(self) -> u8 {
+        1
+    }
+
+    /// Audio payload only, excluding container overhead, padding and tags.
+    /// This is not a PCM, DoP or native transport rate.
+    pub fn nominal_payload_bits_per_second(self) -> u64 {
+        u64::from(self.format.rate) * u64::from(self.format.channels)
+    }
+}
+
+/// Inspect a finite, seekable DSF's header and data bounds without reading
+/// audio bytes or trailing ID3 tags. Restores the caller's cursor on
+/// success or failure, and does not identify DFF or WavPack as DSF.
+pub fn inspect_dsf_source(source: &mut dyn Media) -> io::Result<Option<DsfSourceInfo>> {
+    if !source.is_seekable() || source.byte_len().is_none() {
+        return Ok(None);
+    }
+    let at = source.stream_position()?;
+    let result = (|| {
+        source.rewind()?;
+        match get::<4>(source) {
+            Ok(magic) if &magic == b"DSD " => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let descriptor = dsf(source)?;
+        let Packing::Block { lsb, .. } = descriptor.packing else {
+            return Err(invalid("invalid DSF block descriptor"));
+        };
+        Ok(Some(DsfSourceInfo {
+            format: descriptor.format,
+            total_bits_per_channel: descriptor.bits,
+            storage_bit_order: if lsb {
+                BitOrder::LsbFirst
+            } else {
+                BitOrder::MsbFirst
+            },
+        }))
+    })();
+    source.seek(SeekFrom::Start(at))?;
+    result
 }
 
 fn dsf(r: &mut dyn Media) -> io::Result<Descriptor> {
