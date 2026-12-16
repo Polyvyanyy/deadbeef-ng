@@ -1385,7 +1385,7 @@ fn build(
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
-            match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
+            match ask(form.service.clone(), FileRequest::PreferencesSave(Box::new(values))).await {
                 Ok(reply @ (FileReply::Done | FileReply::PreferencesSaved(_))) => {
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
@@ -1486,7 +1486,7 @@ mod tests {
             match request {
                 FileRequest::PreferencesDevices { .. } => Ok(FileReply::PreferencesDevices(vec![])),
                 FileRequest::PreferencesSave(values) => {
-                    *self.saved.lock().unwrap() = Some(values);
+                    *self.saved.lock().unwrap() = Some(*values);
                     Ok(FileReply::Done)
                 }
                 _ => Err("unexpected file service request".into()),

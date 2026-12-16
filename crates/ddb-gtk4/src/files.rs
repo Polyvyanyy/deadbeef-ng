@@ -44,7 +44,7 @@ pub enum FileRequest {
     PreferencesDevices {
         backend: AudioBackend,
     },
-    PreferencesSave(PreferencesValues),
+    PreferencesSave(Box<PreferencesValues>),
     HotkeysLoad,
     HotkeysApply(Vec<HotkeyBinding>),
     /// Inspect compiled Rust modules and their project notices without opening services.

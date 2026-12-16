@@ -774,11 +774,11 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     let target = p.snapshot().playhead;
                     let saved_rack = if self.live_dsp.is_some() {
                         prefs.save_with_live_rack(
-                            values,
+                            *values,
                             target.status == ddb_core::PlaybackStatus::Playing,
                         )?
                     } else {
-                        prefs.save(values)?;
+                        prefs.save(*values)?;
                         crate::preferences::SavedRack::NotChanged
                     };
                     p.set_stop_after_policy(stop_after);
