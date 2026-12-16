@@ -1379,7 +1379,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     }
                     let path = request
                         .destination
-                        .or_else(|| p.playlist_path(request.tab))
+                        .as_deref()
+                        .or(request.expected_origin.as_deref())
                         .ok_or_else(|| io::Error::other("choose a destination first"))?;
                     let fname = path
                         .to_str()
@@ -1393,12 +1394,28 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                             return Ok(FileReply::Loss(count));
                         }
                     }
-                    p.save_playlist(
+                    if let Err(error) = p.save_playlist_checked(
                         request.tab,
-                        Some(&path),
+                        request.revision,
+                        request.expected_origin.as_deref(),
+                        request.destination.as_deref(),
                         request.relative,
                         request.allow_loss,
-                    )?;
+                    ) {
+                        if let Some(conflict) = error
+                            .get_ref()
+                            .and_then(|reason| reason.downcast_ref::<ddb_core::PlaylistSaveConflict>())
+                        {
+                            return Ok(FileReply::SaveConflict(conflict.clone()));
+                        }
+                        return Err(error);
+                    }
+                }
+                FileRequest::SaveConflictCopy {
+                    review,
+                    destination,
+                } => {
+                    p.save_conflicted_playlist_copy(&review, &destination)?;
                 }
             }
             Ok(FileReply::Done)

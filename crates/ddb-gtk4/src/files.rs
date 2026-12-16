@@ -309,6 +309,10 @@ pub enum FileRequest {
         play: bool,
     },
     Save(SaveRequest),
+    SaveConflictCopy {
+        review: ddb_core::PlaylistSaveCopyReview,
+        destination: PathBuf,
+    },
     Close {
         tab: PlaylistId,
         revision: u64,
@@ -328,6 +332,7 @@ pub enum BookmarkAction {
 pub struct SaveRequest {
     pub tab: PlaylistId,
     pub revision: u64,
+    pub expected_origin: Option<PathBuf>,
     pub destination: Option<PathBuf>,
     pub relative: bool,
     pub allow_loss: bool,
@@ -360,6 +365,7 @@ pub enum FileReply {
         dirty: bool,
     },
     Loss(usize),
+    SaveConflict(ddb_core::PlaylistSaveConflict),
     Preferences(Box<PreferencesSnapshot>),
     PreferencesSaved(String),
     WindowTitles(crate::window_title::TitleFormats),
@@ -1714,6 +1720,77 @@ async fn remember_playlist_choice(service: &Arc<dyn FileControl>, path: &Path) {
     }
 }
 
+async fn save_conflicted_playlist_copy(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    conflict: ddb_core::PlaylistSaveConflict,
+) -> bool {
+    let review = gtk::AlertDialog::builder()
+        .modal(true)
+        .message("The playlist file was not overwritten")
+        .detail(format!(
+            "{}\n\nThe file changed on disk or its saved version could not be verified. Your edits are still open. Save them to a new JSON file, or Cancel to keep this tab as it is.",
+            conflict.path().display()
+        ))
+        .buttons(["Cancel", "Save a copy…"])
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    if review.choose_future(Some(window)).await != Ok(1) {
+        return false;
+    }
+
+    let path = conflict.path();
+    let dialog = gtk::FileDialog::builder()
+        .title("Save a playlist copy")
+        .modal(true)
+        .build();
+    if let Some(folder) = path.parent() {
+        dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+    }
+    let basename = path.file_stem().and_then(|name| name.to_str()).unwrap_or("Playlist");
+    dialog.set_initial_name(Some(&default_name(&format!("{basename}-copy"), "json")));
+    let Ok(file) = dialog.save_future(Some(window)).await else {
+        return false;
+    };
+
+    let Some(destination) = file.path() else {
+        show_copy_problem(window, "Choose a new local JSON file.");
+        return false;
+    };
+    match ask(
+        service.clone(),
+        FileRequest::SaveConflictCopy {
+            review: conflict.review().clone(),
+            destination: destination.clone(),
+        },
+    )
+    .await
+    {
+        Ok(FileReply::Done) => {
+            remember_playlist_choice(&service, &destination).await;
+            true
+        }
+        Ok(_) => {
+            show_copy_problem(window, "The player did not confirm writing the copy.");
+            false
+        }
+        Err(error) => {
+            show_copy_problem(window, &error);
+            false
+        }
+    }
+}
+
+fn show_copy_problem(window: &gtk::ApplicationWindow, reason: &str) {
+    gtk::AlertDialog::builder()
+        .modal(true)
+        .message("Playlist copy not confirmed")
+        .detail(reason)
+        .build()
+        .show(Some(window));
+}
+
 async fn operate(
     operation: Operation,
     window: gtk::ApplicationWindow,
@@ -1910,13 +1987,14 @@ async fn operate(
             let mut request = SaveRequest {
                 tab: tab.id,
                 revision: tab.revision,
+                expected_origin: source,
                 destination,
                 relative: options.relative,
                 allow_loss: false,
             };
-            if let FileReply::Loss(count) =
-                ask(service.clone(), FileRequest::Save(request.clone())).await?
-            {
+            let mut reply = ask(service.clone(), FileRequest::Save(request.clone())).await?;
+            let mut lossy = false;
+            if let FileReply::Loss(count) = reply {
                 let warning = gtk::AlertDialog::builder()
                     .modal(true)
                     .message(format!("{count} track(s) cannot be stored in this format"))
@@ -1929,8 +2007,21 @@ async fn operate(
                     return Ok(false);
                 }
                 request.allow_loss = true;
-                ask(service.clone(), FileRequest::Save(request)).await?;
-                return Ok(true);
+                lossy = true;
+                reply = ask(service.clone(), FileRequest::Save(request)).await?;
+            }
+            match reply {
+                FileReply::Done if lossy => {
+                    // The omitted rows remain dirty and Close cannot silently discard them.
+                    return Ok(true);
+                }
+                FileReply::Done => {}
+                FileReply::SaveConflict(conflict) => {
+                    if !save_conflicted_playlist_copy(&window, service.clone(), conflict).await {
+                        return Ok(false);
+                    }
+                }
+                _ => return Err("The player did not confirm saving the playlist".into()),
             }
             relative.set(options.relative);
             if closing {
