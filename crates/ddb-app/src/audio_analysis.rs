@@ -7,7 +7,7 @@ use ddb_core::{
     MeasuredCueReplayGain, Player,
 };
 use ddb_gtk4::files::{TrackActionTarget, TrackAnalysis};
-use ddb_plugin_api::{Track, TrackKey};
+use ddb_plugin_api::{Decoder, Track, TrackKey};
 use ddb_rg::{preflight_scan, run_scan, ScanInput, ScanMode, ScanOutcome};
 use std::{
     fs, io,
@@ -32,6 +32,57 @@ pub fn local_media(key: &TrackKey) -> io::Result<PathBuf> {
 pub struct MeasuredTrack {
     pub values: TrackAnalysis,
     pub write_candidate: Option<Analysis>,
+}
+
+struct AnalysisSource {
+    decoder: Box<dyn Decoder>,
+    metadata: fs::Metadata,
+    converted_dsf: bool,
+}
+
+fn open_analysis_source(track: &Track) -> io::Result<AnalysisSource> {
+    #[cfg(feature = "dsd")]
+    if track.cue.is_none()
+        && track.key.stream.is_none()
+        && track.key.range == ddb_plugin_api::TrackRange::default()
+        && Path::new(&track.key.uri)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dsf"))
+    {
+        use ddb_plugin_api::DecoderFactory;
+
+        // Inspect the native container and decode from the same pinned file.
+        // A mislabeled PCM file still takes the existing generic path below.
+        let (mut media, metadata) = ddb_vfs::open_local_with_metadata(&track.key.uri)?;
+        if let Some(dsf) = ddb_dsd::inspect_dsf_source(media.as_mut())? {
+            let raw = ddb_dsd::DsdFactory.open(media, None)?;
+            if raw.format() != dsf.format || raw.total_frames() != Some(dsf.total_bits_per_channel)
+            {
+                return Err(io::Error::other(
+                    "DSF decoder disagrees with the source header",
+                ));
+            }
+            // Stable offline meter input: f64 FIR to F32 at the built-in
+            // PCM rate, without applying live output, EQ, gain or preferences.
+            // Whole-file only: no native bit range is passed as PCM frames.
+            let decoder = ddb_dsd::PcmDecoder::for_playback(raw)?;
+            return Ok(AnalysisSource {
+                decoder: Box::new(decoder),
+                metadata,
+                converted_dsf: true,
+            });
+        }
+    }
+    let (decoder, seekable, metadata) = crate::playback::open_with_metadata(track, true)?;
+    let metadata = metadata
+        .filter(|_| seekable)
+        .ok_or_else(|| io::Error::other("Analysis requires a seekable local track"))?;
+    Ok(AnalysisSource {
+        decoder,
+        metadata,
+        converted_dsf: false,
+    })
 }
 
 fn capture_cue(
@@ -106,16 +157,22 @@ fn analyze_with_charset(
         if key != &target.key {
             return Err(changed());
         }
-        let (decoder, seekable, metadata) = crate::playback::open_with_metadata(&local, true)?;
-        let metadata = metadata
-            .filter(|_| seekable)
-            .ok_or_else(|| io::Error::other("Analysis requires a seekable local track"))?;
-        let actual = FlacSourceStamp::from_open_metadata(&metadata)?;
+        let opened = open_analysis_source(&local)?;
+        let actual = FlacSourceStamp::from_open_metadata(&opened.metadata)?;
         if actual != stamp {
             return Err(changed());
         }
-        used_source.get_or_init(|| (actual, CueSourceStamp::from_open_metadata(&metadata).ok()));
-        Ok(decoder)
+        let used = used_source.get_or_init(|| {
+            (
+                actual,
+                CueSourceStamp::from_open_metadata(&opened.metadata).ok(),
+                opened.converted_dsf,
+            )
+        });
+        if used.2 != opened.converted_dsf {
+            return Err(changed());
+        }
+        Ok(opened.decoder)
     };
     let plan = preflight_scan(
         &[ScanInput {
@@ -164,10 +221,13 @@ fn analyze_with_charset(
     let write_candidate = used_source
         .get()
         .zip(measurement.track.db)
-        .filter(|(_, gain)| {
-            cfg!(target_os = "linux") && gain.is_finite() && measurement.track.peak.is_finite()
+        .filter(|((_, _, converted_dsf), gain)| {
+            cfg!(target_os = "linux")
+                && !*converted_dsf
+                && gain.is_finite()
+                && measurement.track.peak.is_finite()
         })
-        .and_then(|((flac_stamp, cue_stamp), gain_db)| {
+        .and_then(|((flac_stamp, cue_stamp, _), gain_db)| {
             if let (Some(preview), Some(source)) = (cue, cue_stamp) {
                 let gain = CueReplayGainValue {
                     db: gain_db as f32,
@@ -295,6 +355,136 @@ mod tests {
         let mut stale = target;
         stale.key.range = TrackRange::default();
         assert!(analyze(&player, stale, &AtomicBool::new(false)).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "dsd")]
+    fn dsf_tone(bits: u64) -> Vec<u8> {
+        const BIT_RATE: u32 = 2_822_400;
+        const BLOCK: u32 = 4096;
+        let byte_count = bits.div_ceil(8) as usize;
+        let data_len = byte_count.div_ceil(BLOCK as usize) * BLOCK as usize;
+        let mut audio = vec![0x96; data_len];
+        audio[..byte_count].fill(0);
+        let mut error = 0.0;
+        for bit in 0..bits {
+            let phase = bit as f64 * (1_000.0 * std::f64::consts::TAU / f64::from(BIT_RATE));
+            error += 0.32 * phase.sin();
+            if error >= 0.0 {
+                audio[(bit / 8) as usize] |= 1 << (bit % 8);
+                error -= 1.0;
+            } else {
+                error += 1.0;
+            }
+        }
+        let mut bytes = b"DSD ".to_vec();
+        for number in [28, 92 + data_len as u64, 0] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&52u64.to_le_bytes());
+        for number in [1, 0, 1, 1, BIT_RATE, 1] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(&BLOCK.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(12 + data_len as u64).to_le_bytes());
+        bytes.extend_from_slice(&audio);
+        bytes
+    }
+
+    #[cfg(feature = "dsd")]
+    #[test]
+    fn analyzes_whole_native_dsf_in_pcm_without_a_write_receipt() -> io::Result<()> {
+        use ddb_plugin_api::{AudioMut, Encoding};
+
+        const DSF_BITS: u64 = 2_822_400 + 13;
+        const PCM_RATE: u32 = 88_200;
+        const PCM_FRAMES: u64 = 88_201;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audible.dsf");
+        let original = dsf_tone(DSF_BITS);
+        fs::write(&path, &original)?;
+        let stamp = FlacSourceStamp::from_open_metadata(&fs::metadata(&path)?)?;
+        let track = ddb_playlist::uri_track(path.to_str().unwrap());
+        let mut opened = open_analysis_source(&track)?;
+        assert!(opened.converted_dsf);
+        assert_eq!(
+            FlacSourceStamp::from_open_metadata(&opened.metadata)?,
+            stamp
+        );
+        assert_eq!(opened.decoder.format().encoding, Encoding::F32);
+        assert_eq!(opened.decoder.format().rate, PCM_RATE);
+        assert_eq!(opened.decoder.total_frames(), Some(PCM_FRAMES));
+        opened.decoder.seek(PCM_FRAMES - 7)?;
+        let mut tail = [0.0; 7];
+        let mut seen = 0;
+        while seen < tail.len() {
+            let read = opened.decoder.read(AudioMut::F32(&mut tail[seen..]))?;
+            assert!(read > 0);
+            seen += read;
+        }
+        assert!(tail.iter().all(|value| value.is_finite()));
+        assert_eq!(opened.decoder.read(AudioMut::F32(&mut tail))?, 0);
+        assert_eq!(opened.decoder.position(), PCM_FRAMES);
+
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track],
+        })?;
+        let before = player.snapshot();
+        let row = &before.tabs[0].entries[0];
+        let target = TrackActionTarget {
+            entry: row.id,
+            key: row.track.key.clone(),
+        };
+        let measured = analyze(&player, target.clone(), &AtomicBool::new(false))?;
+        assert!(measured.write_candidate.is_none());
+        let value = measured.values;
+        assert_eq!(
+            (value.start, value.end, value.rate_hz),
+            (0, PCM_FRAMES, PCM_RATE)
+        );
+        assert!(value.integrated_lufs.unwrap().is_finite());
+        assert!(value.track_gain_db.unwrap().is_finite());
+        assert!(value.true_peak_dbtp.unwrap().is_finite());
+        assert!((0.1..0.65).contains(&value.sample_peak));
+        let aborted = analyze(&player, target, &AtomicBool::new(true))
+            .err()
+            .unwrap();
+        assert_eq!(aborted.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(player.snapshot().version, before.version);
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(
+            FlacSourceStamp::from_open_metadata(&fs::metadata(path)?)?,
+            stamp
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "dsd")]
+    #[test]
+    fn does_not_convert_dsf_ranges_or_select_native_dsf_by_suffix_alone() -> io::Result<()> {
+        use ddb_plugin_api::Encoding;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("range.dsf");
+        fs::write(&path, dsf_tone(32_768))?;
+        let mut track = ddb_playlist::uri_track(path.to_str().unwrap());
+        track.key.range = TrackRange::new(10, Some(100))?;
+        let raw_range = open_analysis_source(&track)?;
+        assert!(!raw_range.converted_dsf);
+        assert_eq!(raw_range.decoder.format().encoding, Encoding::DsdMsb);
+        fs::write(&path, wave_fixture())?;
+        track.key.range = TrackRange::default();
+        let mismatched = open_analysis_source(&track)?;
+        assert!(!mismatched.converted_dsf);
+        assert_eq!(mismatched.decoder.format().rate, RATE);
         Ok(())
     }
 
