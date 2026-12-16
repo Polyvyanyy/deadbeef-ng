@@ -7,13 +7,20 @@ use ddb_core::{
 };
 use ddb_gtk4::files::CONVERSION_FILENAME_PATTERN_MAX_BYTES;
 use ddb_plugin_api::{Decoder, EntryId, Track, TrackKey};
+use ddb_vfs::GuardedLocalDirectory;
+mod folders;
+use folders::{FolderPlan, OpenFolders, Output};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs::{self, File, Metadata},
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const MAX_ROWS: usize = 256;
@@ -53,6 +60,7 @@ struct State {
 struct Input {
     track: Arc<Track>,
     stamp: Stamp,
+    canonical: Option<PathBuf>,
 }
 
 struct ResolvedRow {
@@ -125,7 +133,8 @@ struct Prepared {
     rows: Vec<(EntryId, TrackKey)>,
     inputs: HashMap<TrackKey, Input>,
     folder: Dir,
-    names: Vec<String>,
+    outputs: Vec<Output>,
+    folders: Option<FolderPlan>,
     preset: WavPreset,
 }
 
@@ -157,6 +166,11 @@ impl Dir {
             open,
             node: (actual.dev(), actual.ino()),
         })
+    }
+
+    fn guarded(&self) -> io::Result<Arc<GuardedLocalDirectory>> {
+        self.anchor()?;
+        GuardedLocalDirectory::retain(&self.open).map(Arc::new)
     }
 
     fn explain(&self, error: io::Error) -> io::Error {
@@ -203,6 +217,7 @@ impl Converter {
         folder: &Path,
         preset: WavPreset,
         filename_pattern: Option<&str>,
+        preserve_structure: bool,
     ) -> io::Result<(u64, Vec<WavOutputPlan>)> {
         let ticket = {
             let mut state = self
@@ -222,55 +237,71 @@ impl Converter {
         let filename = filename_program(filename_pattern)?;
         let tracks = exact_tracks(player, &rows)?;
         let folder = Dir::read(folder)?;
+        let paths = tracks
+            .iter()
+            .map(|row| {
+                let path = ddb_vfs::local_path(&row.track.key.uri)?;
+                if !path.is_absolute() {
+                    return Err(io::Error::other(
+                        "Only finite local PCM tracks can be exported",
+                    ));
+                }
+                if preserve_structure {
+                    fs::canonicalize(path)
+                } else {
+                    Ok(path)
+                }
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let directories = if preserve_structure {
+            folders::source_relatives(&paths)?
+        } else {
+            vec![PathBuf::new(); rows.len()]
+        };
         let mut inputs = HashMap::with_capacity(rows.len());
-        let mut used_names = HashSet::new();
-        let mut names = Vec::with_capacity(rows.len());
-        for row in tracks {
-            let path = ddb_vfs::local_path(&row.track.key.uri)?;
-            if !path.is_absolute() {
-                return Err(io::Error::other(
-                    "Only finite local PCM tracks can be exported",
-                ));
-            }
+        let mut used_names = HashMap::<PathBuf, HashSet<String>>::new();
+        let mut outputs = Vec::with_capacity(rows.len());
+        for ((row, path), directory) in tracks.into_iter().zip(paths).zip(directories) {
             let metadata = fs::metadata(&path)?;
             if !metadata.is_file() {
                 return Err(io::Error::other(
                     "The converter requires a regular local media file",
                 ));
             }
-            let stem = filename_stem(filename.as_ref(), &row, &path)?;
+            let selected_path = ddb_vfs::local_path(&row.track.key.uri)?;
+            let stem = filename_stem(filename.as_ref(), &row, &selected_path)?;
             let track = row.track;
+            let used = used_names.entry(directory.clone()).or_default();
             let mut name = format!("{stem}.wav");
             let mut n = 2;
-            while !used_names.insert(name.to_lowercase()) {
+            while !used.insert(name.to_lowercase()) {
                 name = format!("{stem} ({n}).wav");
                 n += 1;
             }
-            names.push(name);
+            outputs.push(Output { directory, name });
             inputs.insert(
                 track.key.clone(),
                 Input {
                     track,
                     stamp: Stamp::from(&metadata),
+                    canonical: preserve_structure.then_some(path),
                 },
             );
         }
+        let folders = if preserve_structure {
+            Some(FolderPlan::capture(&folder.guarded()?, &outputs)?)
+        } else {
+            None
+        };
         let prepared = Prepared {
             rows,
             inputs,
             folder,
-            names,
+            outputs,
+            folders,
             preset,
         };
-        let mut preview = prepared.preview()?;
-        for (row, name) in preview.iter_mut().zip(&prepared.names) {
-            match row {
-                WavOutputPlan::Ready { destination, .. }
-                | WavOutputPlan::Skipped { destination } => {
-                    *destination = prepared.folder.display.join(name);
-                }
-            }
-        }
+        let preview = prepared.preview()?;
         let mut state = self
             .state
             .lock()
@@ -310,46 +341,83 @@ impl Converter {
                 .ok_or_else(|| io::Error::other("The preview was already used; preview again"))?
         };
         exact_tracks(player, &prepared.rows)?;
-        let jobs = prepared.jobs()?;
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(Summary {
-                written: Vec::new(),
-                failures: Vec::new(),
-                cancelled: true,
-            });
+        if cancel.load(Ordering::Acquire) {
+            return Ok(cancelled());
         }
-        // Recheck *all* inputs/destinations and the source signatures before
-        // workers write anything; each actual open still checks its same FD.
-        let _ = ddb_converter::preflight_wav(&jobs, prepared.preset, &|key| prepared.open(key))
-            .map_err(|error| prepared.folder.explain(error))?;
+        // Recheck every destination and source before creating any directories.
+        // The actual source opens still validate the same exact signatures.
+        let (jobs, opened) = if let Some(plan) = &prepared.folders {
+            prepared.preview()?;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(cancelled());
+            }
+            let opened =
+                match plan.materialize(&prepared.folder.guarded()?, &prepared.outputs, cancel) {
+                    Ok(opened) => opened,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        return Ok(cancelled())
+                    }
+                    Err(error) => return Err(error),
+                };
+            (prepared.jobs(Some(&opened))?, Some(opened))
+        } else {
+            let jobs = prepared.jobs(None)?;
+            ddb_converter::preflight_wav(&jobs, prepared.preset, &|key| prepared.open(key))
+                .map_err(|error| prepared.folder.explain(error))?;
+            (jobs, None)
+        };
         let results = ddb_converter::batch_wav_with_preset_and_metadata(
             &jobs,
             prepared.preset,
             Some(2),
             |key| prepared.open(key),
             cancel,
-            |_, _| {},     // Batch status is indeterminate; no fabricated percentage.
-            |_, _| Ok(()), // This UI scope exports audio, not tags or artwork.
+            |_, _| {}, // Batch status is indeterminate; no fabricated percentage.
+            |index, _| {
+                // This operation does not attach metadata. Before publication,
+                // ensure the already-pinned parent is still in the planned tree.
+                if let (Some(plan), Some(opened)) = (&prepared.folders, &opened) {
+                    plan.recheck_leaf(
+                        &prepared.folder.guarded()?,
+                        opened,
+                        &prepared.outputs[index],
+                    )?;
+                }
+                Ok(())
+            },
         )
-        .map_err(|error| prepared.folder.explain(error))?;
+        .map_err(|error| prepared.explain_jobs(error, &jobs))?;
         let mut result = Summary {
             written: Vec::new(),
             failures: Vec::new(),
             cancelled: false,
         };
-        for (outcome, name) in results.into_iter().zip(prepared.names) {
+        for (outcome, output) in results.into_iter().zip(&prepared.outputs) {
+            let name = output.relative_path();
             match outcome {
                 Ok(Outcome::Written { .. }) => {
                     result.written.push(prepared.folder.display.join(&name))
                 }
-                Ok(Outcome::Skipped) => result.failures.push(format!("{name}: output skipped")),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => result.cancelled = true,
-                Err(err) => result
+                Ok(Outcome::Skipped) => result
                     .failures
-                    .push(format!("{name}: {}", prepared.folder.explain(err))),
+                    .push(format!("{}: output skipped", name.display())),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => result.cancelled = true,
+                Err(err) => result.failures.push(format!(
+                    "{}: {}",
+                    name.display(),
+                    prepared.explain_jobs(err, &jobs)
+                )),
             }
         }
         Ok(result)
+    }
+}
+
+fn cancelled() -> Summary {
+    Summary {
+        written: Vec::new(),
+        failures: Vec::new(),
+        cancelled: true,
     }
 }
 
@@ -359,6 +427,14 @@ impl Prepared {
             .inputs
             .get(key)
             .ok_or_else(|| io::Error::other("The source was not previewed"))?;
+        if let Some(canonical) = &input.canonical {
+            let incoming = fs::canonicalize(ddb_vfs::local_path(&key.uri)?)?;
+            if &incoming != canonical {
+                return Err(io::Error::other(
+                    "An input folder changed after preview; preview again",
+                ));
+            }
+        }
         let loaded = crate::playback::open_bookmark_source(&input.track)?;
         if Stamp::from(&loaded.metadata) != input.stamp {
             return Err(io::Error::other(
@@ -368,25 +444,88 @@ impl Prepared {
         Ok(loaded.decoder)
     }
 
-    fn jobs(&self) -> io::Result<Vec<WavJob>> {
+    fn jobs(&self, opened: Option<&OpenFolders>) -> io::Result<Vec<WavJob>> {
         let dir = self.folder.anchor()?;
         self.rows
             .iter()
-            .zip(&self.names)
-            .map(|((_, key), name)| {
+            .zip(&self.outputs)
+            .map(|((_, key), output)| {
+                let destination = match opened {
+                    Some(opened) => opened
+                        .directory(&output.directory)?
+                        .child_path(OsStr::new(&output.name))?,
+                    None if output.directory.as_os_str().is_empty() => dir.join(&output.name),
+                    None => return Err(io::Error::other("The output directory was not pinned")),
+                };
                 Ok(WavJob {
                     sources: vec![key.clone()],
                     source_paths: vec![ddb_vfs::local_path(&key.uri)?],
-                    destination: dir.join(name),
+                    destination,
                     existing: Existing::Error,
                 })
             })
             .collect()
     }
 
+    fn explain_jobs(&self, error: io::Error, jobs: &[WavJob]) -> io::Error {
+        if self.folders.is_none() {
+            return self.folder.explain(error);
+        }
+        let original = error.to_string();
+        let mut display = original.clone();
+        for (job, output) in jobs.iter().zip(&self.outputs) {
+            if let Some(path) = job.destination.to_str() {
+                display = display.replace(
+                    path,
+                    &self
+                        .folder
+                        .display
+                        .join(output.relative_path())
+                        .to_string_lossy(),
+                );
+            }
+        }
+        if display == original {
+            error
+        } else {
+            io::Error::new(error.kind(), display)
+        }
+    }
+
     fn preview(&self) -> io::Result<Vec<WavOutputPlan>> {
-        ddb_converter::preflight_wav(&self.jobs()?, self.preset, &|key| self.open(key))
-            .map_err(|error| self.folder.explain(error))
+        if let Some(plan) = &self.folders {
+            plan.check_destinations(&self.folder.guarded()?, &self.outputs)?;
+            return self
+                .rows
+                .iter()
+                .zip(&self.outputs)
+                .map(|((_, key), output)| {
+                    let audio = ddb_converter::inspect_wav_audio(
+                        std::slice::from_ref(key),
+                        self.preset,
+                        &|key| self.open(key),
+                    )?;
+                    Ok(WavOutputPlan::Ready {
+                        destination: self.folder.display.join(output.relative_path()),
+                        target: audio.target,
+                        frames: audio.frames,
+                        pcm_bytes: audio.pcm_bytes,
+                    })
+                })
+                .collect();
+        }
+        let mut preview =
+            ddb_converter::preflight_wav(&self.jobs(None)?, self.preset, &|key| self.open(key))
+                .map_err(|error| self.folder.explain(error))?;
+        for (row, output) in preview.iter_mut().zip(&self.outputs) {
+            match row {
+                WavOutputPlan::Ready { destination, .. }
+                | WavOutputPlan::Skipped { destination } => {
+                    *destination = self.folder.display.join(output.relative_path());
+                }
+            }
+        }
+        Ok(preview)
     }
 }
 
@@ -471,8 +610,14 @@ mod tests {
             .map(|row| (row.id, row.track.key.clone()))
             .collect::<Vec<_>>();
         let converter = Converter::default();
-        let (ticket, preview) =
-            converter.preview(&player, rows.clone(), &output, WavPreset::Preserve, None)?;
+        let (ticket, preview) = converter.preview(
+            &player,
+            rows.clone(),
+            &output,
+            WavPreset::Preserve,
+            None,
+            false,
+        )?;
         assert_eq!(fs::read_dir(&output)?.count(), 0);
         assert!(
             matches!(&preview[0], WavOutputPlan::Ready {destination,frames:3,pcm_bytes:6,..} if destination.ends_with("source.wav"))
@@ -491,7 +636,7 @@ mod tests {
             .run(&player, ticket, &AtomicBool::new(false))
             .is_err());
         let refused = converter
-            .preview(&player, rows, &output, WavPreset::Preserve, None)
+            .preview(&player, rows, &output, WavPreset::Preserve, None, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -552,6 +697,7 @@ mod tests {
                 &output,
                 WavPreset::Preserve,
                 Some(pattern),
+                false,
             )
         };
         let pattern = format!("../{CONVERSION_CLASSIC_FILENAME_PATTERN}");
@@ -617,6 +763,7 @@ mod tests {
             &output,
             WavPreset::Preserve,
             None,
+            false,
         )?;
         fs::rename(&input, dir.path().join("old.wav"))?;
         fs::write(&input, bytes)?;
@@ -651,6 +798,7 @@ mod tests {
             &output,
             WavPreset::Preserve,
             None,
+            false,
         )?;
         let cancelled = converter.run(&player, ticket, &AtomicBool::new(true))?;
         assert!(
@@ -659,7 +807,7 @@ mod tests {
         assert_eq!(fs::read_dir(&output)?.count(), 0);
 
         let (ticket, _) =
-            converter.preview(&player, selected, &output, WavPreset::Preserve, None)?;
+            converter.preview(&player, selected, &output, WavPreset::Preserve, None, false)?;
         fs::rename(&output, &prior_output)?;
         fs::create_dir(&output)?;
         assert!(converter
@@ -667,6 +815,113 @@ mod tests {
             .is_err());
         assert_eq!(fs::read_dir(&output)?.count(), 0);
         assert_eq!(fs::read_dir(&prior_output)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_folders_mirrors_only_relative_source_parents_after_confirmation() -> io::Result<()>
+    {
+        use ddb_gtk4::files::{
+            ConversionOptions, ConversionRow, DitherSetting, FileControl, FileReply, FileRequest,
+            WavePreset,
+        };
+        let scratch = tempfile::tempdir()?;
+        let left = scratch.path().join("inputs/A/Disc/image.wav");
+        let right = scratch.path().join("inputs/B/image.wav");
+        let output = scratch.path().join("output");
+        fs::create_dir_all(left.parent().unwrap())?;
+        fs::create_dir_all(right.parent().unwrap())?;
+        fs::create_dir_all(output.join("A"))?;
+        fs::write(&left, wave())?;
+        fs::write(&right, wave())?;
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        let mut first = ddb_playlist::uri_track(left.to_str().unwrap());
+        first.key.range = ddb_plugin_api::TrackRange::new(0, Some(3))?;
+        let mut second = first.clone();
+        second.key.range = ddb_plugin_api::TrackRange::new(3, Some(8))?;
+        player.apply(ddb_core::Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![
+                first,
+                ddb_playlist::uri_track(right.to_str().unwrap()),
+                second,
+            ],
+        })?;
+        let rows = player.snapshot().tabs[0]
+            .entries
+            .iter()
+            .map(|row| ConversionRow {
+                entry: row.id,
+                key: row.track.key.clone(),
+            })
+            .collect();
+        let options = ConversionOptions {
+            rows,
+            folder: output.clone(),
+            preset: WavePreset::Preserve,
+            dither: DitherSetting::Off,
+            filename_pattern: Some("%filename%".into()),
+            preserve_structure: true,
+        };
+        let files = crate::files::GtkFiles::new(player);
+        let expected = [
+            output.join("A/Disc/image.wav"),
+            output.join("B/image.wav"),
+            output.join("A/Disc/image (2).wav"),
+        ];
+        let preview = || -> io::Result<u64> {
+            let reply = files
+                .execute(FileRequest::ConverterPreview(options.clone()))
+                .map_err(io::Error::other)?;
+            let FileReply::ConverterPreview { ticket, outputs } = reply else {
+                panic!("expected typed preview");
+            };
+            assert!(outputs.iter().map(|row| &row.path).eq(&expected));
+            assert!(outputs.iter().map(|row| row.frames).eq([3, 8, 5]));
+            assert!(!output.join("A/Disc").exists() && !output.join("B").exists());
+            Ok(ticket)
+        };
+        let ticket = preview()?;
+        let cancelled = files
+            .execute(FileRequest::ConverterRun {
+                ticket,
+                cancel: Arc::new(AtomicBool::new(true)),
+            })
+            .map_err(io::Error::other)?;
+        assert!(matches!(
+            cancelled,
+            FileReply::ConverterDone { written, failures, cancelled: true }
+                if written.is_empty() && failures.is_empty()
+        ));
+        assert!(!output.join("A/Disc").exists() && !output.join("B").exists());
+
+        let ticket = preview()?;
+        let result = files
+            .execute(FileRequest::ConverterRun {
+                ticket,
+                cancel: Arc::new(AtomicBool::new(false)),
+            })
+            .map_err(io::Error::other)?;
+        let FileReply::ConverterDone {
+            written,
+            failures,
+            cancelled,
+        } = result
+        else {
+            panic!("expected typed completion");
+        };
+        assert!(!cancelled && failures.is_empty(), "{failures:?}");
+        assert_eq!(written, expected);
+        assert_eq!(&fs::read(&expected[0])?[44..], &[1, 0, 2, 0, 3, 0]);
+        assert_eq!(fs::read(&expected[1])?, wave());
+        assert_eq!(
+            &fs::read(&expected[2])?[44..],
+            &[4, 0, 5, 0, 6, 0, 7, 0, 8, 0],
+        );
+        assert_eq!(fs::read(left)?, wave());
+        assert_eq!(fs::read(right)?, wave());
         Ok(())
     }
 
@@ -702,6 +957,7 @@ mod tests {
                 preset: WavePreset::Pcm16,
                 dither: DitherSetting::NoiseShaped,
                 filename_pattern: None,
+                preserve_structure: false,
             }))
             .map_err(io::Error::other)?;
         let FileReply::ConverterPreview { ticket, outputs } = preview else {

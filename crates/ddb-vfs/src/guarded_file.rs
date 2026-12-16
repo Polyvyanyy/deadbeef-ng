@@ -1,14 +1,56 @@
 //! Guarded replacement of small regular local files on Linux.
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{fchown, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
 };
+
+/// An open directory on Linux, with single-component operations relative
+/// to its descriptor. A child directory is never followed through a symlink.
+pub struct GuardedLocalDirectory(File);
+
+impl GuardedLocalDirectory {
+    /// Retain a separate descriptor for a previously authorized directory.
+    pub fn retain(directory: &File) -> io::Result<Self> {
+        if !directory.metadata()?.is_dir() {
+            return Err(invalid("guarded directory requires an open directory"));
+        }
+        Ok(Self(directory.try_clone()?))
+    }
+
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        directory_identity(&self.0)
+    }
+
+    /// A path through the held descriptor for an immediate child only.
+    /// Keep this directory alive for as long as the returned path is used.
+    pub fn child_path(&self, name: &OsStr) -> io::Result<PathBuf> {
+        let mut components = Path::new(name).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(component)), None) if component == name => {
+                Ok(descriptor_path(&self.0).join(component))
+            }
+            _ => Err(invalid("guarded directory requires one normal child name")),
+        }
+    }
+
+    pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        open_directory_path(&self.child_path(name)?).map(Self)
+    }
+
+    /// Create exactly one missing directory; an existing name is an error.
+    /// Open it without following a symlink, before using it as a parent.
+    pub fn create_child(&self, name: &OsStr) -> io::Result<Self> {
+        let path = self.child_path(name)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        open_directory_path(&path).map(Self)
+    }
+}
 
 /// An exact byte snapshot, with the original file and directory held open.
 /// This is an optimistic guard, not a filesystem compare-and-swap.
@@ -196,21 +238,24 @@ fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
     Ok((info.dev(), info.ino()))
 }
 
+fn open_directory_path(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
 fn open_directory(path: &Path) -> io::Result<File> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return Err(invalid("guarded directory requires an absolute path"));
     }
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    let mut directory = options.open("/")?;
+    let mut directory = open_directory_path(Path::new("/"))?;
     for component in components {
         let Component::Normal(name) = component else {
             return Err(invalid("guarded directory does not allow parent traversal"));
         };
-        directory = options.open(descriptor_path(&directory).join(name))?;
+        directory = open_directory_path(&descriptor_path(&directory).join(name))?;
     }
     Ok(directory)
 }

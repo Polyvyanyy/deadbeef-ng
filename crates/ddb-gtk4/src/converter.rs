@@ -228,6 +228,7 @@ impl Form {
             preset,
             dither,
             filename_pattern: (!pattern.is_empty()).then(|| pattern.to_string()),
+            preserve_structure: false,
         })
     }
 

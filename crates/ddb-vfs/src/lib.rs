@@ -12,7 +12,7 @@ use url::Url;
 #[cfg(target_os = "linux")]
 mod guarded_file;
 #[cfg(target_os = "linux")]
-pub use guarded_file::GuardedLocalFile;
+pub use guarded_file::{GuardedLocalDirectory, GuardedLocalFile};
 
 const ARCHIVE_MAX: u64 = 1024 * 1024 * 1024;
 const ARCHIVE_ENTRIES: usize = 100_000;

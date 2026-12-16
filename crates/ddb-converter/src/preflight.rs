@@ -28,6 +28,14 @@ pub enum WavOutputPlan {
     },
 }
 
+/// Exact audio portion of a WAVE preview. Does not inspect destinations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WavAudioPlan {
+    pub target: WavTarget,
+    pub frames: u64,
+    pub pcm_bytes: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WavSize {
     pub header_bytes: u32,
@@ -107,55 +115,71 @@ pub fn preflight_wav(
             results.push(WavOutputPlan::Skipped { destination });
             continue;
         }
-        let mut first_format = None;
-        let mut frames = 0u64;
-        for (input, key) in job.sources.iter().enumerate() {
-            let context = |e: io::Error| {
-                io::Error::new(
-                    e.kind(),
-                    format!("output {}, source {}: {e}", index + 1, input + 1),
-                )
-            };
-            let mut decoder = open(key).map_err(context)?;
-            let format = decoder.format();
-            if let Some((first, _)) = first_format {
-                if first != format {
-                    return Err(context(bad(
-                        "concatenated source PCM formats differ; use separate outputs",
-                    )));
-                }
-            } else {
-                first_format = Some((format, preset.inspect(format).map_err(context)?));
-            }
-            let start = key.range.start;
-            let declared = decoder.total_frames();
-            let end = key.range.end.or(declared).ok_or_else(|| {
-                context(io::Error::new(
-                    ErrorKind::Unsupported,
-                    "source has no known end; select a finite frame range",
-                ))
-            })?;
-            if end < start || declared.is_some_and(|total| end > total) {
-                return Err(context(bad("source range is outside the decoded frames")));
-            }
-            if start != decoder.position() {
-                decoder.seek(start).map_err(context)?;
-            }
-            frames = frames.checked_add(end - start).ok_or_else(too_large)?;
-        }
-        let (_, target) = first_format.ok_or_else(|| bad("no source to convert"))?;
-        if frames == 0 {
-            return Err(bad("no audio frames selected"));
-        }
-        let pcm_bytes = WavSize::new(target.format)?.pcm_bytes(frames)?;
+        let audio = inspect_wav_audio(&job.sources, preset, open).map_err(|error| {
+            io::Error::new(error.kind(), format!("output {}: {error}", index + 1))
+        })?;
         results.push(WavOutputPlan::Ready {
             destination,
-            target,
-            frames,
-            pcm_bytes,
+            target: audio.target,
+            frames: audio.frames,
+            pcm_bytes: audio.pcm_bytes,
         });
     }
     Ok(results)
+}
+
+/// Inspect finite input ranges and WAVE size without inspecting or creating a
+/// destination. A caller using this for future directories must validate their
+/// path separately, then use normal checked conversion to write.
+pub fn inspect_wav_audio(
+    sources: &[TrackKey],
+    preset: WavPreset,
+    open: &impl Fn(&TrackKey) -> io::Result<Box<dyn Decoder>>,
+) -> io::Result<WavAudioPlan> {
+    if sources.len() > MAX_SOURCES {
+        return Err(bad("too many WAVE source ranges"));
+    }
+    let mut first_format = None;
+    let mut frames = 0u64;
+    for (input, key) in sources.iter().enumerate() {
+        let context = |e: io::Error| io::Error::new(e.kind(), format!("source {}: {e}", input + 1));
+        let mut decoder = open(key).map_err(context)?;
+        let format = decoder.format();
+        if let Some((first, _)) = first_format {
+            if first != format {
+                return Err(context(bad(
+                    "concatenated source PCM formats differ; use separate outputs",
+                )));
+            }
+        } else {
+            first_format = Some((format, preset.inspect(format).map_err(context)?));
+        }
+        let start = key.range.start;
+        let declared = decoder.total_frames();
+        let end = key.range.end.or(declared).ok_or_else(|| {
+            context(io::Error::new(
+                ErrorKind::Unsupported,
+                "source has no known end; select a finite frame range",
+            ))
+        })?;
+        if end < start || declared.is_some_and(|total| end > total) {
+            return Err(context(bad("source range is outside the decoded frames")));
+        }
+        if start != decoder.position() {
+            decoder.seek(start).map_err(context)?;
+        }
+        frames = frames.checked_add(end - start).ok_or_else(too_large)?;
+    }
+    let (_, target) = first_format.ok_or_else(|| bad("no source to convert"))?;
+    if frames == 0 {
+        return Err(bad("no audio frames selected"));
+    }
+    let pcm_bytes = WavSize::new(target.format)?.pcm_bytes(frames)?;
+    Ok(WavAudioPlan {
+        target,
+        frames,
+        pcm_bytes,
+    })
 }
 
 pub(super) fn check_destinations(jobs: &[WavJob]) -> io::Result<Vec<bool>> {

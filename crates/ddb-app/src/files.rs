@@ -340,6 +340,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         &options.folder,
                         preset,
                         options.filename_pattern.as_deref(),
+                        options.preserve_structure,
                     )?;
                     let outputs = outputs
                         .into_iter()

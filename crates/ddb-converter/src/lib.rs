@@ -9,7 +9,7 @@ pub use ddb_dsp::DitherMode;
 use ddb_dsp::IntegerDither;
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, TrackKey};
 use preflight::{check_destinations, WavSize};
-pub use preflight::{preflight_wav, WavOutputPlan};
+pub use preflight::{inspect_wav_audio, preflight_wav, WavAudioPlan, WavOutputPlan};
 use std::{
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},

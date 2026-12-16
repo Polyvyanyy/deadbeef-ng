@@ -428,6 +428,8 @@ pub struct ConversionOptions {
     pub dither: DitherSetting,
     /// None keeps the existing automatic title/filename naming.
     pub filename_pattern: Option<String>,
+    /// Opt in to mirroring directories below the selected sources' common parent.
+    pub preserve_structure: bool,
 }
 
 /// Predicted audio payload, excluding the WAVE header and any metadata.
