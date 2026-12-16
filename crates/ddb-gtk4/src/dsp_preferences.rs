@@ -73,7 +73,7 @@ impl DspPage {
     ) -> Rc<Self> {
         let content = page();
         content.append(&heading("PCM playback processing"));
-        content.append(&note("Save and restart DeaDBeeF to apply rack changes. Strict bit-perfect playback, Native DSD and DoP bypass these PCM effects."));
+        content.append(&note("Save to queue supported changes during PCM playback. Other changes require restarting DeaDBeeF. Strict bit-perfect playback, Native DSD and DoP bypass these PCM effects."));
         let choose = gtk::Button::with_label("Choose WAV…");
         let rack = RackEditor::new(settings.rack.clone(), &choose);
         content.append(&rack.widget);
