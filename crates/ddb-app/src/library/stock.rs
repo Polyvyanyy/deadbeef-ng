@@ -770,7 +770,7 @@ impl MediaLibrary {
         offset: usize,
     ) -> io::Result<(u64, Vec<LibraryPresetNode>)> {
         let row = self.stock_row(scope)?;
-        let index = self.index();
+        let index = self.ready_index()?;
         if revision.is_some_and(|expected| expected != index.revision()) {
             return Err(super::presets::library_changed());
         }
@@ -821,7 +821,7 @@ impl MediaLibrary {
                 self.with_stock_row(&row, || Ok(result))
             }
             Recipe::FolderTree(levels) => {
-                let index = self.index();
+                let index = self.ready_index()?;
                 if revision != index.revision() {
                     return Err(super::presets::library_changed());
                 }

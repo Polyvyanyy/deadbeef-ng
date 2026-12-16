@@ -1,14 +1,12 @@
 //! Own the local library state and its background scans.
 mod custom;
 mod folders;
+mod lifecycle;
 mod presets;
 mod scan_state;
 mod stock;
 
-use crate::{
-    playback,
-    smart_playlists::{Drafts, Reconciler},
-};
+use crate::{playback, smart_playlists::Drafts};
 use ddb_core::{
     config::{Paths, Preferences},
     Command, Control, Player,
@@ -18,6 +16,7 @@ use ddb_gtk4::files::{
 };
 use ddb_medialib::{AlbumKey, Group, GroupKey, Library, ProbedTrack};
 use ddb_plugin_api::{Format, PlaylistId};
+pub(crate) use lifecycle::{LibraryMode, LibraryStatus};
 use scan_state::{Publication, Scope};
 use std::{
     cell::RefCell,
@@ -25,10 +24,9 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64},
+        Arc, Condvar, Mutex,
     },
-    time::Duration,
 };
 
 const SELECTION: &str = "Media Library Selection";
@@ -39,6 +37,8 @@ pub struct MediaLibrary {
     roots: Mutex<Scope>,
     index: Mutex<Publication>,
     scanning: AtomicBool,
+    cancellation: AtomicU64,
+    lifecycle_wake: Condvar,
     selection: Mutex<Option<PlaylistId>>,
     pub drafts: Mutex<Drafts>,
     preset_query: Mutex<Option<presets::PresetCache>>,
@@ -84,28 +84,62 @@ impl MediaLibrary {
             .and_then(|cfg| cfg.get("scan_on_startup"))
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
-        let mut index =
-            Library::load(&paths.session.with_file_name("library.json")).unwrap_or_default();
-        index.retain_roots(&roots);
-        let library = Arc::new(Self::from_snapshot(paths, roots, index, selection));
+        let enabled = crate::preferences::library_enabled(prefs);
+        let cached_index = if enabled {
+            Library::load(&paths.session.with_file_name("library.json"))
+                .ok()
+                .map(|mut index| {
+                    index.retain_roots(&roots);
+                    index
+                })
+        } else {
+            None
+        };
+        let scan_on_launch = enabled && startup && !roots.is_empty();
+        let library = Arc::new(Self::with_lifecycle(
+            paths,
+            roots,
+            cached_index,
+            selection,
+            enabled,
+            scan_on_launch,
+        ));
         let worker = library.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("media-library".into())
-            .spawn(move || worker.watch(stop, startup, &player));
+            .spawn(move || worker.watch(stop, &player))
+        {
+            lock(&library.index).worker_available = false;
+            eprintln!("deadbeef-rs: media library worker unavailable: {error}");
+        }
         library
     }
 
+    #[cfg(test)]
     fn from_snapshot(
         paths: Paths,
         roots: Scope,
         index: Library,
         selection: Option<PlaylistId>,
     ) -> Self {
+        Self::with_lifecycle(paths, roots, Some(index), selection, true, false)
+    }
+
+    fn with_lifecycle(
+        paths: Paths,
+        roots: Scope,
+        index: Option<Library>,
+        selection: Option<PlaylistId>,
+        enabled: bool,
+        scan_on_launch: bool,
+    ) -> Self {
         Self {
             paths,
             roots: Mutex::new(roots),
-            index: Mutex::new(Publication::new(index)),
+            index: Mutex::new(Publication::new(index, enabled, scan_on_launch)),
             scanning: AtomicBool::new(false),
+            cancellation: AtomicU64::new(0),
+            lifecycle_wake: Condvar::new(),
             selection: Mutex::new(selection),
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
@@ -116,6 +150,7 @@ impl MediaLibrary {
     }
 
     pub fn add(&self, path: &Path) -> io::Result<()> {
+        lock(&self.index).check_active()?;
         let mut prefs = Preferences::load(&self.paths.preferences)?;
         let saved = prefs.components.get("medialib");
         let flag = |key, default| {
@@ -171,10 +206,16 @@ impl MediaLibrary {
 
     pub(crate) fn ready_index(&self) -> io::Result<Arc<Library>> {
         let publication = lock(&self.index);
+        publication.check_active()?;
         if !publication.ready() {
-            return Err(io::Error::other(
-                "Media Library settings changed; wait for the rescan and refresh.",
-            ));
+            let reason = if publication.automatic_scan
+                || self.scanning.load(std::sync::atomic::Ordering::Acquire)
+            {
+                "Media Library settings changed; wait for the rescan and refresh."
+            } else {
+                "Media Library needs a rescan before browsing these folders."
+            };
+            return Err(io::Error::other(reason));
         }
         Ok(publication.index.clone())
     }
@@ -186,6 +227,7 @@ impl MediaLibrary {
         run: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
         let index = lock(&self.index);
+        index.check_active()?;
         if !index.ready() || !Arc::ptr_eq(expected, &index.index) {
             return Err(io::Error::other(
                 "The library changed after Preview. Preview again.",
@@ -425,55 +467,15 @@ impl MediaLibrary {
     }
 
     pub fn scan(&self) -> io::Result<()> {
+        self.scan_for(None)
+    }
+
+    fn scan_for(&self, expected: Option<lifecycle::WatchScope>) -> io::Result<()> {
+        lock(&self.index).check_active()?;
         let options = crate::files::cue_options().map_err(|error| {
             io::Error::other(format!("Media Library scan was not changed: {error}"))
         })?;
-        self.scan_with(|path| probe_file(path, &options))
-    }
-
-    fn scan_watched(&self) {
-        if let Err(error) = self.scan() {
-            if error.kind() != io::ErrorKind::WouldBlock {
-                eprintln!("deadbeef-rs: {error}");
-            }
-        }
-    }
-
-    fn watch(&self, stop: Arc<AtomicBool>, startup: bool, player: &Player) {
-        let initial = lock(&self.roots).clone();
-        let mut watch = ddb_medialib::watch(&initial).ok();
-        let mut watched = initial.generation;
-        let mut retry = std::time::Instant::now();
-        if startup && !initial.is_empty() {
-            self.scan_watched();
-        }
-        let mut reconcile = Reconciler::default();
-        while !stop.load(Ordering::Acquire) {
-            reconcile.update(self, player);
-            let scope = lock(&self.roots).clone();
-            let (pending, offline) = {
-                let current = lock(&self.index);
-                (!current.ready(), !current.index.offline.is_empty())
-            };
-            let changed = watched != scope.generation;
-            if changed {
-                watch = ddb_medialib::watch(&scope).ok();
-                watched = scope.generation;
-            }
-            if changed || (pending || offline) && retry.elapsed() >= Duration::from_secs(5) {
-                retry = std::time::Instant::now();
-                self.scan_watched();
-            }
-            if let Some((_, events)) = &watch {
-                if events.recv_timeout(Duration::from_millis(250)).is_ok() {
-                    std::thread::sleep(Duration::from_millis(200));
-                    for _ in events.try_iter().take(8) {}
-                    self.scan_watched();
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
+        self.scan_with_for(expected, |path| probe_file(path, &options))
     }
 }
 

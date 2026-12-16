@@ -226,7 +226,7 @@ impl MediaLibrary {
         revision: u64,
         offset: usize,
     ) -> io::Result<(u64, Vec<LibraryFolderTrack>)> {
-        let index = self.index();
+        let index = self.ready_index()?;
         if index.revision() != revision {
             return Ok((index.revision(), Vec::new()));
         }

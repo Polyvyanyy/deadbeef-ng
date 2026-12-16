@@ -334,11 +334,27 @@ impl Library {
     /// Scan with optional decoder-confirmed formats. Each successful root scan
     /// publishes as a unit. An unavailable root retains its last index.
     pub fn refresh_with_formats(&mut self, roots: &[Root], probe: &FormatProbe<'_>) {
+        // This callback cannot interrupt a normal scan.
+        let _ = self.refresh_with_formats_until(roots, probe, &|| false);
+    }
+
+    /// Scan a private working copy. On interruption it may contain partial
+    /// changes; the caller must discard it rather than publish it.
+    pub fn refresh_with_formats_until(
+        &mut self,
+        roots: &[Root],
+        probe: &FormatProbe<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        check_cancelled(cancelled)?;
         let mut changed = self.retain_configured_roots(roots);
         let mut offline = BTreeSet::new();
         for root in roots {
+            check_cancelled(cancelled)?;
             let previous = self.files.get(&root.path);
-            match scan(root, previous, probe) {
+            let scanned = scan(root, previous, probe, cancelled);
+            check_cancelled(cancelled)?;
+            match scanned {
                 Ok(records) if previous.is_none_or(|previous| previous.can_publish(&records)) => {
                     if previous != Some(&records) {
                         self.files.insert(root.path.clone(), records);
@@ -357,6 +373,7 @@ impl Library {
         if changed {
             self.revision = self.revision.wrapping_add(1);
         }
+        check_cancelled(cancelled)
     }
 
     /// Filter one immutable index snapshot, with no source I/O or decoder probes.
@@ -562,11 +579,24 @@ impl Query {
     }
 }
 
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "library scan was cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn scan(
     root: &Root,
     previous: Option<&RootIndex>,
     probe: &FormatProbe<'_>,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<RootIndex> {
+    check_cancelled(cancelled)?;
     let canonical_root = root.path.canonicalize()?;
     let identity = RootIdentity::read(&canonical_root)?;
     if previous.is_some_and(|previous| previous.exposes_underlying_dir(identity)) {
@@ -576,6 +606,7 @@ fn scan(
     let mut visited = HashSet::new();
     let mut records = Vec::new();
     while let Some(path) = pending.pop() {
+        check_cancelled(cancelled)?;
         let info = fs::symlink_metadata(&path)?;
         let resolved = if info.is_symlink() {
             if !root.follow_links {
@@ -596,14 +627,17 @@ fn scan(
             continue;
         }
         if meta.is_dir() {
-            let mut children = fs::read_dir(&resolved)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<io::Result<Vec<_>>>()?;
+            let mut children = Vec::new();
+            for entry in fs::read_dir(&resolved)? {
+                check_cancelled(cancelled)?;
+                children.push(entry?.path());
+            }
             children.sort_unstable();
             // Traverse aliases in a stable order before deduplicating by inode.
             pending.extend(children.into_iter().rev());
         } else if meta.is_file() {
             // Unsupported files are not fatal to an index. Root and traversal I/O errors are.
+            check_cancelled(cancelled)?;
             if let Ok(tracks) = probe(&resolved) {
                 records.extend(
                     tracks
@@ -617,6 +651,7 @@ fn scan(
         (&a.path, a.start, a.stream, a.end, &a.uri)
             .cmp(&(&b.path, b.start, b.stream, b.end, &b.uri))
     });
+    check_cancelled(cancelled)?;
     let after = root.path.canonicalize()?;
     if canonical_root != after || identity != RootIdentity::read(&after)? {
         return Err(io::Error::other("library root changed during the scan"));

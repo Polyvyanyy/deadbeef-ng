@@ -592,7 +592,7 @@ impl MediaLibrary {
         offset: usize,
     ) -> io::Result<(u64, Vec<LibraryFolderTrack>)> {
         let record = self.custom_folder_record(scope)?;
-        let index = self.index();
+        let index = self.ready_index()?;
         if index.revision() != revision {
             return Err(super::presets::library_changed());
         }
