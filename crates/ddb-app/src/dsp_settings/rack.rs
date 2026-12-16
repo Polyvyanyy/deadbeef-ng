@@ -23,13 +23,9 @@ impl RackStage {
     }
 
     fn from_key(key: &str) -> Option<Self> {
-        Some(match key {
-            "graphic_eq" => Self::GraphicEq,
-            "parametric_eq" => Self::ParametricEq,
-            "fir" => Self::Fir,
-            "bs2b" => Self::Bs2b,
-            _ => return None,
-        })
+        [Self::GraphicEq, Self::ParametricEq, Self::Fir, Self::Bs2b]
+            .into_iter()
+            .find(|stage| stage.key() == key)
     }
 }
 
