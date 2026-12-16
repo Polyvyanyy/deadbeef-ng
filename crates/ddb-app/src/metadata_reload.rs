@@ -387,7 +387,7 @@ mod tests {
         text.extend((values.len() as u32).to_le_bytes());
         for value in values {
             text.extend((value.len() as u32).to_le_bytes());
-            text.extend(value);
+            text.extend_from_slice(value);
         }
         file.push(0x84);
         file.extend(&((text.len() as u32).to_be_bytes()[1..]));
