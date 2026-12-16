@@ -39,6 +39,8 @@ use crate::bookmarks::{
 pub(crate) mod pending_dsd_fir;
 #[cfg(feature = "gtk4")]
 pub(crate) mod pending_pcm_plan;
+#[cfg(feature = "gtk4")]
+pub(crate) mod route;
 
 #[cfg(feature = "gtk4")]
 struct BookmarkResume {
@@ -64,6 +66,8 @@ pub(crate) struct Started {
     pub next_pcm_plan: Option<pending_pcm_plan::NextPcmPlan>,
     #[cfg(all(feature = "gtk4", feature = "dsd"))]
     pub next_dsd_fir: Option<pending_dsd_fir::NextDsdFir>,
+    #[cfg(feature = "gtk4")]
+    pub output_routes: Option<route::Publisher>,
 }
 
 pub(crate) struct Startup {
@@ -170,6 +174,25 @@ pub fn start(
     {
         let (publisher, control) = pending_dsd_fir::channel(&dsd_pcm_fir);
         (Some(publisher), Some(control))
+    } else {
+        (None, None)
+    };
+    #[cfg(feature = "gtk4")]
+    let (output_routes, route_worker) = if !headless
+        && options.dsd_mode == DsdMode::Auto
+        && !profile.profile().bit_perfect
+        && matches!(&output_binding, OutputBinding::Ordinary)
+        && next_pcm_route_is_pinned(kind, options.device.as_deref())
+    {
+        let (publisher, worker) = route::channel(route::CurrentRoute {
+            backend: kind,
+            device: options.device.clone(),
+            profile: profile.clone(),
+            pcm: next_pcm_plan.clone(),
+            #[cfg(feature = "dsd")]
+            dsd_fir: next_dsd_fir.clone(),
+        });
+        (Some(publisher), Some(worker))
     } else {
         (None, None)
     };
@@ -360,6 +383,8 @@ pub fn start(
                     dsd_pcm_fir,
                     #[cfg(all(feature = "gtk4", feature = "dsd"))]
                     dsd_fir_control,
+                    #[cfg(feature = "gtk4")]
+                    route_worker,
                     headless,
                     #[cfg(feature = "gtk4")]
                     visual,
@@ -382,6 +407,8 @@ pub fn start(
         next_pcm_plan,
         #[cfg(all(feature = "gtk4", feature = "dsd"))]
         next_dsd_fir,
+        #[cfg(feature = "gtk4")]
+        output_routes,
     })
 }
 
@@ -524,7 +551,7 @@ pub(crate) fn output(
     })
 }
 
-fn peq_preset(profile: &PeqProfile) -> ddb_audio::PeqPreset {
+pub(crate) fn peq_preset(profile: &PeqProfile) -> ddb_audio::PeqPreset {
     ddb_audio::PeqPreset {
         preamp_db: profile.preamp_db,
         bands: profile
@@ -830,6 +857,8 @@ struct LoopSettings {
     dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
     #[cfg(all(feature = "gtk4", feature = "dsd"))]
     dsd_fir_control: Option<pending_dsd_fir::Control>,
+    #[cfg(feature = "gtk4")]
+    route_worker: Option<route::Worker>,
     headless: bool,
     #[cfg(feature = "gtk4")]
     visual: Option<crate::visualization::Feed>,
@@ -843,19 +872,20 @@ fn drive(
     mut signal: SignalReporter,
     settings: LoopSettings,
 ) {
+    #[cfg_attr(not(feature = "gtk4"), allow(unused_mut))]
     let LoopSettings {
-        profile,
+        mut profile,
         mut bookmarks,
-        dsp_error,
-        pcm_policy_error,
-        graphic_eq,
+        mut dsp_error,
+        mut pcm_policy_error,
+        mut graphic_eq,
         global_eq,
         #[cfg(feature = "gtk4")]
         eq_edits,
         #[cfg(feature = "gtk4")]
         mut dsp_live,
         #[cfg(feature = "gtk4")]
-        next_pcm_widening,
+        mut next_pcm_widening,
         #[cfg(feature = "gtk4")]
         mut pcm_plan_control,
         #[cfg(feature = "gtk4")]
@@ -863,16 +893,19 @@ fn drive(
         #[cfg(feature = "gtk4")]
         bookmark_requests,
         #[cfg(feature = "dsd")]
-        dsd_pcm_fir,
+        mut dsd_pcm_fir,
         #[cfg(all(feature = "gtk4", feature = "dsd"))]
-        dsd_fir_control,
+        mut dsd_fir_control,
+        #[cfg(feature = "gtk4")]
+        route_worker,
         headless,
         #[cfg(feature = "gtk4")]
         mut visual,
     } = settings;
     #[cfg(feature = "gtk4")]
     let mut global_eq = global_eq;
-    let replaygain = crate::preferences::ReplayPreferences::from(profile.profile().replaygain);
+    #[cfg_attr(not(feature = "gtk4"), allow(unused_mut))]
+    let mut replaygain = crate::preferences::ReplayPreferences::from(profile.profile().replaygain);
     let mut epoch = None;
     #[cfg(feature = "gtk4")]
     let mut last_core_plan = None;
@@ -904,6 +937,9 @@ fn drive(
             // While the comparison owns the output, do not enter the normal
             // media route; epoch-changing core commands still reach its watch.
             // Preserve normal seeks queued for the subsequent playback epoch.
+            if let Some(routes) = &route_worker {
+                routes.reject_pending("Close the active ABX comparison before applying an output.");
+            }
             if let Some(dsp) = &mut dsp_live {
                 dsp.pulse(player, &mut audio, None);
             }
@@ -1708,6 +1744,8 @@ fn drive(
             Ok(())
         })();
         #[cfg(feature = "gtk4")]
+        let route_cycle_clean = result.is_ok();
+        #[cfg(feature = "gtk4")]
         if result.is_err() {
             dsp_runtime = None;
         }
@@ -1912,6 +1950,43 @@ fn drive(
                 }
             }
             bookmark.pulse();
+        }
+        #[cfg(feature = "gtk4")]
+        if let Some(routes) = &route_worker {
+            if !route_cycle_clean {
+                routes.reject_pending("The preceding audio operation failed; stop playback and apply the output again.");
+            } else if paused
+                || cross_tail.is_some()
+                || consumed_cross_tail.is_some()
+                || recover_cross_seek.is_some()
+                || requested_resume.is_some()
+            {
+                routes.reject_pending(
+                    "Stop playback before applying an output; a transport plan is still pending.",
+                );
+            } else {
+                routes.pulse(
+                    player,
+                    route::Running {
+                        audio: &mut audio,
+                        signal: &mut signal,
+                        profile: &mut profile,
+                        replaygain: &mut replaygain,
+                        graphic_eq: &mut graphic_eq,
+                        global_eq: &mut global_eq,
+                        pcm_error: &mut pcm_policy_error,
+                        dsp_error: &mut dsp_error,
+                        legacy_width: &mut next_pcm_widening,
+                        pcm_control: &mut pcm_plan_control,
+                        #[cfg(feature = "dsd")]
+                        fir_setting: &mut dsd_pcm_fir,
+                        #[cfg(feature = "dsd")]
+                        fir_control: &mut dsd_fir_control,
+                        abx: &mut abx,
+                        dsp: &mut dsp_live,
+                    },
+                );
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -2419,6 +2494,8 @@ mod playback_start_tests {
                             dsd_pcm_fir: Ok(None),
                             #[cfg(all(feature = "gtk4", feature = "dsd"))]
                             dsd_fir_control: None,
+                            #[cfg(feature = "gtk4")]
+                            route_worker: None,
                             headless: true,
                             #[cfg(feature = "gtk4")]
                             visual: None,
@@ -3095,6 +3172,8 @@ mod playback_start_tests {
                     dsd_pcm_fir: Ok(None),
                     #[cfg(all(feature = "gtk4", feature = "dsd"))]
                     dsd_fir_control: None,
+                    #[cfg(feature = "gtk4")]
+                    route_worker: None,
                     headless: true,
                     #[cfg(feature = "gtk4")]
                     visual: None,

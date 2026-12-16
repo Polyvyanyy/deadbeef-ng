@@ -11,7 +11,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex, Weak,
+        mpsc, Arc, Mutex, MutexGuard, Weak,
     },
     thread::{self, JoinHandle},
 };
@@ -23,7 +23,7 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    fn chain(self, active_peq: Option<&PeqPreset>) -> io::Result<PcmDspChain> {
+    pub(crate) fn chain(self, active_peq: Option<&PeqPreset>) -> io::Result<PcmDspChain> {
         use RackStage as Stage;
         let mut peq = active_peq.cloned();
         let mut stages = Vec::with_capacity(4);
@@ -271,6 +271,39 @@ pub(crate) struct Worker {
     bit_perfect: bool,
 }
 
+/// The stopped output transaction holds this only for the pure final swap.
+pub(crate) struct RouteEdit<'a> {
+    pending: MutexGuard<'a, Pending>,
+    latest: &'a AtomicU64,
+    peq: &'a mut Option<PeqPreset>,
+    bit_perfect: &'a mut bool,
+}
+
+#[must_use = "finish the retired rack outside the route and Core locks"]
+pub(crate) struct RetiredRoute {
+    _peq: Option<PeqPreset>,
+    pending: Option<Edit>,
+}
+
+impl RouteEdit<'_> {
+    pub(crate) fn install(mut self, peq: Option<PeqPreset>, bit_perfect: bool) -> RetiredRoute {
+        self.latest.fetch_add(1, Ordering::AcqRel);
+        *self.bit_perfect = bit_perfect;
+        RetiredRoute {
+            _peq: std::mem::replace(self.peq, peq),
+            pending: self.pending.edit.take(),
+        }
+    }
+}
+
+impl Drop for RetiredRoute {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let _ = pending.reply.try_send(Delivery::Superseded);
+        }
+    }
+}
+
 pub(crate) fn channel(
     player: &Arc<Player>,
     peq: Option<PeqPreset>,
@@ -315,6 +348,23 @@ pub(crate) fn channel(
 }
 
 impl Worker {
+    pub(crate) fn lock_route_edit(&mut self) -> io::Result<RouteEdit<'_>> {
+        let pending = self
+            .mailbox
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("the live DSP rack is unavailable"))?;
+        if pending.closed {
+            return Err(io::Error::other("the live DSP rack is closed"));
+        }
+        Ok(RouteEdit {
+            pending,
+            latest: &self.mailbox.latest,
+            peq: &mut self.peq,
+            bit_perfect: &mut self.bit_perfect,
+        })
+    }
+
     pub(crate) fn pulse(
         &mut self,
         player: &Player,
@@ -502,6 +552,44 @@ mod tests {
         assert_eq!(latest.try_recv(), Ok(Delivery::Unavailable));
         let closed = sender.submit(1, Some(EntryId(9)), automatic());
         assert_eq!(closed.try_recv(), Ok(Delivery::Unavailable));
+    }
+
+    #[test]
+    fn stopped_route_rebind_supersedes_old_rack_after_the_commit() -> io::Result<()> {
+        let player = Arc::new(Player::new());
+        let (sender, mut worker) = channel(&player, None, false)?;
+        let waiting = sender.submit(1, Some(EntryId(9)), automatic());
+        let previous_revision = worker.mailbox.latest.load(Ordering::Acquire);
+        let enabler = PeqPreset {
+            preamp_db: -2.0,
+            bands: Vec::new(),
+        };
+
+        {
+            let _abandoned = worker.lock_route_edit()?;
+        }
+        assert_eq!(
+            worker.mailbox.latest.load(Ordering::Acquire),
+            previous_revision
+        );
+        assert!(matches!(waiting.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let retired = worker
+            .lock_route_edit()?
+            .install(Some(enabler.clone()), false);
+        assert!(matches!(waiting.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(worker.peq.as_ref(), Some(&enabler));
+        assert_ne!(
+            worker.mailbox.latest.load(Ordering::Acquire),
+            previous_revision
+        );
+        drop(retired);
+        assert_eq!(waiting.try_recv(), Ok(Delivery::Superseded));
+        let new_pending = sender.submit(2, Some(EntryId(10)), automatic());
+        assert!(matches!(
+            new_pending.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,738 @@
+//! Replace the explicitly selected ordinary output at an exact stopped epoch.
+//! Preference persistence, endpoint discovery and UI presentation stay outside.
+
+#[cfg(feature = "dsd")]
+use super::pending_dsd_fir;
+use super::{next_pcm_route_is_pinned, output, pending_pcm_plan, peq_preset, SignalReporter};
+use crate::{abx, dsp_live, output_binding::OutputBinding, preferences::ReplayPreferences};
+use ddb_audio::{
+    DitherMode, DsdMode, EqPreset, PcmDspChain, PcmPrecisionPolicy, PcmRatePolicy, PcmStageSpec,
+    PeqPreset, Playback, PlaybackOptions, PreparedPlayback, PreparedPlaybackSettings,
+};
+use ddb_cli::Output;
+use ddb_core::{
+    device_profiles::{DsdOutputMode, ResolvedProfile},
+    track_eq::TrackEqOverrides,
+    Player,
+};
+use std::{
+    io, mem,
+    sync::{mpsc, Arc, Mutex},
+};
+
+fn error(reason: &'static str) -> io::Error {
+    io::Error::other(reason)
+}
+
+/// The selection committed by the playback owner, not proof of an open stream.
+/// Future preference saves must use its publishers, not the retired ones.
+pub(crate) struct CurrentRoute {
+    pub backend: Output,
+    pub device: Option<String>,
+    pub profile: ResolvedProfile,
+    pub pcm: Option<pending_pcm_plan::NextPcmPlan>,
+    #[cfg(feature = "dsd")]
+    pub dsd_fir: Option<pending_dsd_fir::NextDsdFir>,
+}
+
+/// Capture immediately after the caller durably saves a relevant settings
+/// revision. A later Save supersedes it even during a slow backend release.
+pub(crate) struct SavedRevision {
+    revision: Arc<()>,
+    owner: Arc<CurrentRoute>,
+}
+
+pub(crate) struct Facts {
+    /// The explicitly saved backend; do not substitute the resolution of Auto.
+    pub explicit_backend: Option<Output>,
+    pub options: PlaybackOptions,
+    pub binding: OutputBinding,
+    pub profile: ResolvedProfile,
+    pub dither: DitherMode,
+    pub pcm_rate: PcmRatePolicy,
+    pub pcm_precision: PcmPrecisionPolicy,
+    pub chain: PcmDspChain,
+    pub global_eq: Option<EqPreset>,
+    pub track_eq: TrackEqOverrides,
+    #[cfg(feature = "dsd")]
+    pub dsd_pcm_fir: Option<ddb_dsd::PcmPlaybackOptions>,
+}
+
+/// A validated unopened library owner and its matching App resources.
+pub(crate) struct PreparedRoute {
+    saved_revision: Arc<()>,
+    audio: PreparedPlayback,
+    abx: abx::PreparedRoute,
+    dsp_peq: Option<PeqPreset>,
+    signal: SignalReporter,
+    profile: ResolvedProfile,
+    graphic_eq: TrackEqOverrides,
+    global_eq: Option<EqPreset>,
+    pcm_control: pending_pcm_plan::Control,
+    #[cfg(feature = "dsd")]
+    fir_setting: Option<ddb_dsd::PcmPlaybackOptions>,
+    #[cfg(feature = "dsd")]
+    fir_control: pending_dsd_fir::Control,
+    view: Arc<CurrentRoute>,
+}
+
+impl PreparedRoute {
+    /// All settings and the canonical logical selection have already been
+    /// validated by the caller. No files, registry queries or streams are
+    /// opened here; the factory creates only the unopened backend object.
+    pub(crate) fn prepare(saved: &SavedRevision, facts: Facts) -> io::Result<Self> {
+        let Facts {
+            explicit_backend,
+            mut options,
+            binding,
+            profile,
+            dither,
+            pcm_rate,
+            pcm_precision,
+            chain,
+            global_eq,
+            track_eq,
+            #[cfg(feature = "dsd")]
+            dsd_pcm_fir,
+        } = facts;
+        let backend = explicit_backend
+            .ok_or_else(|| error("Choose a specific output backend before applying it."))?;
+        if !matches!(&binding, OutputBinding::Ordinary)
+            || !next_pcm_route_is_pinned(backend, options.device.as_deref())
+        {
+            return Err(error(
+                "Choose an exact named output, not a default or an ALSA alias.",
+            ));
+        }
+        let device_profile = profile.profile();
+        device_profile.validate()?;
+        if options.dsd_mode != DsdMode::Auto
+            || device_profile.bit_perfect
+            || !matches!(
+                device_profile.dsd_mode,
+                DsdOutputMode::Auto | DsdOutputMode::Pcm
+            )
+        {
+            return Err(error(
+                "Live output changes are available only for ordinary PCM profiles.",
+            ));
+        }
+        #[cfg(feature = "dsd")]
+        if dsd_pcm_fir.is_some_and(|fir| {
+            !matches!(fir.divisor, 8 | 16 | 32)
+                || !(24_000..=50_000).contains(&fir.cutoff_hz)
+                || !(0.0..=6.0).contains(&fir.gain_db)
+        }) {
+            return Err(error("The saved DSD-to-PCM filter is invalid."));
+        }
+        let peq = device_profile.peq.as_ref().map(peq_preset);
+        if let Some(preset) = &peq {
+            preset.validate()?;
+        }
+        if chain.stages().iter().any(|stage| {
+            matches!(stage, PcmStageSpec::ParametricEq(preset) if Some(preset) != peq.as_ref())
+        }) {
+            return Err(error("The prepared PCM rack does not match the selected device profile."));
+        }
+        if backend == Output::Null {
+            options.device = Some("null".into());
+        }
+        let settings = PreparedPlaybackSettings {
+            pcm_rate,
+            pcm_precision,
+            format_preroll_ms: u32::from(device_profile.pre_roll_ms),
+            bit_perfect: false,
+            dither,
+            pcm_dsp_chain: chain,
+            graphic_equalizer: global_eq,
+        };
+        let audio = PreparedPlayback::prepare(options.clone(), settings, || {
+            output(backend, &options, false, binding.clone())
+                .map_err(ddb_audio::PlaybackError::from)
+        })
+        .map_err(io::Error::other)?;
+        let abx = abx::PreparedRoute::prepare(backend, &options, binding, false, peq.clone());
+        let signal = SignalReporter::new(backend, DsdMode::Auto, options.device.clone());
+        let (pcm, pcm_control) = pending_pcm_plan::channel(pending_pcm_plan::PcmFormatRequest {
+            rate: pcm_rate,
+            precision: pcm_precision,
+        });
+        #[cfg(feature = "dsd")]
+        let (dsd_fir, fir_control) = pending_dsd_fir::channel(&Ok(dsd_pcm_fir));
+        let current_profile = profile.clone();
+        Ok(Self {
+            saved_revision: saved.revision.clone(),
+            audio,
+            abx,
+            dsp_peq: peq,
+            signal,
+            profile,
+            graphic_eq: track_eq,
+            global_eq,
+            pcm_control,
+            #[cfg(feature = "dsd")]
+            fir_setting: dsd_pcm_fir,
+            #[cfg(feature = "dsd")]
+            fir_control,
+            view: Arc::new(CurrentRoute {
+                backend,
+                device: options.device,
+                profile: current_profile,
+                pcm: Some(pcm),
+                #[cfg(feature = "dsd")]
+                dsd_fir: Some(dsd_fir),
+            }),
+        })
+    }
+}
+
+pub(crate) type ApplyReply = Result<Arc<CurrentRoute>, String>;
+
+struct Proposal {
+    saved: Arc<()>,
+    owner: Arc<CurrentRoute>,
+    attempt: Arc<()>,
+    stopped_epoch: u64,
+    prepared: PreparedRoute,
+}
+
+struct Request {
+    proposal: Proposal,
+    reply: mpsc::SyncSender<ApplyReply>,
+}
+
+struct Shared {
+    saved: Arc<()>,
+    owner: Arc<CurrentRoute>,
+    latest_attempt: Option<Arc<()>>,
+    pending: Option<Request>,
+    closed: bool,
+}
+
+impl Shared {
+    fn allows(&self, saved: &Arc<()>, owner: &Arc<CurrentRoute>, attempt: &Arc<()>) -> bool {
+        !self.closed
+            && Arc::ptr_eq(&self.saved, saved)
+            && Arc::ptr_eq(&self.owner, owner)
+            && self
+                .latest_attempt
+                .as_ref()
+                .is_some_and(|latest| Arc::ptr_eq(latest, attempt))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Publisher(Arc<Mutex<Shared>>);
+
+pub(super) struct Worker(Arc<Mutex<Shared>>);
+
+pub(super) fn channel(initial: CurrentRoute) -> (Publisher, Worker) {
+    let shared = Arc::new(Mutex::new(Shared {
+        saved: Arc::new(()),
+        owner: Arc::new(initial),
+        latest_attempt: None,
+        pending: None,
+        closed: false,
+    }));
+    (Publisher(shared.clone()), Worker(shared))
+}
+
+fn reject(request: Option<Request>, why: &'static str) {
+    if let Some(request) = request {
+        let _ = request.reply.try_send(Err(why.into()));
+    }
+}
+
+impl Publisher {
+    pub(crate) fn current(&self) -> io::Result<Arc<CurrentRoute>> {
+        let shared = self
+            .0
+            .lock()
+            .map_err(|_| error("Audio route state is unavailable."))?;
+        Ok(shared.owner.clone())
+    }
+
+    /// Revoke the current offer BEFORE any potentially relevant disk write.
+    /// An already claimed revision also fails the worker's final gate.
+    /// A failed save does not re-enable old work or change the live owner.
+    pub(crate) fn invalidate_saved(&self) -> io::Result<()> {
+        let pending = {
+            let mut shared = self
+                .0
+                .lock()
+                .map_err(|_| error("Audio route state is unavailable."))?;
+            if shared.closed {
+                return Err(error("The playback worker is closed."));
+            }
+            shared.saved = Arc::new(());
+            shared.latest_attempt = None;
+            shared.pending.take()
+        };
+        reject(
+            pending,
+            "The output settings are being changed; apply the saved settings again.",
+        );
+        Ok(())
+    }
+
+    /// After revoking the old offer, mint a new offer only after durable
+    /// Save (or explicitly recovering the still-current saved document).
+    /// Does not change the actual live route identity.
+    pub(crate) fn mark_saved(&self) -> io::Result<SavedRevision> {
+        let (saved, pending) = {
+            let mut shared = self
+                .0
+                .lock()
+                .map_err(|_| error("Audio route state is unavailable."))?;
+            if shared.closed {
+                return Err(error("The playback worker is closed."));
+            }
+            shared.saved = Arc::new(());
+            shared.latest_attempt = None;
+            let saved = SavedRevision {
+                revision: shared.saved.clone(),
+                owner: shared.owner.clone(),
+            };
+            (saved, shared.pending.take())
+        };
+        reject(
+            pending,
+            "The saved output settings changed; apply the latest settings instead.",
+        );
+        Ok(saved)
+    }
+
+    /// Explicit Apply on a background file worker. Pass the Core stopped
+    /// epoch sampled for this Apply, not the earlier Save epoch.
+    /// Do not synchronously wait while holding the Files or Settings writer lock.
+    pub(crate) fn request(
+        &self,
+        saved: &SavedRevision,
+        stopped_epoch: u64,
+        prepared: PreparedRoute,
+    ) -> io::Result<mpsc::Receiver<ApplyReply>> {
+        let (reply, received) = mpsc::sync_channel(1);
+        let replaced = {
+            let mut shared = self
+                .0
+                .lock()
+                .map_err(|_| error("Audio route state is unavailable."))?;
+            if shared.closed {
+                return Err(error("The playback worker is closed."));
+            }
+            if !Arc::ptr_eq(&shared.saved, &saved.revision)
+                || !Arc::ptr_eq(&shared.owner, &saved.owner)
+                || !Arc::ptr_eq(&prepared.saved_revision, &saved.revision)
+            {
+                return Err(error(
+                    "The saved or current output changed; review Sound and apply again.",
+                ));
+            }
+            let attempt = Arc::new(());
+            shared.latest_attempt = Some(attempt.clone());
+            shared.pending.replace(Request {
+                proposal: Proposal {
+                    saved: saved.revision.clone(),
+                    owner: saved.owner.clone(),
+                    attempt,
+                    stopped_epoch,
+                    prepared,
+                },
+                reply,
+            })
+        };
+        reject(replaced, "A newer Apply replaced this output request.");
+        Ok(received)
+    }
+}
+
+pub(super) struct Running<'a> {
+    pub audio: &'a mut Playback,
+    pub signal: &'a mut SignalReporter,
+    pub profile: &'a mut ResolvedProfile,
+    pub replaygain: &'a mut ReplayPreferences,
+    pub graphic_eq: &'a mut TrackEqOverrides,
+    pub global_eq: &'a mut Option<EqPreset>,
+    pub pcm_error: &'a mut Option<String>,
+    pub dsp_error: &'a mut Option<String>,
+    pub legacy_width: &'a mut Option<crate::preferences::NextPcmWidening>,
+    pub pcm_control: &'a mut Option<pending_pcm_plan::Control>,
+    #[cfg(feature = "dsd")]
+    pub fir_setting: &'a mut io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
+    #[cfg(feature = "dsd")]
+    pub fir_control: &'a mut Option<pending_dsd_fir::Control>,
+    pub abx: &'a mut Option<abx::Worker>,
+    pub dsp: &'a mut Option<dsp_live::Worker>,
+}
+
+impl Worker {
+    fn take(&self) -> Option<Request> {
+        self.0.try_lock().ok()?.pending.take()
+    }
+
+    pub(super) fn reject_pending(&self, reason: &'static str) {
+        reject(self.take(), reason);
+    }
+
+    pub(super) fn pulse(&self, player: &Player, running: Running<'_>) {
+        let Some(request) = self.take() else { return };
+        let Request { proposal, reply } = request;
+        let result = self.apply(player, running, proposal);
+        let _ = reply.try_send(result.map_err(|e| e.to_string()));
+    }
+
+    fn apply(
+        &self,
+        player: &Player,
+        running: Running<'_>,
+        proposal: Proposal,
+    ) -> io::Result<Arc<CurrentRoute>> {
+        let Proposal {
+            saved,
+            owner,
+            attempt,
+            stopped_epoch,
+            prepared,
+        } = proposal;
+        {
+            let shared = self
+                .0
+                .lock()
+                .map_err(|_| error("Audio route state is unavailable."))?;
+            if !shared.allows(&saved, &owner, &attempt) {
+                return Err(error("A newer output request superseded this Apply."));
+            }
+        }
+        let intent = player.capture_stopped_output_intent(stopped_epoch)?;
+        // This preflight cannot cancel an ABX comparison or any queued work.
+        let (abx, abx_revision) = match running.abx.as_mut() {
+            Some(worker) => {
+                let revision = worker.route_revision().map_err(io::Error::other)?;
+                {
+                    let _idle_check = worker
+                        .confirm_idle_route(&revision)
+                        .map_err(io::Error::other)?;
+                }
+                (worker, revision)
+            }
+            None => {
+                return Err(error(
+                    "The ABX route owner is unavailable; no output was changed.",
+                ))
+            }
+        };
+        let released = running
+            .audio
+            .confirm_stopped_release()
+            .map_err(io::Error::other)?;
+        // Final lock order is route mailbox -> ABX -> DSP -> Core. No
+        // persistence, callback, factory, open/stop or Drop in this section.
+        let mut shared = self
+            .0
+            .lock()
+            .map_err(|_| error("Audio route state is unavailable."))?;
+        if !shared.allows(&saved, &owner, &attempt) {
+            return Err(error("A newer output request superseded this Apply."));
+        }
+        let abx_edit = abx
+            .confirm_idle_route(&abx_revision)
+            .map_err(io::Error::other)?;
+        let dsp_edit = running
+            .dsp
+            .as_mut()
+            .map(dsp_live::Worker::lock_route_edit)
+            .transpose()?;
+        let mut prepared = Some(prepared);
+        // Only borrow the prepared slot into the closure; on Core rejection
+        // its owner is still outside any mutex and remains unopened.
+        let retired = intent.commit(|| {
+            let next = prepared.take()?;
+            let audio = released.install(next.audio);
+            let replaygain = ReplayPreferences::from(next.profile.profile().replaygain);
+            *running.replaygain = replaygain;
+            *running.global_eq = next.global_eq;
+            let view = next.view.clone();
+            let prior_view = mem::replace(&mut shared.owner, next.view);
+            let (dsp, unused_peq) = match dsp_edit {
+                Some(permit) => (Some(permit.install(next.dsp_peq, false)), None),
+                None => (None, next.dsp_peq),
+            };
+            #[cfg(feature = "dsd")]
+            let fir = (
+                mem::replace(running.fir_setting, Ok(next.fir_setting)),
+                running.fir_control.replace(next.fir_control),
+            );
+            #[cfg(not(feature = "dsd"))]
+            let fir = ();
+            let retired = (
+                audio,
+                next.saved_revision,
+                prior_view,
+                mem::replace(running.signal, next.signal),
+                mem::replace(running.profile, next.profile),
+                mem::replace(running.graphic_eq, next.graphic_eq),
+                running.pcm_error.take(),
+                running.dsp_error.take(),
+                running.legacy_width.take(),
+                running.pcm_control.replace(next.pcm_control),
+                fir,
+                unused_peq,
+                dsp,
+                // ABX capabilities update last; its previous slot is moved out.
+                abx_edit.install(next.abx),
+            );
+            Some((view, retired))
+        });
+        drop(shared);
+        let (view, retired) =
+            retired?.ok_or_else(|| error("The prepared output is unavailable."))?;
+        drop(retired);
+        Ok(view)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let pending = self.0.lock().ok().and_then(|mut shared| {
+            shared.closed = true;
+            shared.pending.take()
+        });
+        reject(
+            pending,
+            "The playback worker closed before applying the output.",
+        );
+    }
+}
+
+#[cfg(all(test, feature = "null-output"))]
+mod tests {
+    use super::*;
+    use ddb_core::{
+        config::Preferences,
+        device_profiles::{DeviceProfiles, OutputBackend},
+        Command, Control,
+    };
+    use ddb_gtk4::abx_control::AbxControl;
+    use ddb_plugin_api::{AudioOutput, OutputDevice, OutputError, Render, WireFormat};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct OldOutput {
+        player: Arc<Player>,
+        stops: Arc<AtomicUsize>,
+        race: Arc<AtomicBool>,
+    }
+
+    impl AudioOutput for OldOutput {
+        fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+            panic!("route Apply must not enumerate devices");
+        }
+        fn open(&mut self, _: Option<&str>, _: WireFormat) -> Result<(), OutputError> {
+            panic!("route Apply must not open the old endpoint");
+        }
+        fn start(&mut self, _: Box<dyn Render>) -> Result<(), OutputError> {
+            panic!("route Apply must not start playback");
+        }
+        fn set_active(&mut self, _: bool) -> Result<(), OutputError> {
+            panic!("route Apply must not activate playback");
+        }
+        fn delay_frames(&self) -> u64 {
+            0
+        }
+        fn drain(&mut self) -> Result<(), OutputError> {
+            panic!("route Apply is not a playback drain");
+        }
+        fn stop(&mut self) -> Result<(), OutputError> {
+            self.stops.fetch_add(1, Ordering::Relaxed);
+            if self.race.swap(false, Ordering::AcqRel) {
+                assert!(
+                    self.player.try_command(Command::Stop).is_ok(),
+                    "output stop must happen outside Core's lock"
+                );
+            }
+            Ok(())
+        }
+        fn poll_error(&mut self) -> Option<OutputError> {
+            None
+        }
+    }
+
+    fn profile() -> io::Result<ResolvedProfile> {
+        DeviceProfiles::default()
+            .resolve(OutputBackend::Null, None, &Preferences::default())
+            .map_err(io::Error::other)
+    }
+
+    fn null_route(saved: &SavedRevision) -> io::Result<PreparedRoute> {
+        PreparedRoute::prepare(
+            saved,
+            Facts {
+                explicit_backend: Some(Output::Null),
+                options: PlaybackOptions::default(),
+                binding: OutputBinding::Ordinary,
+                profile: profile()?,
+                dither: DitherMode::Tpdf,
+                pcm_rate: PcmRatePolicy::Fixed(96_000),
+                pcm_precision: Default::default(),
+                chain: PcmDspChain::default(),
+                global_eq: None,
+                track_eq: TrackEqOverrides::default(),
+                #[cfg(feature = "dsd")]
+                dsd_pcm_fir: Some(ddb_dsd::PcmPlaybackOptions {
+                    divisor: 32,
+                    cutoff_hz: 24_000,
+                    gain_db: 1.0,
+                }),
+            },
+        )
+    }
+
+    #[test]
+    fn a_second_stop_rejects_the_prepared_route_and_later_apply_commits_only_the_owner(
+    ) -> io::Result<()> {
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        let track = ddb_playlist::uri_track("/synthetic/exact.flac");
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track.clone(), track],
+        })?;
+        let rows = player.snapshot().tabs[0].entries.clone();
+        player.apply(Command::Select {
+            tab,
+            entries: vec![rows[1].id],
+        })?;
+        player.enqueue(&[rows[0].id, rows[1].id])?;
+        player.apply(Command::Stop)?;
+
+        let stops = Arc::new(AtomicUsize::new(0));
+        let race = Arc::new(AtomicBool::new(true));
+        let address = Some("hw:CARD=Synthetic,DEV=0".to_owned());
+        let options = PlaybackOptions {
+            device: address.clone(),
+            ..Default::default()
+        };
+        let mut audio = Playback::new(
+            Box::new(OldOutput {
+                player: player.clone(),
+                stops: stops.clone(),
+                race,
+            }),
+            options.clone(),
+        );
+        let mut signal = SignalReporter::new(Output::Alsa, DsdMode::Auto, address.clone());
+        let (bridge, abx) = abx::connect(
+            player.clone(),
+            Arc::default(),
+            Output::Alsa,
+            &options,
+            OutputBinding::Ordinary,
+            false,
+            None,
+        );
+        let mut abx = Some(abx);
+        let mut dsp = None;
+        let mut resolved = profile()?;
+        let mut replaygain = ReplayPreferences::from(resolved.profile().replaygain);
+        let mut graphic_eq = TrackEqOverrides::default();
+        let mut global_eq = None;
+        let mut pcm_error = None;
+        let mut dsp_error = None;
+        let mut legacy_width = None;
+        let mut pcm_control = None;
+        #[cfg(feature = "dsd")]
+        let mut fir_setting = Ok(None);
+        #[cfg(feature = "dsd")]
+        let mut fir_control = None;
+        let (publisher, worker) = channel(CurrentRoute {
+            backend: Output::Alsa,
+            device: address,
+            profile: resolved.clone(),
+            pcm: None,
+            #[cfg(feature = "dsd")]
+            dsd_fir: None,
+        });
+        let initial = publisher.current()?;
+        let saved = publisher.mark_saved()?;
+        let mut pulse = || {
+            worker.pulse(
+                &player,
+                Running {
+                    audio: &mut audio,
+                    signal: &mut signal,
+                    profile: &mut resolved,
+                    replaygain: &mut replaygain,
+                    graphic_eq: &mut graphic_eq,
+                    global_eq: &mut global_eq,
+                    pcm_error: &mut pcm_error,
+                    dsp_error: &mut dsp_error,
+                    legacy_width: &mut legacy_width,
+                    pcm_control: &mut pcm_control,
+                    #[cfg(feature = "dsd")]
+                    fir_setting: &mut fir_setting,
+                    #[cfg(feature = "dsd")]
+                    fir_control: &mut fir_control,
+                    abx: &mut abx,
+                    dsp: &mut dsp,
+                },
+            )
+        };
+
+        let queued = publisher.request(
+            &saved,
+            player.snapshot().playhead.epoch,
+            null_route(&saved)?,
+        )?;
+        pulse();
+        assert!(queued.try_recv().map_err(io::Error::other)?.is_err());
+        assert_eq!(stops.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&publisher.current()?, &initial));
+        assert!(!bridge.capabilities().map_err(io::Error::other)?.null_output);
+
+        let latest = publisher.mark_saved()?;
+        let pending = publisher.request(
+            &latest,
+            player.snapshot().playhead.epoch,
+            null_route(&latest)?,
+        )?;
+        publisher.invalidate_saved()?;
+        assert!(pending.try_recv().map_err(io::Error::other)?.is_err());
+        assert!(publisher
+            .request(
+                &latest,
+                player.snapshot().playhead.epoch,
+                null_route(&latest)?
+            )
+            .is_err());
+        assert!(Arc::ptr_eq(&publisher.current()?, &initial));
+        let stale_recipe = null_route(&latest)?;
+        let latest = publisher.mark_saved()?;
+        assert!(publisher
+            .request(&latest, player.snapshot().playhead.epoch, stale_recipe)
+            .is_err());
+        assert_eq!(stops.load(Ordering::Relaxed), 1);
+        let before = player.snapshot();
+        let applied = publisher.request(&latest, before.playhead.epoch, null_route(&latest)?)?;
+        pulse();
+        let active = applied
+            .try_recv()
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        assert!(Arc::ptr_eq(&publisher.current()?, &active));
+        assert_eq!(active.backend, Output::Null);
+        assert_eq!(active.device.as_deref(), Some("null"));
+        assert!(active.pcm.is_some());
+        #[cfg(feature = "dsd")]
+        assert!(active.dsd_fir.is_some());
+        assert!(bridge.capabilities().map_err(io::Error::other)?.null_output);
+        assert_eq!(stops.load(Ordering::Relaxed), 2);
+        assert_eq!(player.snapshot(), before);
+        assert_eq!(audio.negotiated_format(), None);
+        assert_eq!(signal.backend, Output::Null);
+        assert!(signal.last.is_none());
+        assert_eq!(resolved, active.profile);
+        #[cfg(feature = "dsd")]
+        assert_eq!(fir_setting?.unwrap().gain_db, 1.0);
+        Ok(())
+    }
+}
