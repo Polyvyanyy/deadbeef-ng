@@ -40,7 +40,7 @@ pub(super) struct RackEditor {
     remove: gtk::Button,
     up: gtk::Button,
     down: gtk::Button,
-    choose_fir: glib::WeakRef<gtk::Button>,
+    choose_fir: gtk::glib::WeakRef<gtk::Button>,
 }
 
 #[derive(Clone, Copy)]
