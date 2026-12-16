@@ -3,8 +3,8 @@
 mod playlist_selection;
 use crate::{
     files::{
-        ask, AppearanceSettings, FileControl, FileReply, FileRequest, PlaybackFollowSettings,
-        PlaylistRowsPalette, PlaylistSelectionPalette, TrackActionTarget,
+        ask, AppearanceSettings, FileControl, FileReply, FileRequest, LegacyReplayGainScope,
+        PlaybackFollowSettings, PlaylistRowsPalette, PlaylistSelectionPalette, TrackActionTarget,
         TrackMetadataReloadTarget,
     },
     model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
@@ -1414,6 +1414,10 @@ fn row_context(
                     .ok()?;
             Some((abx.clone(), targets))
         });
+        let legacy_gain = gain_batch
+            .as_ref()
+            .filter(|actions| actions.has_legacy())
+            .cloned();
         // The scan uses the existing marks in this exact pane. Opening an
         // ordinary context menu on an unmarked row must not redefine a batch.
         let gain_batch = gain_batch.as_ref().and_then(|actions| {
@@ -1432,7 +1436,8 @@ fn row_context(
             || can_convert
             || bookmarks.is_some()
             || compare.is_some()
-            || gain_batch.is_some();
+            || gain_batch.is_some()
+            || legacy_gain.is_some();
         if !has_legacy_actions
             && selection.upgrade().is_none_or(|model| {
                 !MetadataReloadMenu::available(&model) && QueueMenu::eligible(&model).is_none()
@@ -1562,6 +1567,26 @@ fn row_context(
                 batch.open(target.clone());
             });
             menu.append(&item);
+        }
+        if let Some(actions) = legacy_gain {
+            if let Some(model) = selection.upgrade() {
+                let data = model.results();
+                if model.imp().fresh.get()
+                    && model.is_selected(item.position())
+                    && data
+                        .entry(item.position())
+                        .is_some_and(|row| row.id == entry.id)
+                {
+                    if let Some((tab, revision)) = data.source.tab.zip(data.source.revision) {
+                        actions.append_legacy_rows(
+                            &menu,
+                            &popup,
+                            Ok(LegacyReplayGainScope::UnscannedPlaylist { tab, revision }),
+                            PlaylistPane::projected_legacy_gain_remove(&model, &data),
+                        );
+                    }
+                }
+            }
         }
         if let Some(actions) = bookmarks {
             if has_track_actions {
@@ -3038,6 +3063,56 @@ impl PlaylistPane {
             return Err("Wait for the current playlist revision to finish updating.".into());
         }
         Self::projected_gain_batch(&projection, &data)
+    }
+
+    pub(crate) fn legacy_gain_remove_target(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+    ) -> Result<LegacyReplayGainScope, String> {
+        let projection = Self::visible_selection(view, &tab.entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let data = projection.results();
+        if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
+            return Err("Wait for the current playlist revision to finish updating.".into());
+        }
+        Self::projected_legacy_gain_remove(&projection, &data)
+    }
+
+    fn projected_legacy_gain_remove(
+        selection: &Projection,
+        data: &Results,
+    ) -> Result<LegacyReplayGainScope, String> {
+        use crate::files::TrackGainBatchTarget;
+        use ddb_core::replaygain_write::MAX_FLAC_REPLAYGAIN_BATCH_FILES;
+        let (tab, revision) = data
+            .source
+            .tab
+            .zip(data.source.revision)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let ids = Self::bounded_selected(selection, data, MAX_FLAC_REPLAYGAIN_BATCH_FILES)
+            .map_err(|()| format!("Mark at most {MAX_FLAC_REPLAYGAIN_BATCH_FILES} visible rows for ReplayGain removal."))?;
+        if ids.is_empty() {
+            return Err("Mark at least one visible playlist row for ReplayGain removal.".into());
+        }
+        let tracks = ids
+            .into_iter()
+            .map(|id| {
+                let row = data
+                    .positions
+                    .get(&id)
+                    .and_then(|&pos| data.entry(pos))
+                    .ok_or("A marked row is no longer in this playlist projection.")?;
+                Ok(TrackActionTarget {
+                    entry: id,
+                    key: row.track.key.clone(),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(LegacyReplayGainScope::RemoveMarked(TrackGainBatchTarget {
+            tab,
+            revision,
+            tracks,
+        }))
     }
 
     fn projected_gain_batch(

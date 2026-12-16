@@ -167,19 +167,7 @@ pub fn run_with_desktop_settings(
                 smart_playlists::install(&window, control.clone(), files.clone(), &notice);
             }
         }
-        panel.append(&chrome::menu(
-            &window,
-            &control,
-            files.as_ref().is_some_and(|files| files.can_convert()),
-            files.is_some(),
-            files
-                .as_ref()
-                .is_some_and(|files| files.can_edit_smart_playlists()),
-            files
-                .as_ref()
-                .is_some_and(|files| files.can_migrate_legacy()),
-            files.as_ref().and_then(|files| files.abx()).is_some(),
-        ));
+        panel.append(&chrome::menu(&window, &control, files.as_deref()));
         hotkeys.install(&window);
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);

@@ -84,12 +84,13 @@ fn stop_after_key(mode: StopAfter) -> &'static str {
 pub fn menu(
     window: &gtk::ApplicationWindow,
     control: &Arc<dyn Control>,
-    can_convert: bool,
-    playlist_clipboard: bool,
-    smart_playlists: bool,
-    legacy_migration: bool,
-    blind_comparison: bool,
+    files: Option<&dyn crate::files::FileControl>,
 ) -> gtk::PopoverMenuBar {
+    let can_convert = files.is_some_and(|service| service.can_convert());
+    let playlist_clipboard = files.is_some();
+    let smart_playlists = files.is_some_and(|service| service.can_edit_smart_playlists());
+    let legacy_migration = files.is_some_and(|service| service.can_migrate_legacy());
+    let blind_comparison = files.and_then(|service| service.abx()).is_some();
     let weak = window.downgrade();
     action(window, "quit-player", move || {
         if let Some(window) = weak.upgrade() {
@@ -254,6 +255,18 @@ pub fn menu(
     );
     crate::playlist_edit::append_selection(&edit, playlist_clipboard);
     crate::playlist_edit::append_sort(&edit);
+    if files.is_some_and(|service| service.can_edit_legacy_replaygain()) {
+        let replaygain = gio::Menu::new();
+        replaygain.append(
+            Some(crate::track_gain_batch::SCAN_UNSCANNED),
+            Some("win.legacy-scan-unscanned"),
+        );
+        replaygain.append(
+            Some(crate::track_gain_batch::REMOVE_INFORMATION),
+            Some("win.legacy-remove-replaygain"),
+        );
+        edit.append_submenu(Some("ReplayGain"), &replaygain);
+    }
     let mut track_actions = vec![
         ("Track Properties…", "win.track-properties"),
         ("Track Spectrogram…", "win.track-spectrogram"),

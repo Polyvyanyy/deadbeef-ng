@@ -1,6 +1,6 @@
 use crate::{
     bookmarks, chrome,
-    files::{ask, FileReply, FileRequest, VisualizationPalette},
+    files::{ask, FileReply, FileRequest, LegacyReplayGainScope, VisualizationPalette},
     history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
@@ -1069,6 +1069,44 @@ pub(crate) fn surface(
                 });
             batch.open(target);
         });
+    }
+    if let Some(batch) = view
+        .gain_batch
+        .as_ref()
+        .filter(|actions| actions.has_legacy())
+    {
+        for (name, remove) in [
+            ("legacy-scan-unscanned", false),
+            ("legacy-remove-replaygain", true),
+        ] {
+            let weak = Rc::downgrade(&view);
+            let batch = batch.clone();
+            chrome::action(window, name, move || {
+                let scope = weak
+                    .upgrade()
+                    .ok_or("The playlist has closed.".to_owned())
+                    .and_then(|view| {
+                        let state = view.player.snapshot();
+                        let tab = state
+                            .tabs
+                            .iter()
+                            .find(|tab| Some(tab.id) == state.active)
+                            .ok_or("No active playlist.")?;
+                        if remove {
+                            let list = view
+                                .playlist_with_focus()
+                                .ok_or("Show the active playlist first.")?;
+                            PlaylistPane::legacy_gain_remove_target(&list, tab)
+                        } else {
+                            Ok(LegacyReplayGainScope::UnscannedPlaylist {
+                                tab: tab.id,
+                                revision: tab.revision,
+                            })
+                        }
+                    });
+                batch.open_legacy(scope);
+            });
+        }
     }
     if let Some(abx) = &view.abx {
         let weak = Rc::downgrade(&view);

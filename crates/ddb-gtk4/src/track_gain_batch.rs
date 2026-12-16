@@ -1,7 +1,12 @@
 //! Review a fixed playlist selection before writing ReplayGain tags to FLAC.
+#[path = "legacy_replaygain.rs"]
+mod legacy_replaygain;
+
+pub(crate) const SCAN_UNSCANNED: &str = "Scan Per-file Track Gain If Not Scanned…";
+pub(crate) const REMOVE_INFORMATION: &str = "Remove ReplayGain Information…";
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, TrackGainBatchMode, TrackGainBatchOutcome,
-    TrackGainBatchRow, TrackGainBatchTarget,
+    ask, FileControl, FileReply, FileRequest, LegacyReplayGainScope, TrackGainBatchMode,
+    TrackGainBatchOutcome, TrackGainBatchRow, TrackGainBatchTarget,
 };
 use ddb_core::{Control, PlaybackStatus};
 use gtk::{gdk, glib, prelude::*};
@@ -42,6 +47,64 @@ impl Actions {
             player,
             service,
         })
+    }
+
+    pub(crate) fn has_legacy(&self) -> bool {
+        self.service.can_edit_legacy_replaygain()
+    }
+
+    pub(crate) fn open_legacy(&self, scope: Result<LegacyReplayGainScope, String>) {
+        if !self.has_legacy() {
+            return;
+        }
+        if let Some(window) = self.current.upgrade() {
+            if let Some(notice) = self.notice.upgrade() {
+                notice.set_label("Finish or close the current ReplayGain review first.");
+            }
+            window.present();
+            return;
+        }
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(error) => {
+                if let Some(notice) = self.notice.upgrade() {
+                    notice.set_label(&error);
+                }
+                return;
+            }
+        };
+        if let Some(window) = self.window.upgrade() {
+            let (dialog, _) = legacy_replaygain::Review::build(
+                &window,
+                self.player.clone(),
+                self.service.clone(),
+                scope,
+            );
+            self.current.set(Some(&dialog));
+            dialog.present();
+        }
+    }
+
+    pub(crate) fn append_legacy_rows(
+        self: &Rc<Self>,
+        menu: &gtk::Box,
+        popup: &gtk::Popover,
+        scan: Result<LegacyReplayGainScope, String>,
+        remove: Result<LegacyReplayGainScope, String>,
+    ) {
+        for (caption, scope) in [(SCAN_UNSCANNED, scan), (REMOVE_INFORMATION, remove)] {
+            let item = gtk::Button::with_label(caption);
+            item.set_has_frame(false);
+            let actions = self.clone();
+            let popup = popup.downgrade();
+            item.connect_clicked(move |_| {
+                if let Some(popup) = popup.upgrade() {
+                    popup.popdown();
+                }
+                actions.open_legacy(scope.clone());
+            });
+            menu.append(&item);
+        }
     }
 
     pub(crate) fn open(&self, target: Result<TrackGainBatchTarget, String>) {

@@ -135,6 +135,16 @@ pub enum FileRequest {
     DiscardTrackReplayGain {
         ticket: u64,
     },
+    PreviewLegacyReplayGain {
+        scope: LegacyReplayGainScope,
+        cancel: Arc<AtomicBool>,
+    },
+    ApplyLegacyReplayGain {
+        ticket: u64,
+    },
+    DiscardLegacyReplayGain {
+        ticket: u64,
+    },
     AnalyzeTrackGainBatch {
         target: TrackGainBatchTarget,
         mode: TrackGainBatchMode,
@@ -364,6 +374,8 @@ pub enum FileReply {
         rows: Vec<TrackGainBatchRow>,
     },
     TrackGainBatchSaved(Vec<TrackGainBatchOutcome>),
+    LegacyReplayGainPreview(LegacyReplayGainReview),
+    LegacyReplayGainSaved(Vec<TrackGainBatchOutcome>),
     TrackReplayGainSaved {
         destination: ReplayGainDestination,
         changed: bool,
@@ -867,6 +879,40 @@ pub struct TrackGainBatchTarget {
     pub tab: PlaylistId,
     pub revision: u64,
     pub tracks: Vec<TrackActionTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LegacyReplayGainScope {
+    UnscannedPlaylist { tab: PlaylistId, revision: u64 },
+    RemoveMarked(TrackGainBatchTarget),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LegacyReplayGainRow {
+    Write(TrackGainBatchRow),
+    Remove {
+        file_name: String,
+        fields: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LegacyReplayGainSkips {
+    pub already_scanned: usize,
+    pub unsupported: usize,
+    pub duplicate: usize,
+    pub unavailable: usize,
+    pub unchanged: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegacyReplayGainReview {
+    /// Present only if the checked preview contains at least one planned write.
+    pub ticket: Option<u64>,
+    /// Examined occurrences: each is represented by one row or one skip.
+    pub scanned: usize,
+    pub rows: Vec<LegacyReplayGainRow>,
+    pub skips: LegacyReplayGainSkips,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1388,6 +1434,11 @@ pub trait FileControl: Send + Sync {
 
     /// Reports whether this build has checked local metadata reload. Must not perform I/O.
     fn can_reload_metadata(&self) -> bool {
+        false
+    }
+
+    /// Reports whether the native local FLAC ReplayGain actions are connected.
+    fn can_edit_legacy_replaygain(&self) -> bool {
         false
     }
 
