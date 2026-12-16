@@ -44,6 +44,7 @@ mod spectrogram;
 mod track_analysis;
 mod track_gain_batch;
 mod track_properties;
+mod trash;
 pub mod window_title;
 
 use ddb_core::{Command, Control, Event};

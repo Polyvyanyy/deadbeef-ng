@@ -279,6 +279,10 @@ pub fn menu(
     }
     track_actions.push(("Preferences…", "win.preferences"));
     section(&edit, &track_actions);
+    section(
+        &edit,
+        &[(crate::trash::MENU_LABEL, "win.move-files-to-trash")],
+    );
     let view = gio::Menu::new();
     section(
         &view,

@@ -30,6 +30,15 @@ pub enum FileRequest {
         tab: PlaylistId,
     },
     OpenPlaylist(PathBuf),
+    PreviewMoveToTrash {
+        target: TrackGainBatchTarget,
+    },
+    ApplyMoveToTrash {
+        ticket: u64,
+    },
+    DiscardMoveToTrash {
+        ticket: u64,
+    },
     RelocatePreview {
         source: PathBuf,
         destination: PathBuf,
@@ -348,6 +357,11 @@ pub enum FileReply {
     },
     DeviceProfilePeq(PeqProfile),
     TrackProperties(TrackPropertiesSnapshot),
+    MoveToTrashPreview {
+        ticket: u64,
+        paths: Vec<String>,
+    },
+    MoveToTrashFinished(Vec<MoveToTrashOutcome>),
     RelocatePreview {
         ticket: u64,
         occurrences: usize,
@@ -940,6 +954,15 @@ pub struct TrackGainBatchOutcome {
     pub result: String,
 }
 
+/// Maximum exact playlist occurrences for a single checked Trash confirmation.
+pub const MAX_TRASH_FILES: usize = 32;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveToTrashOutcome {
+    pub path: String,
+    pub status: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum FrontCoverEditRequest {
     Image(PathBuf),
@@ -1447,6 +1470,11 @@ pub trait FileControl: Send + Sync {
 
     /// Reports whether local relocation is connected. Must not perform I/O.
     fn can_relocate_local(&self) -> bool {
+        false
+    }
+
+    /// Reports whether checked system Trash is available. Must not perform I/O.
+    fn can_move_files_to_trash(&self) -> bool {
         false
     }
 

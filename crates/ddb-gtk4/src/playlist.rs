@@ -518,6 +518,7 @@ mod imp {
         pub(super) marks: playlist_selection::Marks,
         pub(super) player: RefCell<Option<Arc<dyn Control>>>,
         pub(super) metadata_reload: RefCell<Option<Arc<dyn FileControl>>>,
+        pub(super) trash: RefCell<Option<Rc<crate::trash::Actions>>>,
         pub(super) reloading_metadata: Cell<bool>,
         pub(super) primary: Cell<Option<EntryId>>,
         pub(super) anchor: Cell<Option<EntryId>>,
@@ -1438,7 +1439,12 @@ fn row_context(
             || compare.is_some()
             || gain_batch.is_some()
             || legacy_gain.is_some();
+        let trash = selection
+            .upgrade()
+            .as_ref()
+            .and_then(|model| model.imp().trash.borrow().clone());
         if !has_legacy_actions
+            && trash.is_none()
             && selection.upgrade().is_none_or(|model| {
                 !MetadataReloadMenu::available(&model) && QueueMenu::eligible(&model).is_none()
             })
@@ -1464,9 +1470,22 @@ fn row_context(
         let reload = selection.upgrade().and_then(|selection| {
             MetadataReloadMenu::capture(&selection, item.position(), entry.id)
         });
-        if !has_legacy_actions && queue.is_none() && reload.is_none() {
+        if !has_legacy_actions && queue.is_none() && reload.is_none() && trash.is_none() {
             return;
         }
+        let trash = trash.and_then(|actions| {
+            let model = selection.upgrade()?;
+            let data = model.results();
+            if !model.imp().fresh.get()
+                || !model.is_selected(item.position())
+                || data
+                    .entry(item.position())
+                    .is_none_or(|row| row.id != entry.id)
+            {
+                return None;
+            }
+            Some((actions, PlaylistPane::projected_trash_target(&model, &data)))
+        });
         let conversion = can_convert
             .then(|| {
                 let selection = selection.upgrade()?;
@@ -1490,6 +1509,8 @@ fn row_context(
             || conversion.is_some()
             || compare.is_some()
             || gain_batch.is_some()
+            || legacy_gain.is_some()
+            || trash.is_some()
             || reload.is_some();
         let has_track_actions = queue.is_some() || has_other_actions;
         if let Some(queue) = queue {
@@ -1543,6 +1564,9 @@ fn row_context(
                 }
             });
             menu.append(&item);
+        }
+        if let Some((actions, target)) = trash {
+            actions.append_row(&menu, &popup, target);
         }
         if let Some((abx, targets)) = compare {
             let item = gtk::Button::with_label("Blind Comparison…");
@@ -2804,6 +2828,10 @@ impl PlaylistPane {
         self.live.model.imp().player.replace(Some(player));
     }
 
+    pub(crate) fn enable_trash(&self, actions: Rc<crate::trash::Actions>) {
+        self.live.model.imp().trash.replace(Some(actions));
+    }
+
     pub(crate) fn enable_metadata_reload(&self, service: Arc<dyn FileControl>) {
         let service = service.can_reload_metadata().then_some(service);
         self.live.model.imp().metadata_reload.replace(service);
@@ -3242,6 +3270,58 @@ impl PlaylistPane {
         let projection = Self::visible_selection(view, active_entries)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
         Self::projected_comparison_targets(&projection, &projection.results())
+    }
+
+    pub(crate) fn trash_target(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        let projection = Self::visible_selection(view, &tab.entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let data = projection.results();
+        if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
+            return Err("Wait for the active playlist revision to finish updating.".into());
+        }
+        Self::projected_trash_target(&projection, &data)
+    }
+
+    fn projected_trash_target(
+        model: &Projection,
+        data: &Results,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        use crate::files::{TrackGainBatchTarget, MAX_TRASH_FILES};
+        let (tab, revision) = data
+            .source
+            .tab
+            .zip(data.source.revision)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let ids = Self::bounded_selected(model, data, MAX_TRASH_FILES).map_err(|()| {
+            format!("Mark at most {MAX_TRASH_FILES} visible rows to move their files to Trash.")
+        })?;
+        if ids.is_empty() {
+            return Err(
+                "Mark the playlist rows whose source files you want to move to Trash.".into(),
+            );
+        }
+        let tracks = ids
+            .into_iter()
+            .map(|id| {
+                let row = data
+                    .positions
+                    .get(&id)
+                    .and_then(|&position| data.entry(position))
+                    .ok_or("A marked row is no longer visible in this playlist.")?;
+                Ok(TrackActionTarget {
+                    entry: id,
+                    key: row.track.key.clone(),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(TrackGainBatchTarget {
+            tab,
+            revision,
+            tracks,
+        })
     }
 
     pub(crate) fn marked_for_edit(

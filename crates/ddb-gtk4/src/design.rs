@@ -40,6 +40,7 @@ struct View {
     history: Rc<History>,
     bookmarks: Option<Rc<bookmarks::Actions>>,
     clipboard: Option<Rc<playlist_clipboard::Actions>>,
+    trash: Option<Rc<crate::trash::Actions>>,
     abx: Option<Rc<crate::abx::Actions>>,
     gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
@@ -637,6 +638,9 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             ) {
                 Ok(pane) => {
                     pane.remember_marks(view.player.clone());
+                    if let Some(trash) = &view.trash {
+                        pane.enable_trash(trash.clone());
+                    }
                     if let Some(files) = &view.files {
                         pane.enable_metadata_reload(files.clone());
                     }
@@ -885,6 +889,10 @@ pub(crate) fn surface(
     surface.append(&content);
     let history = History::new(player.clone());
     crate::history::install(window, history.clone());
+    let trash = files
+        .as_ref()
+        .filter(|service| service.can_move_files_to_trash())
+        .map(|service| crate::trash::Actions::new(window, notice, player.clone(), service.clone()));
     let player_for_bookmarks = player.clone();
     let startup_selection = player
         .startup_focus()
@@ -902,6 +910,7 @@ pub(crate) fn surface(
         )),
         player,
         history,
+        trash,
         gain_batch,
         abx: files
             .as_ref()
@@ -960,6 +969,31 @@ pub(crate) fn surface(
         glib::Propagation::Proceed
     });
     window.add_controller(input);
+    let trash = gio::SimpleAction::new("move-files-to-trash", None);
+    trash.set_enabled(view.trash.is_some());
+    let weak = Rc::downgrade(&view);
+    trash.connect_activate(move |_, _| {
+        let Some(view) = weak.upgrade() else {
+            return;
+        };
+        let Some(actions) = &view.trash else {
+            return;
+        };
+        let target = (|| {
+            let state = view.player.snapshot();
+            let tab = state
+                .tabs
+                .iter()
+                .find(|tab| Some(tab.id) == state.active)
+                .ok_or("No active playlist.")?;
+            let list = view
+                .playlist_with_focus()
+                .ok_or("Show the active playlist first.")?;
+            PlaylistPane::trash_target(&list, tab)
+        })();
+        actions.open(target);
+    });
+    window.add_action(&trash);
     let weak = Rc::downgrade(&view);
     chrome::action(window, "jump-to-current-track", move || {
         if let Some(view) = weak.upgrade() {
