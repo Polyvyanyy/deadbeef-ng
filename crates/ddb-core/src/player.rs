@@ -1646,6 +1646,11 @@ impl Player {
                 .unwrap_or("Playlist")
                 .into(),
         );
+        // Reusing an empty tab keeps its ID, so its revision may not
+        // restart at one and collide with a stale command for prior rows.
+        if let Some(previous) = state.tabs.get(&id) {
+            tab.data.revision = previous.data.revision;
+        }
         let entries = state.new_entries(tracks)?;
         tab.manual = entries.iter().map(|row| row.id).collect();
         tab.replace(entries);
@@ -2809,6 +2814,46 @@ mod tests {
         let original = control.snapshot();
         assert_eq!(original.tabs[0].revision, revision);
         assert_eq!(original.tabs[0].entries[0].id, ids[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_into_reused_tab_cannot_revive_an_old_checked_sort() -> io::Result<()> {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let tab = control.snapshot().active.unwrap();
+        insert_named(&player, tab, &["Old.flac"]);
+        let displayed = control.snapshot().tabs[0].revision;
+        assert_eq!(displayed, 1);
+        player.apply(Command::ClearPlaylist {
+            tab,
+            revision: displayed,
+        })?;
+        let cleared = control.snapshot().tabs[0].revision;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("replacement.json");
+        let entries = ["Z.flac", "A.flac"].map(ddb_playlist::uri_track);
+        let serialized = ddb_playlist::Format::Json.export(&entries, "", false)?;
+        std::fs::write(&path, serialized)?;
+        assert_eq!(player.open_playlist(&path)?, tab);
+        let reopened = control.snapshot();
+        assert_eq!(reopened.tabs[0].revision, cleared + 1);
+        let by_title = || PlaylistSort::TitleFormat {
+            expression: "%title%".into(),
+            direction: SortDirection::Ascending,
+        };
+        assert!(control
+            .sort_playlist_matching(tab, displayed, by_title())
+            .is_err());
+        assert_eq!(control.snapshot(), reopened);
+        let accepted =
+            control.sort_playlist_matching(tab, reopened.tabs[0].revision, by_title())?;
+        assert_eq!(control.snapshot().tabs[0].revision, accepted);
+        player.apply(Command::Undo)?;
+        let undone = control.snapshot().tabs[0].revision;
+        assert_eq!(undone, accepted + 1);
+        player.apply(Command::Redo)?;
+        assert_eq!(control.snapshot().tabs[0].revision, undone + 1);
         Ok(())
     }
 
