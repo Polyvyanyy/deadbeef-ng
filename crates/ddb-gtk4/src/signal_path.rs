@@ -1,7 +1,7 @@
 //! Read-only playback diagnostics with separate source, transport and graph observations.
 use ddb_core::{
     PlaybackStatus, SignalBackend, SignalDither, SignalDsp, SignalDspStages, SignalPath,
-    SignalPathFailure, SignalProcessing, SignalReplayGain, Snapshot,
+    SignalPathFailure, SignalProcessing, SignalRackStage, SignalReplayGain, Snapshot,
 };
 use ddb_plugin_api::{AlsaRoute, BitOrder, DsdWord, Encoding, Format, WireEncoding, WireFormat};
 use gtk::{glib, prelude::*};
@@ -119,6 +119,29 @@ fn dsp_text(mut dsp: SignalDsp, wire: WireFormat) -> String {
             "Prepared, not reported in submitted PCM: {}.",
             pending.join(", ")
         ));
+    }
+    if let Some(rack) = dsp.rack {
+        let chain = |order: [Option<SignalRackStage>; 4]| {
+            order
+                .into_iter()
+                .flatten()
+                .map(|stage| match stage {
+                    SignalRackStage::GraphicEq => "SuperEQ",
+                    SignalRackStage::ParametricEq => "Parametric EQ",
+                    SignalRackStage::Fir => "FIR convolver",
+                    SignalRackStage::Bs2b => "BS2B crossfeed",
+                })
+                .collect::<Vec<_>>()
+                .join(" → ")
+        };
+        let submitted = chain(rack.submitted);
+        let prepared = chain(rack.prepared);
+        if !submitted.is_empty() {
+            lines.push(format!("PCM rack on submitted audio: {submitted}."));
+        }
+        if !prepared.is_empty() && prepared != submitted {
+            lines.push(format!("PCM rack prepared: {prepared}."));
+        }
     }
     if floating {
         lines.push("Dither is not used for this floating-point transport.".to_owned());
@@ -712,6 +735,24 @@ mod tests {
             non_pipewire_route(&path).as_deref(),
             Some("Software Null output; no physical device.")
         );
+    }
+
+    #[test]
+    fn observed_rack_order_is_not_inferred_from_prepare_or_settings() {
+        use ddb_core::{SignalDspRack, SignalRackStage::*};
+        let path = pcm(
+            WireEncoding::F32Le,
+            SignalDsp {
+                rack: Some(SignalDspRack {
+                    prepared: [Some(Fir), Some(GraphicEq), Some(Bs2b), None],
+                    submitted: [Some(Fir), Some(Bs2b), None, None],
+                }),
+                ..Default::default()
+            },
+        );
+        let processing = processing_text(&path).unwrap();
+        assert!(processing.contains("PCM rack on submitted audio: FIR convolver → BS2B crossfeed."));
+        assert!(processing.contains("PCM rack prepared: FIR convolver → SuperEQ → BS2B crossfeed."));
     }
 
     #[test]

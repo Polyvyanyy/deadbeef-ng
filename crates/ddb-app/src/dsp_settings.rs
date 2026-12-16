@@ -1,9 +1,11 @@
 //! Opt-in PCM DSP choices. FIR parsing is bounded before the audio worker starts.
+mod rack;
 use ddb_audio::{Bs2bPreset, FirImpulse, MAX_IR_WAV_BYTES};
 use ddb_core::{
     config::Preferences,
     track_eq::{GlobalSuperEq, SuperEqPreset, TrackEqOverrides},
 };
+pub(crate) use rack::{Rack, RackStage};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
@@ -13,6 +15,7 @@ pub(crate) struct Effects {
     pub bs2b: Option<Bs2bPreset>,
     pub fir: io::Result<Option<FirImpulse>>,
     pub graphic_eq: io::Result<GraphicEq>,
+    pub rack: io::Result<Option<Rack>>,
 }
 
 #[derive(Default)]
@@ -30,6 +33,7 @@ pub(crate) fn eq_preset(preset: SuperEqPreset) -> ddb_audio::EqPreset {
 
 impl Effects {
     pub fn with_graphic_eq(mut self, prefs: &Preferences) -> Self {
+        self.rack = Rack::load(prefs);
         self.graphic_eq = (|| {
             Ok(GraphicEq {
                 global: GlobalSuperEq::from_preferences(prefs)?,
@@ -70,6 +74,7 @@ impl Settings {
             bs2b: self.bs2b,
             fir: self.fir_wav.as_deref().map(parse_impulse).transpose(),
             graphic_eq: Ok(GraphicEq::default()),
+            rack: Ok(None),
         }
     }
 }

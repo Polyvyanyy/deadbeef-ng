@@ -266,6 +266,39 @@ pub enum SignalReplayGain {
     Untracked,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalRackStage {
+    GraphicEq,
+    ParametricEq,
+    Fir,
+    Bs2b,
+}
+
+/// Order observed inside the player's PCM rack. Some stages can be flat or
+/// inactive for a segment. This is not downstream or hardware evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalDspRack {
+    pub prepared: [Option<SignalRackStage>; 4],
+    pub submitted: [Option<SignalRackStage>; 4],
+}
+
+impl SignalDspRack {
+    pub(crate) fn valid(self) -> bool {
+        fn compact_unique(stages: [Option<SignalRackStage>; 4]) -> bool {
+            !stages.iter().enumerate().any(|(index, entry)| {
+                entry.is_some()
+                    && (stages[..index].contains(&None) || stages[..index].contains(entry))
+            })
+        }
+        compact_unique(self.prepared)
+            && compact_unique(self.submitted)
+            && self
+                .submitted
+                .iter()
+                .all(|entry| entry.is_none() || self.prepared.contains(entry))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SignalDsp {
     /// Prepared for this transport, not yet necessarily rendered.
@@ -273,6 +306,7 @@ pub struct SignalDsp {
     /// Confirmed on media submitted within this transport, not at the DAC.
     pub submitted: SignalDspStages,
     pub replaygain: SignalReplayGain,
+    pub rack: Option<SignalDspRack>,
 }
 
 /// Observations for one active playback epoch; an absent value is unknown.

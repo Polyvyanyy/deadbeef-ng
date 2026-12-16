@@ -8,8 +8,8 @@ use ddb_core::{
     device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
     Control, CrossFileCueCompletion, Event, PlaybackStatus, Player, SignalBackend, SignalDither,
-    SignalDsp, SignalDspStages, SignalPath, SignalProcessing, SignalReplayGain, Snapshot,
-    SourceCodec,
+    SignalDsp, SignalDspRack, SignalDspStages, SignalPath, SignalProcessing, SignalRackStage,
+    SignalReplayGain, Snapshot, SourceCodec,
 };
 #[cfg(feature = "dsd")]
 use ddb_plugin_api::DecoderFactory;
@@ -138,17 +138,69 @@ pub fn start(
     audio
         .set_format_preroll_ms(u32::from(profile.profile().pre_roll_ms))
         .map_err(io::Error::other)?;
-    audio
-        .set_parametric_eq(profile.profile().peq.as_ref().map(peq_preset))
-        .map_err(io::Error::other)?;
     audio.set_dither_mode(dither).map_err(io::Error::other)?;
-    audio.set_bs2b(dsp.bs2b).map_err(io::Error::other)?;
     let mut dsp_errors = Vec::new();
-    match dsp.fir {
-        Ok(fir) => audio.set_convolver(fir).map_err(io::Error::other)?,
-        Err(error) => dsp_errors.push(error.to_string()),
-    }
-    let (global_eq, graphic_eq) = match dsp.graphic_eq {
+    let peq = profile.profile().peq.as_ref().map(peq_preset);
+    let crate::dsp_settings::Effects {
+        bs2b,
+        fir,
+        graphic_eq,
+        rack,
+    } = dsp;
+    let graphic_eq_listed = match rack {
+        Ok(None) => {
+            audio.set_parametric_eq(peq).map_err(io::Error::other)?;
+            audio.set_bs2b(bs2b).map_err(io::Error::other)?;
+            match fir {
+                Ok(fir) => audio.set_convolver(fir).map_err(io::Error::other)?,
+                Err(error) => dsp_errors.push(error.to_string()),
+            }
+            true
+        }
+        Ok(Some(rack)) => {
+            use crate::dsp_settings::RackStage;
+            use ddb_audio::{PcmDspChain, PcmStageSpec};
+            let mut stages = Vec::with_capacity(rack.stages().len());
+            let mut peq = peq;
+            let mut fir = Some(fir);
+            let mut uses_graphic = false;
+            for &stage in rack.stages() {
+                match stage {
+                    RackStage::GraphicEq => {
+                        stages.push(PcmStageSpec::GraphicEq);
+                        uses_graphic = true;
+                    }
+                    // Profiles own PEQ payload. A profile with no active
+                    // preset disables this stage, rather than importing a
+                    // preset from a different device.
+                    RackStage::ParametricEq => {
+                        if let Some(preset) = peq.take() {
+                            stages.push(PcmStageSpec::ParametricEq(preset));
+                        }
+                    }
+                    RackStage::Fir => match fir.take().unwrap_or(Ok(None)) {
+                        Ok(Some(impulse)) => stages.push(PcmStageSpec::Fir(impulse)),
+                        Ok(None) => dsp_errors.push("No WAV impulse is configured for FIR".into()),
+                        Err(error) => dsp_errors.push(error.to_string()),
+                    },
+                    RackStage::Bs2b => {
+                        if let Some(preset) = bs2b {
+                            stages.push(PcmStageSpec::Bs2b(preset));
+                        }
+                    }
+                }
+            }
+            audio
+                .configure_pcm_dsp_chain(PcmDspChain::new(stages)?)
+                .map_err(io::Error::other)?;
+            uses_graphic
+        }
+        Err(error) => {
+            dsp_errors.push(error.to_string());
+            false
+        }
+    };
+    let (global_eq, graphic_eq) = match graphic_eq {
         Ok(eq) => (
             eq.global
                 .active_preset()
@@ -156,7 +208,9 @@ pub fn start(
             eq.tracks,
         ),
         Err(error) => {
-            dsp_errors.push(format!("Invalid SuperEQ settings: {error}"));
+            if graphic_eq_listed {
+                dsp_errors.push(format!("Invalid SuperEQ settings: {error}"));
+            }
             (None, TrackEqOverrides::default())
         }
     };
@@ -420,9 +474,25 @@ impl Observation {
                     None | Some(ddb_audio::DitherMode::Off) => None,
                 },
             };
+            let rack = audio.pcm_dsp_snapshot().and_then(|rack| {
+                use ddb_audio::PcmStageKind;
+                let stage = |slot: Option<PcmStageKind>| {
+                    slot.map(|kind| match kind {
+                        PcmStageKind::GraphicEq => SignalRackStage::GraphicEq,
+                        PcmStageKind::ParametricEq => SignalRackStage::ParametricEq,
+                        PcmStageKind::Fir => SignalRackStage::Fir,
+                        PcmStageKind::Bs2b => SignalRackStage::Bs2b,
+                    })
+                };
+                (rack.epoch == dsp.epoch && rack.wire == dsp.wire).then(|| SignalDspRack {
+                    prepared: rack.prepared.map(stage),
+                    submitted: rack.submitted.map(stage),
+                })
+            });
             Some(SignalDsp {
                 prepared: stages(dsp.prepared),
                 submitted: stages(dsp.submitted),
+                rack,
                 replaygain: match dsp.replaygain {
                     ddb_audio::ReplayGainEvidence::NotObserved => SignalReplayGain::NotObserved,
                     ddb_audio::ReplayGainEvidence::Applied => SignalReplayGain::Applied,
