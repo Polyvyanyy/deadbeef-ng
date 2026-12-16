@@ -1,5 +1,6 @@
 //! Named snapshots of saved DSP configuration, separate from editable drafts.
 use super::DspPage;
+use crate::files::DspPresetApplyEffect;
 use crate::{
     files::{ask, DspPresetInfo, FileReply, FileRequest},
     preferences::{heading, note, page, preference_size, row, scroll_page},
@@ -71,7 +72,7 @@ impl SelectionAction {
         match self {
             Self::Apply => (
                 "Apply this saved DSP preset?",
-                "Replace the saved rack, global Graphic EQ, FIR and BS2B settings. Unsaved edits to those fields in this window will be discarded. Per-track EQ, the device profile, dither and other tabs are unchanged. Restart to use the preset for playback.",
+                "Replace the saved rack, global Graphic EQ, FIR and BS2B settings. Unsaved edits to those fields in this window will be discarded. Per-track EQ, the device profile, dither and other tabs stay unchanged. The result will show how to use the saved preset.",
                 "Apply",
             ),
             Self::Replace => (
@@ -212,8 +213,9 @@ impl Manager {
             let result = ask(service, request).await;
             // Application already persisted an accepted Apply. Update the
             // originating Preferences draft even if its modal no longer exists.
-            if let (true, Ok(FileReply::DspPresetApplied(settings))) = (applying, &result) {
+            if let (true, Ok(FileReply::DspPresetApplied { settings, .. })) = (applying, &result) {
                 page.load_preset(settings.clone());
+                page.refresh_saved_output();
             }
             let Some(manager) = weak.upgrade() else {
                 return;
@@ -242,10 +244,12 @@ impl Manager {
                             .set_label("The player did not return a valid DSP preset list.");
                     }
                 }
-                Ok(FileReply::DspPresetApplied(_)) if applying => {
-                    manager.status.set_label(
-                        "Preset saved to DSP preferences. Restart DeaDBeeF to use it for playback.",
-                    );
+                Ok(FileReply::DspPresetApplied { effect, .. }) if applying => {
+                    manager.status.set_label(match effect {
+                        DspPresetApplyEffect::ApplyAfterStop => "Preset saved. With playback stopped, use Apply Saved Output in Sound.",
+                        DspPresetApplyEffect::CurrentUnchanged => "This preset matches the selected output settings.",
+                        DspPresetApplyEffect::StoredOnly => "Preset saved. It cannot be applied to the current output in this session.",
+                    });
                 }
                 Ok(_) => manager
                     .status
@@ -437,15 +441,18 @@ mod tests {
                     FileRequest::DspPresetApply {
                         name,
                         generation: 7,
-                    } if name == "Étage" => Ok(FileReply::DspPresetApplied(DspSettings {
-                        rack: DspRackSetting::Custom(vec![
-                            DspRackStage::Fir,
-                            DspRackStage::GraphicEq,
-                        ]),
-                        bs2b: Bs2bSetting::JanMeier,
-                        fir_wav: Some("/synthetic/impulse.wav".into()),
-                        dither: DitherSetting::Off,
-                    })),
+                    } if name == "Étage" => Ok(FileReply::DspPresetApplied {
+                        settings: DspSettings {
+                            rack: DspRackSetting::Custom(vec![
+                                DspRackStage::Fir,
+                                DspRackStage::GraphicEq,
+                            ]),
+                            bs2b: Bs2bSetting::JanMeier,
+                            fir_wav: Some("/synthetic/impulse.wav".into()),
+                            dither: DitherSetting::Off,
+                        },
+                        effect: DspPresetApplyEffect::ApplyAfterStop,
+                    }),
                     FileRequest::DspInspectFir(path)
                         if path == std::path::Path::new("/synthetic/impulse.wav") =>
                     {
@@ -522,7 +529,7 @@ mod tests {
             }
         );
         assert_eq!(page.details.label(), "48000 Hz · mono · 64 frames");
-        assert!(manager.status.label().contains("Restart"));
+        assert!(manager.status.label().contains("Apply Saved Output"));
         assert!(page.save_problem().is_none());
 
         manager.request(SelectionAction::Replace.request(shown.clone()));

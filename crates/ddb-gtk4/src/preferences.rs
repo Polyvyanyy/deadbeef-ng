@@ -1353,6 +1353,12 @@ fn build(
     playback_page.append(&cue_settings);
     module_settings.append(&tabs, PluginSettingsPage::Playback, &playback_page);
     let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
+    let sound_after_preset = Rc::downgrade(&saved_output);
+    dsp.set_output_refresh(move || {
+        if let Some(sound) = sound_after_preset.upgrade() {
+            sound.refresh();
+        }
+    });
     let equalizer_button = gtk::Button::with_label("Open Graphic Equalizer…");
     equalizer_button.set_halign(gtk::Align::Start);
     let dsp_window = window.downgrade();

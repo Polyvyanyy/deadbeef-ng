@@ -385,7 +385,10 @@ pub enum FileReply {
     GlobalEqualizerPreset(ddb_core::track_eq::SuperEqPreset),
     DspFir(DspFirInfo),
     DspPresets(Vec<DspPresetInfo>),
-    DspPresetApplied(DspSettings),
+    DspPresetApplied {
+        settings: DspSettings,
+        effect: DspPresetApplyEffect,
+    },
     PreferencesDevices(Vec<DeviceChoice>),
     PreferencesOutputStatus(OutputApplyStatus),
     DeviceProfile {
@@ -659,6 +662,13 @@ pub enum AudioBackend {
 }
 
 /// Effect of a confirmed durable save or removal of an exact device profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DspPresetApplyEffect {
+    ApplyAfterStop,
+    CurrentUnchanged,
+    StoredOnly,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceProfileSaveEffect {
     CurrentUnchanged,

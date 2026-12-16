@@ -63,6 +63,7 @@ pub(crate) struct DspPage {
     choose: gtk::Button,
     clear: gtk::Button,
     loading: Cell<bool>,
+    output_refresh: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl DspPage {
@@ -73,7 +74,7 @@ impl DspPage {
     ) -> Rc<Self> {
         let content = page();
         content.append(&heading("PCM playback processing"));
-        content.append(&note("Save to queue supported changes during PCM playback. Other changes require restarting DeaDBeeF. Strict bit-perfect playback, Native DSD and DoP bypass these PCM effects."));
+        content.append(&note("Save supported processing changes for the current or next eligible PCM stream. Sound shows when an explicit Apply is needed. Strict bit-perfect playback, Native DSD and DoP bypass these effects."));
         let choose = gtk::Button::with_label("Choose WAV…");
         let rack = RackEditor::new(settings.rack.clone(), &choose);
         content.append(&rack.widget);
@@ -146,6 +147,7 @@ impl DspPage {
             choose: choose.clone(),
             clear: clear.clone(),
             loading: Cell::new(false),
+            output_refresh: RefCell::default(),
         });
         page.refresh();
         let weak = Rc::downgrade(&page);
@@ -188,6 +190,16 @@ impl DspPage {
             page.inspect(path, false);
         }
         page
+    }
+
+    pub(crate) fn set_output_refresh(&self, refresh: impl Fn() + 'static) {
+        self.output_refresh.replace(Some(Box::new(refresh)));
+    }
+
+    fn refresh_saved_output(&self) {
+        if let Some(refresh) = self.output_refresh.borrow().as_ref() {
+            refresh();
+        }
     }
 
     pub(crate) fn loading(&self) -> bool {
@@ -343,7 +355,7 @@ impl DspPage {
                     page.details.set_visible(true);
                     page.status(
                         if replace {
-                            "Impulse response validated for the draft. Save and restart to use it."
+                            "Impulse response validated. Save to use it in a supported PCM session."
                         } else {
                             ""
                         },

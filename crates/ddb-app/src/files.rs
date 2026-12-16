@@ -839,12 +839,19 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
-                    prefs.invalidate_saved_output()?;
-                    let loaded = prefs.dsp_preset_apply(&name, generation)?;
+                    let (settings, effect) =
+                        prefs.dsp_preset_apply_with_effect(&name, generation)?;
                     if let Some(sender) = &self.live_dsp {
                         sender.invalidate();
                     }
-                    return Ok(FileReply::DspPresetApplied(loaded));
+                    use crate::preferences::DspApplyEffect as Effect;
+                    use ddb_gtk4::files::DspPresetApplyEffect;
+                    let effect = match effect {
+                        Effect::ApplyAfterStop => DspPresetApplyEffect::ApplyAfterStop,
+                        Effect::CurrentUnchanged => DspPresetApplyEffect::CurrentUnchanged,
+                        Effect::StoredOnly => DspPresetApplyEffect::StoredOnly,
+                    };
+                    return Ok(FileReply::DspPresetApplied { settings, effect });
                 }
                 FileRequest::DspPresetRemove { name, generation } => {
                     let prefs = self
