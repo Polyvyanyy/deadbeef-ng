@@ -8,7 +8,9 @@ use crate::{
     preferences::{self, DspApplyEffect, SavedSoundTarget},
 };
 use ddb_cli::Output;
-use ddb_core::{config::Preferences, device_profiles::ResolvedProfile, PlaybackStatus, Player};
+use ddb_core::{
+    config::Preferences, device_profiles::ResolvedProfile, Control, PlaybackStatus, Player,
+};
 use ddb_gtk4::files::{AudioBackend, DeviceProfileSaveEffect, OutputApplyStatus, SavedOutputOffer};
 use std::{
     io,

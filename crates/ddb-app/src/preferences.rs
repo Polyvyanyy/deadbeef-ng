@@ -771,7 +771,7 @@ pub(crate) enum DspApplyEffect {
 mod gtk_settings {
     use super::*;
     use crate::output_handoff::OutputHandoff;
-    use ddb_core::{device_profiles::DeviceKey, PlaybackStatus, Player};
+    use ddb_core::{device_profiles::DeviceKey, Control, PlaybackStatus, Player};
     use ddb_gtk4::files::OutputApplyStatus;
     use ddb_gtk4::files::{
         AppearanceSettings, AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting,

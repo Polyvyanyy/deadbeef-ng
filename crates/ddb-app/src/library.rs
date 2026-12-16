@@ -564,6 +564,7 @@ fn probe_file(path: &Path, options: &ddb_core::ImportOptions) -> io::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smart_playlists::Reconciler;
     use ddb_medialib::Root;
 
     #[test]
