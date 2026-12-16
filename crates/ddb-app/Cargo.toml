@@ -15,7 +15,7 @@ default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tr
 cli = []
 dsd = ["dep:ddb-dsd"]
 ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
-gtk4 = ["dep:ddb-gtk4", "dep:ddb-tags", "dep:ddb-dsp", "dep:ddb-converter", "dep:ddb-rg", "dep:tempfile", "dep:serde_json"]
+gtk4 = ["dep:gio", "dep:ddb-gtk4", "dep:ddb-tags", "dep:ddb-dsp", "dep:ddb-converter", "dep:ddb-rg", "dep:tempfile", "dep:serde_json"]
 mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]
 hotkeys = ["dep:ddb-desktop", "ddb-desktop/hotkeys"]
@@ -55,6 +55,9 @@ ddb-output-alsa = { path = "../ddb-output-alsa", optional = true }
 ddb-output-null = { path = "../ddb-output-null", optional = true }
 signal-hook = "=0.3.18"
 tempfile = { version = "=3.14.0", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = { version = "=0.20.12", optional = true }
 
 [dev-dependencies]
 tempfile = "=3.14.0"

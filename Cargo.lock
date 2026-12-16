@@ -517,6 +517,7 @@ dependencies = [
  "ddb-rg",
  "ddb-tags",
  "ddb-vfs",
+ "gio",
  "hex",
  "httparse",
  "ring",
