@@ -1,4 +1,13 @@
-# First Linux parity release
+# First Linux/X11 FLAC/DSF release
+
+The first release profile is scoped to X11. The owner's approved caveats do
+not redefine missing ordinary X11 GUI behavior as parity. Wayland, portals,
+SNI/tray, global shortcuts, physical DX3 Pro+ lock, stock WirePlumber
+automatic linking and complete PipeWire F32 DSD→PCM are outside this
+release's verification claim. Independent private Native DSD and explicit
+DoP evidence are software evidence, not device certificates. No implicit
+PCM fallback is guaranteed. This first release does not certify the full
+project feature matrix or every original platform, plugin or integration.
 
 Reference: the pinned `deadbeef_old` revision `c371ed9bd`. The first release
 prioritizes Linux behavior already present there. The reported regressions
@@ -41,6 +50,11 @@ improvements from the issue list.
 
 | Requirement | Pass criterion on the release build |
 | --- | --- |
+| Open File(s), distinct from Add | Use Ctrl+O or the File menu to open local FLAC/DSF into the captured ordinary active playlist. Cancel, a nonlocal/unreadable/invalid selection or stale target may not clear it. Successful opening performs one reversible playlist membership edit, does not start playback, removes only queued references to replaced rows and does not change other tabs or source bytes. Add remains append-only; playlist-file opening is separate. |
+| Random Tracks playback | Playback → Shuffle → Random Tracks performs a fresh draw rather than walking Shuffle's no-repeat permutation. Before taking a random successor Next respects the explicit queued tracks; random Previous does not consume that queue. Keep exact row identities for equal-source occurrences, and check the mode after restarting. This is not the one-shot Sort by → Random action. |
+| Date, Random, and Custom playlist sort | Edit → Sort by applies the checked action to the reviewed ordinary playlist. Date reads the native raw date/year with stable ties, Random reorders existing occurrences without altering their IDs, and Custom accepts a Title Formatting expression and an explicit direction. Cancel, malformed expression, stale revision and incompatible active autosort cannot discard rows or saved options. Successful Custom options persist. |
+| Local shortcuts | Preferences → Hotkeys must save and apply real player/playlist actions, not just transport. Verify Open and Custom Sort, that an inapplicable context is rejected, that input widgets do not dispatch the configured action, and that a shortcut survives a no-argument restart. No host-global shortcut or C plugin action catalog is claimed. |
+| Classic View controls | Status Bar defaults visible and can be hidden or restored through View; changes persist across restart. The Log is a bounded current-session view of actual App/GTK notices and playback failures, not a full replay of backend stderr or the old external-plugin trace. Check that the same real notice appears, and that Copy and Clear operate locally. |
 | Interactive playback queue | Right-click an unmarked row, add exact occurrences via Play Later/Play Next, remove the intended one, and verify their order across clean restart and actual Next. Equal URIs in separate rows/tabs remain different. The first status column shows 1-based queue positions, including repeated positions, until the active row's playback icon takes precedence. No enqueue command auto-starts playback. |
 | Relative M3U/M3U8 open | Open a local list containing three paths including the same FLAC or DSF twice. With no EXTINF, the initial stopped GTK view shows real available title, Artist/Album, Track, length and overall duration before playback. Paths resolve relative to the list, rows remain separate and ordered, and the Save binding is clean. Preserve explicit valid EXTINF and leave unreadable/unsupported entries as ordinary URI rows, including across restart. No media or input playlist is written on open. |
 | Reload Metadata | Change only the disposable fixture's metadata externally, then use the row menu. Refresh whole, local FLAC/DSF tags only on the exact marked rows; preserve the playback/selection state, source facts and unrelated rows. A changed selection/source or unsupported row must not cause a partial refresh or rewrite of media. Reload is not Save Tags. |
