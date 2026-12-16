@@ -2456,8 +2456,15 @@ mod gtk_settings {
                     .immediate
                     .push("seek, volume and equalizer track colors");
             }
-            if bars_appearance != after.appearance {
-                effects.restart.push("tab or visualization colors");
+            let tabs_appearance = AppearanceSettings {
+                tab_palette: after.appearance.tab_palette,
+                ..bars_appearance
+            };
+            if tabs_appearance != bars_appearance {
+                effects.immediate.push("playlist tab colors");
+            }
+            if tabs_appearance != after.appearance {
+                effects.restart.push("visualization colors");
             }
             if (
                 before.bookmark_autosave,
