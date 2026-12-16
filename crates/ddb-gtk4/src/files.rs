@@ -1729,8 +1729,9 @@ async fn save_conflicted_playlist_copy(
         .modal(true)
         .message("The playlist file was not overwritten")
         .detail(format!(
-            "{}\n\nThe file changed on disk or its saved version could not be verified. Your edits are still open. Save them to a new JSON file, or Cancel to keep this tab as it is.",
-            conflict.path().display()
+            "{}\n{}\n\nYour edits are still open. Save them to a new JSON file, or Cancel to keep this tab as it is.",
+            conflict.path().display(),
+            conflict.reason()
         ))
         .buttons(["Cancel", "Save a copy…"])
         .cancel_button(0)
