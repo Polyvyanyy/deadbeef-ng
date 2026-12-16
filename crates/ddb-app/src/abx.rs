@@ -577,6 +577,7 @@ mod tests {
             stop.clone(),
             Output::Null,
             &options,
+            crate::output_binding::OutputBinding::Ordinary,
             false,
             None,
         );
