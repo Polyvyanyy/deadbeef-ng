@@ -188,6 +188,8 @@ mod tests {
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
             folder_query: Mutex::default(),
+            custom_access: Mutex::default(),
+            custom_query: Mutex::default(),
         };
         let filter = "shared caption";
         let (_, tracks) = library.folder_tracks(&root, &folder, "", revision, 0)?;
