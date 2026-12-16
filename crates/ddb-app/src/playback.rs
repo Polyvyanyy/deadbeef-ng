@@ -35,6 +35,8 @@ use crate::bookmarks::{
     Requester as BookmarkRequester, Requests as BookmarkRequests,
 };
 
+#[cfg(all(feature = "gtk4", feature = "dsd"))]
+pub(crate) mod pending_dsd_fir;
 #[cfg(feature = "gtk4")]
 pub(crate) mod pending_pcm_plan;
 
@@ -60,6 +62,8 @@ pub(crate) struct Started {
     pub next_pcm_widening: Option<crate::preferences::NextPcmWidening>,
     #[cfg(feature = "gtk4")]
     pub next_pcm_plan: Option<pending_pcm_plan::NextPcmPlan>,
+    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+    pub next_dsd_fir: Option<pending_dsd_fir::NextDsdFir>,
 }
 
 pub(crate) struct Startup {
@@ -153,6 +157,19 @@ pub fn start(
             }
             _ => (None, None),
         }
+    } else {
+        (None, None)
+    };
+    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+    let (next_dsd_fir, dsd_fir_control) = if !headless
+        && options.dsd_mode == DsdMode::Auto
+        && !profile.profile().bit_perfect
+        && !output_binding.is_alias()
+        && output_binding.refusal().is_none()
+        && next_pcm_route_is_pinned(kind, options.device.as_deref())
+    {
+        let (publisher, control) = pending_dsd_fir::channel(&dsd_pcm_fir);
+        (Some(publisher), Some(control))
     } else {
         (None, None)
     };
@@ -341,6 +358,8 @@ pub fn start(
                     bookmark_requests,
                     #[cfg(feature = "dsd")]
                     dsd_pcm_fir,
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    dsd_fir_control,
                     headless,
                     #[cfg(feature = "gtk4")]
                     visual,
@@ -361,6 +380,8 @@ pub fn start(
         next_pcm_widening,
         #[cfg(feature = "gtk4")]
         next_pcm_plan,
+        #[cfg(all(feature = "gtk4", feature = "dsd"))]
+        next_dsd_fir,
     })
 }
 
@@ -416,6 +437,34 @@ fn widening_source_is_whole_pcm(track: &Track, format: Format) -> bool {
         && track.key.range.start == 0
         && track.key.range.end.is_none()
         && matches!(format.encoding, Encoding::S32 { valid_bits: 8 | 16 })
+}
+
+#[cfg(all(feature = "gtk4", feature = "dsd"))]
+fn local_raw_dsd_whole(
+    track: &Track,
+    decoder: &dyn Decoder,
+    seekable: bool,
+    metadata: Option<&Metadata>,
+) -> bool {
+    decoder.format().encoding == Encoding::DsdMsb
+        && decoder.position() == 0
+        && seekable
+        && metadata.is_some_and(Metadata::is_file)
+        && track.cue.is_none()
+        && track.key.stream.is_none()
+        && track.key.range == ddb_plugin_api::TrackRange::default()
+}
+
+#[cfg(feature = "dsd")]
+fn dsd_pcm_converter(
+    decoder: Box<dyn Decoder>,
+    settings: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
+) -> io::Result<ddb_dsd::PcmDecoder> {
+    if let Some(options) = settings? {
+        ddb_dsd::PcmDecoder::for_playback_with_options(decoder, options)
+    } else {
+        ddb_dsd::PcmDecoder::for_playback(decoder)
+    }
 }
 
 pub(crate) fn output(
@@ -760,6 +809,8 @@ struct LoopSettings {
     bookmark_requests: Option<BookmarkRequests>,
     #[cfg(feature = "dsd")]
     dsd_pcm_fir: io::Result<Option<ddb_dsd::PcmPlaybackOptions>>,
+    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+    dsd_fir_control: Option<pending_dsd_fir::Control>,
     headless: bool,
     #[cfg(feature = "gtk4")]
     visual: Option<crate::visualization::Feed>,
@@ -794,6 +845,8 @@ fn drive(
         bookmark_requests,
         #[cfg(feature = "dsd")]
         dsd_pcm_fir,
+        #[cfg(all(feature = "gtk4", feature = "dsd"))]
+        dsd_fir_control,
         headless,
         #[cfg(feature = "gtk4")]
         mut visual,
@@ -885,6 +938,8 @@ fn drive(
         let mut explicit_pcm_plan_failure = false;
         #[cfg(feature = "gtk4")]
         let mut pcm_admission = None;
+        #[cfg(all(feature = "gtk4", feature = "dsd"))]
+        let mut dsd_fir_admission = None;
         #[cfg(feature = "gtk4")]
         let mut dsp_runtime = None;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -1051,17 +1106,59 @@ fn drive(
                     divisor = 1;
                     #[cfg(feature = "dsd")]
                     let (decoder, segments) = if signal.mode == DsdMode::Auto
-                        && decoder.format().encoding == ddb_plugin_api::Encoding::DsdMsb
+                        && format.encoding == Encoding::DsdMsb
                     {
-                        let rate = decoder.format().rate;
-                        let pcm = match dsd_pcm_fir.as_ref() {
-                            Ok(Some(options)) => {
-                                ddb_dsd::PcmDecoder::for_playback_with_options(decoder, *options)?
-                            }
-                            Ok(None) => ddb_dsd::PcmDecoder::for_playback(decoder)?,
-                            Err(error) => return Err(io::Error::other(error.to_string()).into()),
+                        #[cfg(feature = "gtk4")]
+                        if let Some(owner) = dsd_fir_control.as_ref().filter(|_| {
+                            new_pcm_intent
+                                && !head.seekable
+                                && !profile.profile().bit_perfect
+                                && local_raw_dsd_whole(track, decoder.as_ref(), seekable, metadata.as_ref())
+                                && matches!(segments.as_slice(), [only] if only.range == track.key.range && only.pregap_frames == 0)
+                                && !recovery
+                                && resume_from_tail.is_none()
+                                && cross_candidate.is_none()
+                                && bookmark_target.is_none()
+                                && seek.is_none()
+                                && current_initial_pcm_intent(player, head, track)
+                        }) {
+                            // The prior stream already acknowledged the normal
+                            // Core epoch transition's audio.stop(). Save
+                            // never stops, reopens or seeks playback by itself.
+                            dsd_fir_admission = owner.prepare()?;
+                        }
+                        let startup = || {
+                            dsd_pcm_fir
+                                .as_ref()
+                                .copied()
+                                .map_err(|error| io::Error::new(error.kind(), error.to_string()))
                         };
-                        divisor = u64::from(rate / pcm.format().rate);
+                        #[cfg(feature = "gtk4")]
+                        let settings = dsd_fir_admission
+                            .map_or_else(startup, |admission| Ok(admission.options()));
+                        #[cfg(not(feature = "gtk4"))]
+                        let settings = startup();
+                        let pcm = dsd_pcm_converter(decoder, settings);
+                        #[cfg(feature = "gtk4")]
+                        if dsd_fir_admission.is_some()
+                            && !current_initial_pcm_intent(player, head, track)
+                        {
+                            epoch = None;
+                            return Ok(());
+                        }
+                        #[cfg(feature = "gtk4")]
+                        let pcm = pcm.map_err(|error| {
+                            if dsd_fir_admission.is_some() {
+                                io::Error::new(
+                                    error.kind(),
+                                    format!("Saved DSD-to-PCM FIR cannot be used for this source: {error}"),
+                                )
+                            } else {
+                                error
+                            }
+                        });
+                        let pcm = pcm?;
+                        divisor = u64::from(format.rate / pcm.format().rate);
                         let mut mapped = segments;
                         for segment in &mut mapped {
                             segment.range = pcm.map_range(segment.range)?;
@@ -1229,6 +1326,13 @@ fn drive(
                             epoch = None;
                             return Ok(());
                         }
+                        #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                        if dsd_fir_admission.is_some()
+                            && !current_initial_pcm_intent(player, head, track)
+                        {
+                            epoch = None;
+                            return Ok(());
+                        }
                         if plan_format.is_some() || requested_format || selected_alsa.is_some() {
                             let attempt = match plan_format {
                                 Some(pair) => audio.play_segments_with_pcm_format(
@@ -1280,15 +1384,33 @@ fn drive(
                     let changing_pcm_plan = pcm_admission.is_some();
                     #[cfg(not(feature = "gtk4"))]
                     let changing_pcm_plan = false;
-                    let ready = if changing_pcm_plan {
-                        // Pause or another Core command can arrive between
-                        // the earlier check and this commit of an opened plan.
-                        player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
-                    } else {
-                        player.report_ready(head.epoch, rate, len, seekable)
-                    };
-                    if !ready {
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    let changing_dsd_fir = dsd_fir_admission.is_some();
+                    #[cfg(not(all(feature = "gtk4", feature = "dsd")))]
+                    let changing_dsd_fir = false;
+                    let ready = || {
                         if changing_pcm_plan {
+                            player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
+                        } else {
+                            player.report_ready(head.epoch, rate, len, seekable)
+                        }
+                    };
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    let ready = if let (Some(owner), Some(admission)) =
+                        (&dsd_fir_control, dsd_fir_admission)
+                    {
+                        owner.accept(admission, || {
+                            player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
+                        })?
+                    } else {
+                        ready()
+                    };
+                    #[cfg(not(all(feature = "gtk4", feature = "dsd")))]
+                    let ready = ready();
+                    if !ready {
+                        if changing_pcm_plan || changing_dsd_fir {
+                            // A racing Pause or stale plan is not allowed
+                            // to consume either saved policy.
                             epoch = None;
                         }
                         audio.stop()?;
@@ -1309,6 +1431,8 @@ fn drive(
                     } else {
                         false
                     };
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    let accepted_dsd_fir = dsd_fir_admission.take().is_some();
                     if let Some(format) = source_format {
                         player.report_decoded_source_with_bitrate(
                             head.epoch,
@@ -1331,6 +1455,11 @@ fn drive(
                     #[cfg(feature = "gtk4")]
                     if let Some(reply) = resume_reply.take() {
                         let _ = reply.send(Ok(()));
+                    }
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    if accepted_dsd_fir {
+                        // Reobserve Core before the first converted samples.
+                        return Ok(());
                     }
                     #[cfg(feature = "gtk4")]
                     if admitted_this_turn {
@@ -1629,6 +1758,10 @@ fn drive(
             if let Err(error) = owner.rollback(&mut audio, uncommitted) {
                 eprintln!("deadbeef-rs: PCM plan rollback failed: {error}");
             }
+        }
+        #[cfg(all(feature = "gtk4", feature = "dsd"))]
+        if let (Some(owner), Some(admission)) = (&dsd_fir_control, dsd_fir_admission) {
+            owner.discard(admission);
         }
         // Stage only after authoritative Pause/Seek/Stop and this poll. The
         // next loop services any newly accepted control before decoding again.
@@ -2229,6 +2362,8 @@ mod playback_start_tests {
                             bookmark_requests: None,
                             #[cfg(feature = "dsd")]
                             dsd_pcm_fir: Ok(None),
+                            #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                            dsd_fir_control: None,
                             headless: true,
                             #[cfg(feature = "gtk4")]
                             visual: None,
@@ -2485,6 +2620,110 @@ mod playback_start_tests {
         );
     }
 
+    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+    #[test]
+    fn live_dsd_fir_only_builds_from_fresh_whole_native_source() -> io::Result<()> {
+        use ddb_dsd::PcmPlaybackOptions;
+        use ddb_plugin_api::{CueRef, TrackRange};
+
+        let disk = tempfile::tempdir()?;
+        let path = disk.path().join("local.dsf");
+        let mut data = b"DSD ".to_vec();
+        for number in [28u64, 92 + 4096, 0] {
+            data.extend_from_slice(&number.to_le_bytes());
+        }
+        data.extend_from_slice(b"fmt ");
+        data.extend_from_slice(&52u64.to_le_bytes());
+        for number in [1u32, 0, 1, 1, 2_822_400, 1] {
+            data.extend_from_slice(&number.to_le_bytes());
+        }
+        data.extend_from_slice(&8_192u64.to_le_bytes());
+        data.extend_from_slice(&4096u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&(12u64 + 4096).to_le_bytes());
+        data.resize(92 + 4096, 0x96);
+        std::fs::write(&path, &data)?;
+
+        let track = ddb_playlist::uri_track(path.to_str().unwrap());
+        let read = || open_observed(&track, true, false);
+        let eligible = |track: &Track, opened: &ObservedDecoder| {
+            local_raw_dsd_whole(
+                track,
+                opened.decoder.as_ref(),
+                opened.seekable,
+                opened.metadata.as_ref(),
+            )
+        };
+        let raw = read()?;
+        assert!(eligible(&track, &raw));
+        assert_eq!(raw.decoder.format().encoding, Encoding::DsdMsb);
+        assert!(!local_raw_dsd_whole(
+            &track,
+            raw.decoder.as_ref(),
+            true,
+            None
+        ));
+
+        let mut cue = track.clone();
+        cue.cue = Some(CueRef {
+            sheet_uri: "/synthetic/album.cue".into(),
+            number: 1,
+            embedded: false,
+        });
+        assert!(!eligible(&cue, &raw));
+        let mut range = track.clone();
+        range.key.range = TrackRange::new(0, Some(4_096))?;
+        assert!(!eligible(&range, &raw));
+        let mut stream = track.clone();
+        stream.key.stream = Some(0);
+        assert!(!eligible(&stream, &raw));
+        let mut moved = read()?;
+        moved.decoder.seek(32)?;
+        assert!(!eligible(&track, &moved));
+
+        let playhead = ddb_core::Playhead {
+            entry: Some(EntryId(2)),
+            epoch: 41,
+            ..Default::default()
+        };
+        assert!(!newly_selected_pcm_entry(None, playhead)); // startup resume
+        assert!(!newly_selected_pcm_entry(Some((41, None)), playhead));
+        assert!(!newly_selected_pcm_entry(
+            Some((40, playhead.entry)),
+            playhead
+        ));
+        assert!(newly_selected_pcm_entry(Some((40, None)), playhead));
+
+        let settings = PcmPlaybackOptions {
+            divisor: 16,
+            cutoff_hz: 24_000,
+            gain_db: 4.0,
+        };
+        let original = dsd_pcm_converter(read()?.decoder, Ok(None))?;
+        let requested = dsd_pcm_converter(read()?.decoder, Ok(Some(settings)))?;
+        assert_eq!(original.format().rate, 88_200);
+        assert_eq!(original.total_frames(), Some(256));
+        assert_eq!(requested.format().encoding, Encoding::F32);
+        assert_eq!(requested.format().rate, 176_400);
+        assert_eq!(requested.total_frames(), Some(512));
+        assert!(!local_raw_dsd_whole(
+            &track,
+            &requested,
+            true,
+            raw.metadata.as_ref()
+        ));
+        let too_high = PcmPlaybackOptions {
+            divisor: 32,
+            cutoff_hz: 50_000,
+            ..settings
+        };
+        let result = dsd_pcm_converter(read()?.decoder, Ok(Some(too_high)));
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(path)?, data);
+        Ok(())
+    }
+
     #[cfg(all(feature = "gtk4", feature = "null-output"))]
     #[test]
     fn sound_widening_handoff_preserves_active_wire_and_negotiates_the_next_wire() -> io::Result<()>
@@ -2701,6 +2940,8 @@ mod playback_start_tests {
                     bookmark_requests: None,
                     #[cfg(feature = "dsd")]
                     dsd_pcm_fir: Ok(None),
+                    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+                    dsd_fir_control: None,
                     headless: true,
                     #[cfg(feature = "gtk4")]
                     visual: None,
