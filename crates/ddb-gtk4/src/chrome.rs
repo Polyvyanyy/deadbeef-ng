@@ -556,20 +556,31 @@ pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
     }
 }
 
-pub fn tabs() -> (gtk::Box, gtk::Box) {
+pub(crate) fn tabs(context: &Rc<crate::tab_context::TabContext>) -> (gtk::Box, gtk::Box) {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     bar.add_css_class("ddb-tabs");
     let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 1);
+    // The blank hit area consumes only spare viewport width. It does not
+    // intercept input over a clipped tab or over the horizontal scrollbar.
+    let contents = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let blank = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    blank.set_hexpand(true);
+    blank.set_can_target(true);
+    contents.append(&tabs);
+    contents.append(&blank);
+    context.attach(&blank, None, false);
     let scroll = gtk::ScrolledWindow::builder()
         .hexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
-        .child(&tabs)
+        .child(&contents)
         .build();
     bar.append(&scroll);
     let add = icon_button("list-add-symbolic", "New playlist");
     add.add_css_class(crate::appearance::tabs_palette::ADD_TAB_CLASS);
     add.set_action_name(Some("win.new-playlist"));
+    // The plus button remains reachable when all viewport space is occupied.
+    context.attach(&add, None, true);
     bar.append(&add);
     (bar, tabs)
 }

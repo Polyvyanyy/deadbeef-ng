@@ -42,6 +42,7 @@ mod relocate;
 mod signal_path;
 mod smart_playlists;
 mod spectrogram;
+mod tab_context;
 mod track_analysis;
 mod track_gain_batch;
 mod track_properties;
@@ -174,7 +175,8 @@ pub fn run_with_desktop_settings(
         hotkeys.install(&window, control.clone());
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);
-        let (tab_strip, tabs) = chrome::tabs();
+        let tab_context = tab_context::TabContext::new(&window, control.clone(), files.clone());
+        let (tab_strip, tabs) = chrome::tabs(&tab_context);
         panel.append(&tab_strip);
         let (layout, track_follow) = design::surface(
             &window,
@@ -246,6 +248,7 @@ pub fn run_with_desktop_settings(
                     },
                 );
             if !same {
+                tab_context.dismiss_popup();
                 while let Some(old) = tabs.first_child() {
                     tabs.remove(&old);
                 }
@@ -266,6 +269,7 @@ pub fn run_with_desktop_settings(
                             });
                         }
                     });
+                    tab_context.attach(&button, Some(id), true);
                     tabs.append(&button);
                 }
                 previous_tabs = descriptors
