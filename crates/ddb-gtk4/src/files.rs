@@ -146,6 +146,9 @@ pub enum FileRequest {
     DiscardTrackGainBatch {
         ticket: u64,
     },
+    ListEmbeddedArtwork {
+        target: TrackActionTarget,
+    },
     LoadFrontCover {
         target: TrackActionTarget,
     },
@@ -366,6 +369,7 @@ pub enum FileReply {
         changed: bool,
         refreshed: bool,
     },
+    EmbeddedArtwork(EmbeddedArtworkView),
     FrontCoverCurrent(FrontCoverView),
     FrontCoverPreview(FrontCoverSummary),
     FrontCoverSaved {
@@ -926,6 +930,22 @@ impl std::fmt::Debug for FrontCoverThumbnail {
             .field("byte_len", &self.bytes.len())
             .finish()
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct EmbeddedArtworkView {
+    /// Native PICTURE blocks, in physical order; preview absence is not absence of the block.
+    pub pictures: Vec<EmbeddedArtworkItem>,
+    /// Set when the bounded listing could not identify or include every block.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmbeddedArtworkItem {
+    /// One-based ordinal among all native PICTURE blocks.
+    pub ordinal: u32,
+    pub picture_type: u32,
+    pub thumbnail: Option<FrontCoverThumbnail>,
 }
 
 #[derive(Clone, Debug)]

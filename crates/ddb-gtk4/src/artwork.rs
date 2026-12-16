@@ -1,6 +1,6 @@
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, FrontCoverAction, FrontCoverEditRequest,
-    FrontCoverThumbnail, FrontCoverView, TrackActionTarget,
+    ask, EmbeddedArtworkView, FileControl, FileReply, FileRequest, FrontCoverAction,
+    FrontCoverEditRequest, FrontCoverThumbnail, FrontCoverView, TrackActionTarget,
 };
 use gtk::{gdk, gdk_pixbuf, gio, glib, prelude::*};
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -16,6 +16,7 @@ pub struct CoverPane {
     proposed_description: gtk::Label,
     current: gtk::Picture,
     proposed: gtk::Picture,
+    gallery: Gallery,
     loaded: Cell<bool>,
     has_cover: Cell<bool>,
     ticket: Cell<Option<u64>>,
@@ -42,6 +43,10 @@ fn picture(description: &str) -> gtk::Picture {
 }
 
 fn texture(sample: &FrontCoverThumbnail) -> Option<gdk::Texture> {
+    bounded_texture(sample, 176.0)
+}
+
+fn bounded_texture(sample: &FrontCoverThumbnail, extent: f64) -> Option<gdk::Texture> {
     if sample.width == 0
         || sample.height == 0
         || sample.width > 4096
@@ -52,8 +57,8 @@ fn texture(sample: &FrontCoverThumbnail) -> Option<gdk::Texture> {
         return None;
     }
     let loader = gdk_pixbuf::PixbufLoader::with_mime_type(sample.mime).ok()?;
-    loader.connect_size_prepared(|loader, width, height| {
-        let fit = (176.0 / f64::from(width.max(height).max(1))).min(1.0);
+    loader.connect_size_prepared(move |loader, width, height| {
+        let fit = (extent / f64::from(width.max(height).max(1))).min(1.0);
         loader.set_size(
             (f64::from(width) * fit).round().max(1.0) as i32,
             (f64::from(height) * fit).round().max(1.0) as i32,
@@ -62,6 +67,142 @@ fn texture(sample: &FrontCoverThumbnail) -> Option<gdk::Texture> {
     loader.write(&sample.bytes).ok()?;
     loader.close().ok()?;
     loader.pixbuf().as_ref().map(gdk::Texture::for_pixbuf)
+}
+
+const MAX_GALLERY_ROWS: usize = 16;
+const GALLERY_THUMBNAIL_EXTENT: f64 = 64.0;
+
+fn picture_caption(ordinal: u32, picture_type: u32) -> String {
+    let kind = match picture_type {
+        0 => "Other picture",
+        1 => "File icon",
+        2 => "Other file icon",
+        3 => "Front cover",
+        4 => "Back cover",
+        5 => "Leaflet",
+        6 => "Media",
+        7 => "Lead artist",
+        8 => "Artist",
+        9 => "Conductor",
+        10 => "Band",
+        11 => "Composer",
+        12 => "Lyricist",
+        13 => "Recording location",
+        14 => "During recording",
+        15 => "During performance",
+        16 => "Video still",
+        17 => "A bright coloured fish",
+        18 => "Illustration",
+        19 => "Band logo",
+        20 => "Publisher logo",
+        _ => return format!("Picture {ordinal} · Unrecognized type {picture_type}"),
+    };
+    format!("Picture {ordinal} · {kind}")
+}
+
+struct Gallery {
+    status: gtk::Label,
+    rows: gtk::ListBox,
+    scroller: gtk::ScrolledWindow,
+    generation: Cell<u64>,
+}
+
+impl Gallery {
+    fn install(parent: &gtk::Box) -> Self {
+        let heading = label("Embedded pictures");
+        heading.add_css_class("heading");
+        parent.append(&heading);
+        let status = label("");
+        parent.append(&status);
+        let rows = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        rows.add_css_class("boxed-list");
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&rows)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(76)
+            .max_content_height(184)
+            .propagate_natural_height(true)
+            .visible(false)
+            .build();
+        parent.append(&scroller);
+        Self {
+            status,
+            rows,
+            scroller,
+            generation: Cell::new(0),
+        }
+    }
+
+    fn clear(&self) {
+        while let Some(child) = self.rows.first_child() {
+            self.rows.remove(&child);
+        }
+        self.scroller.set_visible(false);
+    }
+
+    fn begin_read(&self) -> u64 {
+        self.clear();
+        self.status.set_label("Reading embedded pictures…");
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        generation
+    }
+
+    fn display(&self, view: &EmbeddedArtworkView) {
+        let truncated = view.truncated || view.pictures.len() > MAX_GALLERY_ROWS;
+        self.status.set_label(if truncated {
+            "Some embedded pictures are not listed."
+        } else if view.pictures.is_empty() {
+            "No embedded pictures."
+        } else {
+            "Only the front cover can be edited below."
+        });
+
+        for item in view.pictures.iter().take(MAX_GALLERY_ROWS) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            row.set_margin_top(6);
+            row.set_margin_bottom(6);
+            row.set_margin_start(8);
+            row.set_margin_end(8);
+
+            let caption = picture_caption(item.ordinal, item.picture_type);
+            let details = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            details.set_valign(gtk::Align::Center);
+            details.append(&label(&caption));
+
+            if let Some((sample, paintable)) = item.thumbnail.as_ref().and_then(|sample| {
+                bounded_texture(sample, GALLERY_THUMBNAIL_EXTENT)
+                    .map(|paintable| (sample, paintable))
+            }) {
+                let image = gtk::Picture::builder()
+                    .alternative_text(&caption)
+                    .width_request(68)
+                    .height_request(64)
+                    .can_shrink(true)
+                    .build();
+                image.set_paintable(Some(&paintable));
+                row.append(&image);
+                details.append(&label(&format!(
+                    "{} · {}×{}",
+                    if sample.mime == "image/png" {
+                        "PNG"
+                    } else {
+                        "JPEG"
+                    },
+                    sample.width,
+                    sample.height
+                )));
+            } else {
+                details.append(&label("Thumbnail unsupported or unavailable."));
+            }
+
+            row.append(&details);
+            self.rows.append(&row);
+        }
+        self.scroller.set_visible(!view.pictures.is_empty());
+    }
 }
 
 fn discard(service: Arc<dyn FileControl>, ticket: u64) {
@@ -81,6 +222,8 @@ impl CoverPane {
         widget.set_margin_bottom(12);
         widget.set_margin_start(12);
         widget.set_margin_end(12);
+        let gallery = Gallery::install(&widget);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         widget.append(&label("Edit the embedded front cover of this whole local FLAC. Other artwork and audio are not edited."));
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let inspect = gtk::Button::with_label("Load Front Cover");
@@ -123,6 +266,7 @@ impl CoverPane {
             proposed_description,
             current,
             proposed,
+            gallery,
             loaded: Cell::new(false),
             has_cover: Cell::new(false),
             ticket: Cell::new(None),
@@ -131,6 +275,14 @@ impl CoverPane {
             target,
         });
         pane.busy(false);
+        let weak = Rc::downgrade(&pane);
+        pane.widget.connect_map(move |_| {
+            if let Some(pane) = weak.upgrade().filter(|pane| !pane.closed.get()) {
+                if pane.gallery.generation.get() == 0 {
+                    pane.reload_gallery();
+                }
+            }
+        });
         let weak = Rc::downgrade(&pane);
         pane.inspect.connect_clicked(move |_| {
             if let Some(pane) = weak.upgrade() {
@@ -193,11 +345,16 @@ impl CoverPane {
                     return;
                 };
                 match reply {
-                    Ok(FileReply::FrontCoverSaved { changed }) => pane.reload(Some(if changed {
-                        "Front cover saved to the FLAC file."
-                    } else {
-                        "The front cover was unchanged."
-                    })),
+                    Ok(FileReply::FrontCoverSaved { changed }) => {
+                        if changed {
+                            pane.reload_gallery();
+                        }
+                        pane.reload(Some(if changed {
+                            "Front cover saved to the FLAC file."
+                        } else {
+                            "The front cover was unchanged."
+                        }));
+                    }
                     other => {
                         pane.clear();
                         pane.busy(false);
@@ -212,6 +369,33 @@ impl CoverPane {
             });
         });
         pane
+    }
+
+    fn reload_gallery(self: &Rc<Self>) {
+        let generation = self.gallery.begin_read();
+        let service = self.service.clone();
+        let target = self.target.clone();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let response = ask(service, FileRequest::ListEmbeddedArtwork { target }).await;
+            let Some(pane) = weak
+                .upgrade()
+                .filter(|pane| !pane.closed.get() && pane.gallery.generation.get() == generation)
+            else {
+                return;
+            };
+            match response {
+                Ok(FileReply::EmbeddedArtwork(view)) => pane.gallery.display(&view),
+                Err(error) => pane
+                    .gallery
+                    .status
+                    .set_label(&format!("Embedded pictures could not be read: {error}")),
+                Ok(_) => pane
+                    .gallery
+                    .status
+                    .set_label("No embedded picture list was returned."),
+            }
+        });
     }
 
     fn reload(self: &Rc<Self>, saved: Option<&'static str>) {
@@ -343,5 +527,208 @@ impl CoverPane {
     pub fn close(&self) {
         self.closed.set(true);
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::EmbeddedArtworkItem;
+    use ddb_plugin_api::{EntryId, TrackKey, TrackRange};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    struct Fixture {
+        target: TrackActionTarget,
+        reads: AtomicUsize,
+        removed: AtomicBool,
+        front: FrontCoverThumbnail,
+        back: FrontCoverThumbnail,
+    }
+
+    impl FileControl for Fixture {
+        fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
+            match request {
+                FileRequest::ListEmbeddedArtwork { target } => {
+                    assert_eq!(target, self.target);
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    let removed = self.removed.load(Ordering::SeqCst);
+                    let mut pictures = Vec::new();
+                    if !removed {
+                        pictures.push(EmbeddedArtworkItem {
+                            ordinal: 1,
+                            picture_type: 3,
+                            thumbnail: Some(self.front.clone()),
+                        });
+                    }
+                    pictures.extend([
+                        EmbeddedArtworkItem {
+                            ordinal: if removed { 1 } else { 2 },
+                            picture_type: 4,
+                            thumbnail: Some(self.back.clone()),
+                        },
+                        EmbeddedArtworkItem {
+                            ordinal: if removed { 3 } else { 4 },
+                            picture_type: 18,
+                            thumbnail: None,
+                        },
+                    ]);
+                    Ok(FileReply::EmbeddedArtwork(EmbeddedArtworkView {
+                        pictures,
+                        truncated: true,
+                    }))
+                }
+                FileRequest::ApplyFrontCover { ticket: 19 } => {
+                    assert!(!self.removed.swap(true, Ordering::SeqCst));
+                    Ok(FileReply::FrontCoverSaved { changed: true })
+                }
+                FileRequest::LoadFrontCover { target } => {
+                    assert_eq!(target, self.target);
+                    assert!(self.removed.load(Ordering::SeqCst));
+                    Ok(FileReply::FrontCoverCurrent(FrontCoverView {
+                        file_name: "gallery.flac".into(),
+                        existing: None,
+                        thumbnail: None,
+                    }))
+                }
+                _ => Err("Unexpected artwork request".into()),
+            }
+        }
+    }
+
+    fn thumbnail(color: u32) -> FrontCoverThumbnail {
+        let pixbuf = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 2, 2)
+            .expect("synthetic thumbnail");
+        pixbuf.fill(color);
+        FrontCoverThumbnail {
+            mime: "image/png",
+            width: 2,
+            height: 2,
+            bytes: pixbuf.save_to_bufferv("png", &[]).unwrap().into(),
+        }
+    }
+
+    fn contents(rows: &gtk::ListBox, index: i32) -> (String, bool, String) {
+        let row = rows.row_at_index(index).unwrap().child().unwrap();
+        let has_texture = row
+            .first_child()
+            .and_downcast::<gtk::Picture>()
+            .is_some_and(|picture| picture.paintable().is_some());
+        let details = row.last_child().unwrap();
+        let caption = details.first_child().and_downcast::<gtk::Label>().unwrap();
+        let info = details.last_child().and_downcast::<gtk::Label>().unwrap();
+        (
+            caption.label().to_string(),
+            has_texture,
+            info.label().to_string(),
+        )
+    }
+
+    fn drive_until(done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            for _ in 0..20 {
+                if !context.pending() {
+                    break;
+                }
+                context.iteration(false);
+            }
+            assert!(Instant::now() < deadline, "artwork did not finish loading");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn caption_does_not_conflate_front_back_or_unrecognized_types() {
+        assert_eq!(picture_caption(1, 3), "Picture 1 · Front cover");
+        assert_eq!(picture_caption(2, 4), "Picture 2 · Back cover");
+        assert_eq!(picture_caption(9, 255), "Picture 9 · Unrecognized type 255");
+    }
+
+    #[test]
+    fn mapped_gallery_loads_both_covers_and_refreshes_after_changed_front() {
+        if std::env::var("DDB_TEST_EMBEDDED_ARTWORK_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().expect("run in private Xvfb");
+        let target = TrackActionTarget {
+            entry: EntryId(7),
+            key: TrackKey {
+                uri: "/gallery.flac".into(),
+                stream: None,
+                range: TrackRange::default(),
+            },
+        };
+        let service = Arc::new(Fixture {
+            target: target.clone(),
+            reads: AtomicUsize::new(0),
+            removed: AtomicBool::new(false),
+            front: thumbnail(0xff0000ff),
+            back: thumbnail(0x0000ffff),
+        });
+        let window = gtk::Window::new();
+        let pane = CoverPane::new(&window, service.clone(), target);
+        let tabs = gtk::Notebook::new();
+        tabs.append_page(&label("Test metadata"), Some(&label("Metadata")));
+        tabs.append_page(&pane.widget, Some(&label("Artwork")));
+        tabs.set_current_page(Some(0));
+        window.set_child(Some(&tabs));
+        window.present();
+        drive_until(|| tabs.is_mapped());
+        assert_eq!(pane.gallery.generation.get(), 0);
+        assert_eq!(service.reads.load(Ordering::SeqCst), 0);
+
+        tabs.set_current_page(Some(1));
+        let rows = &pane.gallery.rows;
+        drive_until(|| rows.row_at_index(2).is_some());
+        assert_eq!(service.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            contents(rows, 0),
+            ("Picture 1 · Front cover".into(), true, "PNG · 2×2".into())
+        );
+        assert_eq!(
+            contents(rows, 1),
+            ("Picture 2 · Back cover".into(), true, "PNG · 2×2".into())
+        );
+        assert_eq!(
+            contents(rows, 2),
+            (
+                "Picture 4 · Illustration".into(),
+                false,
+                "Thumbnail unsupported or unavailable.".into(),
+            )
+        );
+        assert!(rows.row_at_index(3).is_none());
+        assert_eq!(
+            pane.gallery.status.label(),
+            "Some embedded pictures are not listed."
+        );
+        assert!(!service.removed.load(Ordering::SeqCst));
+        tabs.set_current_page(Some(0));
+        tabs.set_current_page(Some(1));
+        assert_eq!(pane.gallery.generation.get(), 1);
+
+        // A previously confirmed front-only removal ticket; this mock writes no file.
+        pane.ticket.set(Some(19));
+        pane.busy(false);
+        pane.apply.emit_clicked();
+        drive_until(|| {
+            pane.loaded.get()
+                && pane.gallery.generation.get() == 2
+                && rows.row_at_index(1).is_some()
+        });
+        assert_eq!(service.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            contents(rows, 0),
+            ("Picture 1 · Back cover".into(), true, "PNG · 2×2".into())
+        );
+        assert!(rows.row_at_index(2).is_none());
+        assert!(!pane.has_cover.get());
+        assert_eq!(pane.status.label(), "Front cover saved to the FLAC file.");
+        pane.close();
+        window.close();
     }
 }
