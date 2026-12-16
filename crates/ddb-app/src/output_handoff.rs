@@ -92,8 +92,8 @@ impl OutputHandoff {
     /// Run before a potentially relevant preferences commit. Neither an
     /// in-flight old preparation nor an old saved ticket may cross the write.
     pub(crate) fn invalidate(&self) -> io::Result<()> {
-        let mut state = self.offers()?;
         self.publisher.invalidate_saved()?;
+        let mut state = self.offers()?;
         let stale = state.pending.take();
         drop(state);
         drop(stale);
@@ -114,6 +114,15 @@ impl OutputHandoff {
             return Ok(false);
         }
         let mut state = self.offers()?;
+        // Re-saving the same durable document recovers a missing offer,
+        // but must not cancel an existing exact request or mint a new ticket.
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|old| *old.preferences == *prefs)
+        {
+            return Ok(true);
+        }
         let ticket = state
             .ticket
             .checked_add(1)
