@@ -1,15 +1,22 @@
 //! DSF's standard ID3v2.3/v2.4 TRCK/TPOS number/total fields.
 use super::invalid_dsf;
-use crate::{invalid, item_key, name, Metadata, Options, TagMap};
+use crate::{Metadata, Options};
 use id3::{Tag, TagLike};
-use lofty::tag::{ItemKey, TagType};
 use std::io;
+
+#[cfg(target_os = "linux")]
+use {
+    crate::{invalid, item_key, name},
+    lofty::tag::{ItemKey, TagType},
+};
 
 const KEYS: [(&str, &str, &str); 2] =
     [("TRCK", "track", "numtracks"), ("TPOS", "disc", "numdiscs")];
+#[cfg(target_os = "linux")]
 const NEW_ID3: &[u8] = b"ID3\x04\0\0\0\0\0\0";
 const AMBIGUOUS: &str = "unsupported or ambiguous DSF ID3 track/disc numbering";
 
+#[cfg(target_os = "linux")]
 fn field(key: &ItemKey) -> Option<(usize, bool)> {
     match key {
         ItemKey::TrackNumber => Some((0, false)),
@@ -44,6 +51,7 @@ fn text<'a>(tag: &'a Tag, id: &str) -> io::Result<Option<&'a str>> {
         .transpose()
 }
 
+#[cfg(target_os = "linux")]
 fn colliding_alias(tag: &Tag, index: usize) -> bool {
     tag.extended_texts().any(|text| {
         let key = name(&ItemKey::from_key(TagType::Id3v2, &text.description));
@@ -62,6 +70,7 @@ fn syncsafe(bytes: &[u8]) -> Option<usize> {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn syncsafe_word(size: usize) -> [u8; 4] {
     [
         ((size >> 21) & 0x7f) as u8,
@@ -72,10 +81,14 @@ fn syncsafe_word(size: usize) -> [u8; 4] {
 }
 
 struct Frames {
+    #[cfg(target_os = "linux")]
     major: u8,
     ordinals: [Option<(usize, usize)>; 2],
+    #[cfg(target_os = "linux")]
     padding: usize,
+    #[cfg(target_os = "linux")]
     frame_count: usize,
+    #[cfg(target_os = "linux")]
     flagged: bool,
 }
 
@@ -97,8 +110,8 @@ impl Frames {
         let major = bytes[3];
         let mut ordinals = [None, None];
         let mut pos = 10;
-        let mut frame_count = 0;
-        let mut flagged = false;
+        #[cfg(target_os = "linux")]
+        let (mut frame_count, mut flagged) = (0, false);
         while pos < 10 + size {
             if bytes[pos] == 0 {
                 if !bytes[pos..].iter().all(|&b| b == 0) {
@@ -133,27 +146,36 @@ impl Frames {
                     return Err(invalid_dsf(AMBIGUOUS));
                 }
             }
-            flagged |= flags;
-            frame_count += 1;
+            #[cfg(target_os = "linux")]
+            {
+                flagged |= flags;
+                frame_count += 1;
+            }
             pos = end;
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
             major,
             ordinals,
+            #[cfg(target_os = "linux")]
             padding: pos,
+            #[cfg(target_os = "linux")]
             frame_count,
+            #[cfg(target_os = "linux")]
             flagged,
         })
     }
 }
 
 pub(super) fn project(bytes: &[u8], mut tag: Tag, options: &Options) -> Metadata {
-    if Frames::plain(bytes).is_err() {
+    let Ok(frames) = Frames::plain(bytes) else {
         // Keep the pre-existing read-only view for unusual frames/tags. They
         // never qualify for an automatic ordinal change.
         return crate::id3_metadata::project(&tag, options);
-    }
-    let parts = KEYS.map(|(id, _, _)| {
+    };
+    let parts = std::array::from_fn::<_, 2, _>(|index| {
+        frames.ordinals[index]?;
+        let (id, _, _) = KEYS[index];
         let (number, total) = pair(text(&tag, id).ok()?).ok()?;
         let values = (number?.to_owned(), total.map(str::to_owned));
         tag.remove(id);
@@ -171,18 +193,21 @@ pub(super) fn project(bytes: &[u8], mut tag: Tag, options: &Options) -> Metadata
     metadata
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct EditPair<'a> {
     number: Option<Option<&'a str>>,
     total: Option<Option<&'a str>>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(super) struct Changes<'a> {
     edits: [EditPair<'a>; 2],
     pub(super) len: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl<'a> Changes<'a> {
     pub(super) fn add(&mut self, key: &str, values: &'a [String]) -> io::Result<bool> {
         let Some((index, total)) = field(&item_key(TagType::Id3v2, key)) else {
@@ -245,12 +270,14 @@ impl<'a> Changes<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) struct Plan {
     frames: Frames,
     // None: untouched; Some(None): clear; Some(Some(text)): replace/insert.
     replacements: [Option<Option<String>>; 2],
 }
 
+#[cfg(target_os = "linux")]
 impl Plan {
     pub(super) fn changed(&self) -> bool {
         self.replacements.iter().any(Option::is_some)
@@ -317,6 +344,7 @@ impl Plan {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn empty_bytes() -> &'static [u8] {
     NEW_ID3
 }

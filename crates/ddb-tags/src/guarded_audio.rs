@@ -1,4 +1,4 @@
-//! Held-descriptor optimistic replacement for large local FLAC files.
+//! Held-descriptor optimistic replacement for large local audio files.
 use std::{
     ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
@@ -104,7 +104,7 @@ impl LocalAudio {
         fd_path(&self.directory).join(&self.name)
     }
 
-    fn verify_name(&self) -> io::Result<()> {
+    pub(crate) fn verify_name(&self) -> io::Result<()> {
         let directory = directory_identity(&open_directory(&self.parent)?)?;
         if directory != directory_identity(&self.directory)?
             || !self.file.metadata()?.is_file()
@@ -127,6 +127,41 @@ impl LocalAudio {
             }
         }
         self.verify_name()
+    }
+
+    /// Stage a container rewrite via the held directory. The final stamp
+    /// recheck is optimistic: ordinary rename is not a filesystem CAS.
+    pub(crate) fn replace_streamed(
+        mut self,
+        stage: impl FnOnce(&mut File, &mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.verify_name()?;
+        self.ensure_writable()?;
+        let mut temp = tempfile::NamedTempFile::new_in(fd_path(&self.directory))?;
+        stage(&mut self.file, temp.as_file_mut())?;
+
+        // Never publish a replacement with different ownership. Unlike
+        // other writers this path does not attempt to change owner/group.
+        let staged = temp.as_file().metadata()?;
+        if (staged.uid(), staged.gid()) != (self.stamp.uid, self.stamp.gid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot preserve original media target ownership",
+            ));
+        }
+        let mode = self.stamp.mode & 0o7777;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        if temp.as_file().metadata()?.mode() & 0o7777 != mode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot preserve original media target mode",
+            ));
+        }
+        temp.as_file().sync_all()?;
+        self.verify_name()?;
+        temp.persist(self.name_in_directory())?;
+        Ok(())
     }
 
     pub fn replace_metadata_checked<G>(

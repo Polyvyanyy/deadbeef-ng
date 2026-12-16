@@ -275,7 +275,13 @@ pub fn save(player: &Player, ids: &[EntryId], changes: TagMap) -> io::Result<(us
     for (id, track) in ids.iter().zip(&tracks) {
         let (path, source) = whole_local(track)
             .ok_or_else(|| io::Error::other("The selection includes a read-only track"))?;
-        let (_, entries) = by_file.entry(path).or_insert_with(|| (source, Vec::new()));
+        // Keep lexical alias provenance even if another checked occurrence
+        // uses the canonical name. Native DSF must not write through it.
+        let alias = ddb_vfs::local_path(&track.key.uri)? != path;
+        let (_, entries, includes_alias) = by_file
+            .entry(path)
+            .or_insert_with(|| (source, Vec::new(), false));
+        *includes_alias |= alias;
         entries.push(*id);
     }
     let edit = Edit {
@@ -285,8 +291,8 @@ pub fn save(player: &Player, ids: &[EntryId], changes: TagMap) -> io::Result<(us
     let mut updated = 0;
     let mut failures = Vec::new();
     let mut tags = Vec::new();
-    for (path, (track, entries)) in by_file {
-        match ddb_tags::write_local_track(&track, &edit) {
+    for (path, (track, entries, includes_alias)) in by_file {
+        match ddb_tags::write_local_track_with_alias_scope(&track, &edit, includes_alias) {
             Ok(()) => {
                 updated += 1;
                 match ddb_tags::read_path(&path, &Options::default()) {
@@ -321,6 +327,90 @@ pub fn save(player: &Player, ids: &[EntryId], changes: TagMap) -> io::Result<(us
 mod tests {
     use super::*;
     use ddb_core::Command;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn track_properties_save_refuses_a_dsf_alias_even_with_a_direct_occurrence() -> io::Result<()> {
+        use ddb_gtk4::files::{FileControl, FileReply, FileRequest};
+        use std::{fs, os::unix::fs::symlink};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("direct.dsf");
+        let alias = dir.path().join("alias.media");
+        let mut bytes = vec![0; 92 + 2 * 4096];
+        let length = bytes.len() as u64;
+        bytes[..4].copy_from_slice(b"DSD ");
+        bytes[4..12].copy_from_slice(&28_u64.to_le_bytes());
+        bytes[12..20].copy_from_slice(&length.to_le_bytes());
+        bytes[28..32].copy_from_slice(b"fmt ");
+        bytes[32..40].copy_from_slice(&52_u64.to_le_bytes());
+        bytes[40..44].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[52..56].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&2_822_400_u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[64..72].copy_from_slice(&32_768_u64.to_le_bytes());
+        bytes[72..76].copy_from_slice(&4096_u32.to_le_bytes());
+        bytes[80..84].copy_from_slice(b"data");
+        bytes[84..92].copy_from_slice(&8204_u64.to_le_bytes());
+        bytes[92..].fill(0x69);
+        fs::write(&path, &bytes)?;
+        symlink(&path, &alias)?;
+        let update = Edit {
+            tags: TagMap::from([("title".into(), vec!["Edited title".into()])]),
+            ..Edit::default()
+        };
+        assert!(ddb_tags::write_path(&alias, &update).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+
+        let player = Arc::new(Player::new());
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: [&path, &alias]
+                .into_iter()
+                .map(|path| ddb_playlist::uri_track(path.to_string_lossy()))
+                .collect(),
+        })?;
+        let entries: Vec<_> = player.snapshot().tabs[0]
+            .entries
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        let files = crate::files::GtkFiles::new(player);
+        let save = |entries| {
+            files
+                .execute(FileRequest::TrackPropertiesSave {
+                    entries,
+                    changes: update.tags.clone(),
+                })
+                .map_err(io::Error::other)
+        };
+        let FileReply::TrackPropertiesSaved { updated, failures } = save(entries.clone())? else {
+            panic!("expected the GTK Save Tags receipt");
+        };
+        assert_eq!(updated, 0);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("requires a direct local path"));
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(fs::read_link(&alias)?, path);
+
+        let FileReply::TrackPropertiesSaved { updated, failures } = save(vec![entries[0]])? else {
+            panic!("expected the GTK Save Tags receipt");
+        };
+        assert_eq!(updated, 1);
+        assert!(failures.is_empty());
+        let changed = fs::read(&path)?;
+        assert_eq!(&changed[28..bytes.len()], &bytes[28..]);
+        assert_eq!(
+            ddb_tags::read_path(&path, &Options::default())?.tags["title"],
+            ["Edited title"]
+        );
+        assert_eq!(fs::read_link(&alias)?, path);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn flac_capability_comes_from_content_and_pre_cancel_is_distinct() -> io::Result<()> {

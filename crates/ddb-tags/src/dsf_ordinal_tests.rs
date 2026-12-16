@@ -247,3 +247,77 @@ fn dsf_ordinal_number_can_be_added_without_inventing_a_total() -> io::Result<()>
     assert!(!actual.contains_key("numtracks"));
     Ok(())
 }
+
+#[test]
+fn guarded_dsf_save_refuses_equal_metadata_replacement_and_cleans_its_stage() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("track.dsf");
+    let external = dir.path().join("external-edit.dsf");
+    let original = standard(4, b"3/12", b"1/2");
+    let incoming = standard(4, b"9/12", b"1/2");
+    fs::write(&path, &original)?;
+    fs::write(&external, &incoming)?;
+    let time = UNIX_EPOCH + Duration::from_secs(2000);
+    fs::File::open(&path)?.set_modified(time)?;
+    fs::File::open(&external)?.set_modified(time)?;
+    let before = fs::metadata(&path)?;
+    let source = LocalAudio::open(&path)?;
+    let outcome = source.replace_streamed(|_, stage| {
+        stage.write_all(&standard(4, b"4/12", b"1/2"))?;
+        // Ordinary out-of-band edit, wholly inside the synthetic fixture.
+        fs::rename(&external, &path)
+    });
+    let after = fs::metadata(&path)?;
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified()?, after.modified()?);
+    assert_ne!(before.ino(), after.ino());
+    assert!(outcome.is_err());
+    assert_eq!(fs::read(&path)?, incoming);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1, "no abandoned stage");
+    Ok(())
+}
+
+#[test]
+fn guarded_dsf_save_refuses_in_place_edits_and_a_changed_parent() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let parent = dir.path().join("album");
+    let moved = dir.path().join("moved-album");
+    fs::create_dir(&parent)?;
+    let path = parent.join("track.dsf");
+    let original = standard(4, b"3/12", b"1/2");
+    let incoming = standard(4, b"9/12", b"1/2");
+    let output = standard(4, b"4/12", b"1/2");
+    fs::write(&path, &original)?;
+
+    let source = LocalAudio::open(&path)?;
+    assert!(source
+        .replace_streamed(|_, stage| {
+            stage.write_all(&output)?;
+            fs::write(&path, &incoming)
+        })
+        .is_err());
+    assert_eq!(fs::read(&path)?, incoming);
+    assert_eq!(fs::read_dir(&parent)?.count(), 1);
+
+    let source = LocalAudio::open(&path)?;
+    assert!(source
+        .replace_streamed(|_, stage| {
+            stage.write_all(&output)?;
+            fs::rename(&parent, &moved)?;
+            fs::create_dir(&parent)?;
+            fs::write(&path, &original)
+        })
+        .is_err());
+    assert_eq!(fs::read(&path)?, original);
+    assert_eq!(fs::read(moved.join("track.dsf"))?, incoming);
+    assert_eq!(fs::read_dir(parent)?.count(), 1);
+    assert_eq!(
+        fs::read_dir(moved)?.count(),
+        1,
+        "old directory has no abandoned stage"
+    );
+    Ok(())
+}

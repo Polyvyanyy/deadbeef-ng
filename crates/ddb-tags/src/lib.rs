@@ -17,7 +17,9 @@ mod selection;
 mod wave_info;
 
 pub use native_header::{inspect_native_audio_header, NativeAudioHeader};
-pub use selection::{common_values, write_local_track, FieldValues};
+pub use selection::{
+    common_values, write_local_track, write_local_track_with_alias_scope, FieldValues,
+};
 
 use ddb_plugin_api::{Media, MetadataProvider, TagMap, TrackKey};
 use lofty::{
@@ -353,16 +355,30 @@ fn apply_tags(tag: &mut Tag, edits: &TagMap) -> io::Result<()> {
     Ok(())
 }
 pub fn write_path(path: &Path, edit: &Edit) -> io::Result<()> {
-    let path = fs::canonicalize(path)?;
+    write_path_with_alias_scope(path, edit, false)
+}
+
+fn write_path_with_alias_scope(input: &Path, edit: &Edit, includes_alias: bool) -> io::Result<()> {
+    let path = fs::canonicalize(input)?;
     if !fs::metadata(&path)?.is_file() {
         return Err(invalid("not a regular media file"));
     }
-    if dsf::write(&path, edit)? {
-        return Ok(());
-    }
     let mut file = fs::File::open(&path)?;
     let original = file.metadata()?;
-    if !original.is_file() || original.permissions().readonly() {
+    if !original.is_file() {
+        return Err(invalid("not a regular media file"));
+    }
+    // Classify by the descriptor, not the path suffix. Preserve the raw
+    // path for the DSF writer; canonicalization is only for the read probe.
+    if dsf::has_magic(&mut file)? {
+        if includes_alias {
+            return Err(invalid(
+                "DSF tag editing requires a direct local path, not an alias",
+            ));
+        }
+        return dsf::write(input, &original, edit);
+    }
+    if original.permissions().readonly() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "not a writable regular media file",

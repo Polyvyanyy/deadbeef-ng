@@ -1,16 +1,26 @@
 #[path = "dsf_ordinals.rs"]
 mod ordinals;
 
-use super::{invalid, item_key, Artwork, Edit, Metadata, Options, TagSource, MAX_COVER_BYTES};
-use id3::{
-    frame::{ExtendedText, Picture, PictureType},
-    Tag, TagLike, Version,
-};
-use lofty::tag::TagType;
+use super::{Edit, Metadata, Options};
+use id3::Tag;
 use std::{
     fs,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
+};
+
+#[cfg(target_os = "linux")]
+use {
+    super::{
+        guarded_audio::{LocalAudio, Stamp},
+        invalid, item_key, Artwork, TagSource, MAX_COVER_BYTES,
+    },
+    id3::{
+        frame::{ExtendedText, Picture, PictureType},
+        TagLike, Version,
+    },
+    lofty::tag::TagType,
+    std::io::Write,
 };
 
 const TAG_MAX: u64 = 64 * 1024 * 1024;
@@ -156,18 +166,36 @@ pub(crate) fn read(
     Ok(Some(metadata))
 }
 
-pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
-    let mut reader = fs::File::open(path)?;
-    let Some(dsf) = header(&mut reader)? else {
-        return Ok(false);
+pub(crate) fn has_magic(reader: &mut fs::File) -> io::Result<bool> {
+    let mut magic = [0; 4];
+    let found = match reader.read_exact(&mut magic) {
+        Ok(()) => &magic == b"DSD ",
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error),
     };
-    let old = reader.metadata()?;
-    if old.permissions().readonly() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "DSF is read-only",
-        ));
+    reader.rewind()?;
+    Ok(found)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn write(_: &Path, _: &fs::Metadata, _: &Edit) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "DSF tag editing requires guarded local file replacement",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write(path: &Path, observed: &fs::Metadata, edit: &Edit) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    let mut source = LocalAudio::open(&path)?;
+    if source.stamp() != Stamp::from(observed) {
+        return Err(io::Error::other("DSF file changed before tag editing"));
     }
+    source.ensure_writable()?;
+    let Some(dsf) = header(&mut source.file)? else {
+        return Err(io::Error::other("DSF file changed before tag editing"));
+    };
     let at = if dsf.metadata == 0 {
         dsf.end
     } else {
@@ -176,7 +204,7 @@ pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
     if at != dsf.payload_end || !matches!(edit.target, None | Some(TagSource::Id3v2)) {
         return Err(invalid("DSF can only update a trailing ID3v2 tag"));
     }
-    let raw = read_tag_bytes(&mut reader, &dsf)?;
+    let raw = read_tag_bytes(&mut source.file, &dsf)?;
     let mut tag = decode_tag(&raw)?;
     let mut ordinal = ordinals::Changes::default();
     let mut other = Vec::new();
@@ -202,7 +230,7 @@ pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
         let plan = ordinal.plan(original, &tag)?;
         if other.is_empty() && edit.artwork.is_none() {
             if !plan.changed() {
-                return Ok(true);
+                return source.verify_name();
             }
             // Ordinary ordinal-only edits keep the original ID3 version and
             // every unrelated raw frame/padding byte, not just parsed values.
@@ -215,32 +243,23 @@ pub(crate) fn write(path: &Path, edit: &Edit) -> io::Result<bool> {
     if bytes.len() as u64 > TAG_MAX {
         return Err(invalid("DSF ID3 metadata exceeds size limit"));
     }
-    reader.rewind()?;
-    let mut temp = tempfile::NamedTempFile::new_in(
-        path.parent()
-            .ok_or_else(|| invalid("missing media directory"))?,
-    )?;
-    if io::copy(&mut reader.take(at), &mut temp)? != at {
-        return Err(invalid_dsf("DSF changed during tag update"));
-    }
-    temp.write_all(&bytes)?;
-    temp.seek(SeekFrom::Start(12))?;
-    temp.write_all(
-        &at.checked_add(bytes.len() as u64)
-            .ok_or_else(|| invalid_dsf("DSF file size overflow"))?
-            .to_le_bytes(),
-    )?;
-    temp.write_all(&at.to_le_bytes())?;
-    temp.as_file().set_permissions(old.permissions())?;
-    temp.as_file().sync_all()?;
-    let current = fs::metadata(path)?;
-    if current.len() != old.len() || current.modified()? != old.modified()? {
-        return Err(io::Error::other("DSF changed during tag update"));
-    }
-    temp.persist(path)?;
-    Ok(true)
+    source.replace_streamed(|reader, staged| {
+        reader.rewind()?;
+        if io::copy(&mut reader.take(at), staged)? != at {
+            return Err(invalid_dsf("DSF changed during tag update"));
+        }
+        staged.write_all(&bytes)?;
+        staged.seek(SeekFrom::Start(12))?;
+        staged.write_all(
+            &at.checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid_dsf("DSF file size overflow"))?
+                .to_le_bytes(),
+        )?;
+        staged.write_all(&at.to_le_bytes())
+    })
 }
 
+#[cfg(target_os = "linux")]
 fn rewrite_tag(
     tag: &mut Tag,
     fields: &[(&str, &[String])],
@@ -300,11 +319,11 @@ fn rewrite_tag(
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "dsf_ordinal_tests.rs"]
 mod ordinal_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::TagMap;
