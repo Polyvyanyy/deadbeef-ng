@@ -299,7 +299,7 @@ pub fn run_with_desktop_settings(
             } else {
                 model.replace_named(Arc::from([]), "");
             }
-            model.reflect_playhead(&state.playhead);
+            model.reflect_playback(&state.playhead, &state.queue);
             let text = chrome::playback_status(&state.playhead);
             if status.label() != text {
                 status.set_label(&text);

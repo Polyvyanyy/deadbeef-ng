@@ -3,6 +3,9 @@ use ddb_plugin_api::{Entry, EntryId, PlaylistId};
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
+    fmt::Write,
+    rc::Rc,
     sync::{Arc, OnceLock},
 };
 
@@ -31,6 +34,50 @@ impl PlaybackMarker {
     }
 }
 
+const MAX_QUEUE_LABEL_BYTES: usize = 1024;
+const QUEUE_LABEL_OVERFLOW: &str = ",…";
+
+#[derive(Default)]
+struct QueueMarkers {
+    entries: Arc<[EntryId]>,
+    labels: HashMap<EntryId, Rc<str>>,
+}
+
+impl QueueMarkers {
+    fn reflect(&mut self, entries: &Arc<[EntryId]>) -> bool {
+        if Arc::ptr_eq(&self.entries, entries) || self.entries == *entries {
+            return false;
+        }
+        let mut labels = HashMap::<_, String>::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let text = labels.entry(*entry).or_insert_with(|| "(".into());
+            // Keep the legacy 1024-byte formatter's bound even when a queue
+            // was populated through a route other than the row menu.
+            if text.ends_with('…') {
+                continue;
+            }
+            let before = text.len();
+            if before > 1 {
+                text.push(',');
+            }
+            let _ = write!(text, "{}", index + 1);
+            if text.len() > MAX_QUEUE_LABEL_BYTES - QUEUE_LABEL_OVERFLOW.len() - 1 {
+                text.truncate(before);
+                text.push_str(QUEUE_LABEL_OVERFLOW);
+            }
+        }
+        self.entries = entries.clone();
+        self.labels = labels
+            .into_iter()
+            .map(|(id, mut label)| {
+                label.push(')');
+                (id, label.into())
+            })
+            .collect();
+        true
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -39,6 +86,7 @@ mod imp {
         pub(super) source: RefCell<PlaylistSnapshot>,
         pub materialized: Cell<u64>,
         pub(super) playback: Cell<Option<(EntryId, PlaybackMarker)>>,
+        pub(super) queue: RefCell<QueueMarkers>,
     }
 
     #[glib::object_subclass]
@@ -136,6 +184,21 @@ impl PlaylistModel {
 
     /// Update only the current row decorations, not the playlist projection.
     pub fn reflect_playhead(&self, head: &Playhead) {
+        if self.update_playhead(head) {
+            self.emit_by_name::<()>("playback-changed", &[]);
+        }
+    }
+
+    /// Reflect one coherent playhead and queue snapshot.
+    pub fn reflect_playback(&self, head: &Playhead, queue: &Arc<[EntryId]>) {
+        let markers_changed = self.imp().queue.borrow_mut().reflect(queue);
+        let playback_changed = self.update_playhead(head);
+        if markers_changed || playback_changed {
+            self.emit_by_name::<()>("playback-changed", &[]);
+        }
+    }
+
+    fn update_playhead(&self, head: &Playhead) -> bool {
         let marker = match head.status {
             PlaybackStatus::Stopped => None,
             PlaybackStatus::Buffering => Some(PlaybackMarker::Buffering),
@@ -143,13 +206,22 @@ impl PlaylistModel {
             PlaybackStatus::Paused => Some(PlaybackMarker::Paused),
         };
         let next = head.entry.zip(marker);
-        if self.imp().playback.replace(next) != next {
-            self.emit_by_name::<()>("playback-changed", &[]);
-        }
+        self.imp().playback.replace(next) != next
     }
 
-    pub(crate) fn playback_marker(&self) -> Option<(EntryId, PlaybackMarker)> {
-        self.imp().playback.get()
+    pub(crate) fn row_marker(&self, entry: EntryId) -> (Option<PlaybackMarker>, Option<Rc<str>>) {
+        let marker = self
+            .imp()
+            .playback
+            .get()
+            .filter(|(id, _)| *id == entry)
+            .map(|(_, marker)| marker);
+        let queue = if marker.is_none() {
+            self.imp().queue.borrow().labels.get(&entry).cloned()
+        } else {
+            None
+        };
+        (marker, queue)
     }
 
     pub(crate) fn connect_playback_changed(
@@ -166,5 +238,33 @@ impl PlaylistModel {
 
     pub fn materialized(&self) -> u64 {
         self.imp().materialized.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_markers_follow_exact_occurrences_and_keep_bounded_text() {
+        let (a, b, c) = (EntryId(1), EntryId(2), EntryId(3));
+        let mut markers = QueueMarkers::default();
+        assert!(markers.reflect(&Arc::from([a, b, a])));
+        assert_eq!(markers.labels.get(&a).map(Rc::as_ref), Some("(1,3)"));
+        assert_eq!(markers.labels.get(&b).map(Rc::as_ref), Some("(2)"));
+        assert!(!markers.labels.contains_key(&c));
+        let before = markers.labels[&a].clone();
+        assert!(!markers.reflect(&Arc::from([a, b, a])));
+        assert!(Rc::ptr_eq(&markers.labels[&a], &before));
+
+        assert!(markers.reflect(&Arc::from([a; 100])));
+        assert!(markers.labels[&a].ends_with(",99,100)"));
+        assert!(!markers.labels.contains_key(&b));
+        assert!(markers.reflect(&Arc::from([a; 1000])));
+        assert!(markers.labels[&a].ends_with(",…)"));
+        assert!(markers.labels[&a].len() <= MAX_QUEUE_LABEL_BYTES);
+
+        assert!(markers.reflect(&Arc::from([])));
+        assert!(markers.labels.is_empty());
     }
 }

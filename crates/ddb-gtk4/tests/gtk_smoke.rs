@@ -87,6 +87,19 @@ fn markers(widget: &gtk::Widget, name: &str) -> usize {
     })
 }
 
+fn has_queue_marker(widget: &gtk::Widget, title: &str, positions: &str) -> bool {
+    count_matching(widget, &|row| {
+        row.has_css_class("ddb-track-cells")
+            && has_label(row, title)
+            && count_matching(row, &|marker| {
+                marker.has_css_class("ddb-queue-marker")
+                    && marker
+                        .downcast_ref::<gtk::Label>()
+                        .is_some_and(|label| label.label() == positions)
+            }) == 1
+    }) == 1
+}
+
 #[test]
 fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     if std::env::var_os("DDB_TEST_GTK").is_none() {
@@ -144,6 +157,14 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
         }) == 1
     };
     let before_play = pane.materialized_rows();
+    let queue: Arc<[EntryId]> = Arc::from([EntryId(8), EntryId(9), EntryId(8)]);
+    source.reflect_playback(&Playhead::default(), &queue);
+    await_gtk(|| {
+        has_queue_marker(&view, "First by A", "(1,3)")
+            && has_queue_marker(&view, "Second by B", "(2)")
+    });
+    assert_eq!(marker_count(), 0, "the queue does not make a track current");
+    assert_eq!(pane.materialized_rows(), before_play);
     let mut head = Playhead {
         entry: Some(EntryId(9)),
         status: PlaybackStatus::Playing,
@@ -151,10 +172,13 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     };
     source.reflect_playhead(&head);
     await_gtk(|| markers(&view, "media-playback-start-symbolic") == 1 && marker_count() == 1);
+    assert!(has_queue_marker(&view, "First by A", "(1,3)"));
+    assert!(!has_queue_marker(&view, "Second by B", "(2)"));
     head.position_frames = 8_000;
     head.status = PlaybackStatus::Paused;
     source.reflect_playhead(&head);
     await_gtk(|| markers(&view, "media-playback-pause-symbolic") == 1 && marker_count() == 1);
+    assert!(!has_queue_marker(&view, "Second by B", "(2)"));
     assert_eq!(
         pane.materialized_rows(),
         before_play,
@@ -162,11 +186,23 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     );
     source.replace_named(vec![row(20, "A", "Elsewhere", "Elsewhere")].into(), "Other");
     await_gtk(|| has_label(&view, "Elsewhere by A") && marker_count() == 0);
+    assert!(!has_queue_marker(&view, "Elsewhere by A", "(1,3)"));
     source.replace_named(first_tab, "Small");
-    await_gtk(|| expected_current() && markers(&view, "media-playback-pause-symbolic") == 1);
+    await_gtk(|| {
+        expected_current()
+            && markers(&view, "media-playback-pause-symbolic") == 1
+            && has_queue_marker(&view, "First by A", "(1,3)")
+    });
     head.status = PlaybackStatus::Stopped;
     source.reflect_playhead(&head);
-    await_gtk(|| markers(&view, "media-playback-pause-symbolic") == 0 && marker_count() == 0);
+    await_gtk(|| marker_count() == 0 && has_queue_marker(&view, "Second by B", "(2)"));
+    let before_queue_edit = pane.materialized_rows();
+    source.reflect_playback(&head, &Arc::from([EntryId(9)]));
+    await_gtk(|| has_queue_marker(&view, "Second by B", "(1)"));
+    assert!(!has_queue_marker(&view, "First by A", "(1,3)"));
+    source.reflect_playback(&head, &Arc::from([]));
+    await_gtk(|| !has_queue_marker(&view, "Second by B", "(1)"));
+    assert_eq!(pane.materialized_rows(), before_queue_edit);
 
     pane.view.emit_by_name::<()>("activate", &[&0_u32]); // section is not playable
     assert!(activations.borrow().is_empty());

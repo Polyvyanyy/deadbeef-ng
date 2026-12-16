@@ -56,7 +56,7 @@ pub struct Column {
     pub format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_format: Option<String>,
-    /// This column displays a playback icon instead of evaluating a title format.
+    /// This column displays the playback state or queue positions.
     #[serde(default)]
     pub playback_marker: bool,
     #[serde(default)]
@@ -924,11 +924,12 @@ fn repaint_palette_text(
     }
 }
 
-fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
+fn column_label(column: &Column) -> gtk::Label {
     let chars = if let Some(width) = column.width_chars {
         i32::from(width)
     } else {
         match column.title.as_str() {
+            _ if column.is_playback_marker() => 6,
             "♪" => 3,
             "Track" => 6,
             "Artist / Album" => 23,
@@ -937,7 +938,7 @@ fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
             _ => 14,
         }
     };
-    let label = gtk::Label::builder()
+    gtk::Label::builder()
         .xalign(match column.alignment() {
             Alignment::Left => 0.0,
             Alignment::Right => 1.0,
@@ -947,16 +948,32 @@ fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
         .width_chars(chars)
         .max_width_chars(chars)
         .hexpand(column.expand)
+        .build()
+}
+
+fn playback_cell(column: &Column) -> gtk::Box {
+    let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    cell.add_css_class("ddb-playback-cell");
+    let icon = gtk::Image::builder()
+        .pixel_size(16)
+        .hexpand(true)
+        .halign(gtk::Align::Center)
         .build();
-    sizes.add_widget(&label);
-    label
+    icon.add_css_class("ddb-playback-marker");
+    let label = column_label(column);
+    label.add_css_class("ddb-queue-marker");
+    label.set_hexpand(true);
+    label.set_visible(false);
+    cell.append(&icon);
+    cell.append(&label);
+    cell
 }
 
 #[derive(Default)]
 struct BoundRows(BTreeMap<usize, (EntryId, glib::WeakRef<gtk::Box>)>);
 
 impl BoundRows {
-    fn paint(cells: &gtk::Box, marker: Option<PlaybackMarker>) {
+    fn paint(cells: &gtk::Box, marker: Option<PlaybackMarker>, queue: Option<&str>) {
         if marker.is_some() {
             cells.add_css_class("ddb-current-track");
         } else {
@@ -965,25 +982,35 @@ impl BoundRows {
         let mut child = cells.first_child();
         while let Some(widget) = child.take() {
             child = widget.next_sibling();
-            if let Some(icon) = widget.downcast_ref::<gtk::Image>() {
+            if !widget.has_css_class("ddb-playback-cell") {
+                continue;
+            }
+            if let Some(icon) = widget.first_child().and_downcast::<gtk::Image>() {
                 let (name, label) = marker.map(PlaybackMarker::icon).unzip();
-                icon.set_icon_name(name);
-                icon.set_tooltip_text(label);
+                if icon.icon_name().as_deref() != name {
+                    icon.set_icon_name(name);
+                    icon.set_tooltip_text(label);
+                }
+                icon.set_visible(queue.is_none());
+            }
+            if let Some(label) = widget.last_child().and_downcast::<gtk::Label>() {
+                let text = queue.unwrap_or_default();
+                if label.label() != text {
+                    label.set_label(text);
+                    label.set_tooltip_text(queue);
+                }
+                label.set_visible(queue.is_some());
             }
         }
     }
 
-    fn refresh(&mut self, playback: Option<(EntryId, PlaybackMarker)>) {
+    fn refresh(&mut self, source: &PlaylistModel) {
         self.0.retain(|_, (id, cells)| {
             let Some(cells) = cells.upgrade() else {
                 return false;
             };
-            Self::paint(
-                &cells,
-                playback
-                    .filter(|(active, _)| *id == *active)
-                    .map(|(_, marker)| marker),
-            );
+            let (playback, queue) = source.row_marker(*id);
+            Self::paint(&cells, playback, queue.as_deref());
             true
         });
     }
@@ -1404,7 +1431,8 @@ fn make_columns(
         .map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
         .collect();
     for (column, size) in columns.iter().zip(&sizes) {
-        let label = column_label(column, size);
+        let label = column_label(column);
+        size.add_widget(&label);
         label.set_label(&column.title);
         label.add_css_class("heading");
         header.append(&label);
@@ -1446,12 +1474,13 @@ fn make_columns(
         });
         for (column, size) in columns.iter().zip(&sizes) {
             if column.is_playback_marker() {
-                let icon = gtk::Image::builder().pixel_size(16).build();
-                icon.add_css_class("ddb-playback-marker");
-                size.add_widget(&icon);
-                cells.append(&icon);
+                let cell = playback_cell(column);
+                size.add_widget(&cell);
+                cells.append(&cell);
             } else {
-                cells.append(&column_label(column, size));
+                let label = column_label(column);
+                size.add_widget(&label);
+                cells.append(&label);
             }
         }
         row_context(
@@ -1537,13 +1566,8 @@ fn make_columns(
                     .borrow_mut()
                     .0
                     .insert(stack.as_ptr() as usize, (entry.id, cells.downgrade()));
-                BoundRows::paint(
-                    &cells,
-                    source
-                        .playback_marker()
-                        .filter(|(id, _)| *id == entry.id)
-                        .map(|(_, marker)| marker),
-                );
+                let (playback, queue) = source.row_marker(entry.id);
+                BoundRows::paint(&cells, playback, queue.as_deref());
                 if let Some(palette_items) = &palette_for_bind {
                     palette_items
                         .borrow_mut()
@@ -1566,7 +1590,7 @@ fn make_columns(
                 palette_items.borrow_mut().remove(&key);
             }
             if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
-                BoundRows::paint(&cells, None);
+                BoundRows::paint(&cells, None, None);
                 if let Some(popup) = cells.last_child().and_downcast::<gtk::Popover>() {
                     popup.popdown();
                 }
@@ -2289,7 +2313,7 @@ impl PlaylistPane {
             }
         });
         let playback = source.connect_playback_changed(move |source| {
-            bound.borrow_mut().refresh(source.playback_marker());
+            bound.borrow_mut().refresh(source);
         });
         live.connected.replace(vec![subscription, playback]);
         let request = live.clone();
