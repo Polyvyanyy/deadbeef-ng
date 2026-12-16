@@ -19,6 +19,10 @@ impl PaletteColor {
         Self([red, green, blue, u8::MAX])
     }
 
+    pub(crate) const fn is_opaque(self) -> bool {
+        self.0[3] == u8::MAX
+    }
+
     /// Accept only fixed-width hex, or no override for a blank value.
     /// Alpha is decoded, but not permitted in the selected-row text pair.
     pub fn parse_optional(text: &str) -> Result<Option<Self>, SelectionPaletteError> {
@@ -127,6 +131,9 @@ pub enum SelectionPaletteError {
     LowContrastBars,
     TransparentVisualization,
     LowContrastVisualization,
+    IncompleteTabs,
+    TransparentTabs,
+    LowContrastTabs,
 }
 
 impl fmt::Display for SelectionPaletteError {
@@ -144,6 +151,9 @@ impl fmt::Display for SelectionPaletteError {
             Self::LowContrastBars => "Bar fill and track need at least 3:1 contrast.",
             Self::TransparentVisualization => "Visualization colors must be opaque.",
             Self::LowContrastVisualization => "Custom visualization base and background need at least 3:1 contrast.",
+            Self::IncompleteTabs => "Choose both tab backgrounds and both tab text colors, or use the GTK theme.",
+            Self::TransparentTabs => "Tab colors must be opaque.",
+            Self::LowContrastTabs => "Tab text needs at least 4.5:1 contrast against its background.",
         })
     }
 }

@@ -3,6 +3,7 @@ pub use crate::appearance::palette::{
     PlaylistSelectionPalette, SelectionColors, SelectionPaletteError, VisualizationColor,
     VisualizationPalette,
 };
+pub use crate::appearance::tabs_palette::{PlaylistTabColors, PlaylistTabsPalette};
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::{
     device_profiles::{DeviceProfile, PeqProfile},
@@ -695,6 +696,7 @@ pub struct AppearanceSettings {
     pub row_palette: PlaylistRowsPalette,
     pub bar_palette: PlaybackBarsPalette,
     pub visualization_palette: VisualizationPalette,
+    pub tab_palette: PlaylistTabsPalette,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

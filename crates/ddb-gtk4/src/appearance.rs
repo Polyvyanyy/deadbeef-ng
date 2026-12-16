@@ -7,6 +7,9 @@ use gtk::prelude::*;
 
 #[path = "appearance_palette.rs"]
 pub(crate) mod palette;
+#[path = "appearance_tabs.rs"]
+pub(crate) mod tabs_palette;
+use tabs_palette::{attach_tab_palette, TabPaletteEditor};
 use palette::{
     attach_bars, BarsSurface, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
     PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
@@ -33,6 +36,7 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
         root.add_css_class("ddb-alternating");
     }
     attach_bars(root, settings.bar_palette, BarsSurface::Transport);
+    attach_tab_palette(root, settings.tab_palette);
     if matches!(settings.selection_palette, PlaylistSelectionPalette::Custom(_))
         || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
     {
@@ -54,6 +58,7 @@ pub(crate) struct AppearancePage {
     rows_palette: RowsPaletteEditor,
     bars_palette: BarsPaletteEditor,
     visualization: VisualizationPaletteEditor,
+    tab_palette: TabPaletteEditor,
 }
 
 impl AppearancePage {
@@ -94,6 +99,9 @@ impl AppearancePage {
         let visualization = VisualizationPaletteEditor::new(saved.visualization_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         widget.append(&visualization.widget);
+        let tab_palette = TabPaletteEditor::new(saved.tab_palette);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        widget.append(&tab_palette.widget);
         Self {
             widget,
             density,
@@ -102,6 +110,7 @@ impl AppearancePage {
             rows_palette,
             bars_palette,
             visualization,
+            tab_palette,
         }
     }
 
@@ -116,6 +125,7 @@ impl AppearancePage {
             row_palette: self.rows_palette.value()?,
             bar_palette: self.bars_palette.value()?,
             visualization_palette: self.visualization.value()?,
+            tab_palette: self.tab_palette.value()?,
         })
     }
 
@@ -133,6 +143,7 @@ impl AppearancePage {
             self.bars_palette.warning.set_visible(false);
         }
         self.visualization.acknowledge(saved.visualization_palette);
+        self.tab_palette.acknowledge(saved.tab_palette);
     }
 }
 

@@ -207,6 +207,8 @@ pub fn run_with_desktop_settings(
         let events = player.subscribe(64);
         let mut version = None;
         let mut previous_tabs = Vec::new();
+        let mut playing_tab = appearance.tab_palette.has_playing_color()
+            .then(appearance::tabs_palette::PlayingTab::default);
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let Some(window) = weak_window.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -269,6 +271,25 @@ pub fn run_with_desktop_settings(
                     .into_iter()
                     .map(|(id, label, active)| (id, label.to_owned(), active))
                     .collect();
+            }
+            if let Some(playing_tab) = &mut playing_tab {
+                let before = playing_tab.current();
+                let owner = playing_tab.refresh(&state);
+                if !same || before != owner {
+                    // Keep existing buttons and their focus when only playback
+                    // changes. The marker does not activate or select any tab.
+                    let mut next = tabs.first_child();
+                    for (id, _, _) in &previous_tabs {
+                        let Some(tab) = next.take() else { break };
+                        next = tab.next_sibling();
+                        let class = appearance::tabs_palette::PLAYING_TAB_CLASS;
+                        if owner == Some(*id) {
+                            tab.add_css_class(class);
+                        } else {
+                            tab.remove_css_class(class);
+                        }
+                    }
+                }
             }
             if let Some(tab) = state.tabs.iter().find(|t| Some(t.id) == state.active) {
                 model.replace_tab(tab);

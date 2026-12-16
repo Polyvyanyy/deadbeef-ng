@@ -532,6 +532,7 @@ pub fn tabs() -> (gtk::Box, gtk::Box) {
         .build();
     bar.append(&scroll);
     let add = icon_button("list-add-symbolic", "New playlist");
+    add.add_css_class(crate::appearance::tabs_palette::ADD_TAB_CLASS);
     add.set_action_name(Some("win.new-playlist"));
     bar.append(&add);
     (bar, tabs)
