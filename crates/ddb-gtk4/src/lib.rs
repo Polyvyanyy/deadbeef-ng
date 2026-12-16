@@ -7,6 +7,7 @@ mod appearance;
 mod artwork;
 mod bookmarks;
 mod chrome;
+mod classic_chrome;
 mod column_editor;
 mod converter;
 mod cue_reload;
@@ -193,6 +194,7 @@ pub fn run_with_desktop_settings(
         status_bar.append(&signal_path.button);
         status_bar.append(&notice);
         panel.append(&status_bar);
+        classic_chrome::install(&window, &status_bar, &notice, files.clone());
         chrome::track_totals(&model, &totals);
         let player = control.clone();
         let stop = stop.clone();

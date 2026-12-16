@@ -289,9 +289,11 @@ pub fn menu(
     section(
         &view,
         &[
+            ("Status Bar", "win.toggle-status-bar"),
             ("Group playlist", "win.group-playlist"),
             ("Design Mode", "win.design-mode"),
             ("Last Played…", "win.last-played"),
+            ("Log…", "win.view-log"),
         ],
     );
     if window.lookup_action("equalizer").is_some() {
