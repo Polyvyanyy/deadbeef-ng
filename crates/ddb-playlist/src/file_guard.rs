@@ -257,3 +257,30 @@ impl StagedPlaylist {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_rechecks_named_file_and_new_names_never_clobber() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("a.m3u8");
+        fs::write(&target, b"/tmp/a.flac\n")?;
+        let staged =
+            GuardedPlaylistDestination::capture(&target, false)?.stage(b"/tmp/b.flac\n")?;
+        let incoming = dir.path().join("incoming");
+        fs::write(&incoming, b"/tmp/a.flac\n")?;
+        fs::rename(&incoming, &target)?;
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(&target)?, b"/tmp/a.flac\n");
+
+        let fresh = dir.path().join("fresh.json");
+        let staged = GuardedPlaylistDestination::capture(&fresh, true)?.stage(b"future JSON")?;
+        fs::write(&fresh, b"appeared after staging")?;
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(&fresh)?, b"appeared after staging");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+}

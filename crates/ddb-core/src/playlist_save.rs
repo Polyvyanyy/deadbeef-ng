@@ -333,3 +333,163 @@ fn checked_path(path: &Path) -> io::Result<PathBuf> {
     // all components and refuses parent traversal.
     std::path::absolute(path)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs as unix_fs};
+
+    fn insert(player: &Player, tab: PlaylistId, name: &str) -> io::Result<()> {
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track(name)],
+        })
+    }
+
+    fn seed(path: &Path, name: &str) -> io::Result<()> {
+        ddb_playlist::save(path, &[ddb_playlist::uri_track(name)], false, false)
+    }
+
+    fn conflict(error: &io::Error) -> &PlaylistSaveConflict {
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref())
+            .expect("typed playlist conflict")
+    }
+
+    #[test]
+    fn ordinary_save_refuses_external_bytes_and_stays_bound_across_restart() -> io::Result<()> {
+        for ext in ["json", "m3u8"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(format!("bound.{ext}"));
+            let session = dir.path().join("session.json");
+            seed(&path, "/synthetic/a.flac")?;
+            let player = Player::new();
+            let tab = player.open_playlist(&path)?;
+            insert(&player, tab, "/synthetic/b.flac")?;
+            assert!(player.playlist_dirty(tab)?);
+            player.save_session(&session)?;
+
+            // Independent atomic save publishes a distinct existing file.
+            seed(&path, "/synthetic/c.flac")?;
+            let external = fs::read(&path)?;
+            let (_, current_version) = ddb_playlist::load_guarded(&path)?;
+            for current in [player, Player::load_session(&session)?] {
+                let before = current.snapshot();
+                for destination in [None, Some(path.as_path())] {
+                    let error = current
+                        .save_playlist_checked(
+                            tab,
+                            before.tabs[0].revision,
+                            Some(&path),
+                            destination,
+                            false,
+                            false,
+                        )
+                        .unwrap_err();
+                    assert_eq!(conflict(&error).path(), path);
+                    assert_eq!(current.snapshot(), before);
+                    assert!(current.playlist_dirty(tab)?);
+                    assert_eq!(fs::read(&path)?, external);
+                    assert_eq!(ddb_playlist::load_guarded(&path)?.1, current_version);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_bytes_new_inode_refused_and_conflict_copy_is_scoped_and_no_clobber() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bound.json");
+        seed(&path, "/synthetic/a.flac")?;
+        let original = fs::read(&path)?;
+        let player = Player::new();
+        let tab = player.open_playlist(&path)?;
+        insert(&player, tab, "/synthetic/b.flac")?;
+        let other_name = dir.path().join("independent.json");
+        fs::write(&other_name, &original)?;
+        fs::rename(other_name, &path)?;
+        let error = player.save_playlist(tab, None, false, false).unwrap_err();
+        let review = conflict(&error).review().clone();
+        assert_eq!(fs::read(&path)?, original);
+
+        let already_exists = dir.path().join("already.json");
+        fs::write(&already_exists, b"keep")?;
+        assert!(player
+            .save_conflicted_playlist_copy(&review, &already_exists)
+            .is_err());
+        assert_eq!(fs::read(already_exists)?, b"keep");
+        let invalid_format = dir.path().join("wrong.m3u8");
+        assert!(player
+            .save_conflicted_playlist_copy(&review, &invalid_format)
+            .is_err());
+        assert!(!invalid_format.exists());
+
+        let fresh = dir.path().join("copy.json");
+        player.save_conflicted_playlist_copy(&review, &fresh)?;
+        assert_eq!(player.playlist_path(tab), Some(fresh.clone()));
+        assert!(!player.playlist_dirty(tab)?);
+        assert_eq!(ddb_playlist::load(&fresh)?.len(), 2);
+        assert_eq!(fs::read(&path)?, original);
+        let again = dir.path().join("stale-copy.json");
+        assert!(player
+            .save_conflicted_playlist_copy(&review, &again)
+            .is_err());
+        assert!(!again.exists());
+
+        player.apply(Command::Undo)?;
+        assert!(player.playlist_dirty(tab)?);
+        assert_eq!(player.playlist_path(tab), Some(fresh.clone()));
+        player.apply(Command::Redo)?;
+        assert!(!player.playlist_dirty(tab)?);
+        let session = dir.path().join("session.json");
+        player.save_session(&session)?;
+        let player = Player::load_session(&session)?;
+        insert(&player, tab, "/synthetic/c.flac")?;
+        player.save_playlist(tab, None, false, false)?;
+        assert!(!player.playlist_dirty(tab)?);
+        assert_eq!(ddb_playlist::load(&fresh)?.len(), 3);
+        assert_eq!(fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn no_legacy_rebaseline_or_symlink_redirect() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bound.json");
+        seed(&path, "/synthetic/a.flac")?;
+        let player = Player::new();
+        let tab = player.open_playlist(&path)?;
+        let legacy_path = dir.path().join("old-session.json");
+        player.save_session(&legacy_path)?;
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&legacy_path)?)?;
+        legacy["tabs"][0]["origin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("file_version");
+        fs::write(&legacy_path, serde_json::to_vec(&legacy)?)?;
+        let legacy = Player::load_session(&legacy_path)?;
+        let error = legacy.save_playlist(tab, None, false, false).unwrap_err();
+        assert!(conflict(&error).reason().contains("unavailable"));
+
+        let unrelated = dir.path().join("unrelated.json");
+        seed(&unrelated, "/synthetic/do-not-overwrite.flac")?;
+        let original = fs::read(&unrelated)?;
+        fs::remove_file(&path)?;
+        unix_fs::symlink(&unrelated, &path)?;
+        let error = player
+            .save_playlist(tab, Some(&path), false, false)
+            .unwrap_err();
+        assert_eq!(conflict(&error).path(), path);
+        let alias = dir.path().join("alias.json");
+        unix_fs::symlink(&unrelated, &alias)?;
+        assert!(player
+            .save_playlist(tab, Some(&alias), false, false)
+            .is_err());
+        assert_eq!(fs::read(unrelated)?, original);
+        assert!(fs::symlink_metadata(path)?.file_type().is_symlink());
+        Ok(())
+    }
+}
