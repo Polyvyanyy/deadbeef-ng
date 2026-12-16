@@ -1381,6 +1381,7 @@ mod gtk_settings {
         next_widening: bool,
         next_pcm_format: bool,
         replaygain_note: Option<&'static str>,
+        dither_note: Option<&'static str>,
         pcm_format_unavailable: bool,
         #[cfg(feature = "dsd")]
         next_dsd_fir: bool,
@@ -1436,6 +1437,9 @@ mod gtk_settings {
                 append("The output settings were saved, but Apply Saved Output is unavailable. The running output was not switched.");
             }
             if let Some(note) = self.replaygain_note {
+                append(note);
+            }
+            if let Some(note) = self.dither_note {
                 append(note);
             }
             if self.resume {
@@ -2681,6 +2685,7 @@ mod gtk_settings {
                 None
             };
             let live_replaygain = owner.is_some_and(|owner| owner.accepts_global_replaygain());
+            let live_dither = owner.is_some_and(|owner| owner.accepts_dither());
             let scoped_profile = |context: &LiveContext| {
                 let mut scoped = owner.map_or_else(
                     || context.clone(),
@@ -2690,6 +2695,9 @@ mod gtk_settings {
                 // matching stream, not part of the running endpoint identity.
                 if live_replaygain || owner.is_some_and(|owner| owner.profile.is_exact_profile()) {
                     scoped.replaygain = ReplayPreferences::load(&Preferences::default());
+                }
+                if live_dither {
+                    scoped.dither = ddb_audio::DitherMode::Off;
                 }
                 scoped
             };
@@ -2875,6 +2883,33 @@ mod gtk_settings {
                         "Global ReplayGain saved. The selected device profile retains its own settings.",
                     ),
                     _ => Some("Global ReplayGain saved, but it is not live for the current output."),
+                };
+            }
+            use crate::playback::pending_dither::Publication as DitherPublication;
+            let dither_changed = prior_context.as_ref().map(|context| context.dither)
+                != saved_context.as_ref().map(|context| context.dither);
+            let dither_delivery =
+                self.output_handoff
+                    .as_ref()
+                    .zip(owner_ref)
+                    .and_then(|(handoff, owner)| {
+                        owner.accepts_dither().then(|| {
+                            let desired = saved_context
+                                .as_ref()
+                                .filter(|context| compatible && context.dsd == DsdMode::Auto)
+                                .map(|context| context.dither);
+                            (desired.is_some(), handoff.publish_dither(owner, desired))
+                        })
+                    });
+            if dither_changed {
+                effects.dither_note = match dither_delivery {
+                    Some((true, Ok(DitherPublication::Deferred))) => Some(
+                        "Dither applies to the next eligible new local PCM stream. The current stream is unchanged.",
+                    ),
+                    Some((true, Ok(DitherPublication::Current))) => Some(
+                        "The saved Dither setting is already current.",
+                    ),
+                    _ => Some("Dither was saved, but is not live for the current output."),
                 };
             }
             #[cfg(feature = "dsd")]

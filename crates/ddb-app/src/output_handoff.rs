@@ -131,6 +131,14 @@ impl OutputHandoff {
         self.publisher.publish_replaygain(owner, target)
     }
 
+    pub(crate) fn publish_dither(
+        &self,
+        owner: &Arc<CurrentRoute>,
+        target: Option<ddb_audio::DitherMode>,
+    ) -> io::Result<crate::playback::pending_dither::Publication> {
+        self.publisher.publish_dither(owner, target)
+    }
+
     /// Run before a potentially relevant preferences commit. Neither an
     /// in-flight old preparation nor an old saved ticket may cross the write.
     pub(crate) fn invalidate(&self) -> io::Result<()> {
