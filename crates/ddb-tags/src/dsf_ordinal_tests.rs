@@ -265,11 +265,14 @@ fn guarded_dsf_save_refuses_equal_metadata_replacement_and_cleans_its_stage() ->
     fs::File::open(&external)?.set_modified(time)?;
     let before = fs::metadata(&path)?;
     let source = LocalAudio::open(&path)?;
-    let outcome = source.replace_streamed(|_, stage| {
-        stage.write_all(&standard(4, b"4/12", b"1/2"))?;
-        // Ordinary out-of-band edit, wholly inside the synthetic fixture.
-        fs::rename(&external, &path)
-    });
+    let outcome = source.replace_streamed_checked(
+        |_, stage| {
+            stage.write_all(&standard(4, b"4/12", b"1/2"))?;
+            // Ordinary out-of-band edit, wholly inside the synthetic fixture.
+            fs::rename(&external, &path)
+        },
+        || Ok(()),
+    );
     let after = fs::metadata(&path)?;
     assert_eq!(before.len(), after.len());
     assert_eq!(before.modified()?, after.modified()?);
@@ -294,22 +297,28 @@ fn guarded_dsf_save_refuses_in_place_edits_and_a_changed_parent() -> io::Result<
 
     let source = LocalAudio::open(&path)?;
     assert!(source
-        .replace_streamed(|_, stage| {
-            stage.write_all(&output)?;
-            fs::write(&path, &incoming)
-        })
+        .replace_streamed_checked(
+            |_, stage| {
+                stage.write_all(&output)?;
+                fs::write(&path, &incoming)
+            },
+            || Ok(())
+        )
         .is_err());
     assert_eq!(fs::read(&path)?, incoming);
     assert_eq!(fs::read_dir(&parent)?.count(), 1);
 
     let source = LocalAudio::open(&path)?;
     assert!(source
-        .replace_streamed(|_, stage| {
-            stage.write_all(&output)?;
-            fs::rename(&parent, &moved)?;
-            fs::create_dir(&parent)?;
-            fs::write(&path, &original)
-        })
+        .replace_streamed_checked(
+            |_, stage| {
+                stage.write_all(&output)?;
+                fs::rename(&parent, &moved)?;
+                fs::create_dir(&parent)?;
+                fs::write(&path, &original)
+            },
+            || Ok(())
+        )
         .is_err());
     assert_eq!(fs::read(&path)?, original);
     assert_eq!(fs::read(moved.join("track.dsf"))?, incoming);
