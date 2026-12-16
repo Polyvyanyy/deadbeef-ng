@@ -155,7 +155,7 @@ pub fn run_with_desktop_settings(
             if files.can_relocate_local() {
                 relocate::install(&window, files.clone());
             }
-            let equalizer = equalizer::install(&window, files.clone(), appearance.bar_palette);
+            let equalizer = equalizer::install(&window, files.clone(), appearance_runtime.bars());
             preferences::install(
                 &window,
                 files.clone(),

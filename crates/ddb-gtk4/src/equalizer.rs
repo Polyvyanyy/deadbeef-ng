@@ -1,6 +1,6 @@
 //! The global graphic equalizer edits the live service, never audio buffers.
 use crate::{
-    appearance::palette::{attach_bars, BarsSurface, PlaybackBarsPalette, EQ_BAR_CLASS},
+    appearance::palette::{BarsSurface, LiveBars, EQ_BAR_CLASS},
     chrome,
     files::{ask, EqualizerDelivery, FileControl, FileReply, FileRequest},
 };
@@ -23,7 +23,7 @@ const DEBOUNCE: Duration = Duration::from_millis(180);
 pub(crate) struct Launcher {
     service: Arc<dyn FileControl>,
     current: Rc<glib::WeakRef<gtk::Window>>,
-    bar_palette: PlaybackBarsPalette,
+    bars_palette: LiveBars,
 }
 
 impl Launcher {
@@ -34,7 +34,7 @@ impl Launcher {
             window.present();
             return;
         }
-        let (window, editor) = Editor::build(parent, self.service.clone(), self.bar_palette);
+        let (window, editor) = Editor::build(parent, self.service.clone(), &self.bars_palette);
         self.current.set(Some(&window));
         window.present();
         editor.load();
@@ -44,12 +44,12 @@ impl Launcher {
 pub(crate) fn install(
     window: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
-    bar_palette: PlaybackBarsPalette,
+    bars_palette: LiveBars,
 ) -> Launcher {
     let launcher = Launcher {
         service,
         current: Rc::new(glib::WeakRef::new()),
-        bar_palette,
+        bars_palette,
     };
     let callback = launcher.clone();
     let parent = window.downgrade();
@@ -160,10 +160,10 @@ impl Editor {
     fn build(
         parent: &gtk::Window,
         service: Arc<dyn FileControl>,
-        bar_palette: PlaybackBarsPalette,
+        bars_palette: &LiveBars,
     ) -> (gtk::Window, Rc<Self>) {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        attach_bars(&root, bar_palette, BarsSurface::GraphicEqualizer);
+        bars_palette.mount(&root, BarsSurface::GraphicEqualizer);
         root.set_margin_top(12);
         root.set_margin_bottom(12);
         root.set_margin_start(12);
@@ -760,9 +760,11 @@ mod tests {
         gtk::init().unwrap();
         let service = Arc::new(Probe::default());
         let parent = gtk::Window::new();
+        let player_root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let appearance = crate::appearance::decorate(&player_root, Default::default());
+        parent.set_child(Some(&player_root));
         parent.present();
-        let (window, editor) =
-            Editor::build(&parent, service.clone(), PlaybackBarsPalette::ThemeDefault);
+        let (window, editor) = Editor::build(&parent, service.clone(), &appearance.bars());
         window.present();
         editor.load();
         await_gtk(|| editor.controls.is_sensitive());
@@ -796,6 +798,28 @@ mod tests {
         assert_eq!(service.saves.lock().unwrap().len(), 3);
         assert_eq!(editor.saved.get().unwrap().preset.preamp_db(), -6.0);
         assert!(editor.feedback.label().contains("staged"));
+        let colors_mounted = || {
+            window
+                .child()
+                .unwrap()
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-bars-palette-"))
+        };
+        let before_colors = editor.values().unwrap();
+        let saved_colors =
+            crate::files::PlaybackBarsPalette::parse_pair("#20e980", "#2c0751").unwrap();
+        assert!(!colors_mounted());
+        appearance.saved(crate::files::AppearanceSettings {
+            bar_palette: saved_colors,
+            ..Default::default()
+        });
+        assert!(colors_mounted());
+        assert_eq!(editor.values().unwrap(), before_colors);
+        assert_eq!(service.saves.lock().unwrap().len(), 3);
+        appearance.saved(Default::default());
+        assert!(!colors_mounted());
+        assert_eq!(editor.values().unwrap(), before_colors);
 
         editor.preset_path("/synthetic/new.ddbeq".into(), PresetAction::Export);
         await_gtk(|| !editor.file_active.get());

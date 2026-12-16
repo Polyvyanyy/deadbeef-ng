@@ -13,7 +13,7 @@ pub(crate) mod playlist_detail;
 #[path = "appearance_tabs.rs"]
 pub(crate) mod tabs_palette;
 use palette::{
-    attach_bars, BarsSurface, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
+    BarsSurface, LiveBars, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
     PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
     SelectionColors, SelectionPaletteError, VisualizationColor, VisualizationPalette,
 };
@@ -59,6 +59,7 @@ pub(crate) struct Runtime {
     root: gtk::glib::WeakRef<gtk::Box>,
     colors: Weak<RefCell<Option<PlaylistPaletteScope>>>,
     text: PlaybackTextPalette,
+    bars: LiveBars,
 }
 
 impl Runtime {
@@ -66,11 +67,16 @@ impl Runtime {
         self.text.clone()
     }
 
+    pub(crate) fn bars(&self) -> LiveBars {
+        self.bars.clone()
+    }
+
     pub(crate) fn saved(&self, settings: AppearanceSettings) {
         let (Some(root), Some(colors)) = (self.root.upgrade(), self.colors.upgrade()) else {
             return;
         };
         decorate_rows(&root, settings);
+        self.bars.saved(settings.bar_palette);
         if let Some(scope) = colors.borrow().as_ref() {
             scope.apply((
                 settings.selection_palette,
@@ -90,13 +96,14 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) -> Runtime
         root: root.downgrade(),
         colors: Rc::downgrade(&colors),
         text: PlaybackTextPalette::default(),
+        bars: LiveBars::new(settings.bar_palette),
     };
     root.connect_destroy(move |_| {
         // Release the root-scoped provider without keeping the widget alive.
         drop(colors.borrow_mut().take());
     });
     runtime.saved(settings);
-    attach_bars(root, settings.bar_palette, BarsSurface::Transport);
+    runtime.bars.mount(root, BarsSurface::Transport);
     attach_tab_palette(root, settings.tab_palette);
     runtime
 }
@@ -527,7 +534,7 @@ impl BarsPaletteEditor {
             }
         });
         widget.append(&note(
-            "Save and restart to apply. These colors affect the seekbar, volume track, and graphic equalizer gain tracks. Knobs and focus outlines still follow the GTK theme.",
+            "Save to apply. These colors affect the seekbar, volume track, and graphic equalizer gain tracks. Knobs and focus outlines still follow the GTK theme.",
         ));
         Self {
             widget,
@@ -766,9 +773,9 @@ mod tests {
             }
             scale
         };
-        let window_for = |surface, palette| {
+        let window_for = |surface, palette, shared: Option<&LiveBars>| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            let scales = match surface {
+            let (scales, runtime) = match surface {
                 BarsSurface::Transport => {
                     // The real toolbar uses an enabled, populated seek range,
                     // horizontal allocation and scales without value labels.
@@ -800,14 +807,14 @@ mod tests {
                     let unmarked = test_scale(gtk::Orientation::Horizontal, None);
                     transport.widget.append(&unmarked);
                     root.append(&transport.widget);
-                    decorate(
+                    let runtime = decorate(
                         &root,
                         AppearanceSettings {
                             bar_palette: palette,
                             ..Default::default()
                         },
                     );
-                    [seek, volume, unmarked]
+                    ([seek, volume, unmarked], Some(runtime))
                 }
                 BarsSurface::GraphicEqualizer => {
                     let marked = test_scale(gtk::Orientation::Vertical, Some(EQ_BAR_CLASS));
@@ -817,8 +824,11 @@ mod tests {
                     for scale in [&marked, &unmarked, &wrong_role] {
                         root.append(scale);
                     }
-                    attach_bars(&root, palette, surface);
-                    [marked, unmarked, wrong_role]
+                    shared
+                        .cloned()
+                        .unwrap_or_else(|| LiveBars::new(palette))
+                        .mount(&root, surface);
+                    ([marked, unmarked, wrong_role], None)
                 }
             };
             let window = gtk::ApplicationWindow::builder()
@@ -829,99 +839,166 @@ mod tests {
                 .build();
             crate::chrome::style(&window);
             window.present();
-            (window, scales)
+            (window, scales, runtime)
         };
 
-        let (player, transport) = window_for(BarsSurface::Transport, saved);
-        let (eq, eq_scales) = window_for(BarsSurface::GraphicEqualizer, saved);
-        let (theme, theme_scales) =
-            window_for(BarsSurface::Transport, PlaybackBarsPalette::ThemeDefault);
-        let (invalid_theme, invalid_scales) = window_for(
+        let (player, transport, live) = window_for(BarsSurface::Transport, saved, None);
+        let live = live.unwrap();
+        let bars = live.bars();
+        let (eq, eq_scales, _) = window_for(
+            BarsSurface::GraphicEqualizer,
+            PlaybackBarsPalette::ThemeDefault,
+            Some(&bars),
+        );
+        let (theme, theme_scales, _) = window_for(
+            BarsSurface::Transport,
+            PlaybackBarsPalette::ThemeDefault,
+            None,
+        );
+        let (invalid_theme, invalid_scales, _) = window_for(
             BarsSurface::GraphicEqualizer,
             PlaybackBarsPalette::InvalidSaved,
+            None,
         );
 
-        let rendered = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3]| {
-            let renderer = window.renderer()?;
-            let root = window.child()?;
-            if !root.is_mapped() || root.width() <= 0 || root.height() <= 0 {
-                return None;
-            }
-            // Snapshot the actual parent surface, then sample each allocated
-            // scale's own region. A cropped widget paintable is not a
-            // substitute for the toolbar's rendered layout and style context.
-            let viewport =
-                gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
-            let snapshot = gtk::Snapshot::new();
-            gtk::WidgetPaintable::new(Some(&root)).snapshot(
-                &snapshot,
-                f64::from(root.width()),
-                f64::from(root.height()),
-            );
-            let image = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
-            let mut downloader = gdk::TextureDownloader::new(&image);
-            downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
-            let (bytes, stride) = downloader.download_bytes();
-            let width = usize::try_from(image.width()).ok()?;
-            let height = usize::try_from(image.height()).ok()?;
-            let data: &[u8] = bytes.as_ref();
-            Some(scales.each_ref().map(|scale| {
-                if !scale.is_mapped() || !scale.has_origin() || !scale.is_sensitive() {
+        let rendered =
+            |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3], pair: [[u8; 4]; 2]| {
+                let renderer = window.renderer()?;
+                let root = window.child()?;
+                if !root.is_mapped() || root.width() <= 0 || root.height() <= 0 {
                     return None;
                 }
-                let bounds = scale.compute_bounds(&root)?;
-                let x0 = bounds.x().floor().max(0.0) as usize;
-                let x1 = ((bounds.x() + bounds.width()).ceil() as usize).min(width);
-                let y0 = bounds.y().floor().max(0.0) as usize;
-                let y1 = ((bounds.y() + bounds.height()).ceil() as usize).min(height);
-                if x0 >= x1 || y0 >= y1 {
-                    return None;
-                }
-                let mut colors = [false; 2];
-                for y in y0..y1 {
-                    let offset = y * stride;
-                    for pixel in data.get(offset + x0 * 4..offset + x1 * 4)?.chunks_exact(4) {
-                        colors[0] |= pixel == [0x20, 0xe9, 0x80, 0xff];
-                        colors[1] |= pixel == [0x2c, 0x07, 0x51, 0xff];
+                // Snapshot the actual parent surface, then sample each allocated
+                // scale's own region. A cropped widget paintable is not a
+                // substitute for the toolbar's rendered layout and style context.
+                let viewport =
+                    gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&root)).snapshot(
+                    &snapshot,
+                    f64::from(root.width()),
+                    f64::from(root.height()),
+                );
+                let image = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
+                let mut downloader = gdk::TextureDownloader::new(&image);
+                downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+                let (bytes, stride) = downloader.download_bytes();
+                let width = usize::try_from(image.width()).ok()?;
+                let height = usize::try_from(image.height()).ok()?;
+                let data: &[u8] = bytes.as_ref();
+                Some(scales.each_ref().map(|scale| {
+                    if !scale.is_mapped() || !scale.has_origin() || !scale.is_sensitive() {
+                        return None;
                     }
-                }
-                Some(colors)
-            }))
-        };
+                    let bounds = scale.compute_bounds(&root)?;
+                    let x0 = bounds.x().floor().max(0.0) as usize;
+                    let x1 = ((bounds.x() + bounds.width()).ceil() as usize).min(width);
+                    let y0 = bounds.y().floor().max(0.0) as usize;
+                    let y1 = ((bounds.y() + bounds.height()).ceil() as usize).min(height);
+                    if x0 >= x1 || y0 >= y1 {
+                        return None;
+                    }
+                    let mut colors = [false; 2];
+                    for y in y0..y1 {
+                        let offset = y * stride;
+                        for pixel in data.get(offset + x0 * 4..offset + x1 * 4)?.chunks_exact(4) {
+                            colors[0] |= pixel == pair[0];
+                            colors[1] |= pixel == pair[1];
+                        }
+                    }
+                    Some(colors)
+                }))
+            };
 
         let context = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let inspect = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3]| {
-            rendered(window, scales).unwrap_or([None; 3])
+        let inspect = |window: &gtk::ApplicationWindow, scales: &[gtk::Scale; 3], pair| {
+            rendered(window, scales, pair).unwrap_or([None; 3])
         };
-        let all = || {
+        let all = |pair| {
             [
-                inspect(&player, &transport),
-                inspect(&eq, &eq_scales),
-                inspect(&theme, &theme_scales),
-                inspect(&invalid_theme, &invalid_scales),
+                inspect(&player, &transport, pair),
+                inspect(&eq, &eq_scales, pair),
+                inspect(&theme, &theme_scales, pair),
+                inspect(&invalid_theme, &invalid_scales, pair),
             ]
         };
         let pass = Some([true, true]);
         let theme_only = Some([false, false]);
+        let themed = [[theme_only; 3]; 4];
         let expected = [
             [pass, pass, theme_only],
             [pass, theme_only, theme_only],
             [theme_only; 3],
             [theme_only; 3],
         ];
-        loop {
-            context.iteration(false);
-            let actual = all();
-            if actual == expected {
-                break;
+        let first = [[0x20, 0xe9, 0x80, 0xff], [0x2c, 0x07, 0x51, 0xff]];
+        let second = [[0xff, 0xd8, 0x47, 0xff], [0x20, 0x22, 0x70, 0xff]];
+        let wait = |check: &mut dyn FnMut() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !check() {
+                context.iteration(false);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "bar bitmap colors did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "bar bitmap colors: {actual:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        };
+        let scopes = |window: &gtk::ApplicationWindow| {
+            window
+                .child()
+                .unwrap()
+                .css_classes()
+                .into_iter()
+                .filter(|class| class.starts_with("ddb-bars-palette-"))
+                .collect::<Vec<_>>()
+        };
+        wait(&mut || all(first) == expected);
+        let transport_scope = scopes(&player);
+        let equalizer_scope = scopes(&eq);
+        assert_eq!(transport_scope.len(), 1);
+        assert_eq!(equalizer_scope.len(), 1);
+        assert_ne!(transport_scope, equalizer_scope);
+        let seek = &transport[0];
+        let gain = &eq_scales[0];
+        let seek_value = seek.value();
+        let gain_value = gain.value();
+        let seek_adjustment = seek.adjustment();
+        let gain_adjustment = gain.adjustment();
+
+        live.saved(AppearanceSettings {
+            bar_palette: PlaybackBarsPalette::parse_pair("#ffd847", "#202270").unwrap(),
+            ..Default::default()
+        });
+        wait(&mut || all(second) == expected && all(first) == themed);
+        assert_eq!(scopes(&player), transport_scope);
+        assert_eq!(scopes(&eq), equalizer_scope);
+
+        // A later window must mount the most recently saved palette, not
+        // the one captured at app startup or when existing windows opened.
+        let (late, late_scales, _) = window_for(
+            BarsSurface::GraphicEqualizer,
+            PlaybackBarsPalette::ThemeDefault,
+            Some(&bars),
+        );
+        wait(&mut || inspect(&late, &late_scales, second) == [pass, theme_only, theme_only]);
+        assert_ne!(scopes(&late), equalizer_scope);
+
+        live.saved(AppearanceSettings {
+            bar_palette: PlaybackBarsPalette::InvalidSaved,
+            ..Default::default()
+        });
+        wait(&mut || {
+            all(second) == themed && inspect(&late, &late_scales, second) == [theme_only; 3]
+        });
+        assert!(scopes(&player).is_empty() && scopes(&eq).is_empty() && scopes(&late).is_empty());
+        live.saved(AppearanceSettings::default()); // explicit GTK theme reset
+        assert_eq!(all(second), themed);
+        assert_eq!(seek.adjustment(), seek_adjustment);
+        assert_eq!(gain.adjustment(), gain_adjustment);
+        assert!((seek.value() - seek_value).abs() < f64::EPSILON);
+        assert!((gain.value() - gain_value).abs() < f64::EPSILON);
+        late.close();
         for window in [player, eq, theme, invalid_theme] {
             window.close();
         }
@@ -1310,7 +1387,6 @@ mod tests {
                 column_text: PlaylistDetailColor::Custom(PaletteColor::rgb(18, 245, 151)),
                 cursor: PlaylistDetailColor::ThemeDefault,
             },
-            bar_palette: PlaybackBarsPalette::parse_pair("#ffe040", "#182a4d").unwrap(),
             ..Default::default()
         });
         await_style(&current, false);

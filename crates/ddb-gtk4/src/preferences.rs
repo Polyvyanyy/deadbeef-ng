@@ -1679,6 +1679,7 @@ mod tests {
             prevent_sleep_while_playing: false,
         };
         let service = Arc::new(PrefService::default());
+        let appearance_runtime = crate::appearance::decorate(&player_root, seed.appearance);
         let window = build(
             &parent,
             service.clone(),
@@ -1702,8 +1703,8 @@ mod tests {
             },
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
             crate::window_title::Runtime::default(),
-            crate::equalizer::install(&parent, service.clone(), Default::default()),
-            crate::appearance::decorate(&player_root, seed.appearance),
+            crate::equalizer::install(&parent, service.clone(), appearance_runtime.bars()),
+            appearance_runtime,
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
@@ -2083,7 +2084,16 @@ mod tests {
                 .iter()
                 .any(|class| class.starts_with("ddb-playlist-palette-"))
         };
+        let bar_override = check_button(&appearance, "Override bar colors");
+        bar_override.set_active(true);
+        let bars_palette_mounted = || {
+            player_root
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-bars-palette-"))
+        };
         assert!(!playlist_palette_mounted());
+        assert!(!bars_palette_mounted());
 
         assert!(!player_root.has_css_class("ddb-relaxed"));
         assert!(!player_root.has_css_class("ddb-alternating"));
@@ -2169,6 +2179,7 @@ mod tests {
         assert!(!player_root.has_css_class("ddb-alternating"));
         assert!(service.saved.lock().unwrap().is_none());
         assert!(!playlist_palette_mounted());
+        assert!(!bars_palette_mounted());
         service.reject_save.store(false, Ordering::Release);
         save.emit_clicked();
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -2181,6 +2192,8 @@ mod tests {
                     "#ffffff", "#182a4d",
                 )
                 .unwrap(),
+                bar_palette: crate::files::PlaybackBarsPalette::parse_pair("#5fd9ac", "#1c2a34")
+                    .unwrap(),
                 ..Default::default()
             },
             backend: AudioBackend::Auto,
@@ -2264,9 +2277,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert!(playlist_palette_mounted());
+        assert!(bars_palette_mounted());
         selection_override.set_active(false);
+        bar_override.set_active(false);
         button(window.upcast_ref(), "Close").emit_clicked();
         assert!(playlist_palette_mounted());
+        assert!(bars_palette_mounted());
         assert!(service.saved.lock().unwrap().is_none());
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);
