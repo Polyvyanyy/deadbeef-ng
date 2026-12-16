@@ -1,5 +1,8 @@
 //! Lazy playlist columns and cancellable search projections.
-use crate::model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot};
+use crate::{
+    appearance::palette::scope_has_custom_selection,
+    model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
+};
 use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
@@ -786,8 +789,14 @@ impl Projection {
     }
 }
 
-fn render(label: &gtk::Label, formatted: Rendered) {
+fn render(label: &gtk::Label, formatted: Rendered, custom_selection: bool) {
     label.set_label(&formatted.text);
+    if custom_selection {
+        // Pango foreground/alpha spans otherwise override the selected-row
+        // CSS pair. Keep all Title Formatting text, not its colors, here.
+        label.set_attributes(None);
+        return;
+    }
     let spans = pango::AttrList::new();
     for style in formatted.styles {
         if let Some([red, green, blue]) = style.style.rgb {
@@ -809,6 +818,50 @@ fn render(label: &gtk::Label, formatted: Rendered) {
         }
     }
     label.set_attributes(Some(&spans));
+}
+
+fn paint_track_text(
+    item: &gtk::ListItem,
+    row: &CellRow,
+    index: usize,
+    cells: &gtk::Box,
+    programs: &[Option<Program>],
+) {
+    let ctx = context(&row.source, index);
+    let custom_selection = item.is_selected() && scope_has_custom_selection(cells.upcast_ref());
+    let mut child = cells.first_child();
+    for program in programs {
+        let Some(widget) = child.take() else {
+            break;
+        };
+        child = widget.next_sibling();
+        if let (Some(program), Some(label)) = (program, widget.downcast_ref::<gtk::Label>()) {
+            render(
+                label,
+                program.render(&ctx).unwrap_or_default(),
+                custom_selection,
+            );
+        }
+    }
+}
+
+fn repaint_custom_selection(item: &gtk::ListItem, programs: &[Option<Program>]) {
+    let Some(stack) = item.child().and_downcast::<gtk::Stack>() else {
+        return;
+    };
+    let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() else {
+        return;
+    };
+    if !scope_has_custom_selection(cells.upcast_ref()) {
+        return;
+    }
+    let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+        return;
+    };
+    let row = object.borrow::<CellRow>();
+    if let Row::Track(index) = &row.row {
+        paint_track_text(item, &row, *index, &cells, programs);
+    }
 }
 
 fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
@@ -1113,6 +1166,8 @@ fn make_columns(
                 .transpose()
         })
         .collect::<Result<_, _>>()?;
+    let compiled = Rc::new(compiled);
+    let programs_for_setup = compiled.clone();
     let columns = columns.to_vec();
     let factory = gtk::SignalListItemFactory::new();
     let select_for_context = selection.downgrade();
@@ -1199,6 +1254,16 @@ fn make_columns(
         });
         cells.add_controller(click);
         stack.add_named(&cells, Some("track"));
+        let programs = programs_for_setup.clone();
+        item.connect_selected_notify(move |item| repaint_custom_selection(item, &programs));
+        // A recycled item may be bound before its CSS ancestry is attached.
+        let mapped_item = item.downgrade();
+        let programs = programs_for_setup.clone();
+        stack.connect_map(move |_| {
+            if let Some(item) = mapped_item.upgrade() {
+                repaint_custom_selection(&item, &programs);
+            }
+        });
         item.set_child(Some(&stack));
     });
     let visible = bound.clone();
@@ -1246,19 +1311,7 @@ fn make_columns(
                         .filter(|(id, _)| *id == entry.id)
                         .map(|(_, marker)| marker),
                 );
-                let ctx = context(&row.source, *index);
-                let mut child = cells.first_child();
-                for program in &compiled {
-                    let Some(widget) = child.take() else {
-                        break;
-                    };
-                    child = widget.next_sibling();
-                    if let (Some(program), Some(label)) =
-                        (program, widget.downcast_ref::<gtk::Label>())
-                    {
-                        render(label, program.render(&ctx).unwrap_or_default());
-                    }
-                }
+                paint_track_text(item, &row, *index, &cells, &compiled);
             }
         }
     });

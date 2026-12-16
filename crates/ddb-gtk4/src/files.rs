@@ -1,3 +1,6 @@
+pub use crate::appearance::palette::{
+    PaletteColor, PlaylistSelectionPalette, SelectionColors, SelectionPaletteError,
+};
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::{
     device_profiles::{DeviceProfile, PeqProfile},
@@ -621,6 +624,7 @@ pub enum PlaylistDensity {
 pub struct AppearanceSettings {
     pub playlist_density: PlaylistDensity,
     pub alternating_rows: bool,
+    pub selection_palette: PlaylistSelectionPalette,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

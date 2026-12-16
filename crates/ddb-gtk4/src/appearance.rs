@@ -5,6 +5,14 @@ use crate::{
 };
 use gtk::prelude::*;
 
+#[path = "appearance_palette.rs"]
+pub(crate) mod palette;
+use palette::{
+    PaletteColor, PlaylistSelectionPalette, SelectionColors, SelectionPaletteError,
+    SelectionPaletteScope,
+};
+use std::cell::RefCell;
+
 const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Compact,
     PlaylistDensity::Normal,
@@ -23,12 +31,22 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
     if settings.alternating_rows {
         root.add_css_class("ddb-alternating");
     }
+    if let PlaylistSelectionPalette::Custom(_) = settings.selection_palette {
+        let scope = SelectionPaletteScope::new(root);
+        scope.apply(settings.selection_palette);
+        let owned_scope = RefCell::new(Some(scope));
+        root.connect_destroy(move |_| {
+            // Release the root-scoped provider without keeping the widget alive.
+            drop(owned_scope.borrow_mut().take());
+        });
+    }
 }
 
 pub(crate) struct AppearancePage {
     pub widget: gtk::Box,
     density: gtk::DropDown,
     alternating_rows: gtk::CheckButton,
+    selection_palette: SelectionPaletteEditor,
 }
 
 impl AppearancePage {
@@ -57,21 +75,115 @@ impl AppearancePage {
         widget.append(&note(
             "Save and restart DeaDBeeF to apply playlist spacing and shading. The player still follows your desktop's GTK theme.",
         ));
+        let selection_palette = SelectionPaletteEditor::new(saved.selection_palette);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        widget.append(&selection_palette.widget);
         Self {
             widget,
             density,
             alternating_rows,
+            selection_palette,
         }
     }
 
-    pub(crate) fn values(&self) -> AppearanceSettings {
-        AppearanceSettings {
+    pub(crate) fn values(&self) -> Result<AppearanceSettings, SelectionPaletteError> {
+        Ok(AppearanceSettings {
             playlist_density: DENSITIES
                 .get(self.density.selected() as usize)
                 .copied()
                 .unwrap_or_default(),
             alternating_rows: self.alternating_rows.is_active(),
+            selection_palette: self.selection_palette.value()?,
+        })
+    }
+}
+
+
+/// Typed draft. Choosing a color never changes the running player.
+struct SelectionPaletteEditor {
+    widget: gtk::Box,
+    custom: gtk::CheckButton,
+    foreground: gtk::ColorDialogButton,
+    background: gtk::ColorDialogButton,
+}
+
+impl SelectionPaletteEditor {
+    fn new(saved: PlaylistSelectionPalette) -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        widget.append(&heading("Playlist selection colors"));
+        let custom = gtk::CheckButton::with_label("Override selected-row colors");
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let reset = gtk::Button::with_label("Use GTK theme");
+        let weak_custom = custom.downgrade();
+        reset.connect_clicked(move |_| {
+            if let Some(custom) = weak_custom.upgrade() {
+                custom.set_active(false);
+            }
+        });
+        controls.append(&custom);
+        controls.append(&reset);
+        widget.append(&controls);
+        let (active, foreground, background) = match saved {
+            PlaylistSelectionPalette::ThemeDefault => (
+                false,
+                PaletteColor::rgb(255, 255, 255),
+                PaletteColor::rgb(24, 42, 77),
+            ),
+            PlaylistSelectionPalette::Custom(colors) => {
+                (true, colors.foreground(), colors.background())
+            }
+        };
+        custom.set_active(active);
+        let pick = |title: &str, initial: PaletteColor| {
+            let dialog = gtk::ColorDialog::new();
+            dialog.set_title(title);
+            dialog.set_modal(true);
+            dialog.set_with_alpha(false);
+            let button = gtk::ColorDialogButton::new(Some(dialog));
+            button.set_rgba(&initial.gdk());
+            button
+        };
+        let foreground = pick("Selected-row text color", foreground);
+        let background = pick("Selected-row background color", background);
+        let choices = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
+        for (index, text, button) in [
+            (0, "Selected-row text color", &foreground),
+            (1, "Selected-row background color", &background),
+        ] {
+            let label = gtk::Label::builder().label(text).xalign(0.0).build();
+            label.set_mnemonic_widget(Some(button));
+            choices.attach(&label, 0, index, 1, 1);
+            choices.attach(button, 1, index, 1, 1);
         }
+        choices.set_sensitive(active);
+        widget.append(&choices);
+        let weak = choices.downgrade();
+        custom.connect_toggled(move |toggle| {
+            if let Some(choices) = weak.upgrade() {
+                choices.set_sensitive(toggle.is_active());
+            }
+        });
+        widget.append(&note(
+            "Save and restart to apply. Turn this off to use the GTK theme. Custom text and background must contrast clearly.",
+        ));
+        Self {
+            widget,
+            custom,
+            foreground,
+            background,
+        }
+    }
+
+    fn value(&self) -> Result<PlaylistSelectionPalette, SelectionPaletteError> {
+        if !self.custom.is_active() {
+            return Ok(PlaylistSelectionPalette::ThemeDefault);
+        }
+        let foreground = PaletteColor::from_gdk(&self.foreground.rgba())?;
+        let background = PaletteColor::from_gdk(&self.background.rgba())?;
+        SelectionColors::new(foreground, background).map(PlaylistSelectionPalette::Custom)
     }
 }
 
@@ -136,6 +248,7 @@ mod tests {
                 AppearanceSettings {
                     playlist_density,
                     alternating_rows,
+                    ..Default::default()
                 },
             );
             let window = gtk::ApplicationWindow::builder()
@@ -175,5 +288,128 @@ mod tests {
             compact < normal && normal < relaxed,
             "{compact}/{normal}/{relaxed}"
         );
+    }
+
+    #[test]
+    fn gtk_custom_selection_applies_only_to_selected_title_cells_in_its_panel() {
+        if std::env::var("DDB_TEST_SELECTED_PALETTE_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.deadbeef_rs.selected_palette_test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1000)
+            .default_height(340)
+            .build();
+        let outer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        window.set_child(Some(&outer));
+        crate::chrome::style(&window);
+
+        let styled_pair =
+            PlaylistSelectionPalette::parse_pair("#ffe040", "#182a4d").unwrap();
+        let make_panel = |selection_palette| {
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            root.set_hexpand(true);
+            decorate(
+                &root,
+                AppearanceSettings {
+                    selection_palette,
+                    ..Default::default()
+                },
+            );
+            let source = PlaylistModel::default();
+            source.replace(
+                ["Alpha", "Beta"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, title)| Entry {
+                        id: EntryId(i as u64 + 1),
+                        track: Arc::new(Track {
+                            key: TrackKey {
+                                uri: format!("/synthetic/{title}.flac"),
+                                stream: None,
+                                range: TrackRange::default(),
+                            },
+                            sample_rate: Some(44_100),
+                            tags: BTreeMap::from([("title".into(), vec![title.into()])]),
+                            cue: None,
+                        }),
+                    })
+                    .collect(),
+            );
+            let mut layout = PlaylistSettings {
+                grouping: None,
+                ..Default::default()
+            };
+            layout.columns.retain(|column| column.title == "Title");
+            layout.columns[0].format = "$rgb(230,20,40)%title%".into();
+            let pane = PlaylistPane::new(&source, &layout, |_| {}).unwrap();
+            root.append(&pane.widget);
+            outer.append(&root);
+            (root, pane)
+        };
+        let (custom, custom_pane) = make_panel(styled_pair);
+        let (themed, themed_pane) = make_panel(PlaylistSelectionPalette::ThemeDefault);
+        window.present();
+
+        fn title(root: &gtk::Widget, text: &str) -> Option<gtk::Label> {
+            if let Some(label) = root.downcast_ref::<gtk::Label>() {
+                if label.is_mapped() && label.label() == text {
+                    return Some(label.clone());
+                }
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                if let Some(label) = title(&widget, text) {
+                    return Some(label);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let (selected, unselected, themed_selected) = loop {
+            if let (Some(selected), Some(unselected), Some(themed_selected)) = (
+                title(custom.upcast_ref(), "Alpha"),
+                title(custom.upcast_ref(), "Beta"),
+                title(themed.upcast_ref(), "Alpha"),
+            ) {
+                break (selected, unselected, themed_selected);
+            }
+            ctx.iteration(false);
+            assert!(std::time::Instant::now() < deadline, "test titles did not map");
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        };
+
+        let has_explicit_style = |label: &gtk::Label| {
+            label
+                .attributes()
+                .is_some_and(|attributes| !attributes.attributes().is_empty())
+        };
+        assert!(has_explicit_style(&selected));
+        assert!(has_explicit_style(&unselected));
+        assert!(has_explicit_style(&themed_selected));
+        let select = |view: &gtk::ListView| view.model().unwrap();
+        let custom_model = select(&custom_pane.view);
+        assert!(custom_model.select_item(0, true));
+        assert!(select(&themed_pane.view).select_item(0, true));
+        assert!(!has_explicit_style(&selected));
+        assert!(has_explicit_style(&unselected));
+        assert!(has_explicit_style(&themed_selected));
+        let expected = PaletteColor::rgb(255, 224, 64).gdk();
+        let color = WidgetExt::color(&selected);
+        assert!((color.red() - expected.red()).abs() < 0.01);
+        assert!((color.green() - expected.green()).abs() < 0.01);
+        assert!((color.blue() - expected.blue()).abs() < 0.01);
+        assert!(custom_model.unselect_item(0));
+        assert!(has_explicit_style(&selected));
+        window.close();
     }
 }

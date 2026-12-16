@@ -1,0 +1,330 @@
+//! Opt-in selection colors; persisted input never becomes CSS source text.
+use gtk::{gdk, glib, prelude::*};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const ACTIVE_CLASS: &str = "ddb-custom-selected-palette";
+static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaletteColor([u8; 4]);
+
+impl PaletteColor {
+    pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
+        Self([red, green, blue, u8::MAX])
+    }
+
+    /// Accept only fixed-width hex, or no override for a blank value.
+    /// Alpha is decoded, but not permitted in the selected-row text pair.
+    pub fn parse_optional(text: &str) -> Result<Option<Self>, SelectionPaletteError> {
+        if text.len() > 64 {
+            return Err(SelectionPaletteError::BadColor);
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let Some(hex) = text.strip_prefix('#') else {
+            return Err(SelectionPaletteError::BadColor);
+        };
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(SelectionPaletteError::BadColor);
+        }
+        let mut rgba = [u8::MAX; 4];
+        for (output, pair) in rgba.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let high = (pair[0] as char).to_digit(16).ok_or(SelectionPaletteError::BadColor)?;
+            let low = (pair[1] as char).to_digit(16).ok_or(SelectionPaletteError::BadColor)?;
+            *output = (high * 16 + low) as u8;
+        }
+        Ok(Some(Self(rgba)))
+    }
+
+    /// c371 stores opaque GdkColor as three decimal u16 channels.
+    pub fn from_legacy_rgb(text: &str) -> Result<Self, SelectionPaletteError> {
+        if text.len() > 64 {
+            return Err(SelectionPaletteError::BadColor);
+        }
+        let mut parts = text.split_ascii_whitespace();
+        let mut rgb = [0; 3];
+        for output in &mut rgb {
+            let part = parts.next().ok_or(SelectionPaletteError::BadColor)?;
+            if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(SelectionPaletteError::BadColor);
+            }
+            let raw = part.parse::<u16>().map_err(|_| SelectionPaletteError::BadColor)?;
+            *output = ((u32::from(raw) + 128) / 257) as u8;
+        }
+        if parts.next().is_some() {
+            return Err(SelectionPaletteError::BadColor);
+        }
+        Ok(Self::rgb(rgb[0], rgb[1], rgb[2]))
+    }
+
+    pub fn canonical_hex(self) -> String {
+        let [r, g, b, a] = self.0;
+        if a == u8::MAX {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        }
+    }
+
+    pub(crate) fn gdk(self) -> gdk::RGBA {
+        let [r, g, b, a] = self.0.map(|channel| f32::from(channel) / 255.0);
+        gdk::RGBA::new(r, g, b, a)
+    }
+
+    pub(crate) fn from_gdk(color: &gdk::RGBA) -> Result<Self, SelectionPaletteError> {
+        let channels = [color.red(), color.green(), color.blue(), color.alpha()];
+        if channels.iter().any(|channel| !(0.0..=1.0).contains(channel)) {
+            return Err(SelectionPaletteError::BadColor);
+        }
+        Ok(Self(channels.map(|channel| (channel * 255.0).round() as u8)))
+    }
+
+    fn luminance(self) -> f64 {
+        let linear = |channel| {
+            let value = f64::from(channel) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let [r, g, b, _] = self.0;
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionPaletteError {
+    BadColor,
+    IncompletePair,
+    TransparentPair,
+    LowContrast,
+}
+
+impl fmt::Display for SelectionPaletteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BadColor => "Invalid color. Use #RRGGBB or #RRGGBBAA.",
+            Self::IncompletePair => "Choose both selected-row colors, or use the GTK theme.",
+            Self::TransparentPair => "Selected-row colors must be opaque.",
+            Self::LowContrast => "Selected text and background need at least 4.5:1 contrast.",
+        })
+    }
+}
+
+impl std::error::Error for SelectionPaletteError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectionColors {
+    foreground: PaletteColor,
+    background: PaletteColor,
+}
+
+impl SelectionColors {
+    pub fn new(
+        foreground: PaletteColor,
+        background: PaletteColor,
+    ) -> Result<Self, SelectionPaletteError> {
+        if foreground.0[3] != u8::MAX || background.0[3] != u8::MAX {
+            return Err(SelectionPaletteError::TransparentPair);
+        }
+        let a = foreground.luminance();
+        let b = background.luminance();
+        if (a.max(b) + 0.05) / (a.min(b) + 0.05) < 4.5 {
+            return Err(SelectionPaletteError::LowContrast);
+        }
+        Ok(Self {
+            foreground,
+            background,
+        })
+    }
+
+    pub const fn foreground(self) -> PaletteColor {
+        self.foreground
+    }
+
+    pub const fn background(self) -> PaletteColor {
+        self.background
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaylistSelectionPalette {
+    #[default]
+    ThemeDefault,
+    Custom(SelectionColors),
+}
+
+impl PlaylistSelectionPalette {
+    /// A missing pair is theme-default. Never apply one arbitrary color over
+    /// an unknown background/foreground supplied by the user's GTK theme.
+    pub fn parse_pair(foreground: &str, background: &str) -> Result<Self, SelectionPaletteError> {
+        match (
+            PaletteColor::parse_optional(foreground)?,
+            PaletteColor::parse_optional(background)?,
+        ) {
+            (None, None) => Ok(Self::ThemeDefault),
+            (Some(foreground), Some(background)) => {
+                SelectionColors::new(foreground, background).map(Self::Custom)
+            }
+            _ => Err(SelectionPaletteError::IncompletePair),
+        }
+    }
+}
+
+fn selector(scope: u64) -> String {
+    format!("ddb-selected-palette-{scope}")
+}
+
+fn stylesheet(scope: u64, palette: PlaylistSelectionPalette) -> String {
+    let PlaylistSelectionPalette::Custom(colors) = palette else {
+        return String::new();
+    };
+    let scope = selector(scope);
+    let text = colors.foreground().canonical_hex();
+    let background = colors.background().canonical_hex();
+    // The only generated values are decimal scope and hex-encoded bytes.
+    // Keep focus outlines and normal/unselected row styles under GTK control.
+    // The current-track cells normally paint an additional background layer.
+    format!(
+        ".{scope} .ddb-playlist row:selected:not(:disabled) {{ color: {text}; background-color: {background}; background-image: none; }}\n\
+         .{scope} .ddb-playlist row:selected:not(:disabled) .ddb-track-cells {{ color: {text}; background-color: transparent; background-image: none; }}\n\
+         .{scope} .ddb-playlist row:selected:not(:disabled) .ddb-track-cells label {{ color: {text}; }}\n"
+    )
+}
+
+/// Own this for the lifetime of the player panel. Scope is unique even when
+/// another player panel shares the display, and dropped providers are removed.
+pub(crate) struct SelectionPaletteScope {
+    scope: u64,
+    root: glib::WeakRef<gtk::Box>,
+    display: gdk::Display,
+    provider: gtk::CssProvider,
+}
+
+impl SelectionPaletteScope {
+    pub(crate) fn new(root: &gtk::Box) -> Self {
+        let provider = gtk::CssProvider::new();
+        let display = WidgetExt::display(root);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        Self {
+            scope: NEXT_SCOPE.fetch_add(1, Ordering::Relaxed),
+            root: root.downgrade(),
+            display,
+            provider,
+        }
+    }
+
+    pub(crate) fn apply(&self, palette: PlaylistSelectionPalette) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let class = selector(self.scope);
+        self.provider.load_from_data(&stylesheet(self.scope, palette));
+        match palette {
+            PlaylistSelectionPalette::ThemeDefault => {
+                root.remove_css_class(&class);
+                root.remove_css_class(ACTIVE_CLASS);
+            }
+            PlaylistSelectionPalette::Custom(_) => {
+                root.add_css_class(&class);
+                root.add_css_class(ACTIVE_CLASS);
+            }
+        }
+    }
+}
+
+impl Drop for SelectionPaletteScope {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.upgrade() {
+            root.remove_css_class(&selector(self.scope));
+            root.remove_css_class(ACTIVE_CLASS);
+        }
+        gtk::style_context_remove_provider_for_display(&self.display, &self.provider);
+    }
+}
+
+/// For the ListItem binding: suppress only author-selected foreground Pango
+/// spans on a selected row when this palette is enabled. CSS cannot override
+/// a Pango foreground or foreground-alpha attribute on a title label.
+pub(crate) fn scope_has_custom_selection(widget: &gtk::Widget) -> bool {
+    let mut node = Some(widget.clone());
+    while let Some(ancestor) = node {
+        if ancestor.has_css_class(ACTIVE_CLASS) {
+            return true;
+        }
+        node = ancestor.parent();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_colors_decode_only_bounded_literal_channels() {
+        assert_eq!(PaletteColor::parse_optional("  "), Ok(None));
+        let parsed = PaletteColor::parse_optional(" #0a20FF80 ").unwrap().unwrap();
+        assert_eq!(parsed.canonical_hex(), "#0a20ff80");
+        for invalid in [
+            "red",
+            "#fff",
+            "#001122; color: red",
+            "rgba(1, 2, 3, 4)",
+            "#００１１２２",
+            "#00abcdxx",
+        ] {
+            assert_eq!(
+                PaletteColor::parse_optional(invalid),
+                Err(SelectionPaletteError::BadColor)
+            );
+        }
+        assert_eq!(
+            PaletteColor::from_legacy_rgb("65535 32768 0").unwrap(),
+            PaletteColor::rgb(255, 128, 0)
+        );
+        for invalid in ["-1 0 0", "+1 2 3", "65536 0 0", "1 2", "1 2 3 4"] {
+            assert_eq!(
+                PaletteColor::from_legacy_rgb(invalid),
+                Err(SelectionPaletteError::BadColor)
+            );
+        }
+    }
+
+    #[test]
+    fn selected_pair_defaults_to_theme_or_rejects_incomplete_unreadable_values() {
+        assert_eq!(
+            PlaylistSelectionPalette::parse_pair("", ""),
+            Ok(PlaylistSelectionPalette::ThemeDefault)
+        );
+        for (text, background, why) in [
+            ("", "#ffffff", SelectionPaletteError::IncompletePair),
+            ("#00000088", "#ffffff", SelectionPaletteError::TransparentPair),
+            ("#aaaaaa", "#ffffff", SelectionPaletteError::LowContrast),
+        ] {
+            assert_eq!(PlaylistSelectionPalette::parse_pair(text, background), Err(why));
+        }
+    }
+
+    #[test]
+    fn selected_css_covers_title_descendants_without_touching_another_scope() {
+        let palette = PlaylistSelectionPalette::parse_pair("#ffffff", "#182a4d").unwrap();
+        let css = stylesheet(7, palette);
+        let scoped = ".ddb-selected-palette-7 .ddb-playlist row:selected:not(:disabled)";
+        assert!(css.lines().all(|line| line.starts_with(scoped)));
+        assert!(css.contains(&format!("{scoped} .ddb-track-cells label {{ color: #ffffff; }}")));
+        assert!(css.contains("background-color: #182a4d"));
+        assert_ne!(css, stylesheet(8, palette));
+        assert!(stylesheet(7, PlaylistSelectionPalette::ThemeDefault).is_empty());
+    }
+}

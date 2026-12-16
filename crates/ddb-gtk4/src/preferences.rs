@@ -826,6 +826,7 @@ impl Form {
         &self,
         pcm_rate: PcmRateSetting,
         incoming_files: IncomingFilesSettings,
+        appearance: crate::files::AppearanceSettings,
     ) -> PreferencesValues {
         let value = self.device.text();
         let value = value.trim();
@@ -840,7 +841,7 @@ impl Form {
             );
         PreferencesValues {
             window_titles: self.window_titles.values(),
-            appearance: self.appearance.values(),
+            appearance,
             backend: self.backend(),
             device: if value.is_empty() {
                 None
@@ -1146,7 +1147,7 @@ fn build(
     let window_titles = TitleEntries::add(&interface, &snapshot.values.window_titles);
     module_settings.append(&tabs, PluginSettingsPage::Interface, &interface);
     let appearance = AppearancePage::new(snapshot.values.appearance);
-    tabs.append_page(
+    let appearance_index = tabs.append_page(
         &scroll_page(&appearance.widget),
         Some(&gtk::Label::new(Some("Appearance"))),
     );
@@ -1328,7 +1329,15 @@ fn build(
         };
         let incoming_changed = incoming_files != form.original.incoming_files
             || form.playback.incoming.has_warning();
-        let values = form.values(pcm_rate, incoming_files);
+        let appearance = match form.appearance.values() {
+            Ok(value) => value,
+            Err(error) => {
+                tabs.set_current_page(Some(appearance_index));
+                form.status.set_label(&error.to_string());
+                return;
+            }
+        };
+        let values = form.values(pcm_rate, incoming_files, appearance);
         if let Some(fields) = &form.notification_templates {
             if let Err(message) = values.notification_templates.preview() {
                 fields.reveal();
@@ -2022,6 +2031,7 @@ mod tests {
             appearance: crate::files::AppearanceSettings {
                 playlist_density: crate::files::PlaylistDensity::Relaxed,
                 alternating_rows: true,
+                ..Default::default()
             },
             backend: AudioBackend::Auto,
             device: Some("alsa_output.synthetic.final".into()),
