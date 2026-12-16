@@ -16,6 +16,9 @@ pub mod local_trash;
 mod migration_apply;
 #[path = "playlist_save.rs"]
 mod playlist_save;
+#[cfg(test)]
+#[path = "playlist_tab_action_tests.rs"]
+mod playlist_tab_action_tests;
 #[cfg(target_os = "linux")]
 #[path = "replaygain_write.rs"]
 pub mod replaygain_write;
@@ -2027,7 +2030,10 @@ impl Player {
     }
 
     pub fn rename_tab(&self, id: PlaylistId, name: String) -> io::Result<()> {
-        let mut state = self.lock();
+        Self::rename_tab_locked(&mut self.lock(), id, name)
+    }
+
+    fn rename_tab_locked(state: &mut State, id: PlaylistId, name: String) -> io::Result<()> {
         let before = state.editable(id)?.clone();
         let tab = state
             .tabs
@@ -2041,7 +2047,14 @@ impl Player {
     }
 
     pub fn close_tab(&self, id: PlaylistId, discard_unsaved: bool) -> io::Result<()> {
-        let mut state = self.lock();
+        Self::close_tab_locked(&mut self.lock(), id, discard_unsaved)
+    }
+
+    fn close_tab_locked(
+        state: &mut State,
+        id: PlaylistId,
+        discard_unsaved: bool,
+    ) -> io::Result<()> {
         let tab = state.tabs.get(&id).ok_or_else(|| bad("unknown playlist"))?;
         if tab.smart.is_some()
             && state
@@ -2054,9 +2067,14 @@ impl Player {
         if !discard_unsaved && tab.is_dirty() {
             return Err(io::Error::other("playlist has unsaved changes"));
         }
+        // Do not remove the last tab unless we can allocate its replacement.
+        let replacement = if state.tabs.len() == 1 {
+            Some(PlaylistId(state.id()?))
+        } else {
+            None
+        };
         state.tabs.remove(&id);
-        if state.tabs.is_empty() {
-            let new_id = PlaylistId(state.id()?);
+        if let Some(new_id) = replacement {
             state
                 .tabs
                 .insert(new_id, Tab::new(new_id, "Default".into()));
@@ -2072,6 +2090,18 @@ impl Player {
         state.redo.retain(|edit| !edit.before.contains_key(&id));
         state.order.clear();
         state.changed();
+        Ok(())
+    }
+
+    fn check_tab_action_revision(state: &State, id: PlaylistId, revision: u64) -> io::Result<()> {
+        Self::ensure_open(state)?;
+        if state
+            .tabs
+            .get(&id)
+            .is_none_or(|tab| tab.data.revision != revision)
+        {
+            return Err(bad("playlist changed; open its tab action again"));
+        }
         Ok(())
     }
 
@@ -3535,6 +3565,37 @@ impl Control for Player {
             state.changed();
         }
         Ok(changed)
+    }
+
+    fn rename_playlist_matching(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        name: String,
+    ) -> io::Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || name.chars().any(char::is_control) {
+            return Err(bad(
+                "playlist title must be nonempty, control-free, and at most 256 bytes",
+            ));
+        }
+        let mut state = self.lock();
+        Self::check_tab_action_revision(&state, tab, expected_revision)?;
+        if state.editable(tab)?.data.title == trimmed {
+            return Ok(());
+        }
+        Self::rename_tab_locked(&mut state, tab, trimmed.to_owned())
+    }
+
+    fn close_playlist_matching(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        discard: bool,
+    ) -> io::Result<()> {
+        let mut state = self.lock();
+        Self::check_tab_action_revision(&state, tab, expected_revision)?;
+        Self::close_tab_locked(&mut state, tab, discard)
     }
 
     fn playlist_viewport(

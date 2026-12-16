@@ -538,6 +538,34 @@ pub trait Control: Send + Sync {
             "playlist playback queue actions are unavailable",
         ))
     }
+    /// Rename exactly this writable playlist revision, even when inactive.
+    /// The title is trimmed, nonempty, control-free, and at most 256 UTF-8
+    /// bytes. A matching no-op does not make an Undo entry or publish a change.
+    fn rename_playlist_matching(
+        &self,
+        _tab: PlaylistId,
+        _expected_revision: u64,
+        _name: String,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "checked playlist rename is unavailable",
+        ))
+    }
+    /// Close exactly this playlist revision; dirty content requires explicit
+    /// discard. Closing a background tab does not activate it or operate the
+    /// transport or queue. Closing the active tab keeps the usual fallback tab.
+    fn close_playlist_matching(
+        &self,
+        _tab: PlaylistId,
+        _expected_revision: u64,
+        _discard: bool,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "checked playlist close is unavailable",
+        ))
+    }
     /// A saved viewport for the exact live playlist revision. This does not
     /// change marks or focus; a one-shot startup focus takes precedence.
     fn playlist_viewport(
