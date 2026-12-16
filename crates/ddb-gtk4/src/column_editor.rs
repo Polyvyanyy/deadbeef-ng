@@ -2,7 +2,7 @@ use crate::{
     layout::ColumnChange,
     playlist::{
         Alignment, Column, ARTIST_ALBUM_FORMAT, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT,
-        MAX_COLUMNS,
+        MAX_COLUMNS, TRACK_NUMBER_FORMAT,
     },
 };
 use gtk::{gdk, glib, prelude::*};
@@ -20,7 +20,7 @@ const TEXT_TYPES: [(&str, &str); 11] = [
     ("Title", "%title%"),
     ("Year", "%year%"),
     ("Duration", "%length%"),
-    ("Track Number", "%track number%"),
+    ("Track Number", TRACK_NUMBER_FORMAT),
     (
         "Band / Album Artist",
         "$if2(%album artist%,'Unknown Artist')",
@@ -459,7 +459,7 @@ mod tests {
                 ("album artist".into(), vec!["Aster Ensemble".into()]),
                 ("title".into(), vec!["First Light".into()]),
                 ("date".into(), vec!["2025-02-18".into()]),
-                ("track".into(), vec!["07".into()]),
+                ("track".into(), vec!["7".into()]),
                 ("duration_ms".into(), vec!["65000".into()]),
                 ("codec".into(), vec!["FLAC".into()]),
                 ("bitrate".into(), vec!["964".into()]),
@@ -503,6 +503,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(output.text, "Aster Trio");
+
+        let mut draft = FormatDraft::new("%track number%");
+        assert_eq!(draft.selected, CUSTOM_TYPE);
+        assert_eq!(draft.select(7, "%track number%"), Some(TRACK_NUMBER_FORMAT));
+        assert_eq!(
+            draft.select(CUSTOM_TYPE, TRACK_NUMBER_FORMAT),
+            Some("%track number%")
+        );
 
         let mut draft = FormatDraft::new("%artist% / %title%");
         assert_eq!(draft.selected, CUSTOM_TYPE);

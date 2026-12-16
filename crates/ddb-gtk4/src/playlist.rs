@@ -100,7 +100,7 @@ impl Default for PlaylistSettings {
                     ..column("♪", "", true, false)
                 },
                 column("Artist / Album", ARTIST_ALBUM_FORMAT, false, false),
-                column("Track", "%track number%", true, false),
+                column("Track", TRACK_NUMBER_FORMAT, true, false),
                 column("Title", "%title%", false, true),
                 column("Duration", "%length%", true, false),
             ],
@@ -114,6 +114,7 @@ impl Default for PlaylistSettings {
 }
 
 pub(crate) const ARTIST_ALBUM_FORMAT: &str = "$if2(%artist%,'Unknown Artist')[' / '%album%]";
+pub(crate) const TRACK_NUMBER_FORMAT: &str = "%tracknumber%";
 pub(crate) const MAX_COLUMNS: usize = 16;
 pub(crate) const COLUMN_TITLE_LIMIT: usize = 160;
 pub(crate) const COLUMN_FORMAT_LIMIT: usize = 2048;
