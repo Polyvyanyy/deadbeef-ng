@@ -39,6 +39,8 @@ pub enum FileRequest {
     WindowTitlesLoad,
     CueDiscoveryLoad,
     CueDiscoverySave(CueDiscoverySettings),
+    PlaybackFollowLoad,
+    PlaybackFollowSave(PlaybackFollowSettings),
     PreferencesDevices {
         backend: AudioBackend,
     },
@@ -300,6 +302,7 @@ pub enum FileReply {
     PreferencesSaved(String),
     WindowTitles(crate::window_title::TitleFormats),
     CueDiscovery(CueDiscoverySettings),
+    PlaybackFollow(PlaybackFollowSettings),
     Hotkeys(HotkeysSnapshot),
     PluginInventory(PluginInventory),
     ClipboardPasted {
@@ -678,6 +681,21 @@ pub struct DspFirInfo {
     pub rate_hz: u32,
     pub channels: u16,
     pub frames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackFollowSettings {
+    pub cursor: bool,
+    pub scroll: bool,
+}
+
+impl Default for PlaybackFollowSettings {
+    fn default() -> Self {
+        Self {
+            cursor: true,
+            scroll: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
