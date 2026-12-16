@@ -153,6 +153,38 @@ fn export_uri(uri: &str, destination: &str, relative: bool) -> String {
     uri.to_owned()
 }
 
+/// JSON emitted by the native player stores local paths, not separator
+/// heuristics. Keep the legacy resolver for foreign relative/Windows paths
+/// and URL bases, and do not change the rules of other playlist formats.
+fn resolve_json_uri(origin: &str, uri: &str) -> String {
+    #[cfg(unix)]
+    if let Some(local_base) = file_path(origin) {
+        if uri.starts_with('/') {
+            return uri.to_owned();
+        }
+        // The writer deliberately marks ambiguous relative native paths.
+        // An unmarked relative path with backslashes keeps legacy behavior.
+        if let Some(path) = uri.strip_prefix("./").filter(|path| path.contains('\\')) {
+            return match local_base.parent() {
+                Some(parent) if !Path::new(path).is_absolute() => {
+                    parent.join(path).to_string_lossy().into_owned()
+                }
+                _ => uri.to_owned(),
+            };
+        }
+    }
+    resolve_uri(origin, uri)
+}
+
+fn export_json_uri(uri: &str, destination: &str, relative: bool) -> String {
+    let location = export_uri(uri, destination, relative);
+    #[cfg(unix)]
+    if location != uri && location.contains('\\') && !Path::new(&location).is_absolute() {
+        return format!("./{location}");
+    }
+    location
+}
+
 pub fn uri_track(uri: impl Into<String>) -> Track {
     Track {
         key: TrackKey {
@@ -581,7 +613,7 @@ impl PlaylistFormat for Format {
                     .into_iter()
                     .map(|mut record| {
                         record.sample_rate = record.sample_rate.filter(|rate| *rate > 0);
-                        record.into_track(|uri| resolve_uri(origin, &uri))
+                        record.into_track(|uri| resolve_json_uri(origin, &uri))
                     })
                     .collect::<io::Result<_>>()?
             }
@@ -609,6 +641,7 @@ impl PlaylistFormat for Format {
         }
         let uri = |src: &str| export_uri(src, dest, relative);
         if *self == Self::Json {
+            let uri = |src: &str| export_json_uri(src, dest, relative);
             return serde_json::to_vec_pretty(&Document {
                 version: 1,
                 tracks: tracks
@@ -881,6 +914,83 @@ mod tests {
         assert_eq!(Format::Json.import(&bytes, path).unwrap(), [track.clone()]);
         assert_eq!(losses(Format::M3u8, &[track]), 1);
     }
+    #[cfg(unix)]
+    #[test]
+    fn json_preserves_literal_local_separators_for_tracks_cue_and_session() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join(r"disc\song.flac");
+        let sheet = dir.path().join(r"disc\album.cue");
+        let confusable = dir.path().join("disc/song.flac");
+        fs::create_dir(dir.path().join("disc"))?;
+        fs::write(&source, b"exact track")?;
+        fs::write(&confusable, b"different track")?;
+        let mut row = uri_track(source.to_str().unwrap());
+        row.cue = Some(CueRef {
+            sheet_uri: sheet.to_str().unwrap().into(),
+            number: 2,
+            embedded: false,
+        });
+        row.key.range = TrackRange::new(34, Some(45))?;
+        row.key.stream = Some(3);
+        let target = dir.path().join("set.ddbpl");
+        let filename = target.to_str().unwrap();
+        for relative in [false, true] {
+            let encoded = Format::Json.export(std::slice::from_ref(&row), filename, relative)?;
+            let parsed: Document = serde_json::from_slice(&encoded).map_err(invalid_json)?;
+            assert_eq!(
+                parsed.tracks[0].uri,
+                if relative {
+                    r"./disc\song.flac"
+                } else {
+                    source.to_str().unwrap()
+                }
+            );
+            let reopened = Format::Json.import(&encoded, filename)?;
+            assert_eq!(reopened.as_slice(), std::slice::from_ref(&row));
+            assert_eq!(fs::read(&reopened[0].key.uri)?, b"exact track");
+            if relative {
+                let copied_list = "/other/place/set.ddbpl";
+                let relocated = Format::Json.import(&encoded, copied_list)?;
+                assert_eq!(relocated[0].key.uri, r"/other/place/disc\song.flac");
+                assert_eq!(
+                    relocated[0].cue.as_ref().unwrap().sheet_uri,
+                    r"/other/place/disc\album.cue"
+                );
+            }
+        }
+        let session = Format::Json.export(std::slice::from_ref(&row), "", false)?;
+        assert_eq!(Format::Json.import(&session, "")?, [row]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_keeps_legacy_windows_and_remote_resolution() -> io::Result<()> {
+        let legacy = br#"{"version":1,"tracks":[
+            {"uri":"C:\\Music\\x.flac"},
+            {"uri":"\\\\Host\\Share\\x.flac"},
+            {"uri":"Music\\x.flac"},
+            {"uri":"file:///Music/x%5Cy.flac"}
+        ]}"#;
+        let imported = Format::Json.import(legacy, "/test/set.json")?;
+        assert_eq!(
+            imported
+                .iter()
+                .map(|row| row.key.uri.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "C:/Music/x.flac",
+                "//Host/Share/x.flac",
+                "/test/Music/x.flac",
+                "file:///Music/x%5Cy.flac",
+            ]
+        );
+        let remote = br#"{"version":1,"tracks":[{"uri":"/stream/x.flac"}]}"#;
+        let imported = Format::Json.import(remote, "https://example.invalid/playlists/x.json")?;
+        assert_eq!(imported[0].key.uri, "https://example.invalid/stream/x.flac");
+        Ok(())
+    }
+
     #[test]
     fn xspf_roundtrip_unicode_and_xml() {
         let mut track = uri_track("/music/а & b.flac");
