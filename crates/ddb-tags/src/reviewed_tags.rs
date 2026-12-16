@@ -59,9 +59,19 @@ pub fn inspect(path: &Path, options: &Options) -> io::Result<(Metadata, Option<T
     Ok((value, writable.then_some(observed)))
 }
 
-/// No mutation. Use for a complete-batch preflight before any staging.
-pub fn verify(path: &Path, expected: TagSourceStamp) -> io::Result<()> {
-    checked_source(path, expected).map(|_| ())
+/// Validate the actual edit and descriptor against every reviewed source
+/// before the first publication; no audio file is staged or rewritten here.
+pub fn verify_edit(path: &Path, expected: TagSourceStamp, edit: &Edit) -> io::Result<()> {
+    let mut source = checked_source(path, expected)?;
+    if !edit.tags.is_empty() || edit.artwork.is_some() {
+        if dsf::has_magic(&mut source.file)? {
+            let _ = dsf::plan_guarded_edit(&mut source.file, edit)?;
+        } else {
+            let size = source.len();
+            let _ = plan_tag_patch(&mut source.file, size, edit)?;
+        }
+    }
+    source.verify_name()
 }
 
 pub struct WriteReceipt {

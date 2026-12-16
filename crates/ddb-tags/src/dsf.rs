@@ -202,7 +202,36 @@ pub(crate) fn write_guarded(
     recheck: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<(fs::File, bool)> {
     source.ensure_writable()?;
-    let Some(dsf) = header(&mut source.file)? else {
+    let Some((at, bytes)) = plan_guarded_edit(&mut source.file, edit)? else {
+        return source.keep_checked(recheck).map(|file| (file, false));
+    };
+    source
+        .replace_streamed_checked(
+            |reader, staged| {
+                reader.rewind()?;
+                if io::copy(&mut reader.take(at), staged)? != at {
+                    return Err(invalid_dsf("DSF changed during tag update"));
+                }
+                staged.write_all(&bytes)?;
+                staged.seek(SeekFrom::Start(12))?;
+                staged.write_all(
+                    &at.checked_add(bytes.len() as u64)
+                        .ok_or_else(|| invalid_dsf("DSF file size overflow"))?
+                        .to_le_bytes(),
+                )?;
+                staged.write_all(&at.to_le_bytes())
+            },
+            recheck,
+        )
+        .map(|file| (file, true))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn plan_guarded_edit(
+    reader: &mut fs::File,
+    edit: &Edit,
+) -> io::Result<Option<(u64, Vec<u8>)>> {
+    let Some(dsf) = header(reader)? else {
         return Err(io::Error::other("DSF file changed before tag editing"));
     };
     let at = if dsf.metadata == 0 {
@@ -213,7 +242,7 @@ pub(crate) fn write_guarded(
     if at != dsf.payload_end || !matches!(edit.target, None | Some(TagSource::Id3v2)) {
         return Err(invalid("DSF can only update a trailing ID3v2 tag"));
     }
-    let raw = read_tag_bytes(&mut source.file, &dsf)?;
+    let raw = read_tag_bytes(reader, &dsf)?;
     let mut tag = decode_tag(&raw)?;
     let mut ordinal = ordinals::Changes::default();
     let mut other = Vec::new();
@@ -239,7 +268,7 @@ pub(crate) fn write_guarded(
         let plan = ordinal.plan(original, &tag)?;
         if other.is_empty() && edit.artwork.is_none() {
             if !plan.changed() {
-                return source.keep_checked(recheck).map(|file| (file, false));
+                return Ok(None);
             }
             // Ordinary ordinal-only edits keep the original ID3 version and
             // every unrelated raw frame/padding byte, not just parsed values.
@@ -252,25 +281,9 @@ pub(crate) fn write_guarded(
     if bytes.len() as u64 > TAG_MAX {
         return Err(invalid("DSF ID3 metadata exceeds size limit"));
     }
-    source
-        .replace_streamed_checked(
-            |reader, staged| {
-                reader.rewind()?;
-                if io::copy(&mut reader.take(at), staged)? != at {
-                    return Err(invalid_dsf("DSF changed during tag update"));
-                }
-                staged.write_all(&bytes)?;
-                staged.seek(SeekFrom::Start(12))?;
-                staged.write_all(
-                    &at.checked_add(bytes.len() as u64)
-                        .ok_or_else(|| invalid_dsf("DSF file size overflow"))?
-                        .to_le_bytes(),
-                )?;
-                staged.write_all(&at.to_le_bytes())
-            },
-            recheck,
-        )
-        .map(|file| (file, true))
+    at.checked_add(bytes.len() as u64)
+        .ok_or_else(|| invalid_dsf("DSF file size overflow"))?;
+    Ok(Some((at, bytes)))
 }
 
 #[cfg(target_os = "linux")]

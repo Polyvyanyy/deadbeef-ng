@@ -2535,6 +2535,24 @@ impl Player {
         Self::refresh_tags_locked(&mut state, tags)
     }
 
+    /// Check whether a bounded review still describes editable, exact
+    /// occurrences. This check never edits tags or grants filesystem access.
+    pub fn confirm_tag_review(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        rows: &[(EntryId, Arc<Track>)],
+    ) -> io::Result<()> {
+        let state = self.lock();
+        Self::check_metadata_rows(
+            &state,
+            tab,
+            expected_revision,
+            rows.len(),
+            rows.iter().map(|(id, expected)| (*id, expected)),
+        )
+    }
+
     /// Commit a complete read-only metadata refresh to the exact scoped rows.
     ///
     /// The caller must verify the media read before calling this method. The
@@ -2547,41 +2565,50 @@ impl Player {
         expected_revision: u64,
         updates: &[(EntryId, Arc<Track>, TagMap)],
     ) -> io::Result<usize> {
-        if updates.is_empty() || updates.len() > MAX_EXPLICIT_PLAYLIST_MARKS {
-            return Err(bad("choose a bounded selection of tracks to reload"));
+        let mut state = self.lock();
+        Self::check_metadata_rows(
+            &state,
+            tab,
+            expected_revision,
+            updates.len(),
+            updates.iter().map(|(id, expected, _)| (*id, expected)),
+        )?;
+        let tags = updates.iter().map(|(id, _, tags)| (*id, tags)).collect();
+        Ok(Self::refresh_tags_locked(&mut state, tags))
+    }
+
+    fn check_metadata_rows<'a>(
+        state: &State,
+        tab: PlaylistId,
+        expected_revision: u64,
+        len: usize,
+        expected: impl Iterator<Item = (EntryId, &'a Arc<Track>)>,
+    ) -> io::Result<()> {
+        if len == 0 || len > MAX_EXPLICIT_PLAYLIST_MARKS {
+            return Err(bad("choose a bounded selection of tracks"));
         }
-        let mut remaining = HashMap::with_capacity(updates.len());
-        for (id, expected, _) in updates {
-            if remaining.insert(*id, expected).is_some() {
-                return Err(bad("duplicate occurrence in metadata reload"));
+        let mut remaining = HashMap::with_capacity(len);
+        for (id, track) in expected {
+            if remaining.insert(id, track).is_some() {
+                return Err(bad("duplicate occurrence in metadata edit"));
             }
         }
-        let mut state = self.lock();
-        if state.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "player has shut down",
-            ));
-        }
+        Self::ensure_open(state)?;
         let current = state.editable(tab)?;
         if state.active != tab || current.data.revision != expected_revision {
-            return Err(bad("playlist changed; reload its metadata again"));
+            return Err(bad("playlist changed; review its metadata again"));
         }
         for row in current.data.entries.iter() {
             if let Some(expected) = remaining.remove(&row.id) {
                 if !Arc::ptr_eq(&row.track, expected) {
-                    return Err(bad("track changed; reload its metadata again"));
+                    return Err(bad("track changed; review its metadata again"));
                 }
                 if remaining.is_empty() {
-                    break;
+                    return Ok(());
                 }
             }
         }
-        if !remaining.is_empty() {
-            return Err(bad("metadata reload row is no longer in this playlist"));
-        }
-        let tags = updates.iter().map(|(id, _, tags)| (*id, tags)).collect();
-        Ok(Self::refresh_tags_locked(&mut state, tags))
+        Err(bad("metadata edit row is no longer in this playlist"))
     }
 
     fn refresh_tags_locked(state: &mut State, tags: BTreeMap<EntryId, &TagMap>) -> usize {

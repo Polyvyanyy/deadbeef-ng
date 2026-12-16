@@ -287,26 +287,9 @@ fn review_changed() -> io::Error {
 #[cfg(target_os = "linux")]
 impl Review {
     fn check(&self, player: &Player) -> io::Result<()> {
-        let now = player.snapshot();
-        let tab = now
-            .tabs
-            .iter()
-            .find(|tab| Some(self.tab) == now.active && tab.id == self.tab)
-            .filter(|tab| tab.revision == self.revision)
-            .ok_or_else(review_changed)?;
-        let mut expected: HashMap<_, _> =
-            self.rows.iter().map(|(id, track)| (*id, track)).collect();
-        for row in tab.entries.iter() {
-            if let Some(original) = expected.remove(&row.id) {
-                if row.track.key != original.key || !Arc::ptr_eq(&row.track, original) {
-                    return Err(review_changed());
-                }
-                if expected.is_empty() {
-                    return Ok(());
-                }
-            }
-        }
-        Err(review_changed())
+        player
+            .confirm_tag_review(self.tab, self.revision, &self.rows)
+            .map_err(|_| review_changed())
     }
 }
 
@@ -504,8 +487,12 @@ impl TagEditor {
                 .remove(&ticket)
                 .ok_or_else(review_changed)?;
             review.check(player)?;
+            let edit = Edit {
+                tags: changes,
+                ..Edit::default()
+            };
             for (path, file) in &review.files {
-                reviewed_tags::verify(path, file.stamp).map_err(|error| {
+                reviewed_tags::verify_edit(path, file.stamp, &edit).map_err(|error| {
                     io::Error::new(
                         error.kind(),
                         format!("{}: {error}; reopen Track Properties", path.display()),
@@ -514,10 +501,6 @@ impl TagEditor {
             }
             review.check(player)?;
 
-            let edit = Edit {
-                tags: changes,
-                ..Edit::default()
-            };
             let mut result = TagSaveReport::default();
             let mut refresh = Vec::new();
             for (path, file) in &review.files {
@@ -527,7 +510,6 @@ impl TagEditor {
                 }
                 match reviewed_tags::write(path, file.stamp, &edit, || review.check(player)) {
                     Ok(receipt) => {
-                        result.updated += file.rows.len();
                         result.files_written += usize::from(receipt.written);
                         match receipt.refreshed {
                             Ok(metadata) => {
@@ -558,12 +540,12 @@ impl TagEditor {
                 }
             }
             if !refresh.is_empty() {
-                if let Err(error) =
-                    player.refresh_tags_for_entries_checked(review.tab, review.revision, &refresh)
+                match player.refresh_tags_for_entries_checked(review.tab, review.revision, &refresh)
                 {
-                    result
+                    Ok(_) => result.updated = refresh.len(),
+                    Err(error) => result
                         .failures
-                        .push(format!("The playlist could not be refreshed: {error}"));
+                        .push(format!("The playlist could not be refreshed: {error}")),
                 }
             }
             Ok(result)
@@ -700,6 +682,89 @@ mod tests {
             offset = start + size + (size & 1);
         }
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn locked_playlist_cannot_authorize_or_finish_a_tag_review() -> io::Result<()> {
+        use std::fs;
+        const FLAC: &[u8] = include_bytes!("../../../tests/fixtures/fixed.flac");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("track.flac");
+        fs::write(&path, FLAC)?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![ddb_playlist::uri_track(path.to_str().unwrap())],
+        })?;
+        let entry = player.snapshot().tabs[0].entries[0].id;
+        let editor = TagEditor::default();
+        player.set_playlist_rules(tab, true, false)?;
+        let (locked, ticket) = editor.load(&player, vec![entry])?;
+        assert!(!locked.editable && ticket.is_none());
+        player.set_playlist_rules(tab, false, false)?;
+        let (_, ticket) = editor.load(&player, vec![entry])?;
+        let ticket = ticket.unwrap();
+        player.set_playlist_rules(tab, true, false)?;
+        assert!(editor
+            .save(
+                &player,
+                ticket,
+                TagMap::from([("title".into(), vec!["Must not be saved".into()])])
+            )
+            .is_err());
+        assert_eq!(fs::read(path)?, FLAC);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_wav_edit_is_rejected_before_another_file_is_written() -> io::Result<()> {
+        use std::fs;
+        const FLAC: &[u8] = include_bytes!("../../../tests/fixtures/fixed.flac");
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().canonicalize()?;
+        let a = folder.join("a.flac");
+        let z = folder.join("z.wav");
+        let mut wave = pcm_wav(&[1, -2]);
+        wave.extend_from_slice(b"LIST\x10\0\0\0INFOINAM\x04\0\0\0old\0");
+        let size = (wave.len() - 8) as u32;
+        wave[4..8].copy_from_slice(&size.to_le_bytes());
+        fs::write(&a, FLAC)?;
+        fs::write(&z, &wave)?;
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: [&a, &z]
+                .into_iter()
+                .map(|path| ddb_playlist::uri_track(path.to_str().unwrap()))
+                .collect(),
+        })?;
+        let ids = player.snapshot().tabs[0]
+            .entries
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        let editor = TagEditor::default();
+        let (_, ticket) = editor.load(&player, ids)?;
+        let error = editor
+            .save(
+                &player,
+                ticket.unwrap(),
+                TagMap::from([
+                    ("title".into(), vec!["new title".into()]),
+                    ("artist".into(), vec!["new artist".into()]),
+                ]),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("WAV INFO title separately"));
+        assert_eq!(fs::read(a)?, FLAC);
+        assert_eq!(fs::read(z)?, wave);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
