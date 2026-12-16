@@ -15,6 +15,33 @@ pub(crate) struct FailureId(pub(crate) u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ExitPermit(pub(crate) u64);
 
+/// A nonzero, increasing identifier for the GUI's normal Quit attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BeginRequestId(pub(crate) u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExitFailureRequest {
+    Begin(BeginRequestId),
+    Retry(FailureId),
+    Discard(FailureId),
+}
+
+/// Failure information only. This is never an exit authorization.
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveredFailure {
+    pub(crate) failure: FailureId,
+    pub(crate) can_retry: bool,
+    pub(crate) reason: ExitFailureReason,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ExitFailureReason {
+    NoWrite(Notice),
+    Stale,
+    TargetChanged(String),
+    Io(String),
+}
+
 #[derive(Debug)]
 pub(crate) enum ExitAttempt {
     InFlight,
@@ -39,7 +66,7 @@ pub(crate) enum ExitAttempt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcceptedAction {
-    Begin,
+    Begin(Option<BeginRequestId>),
     Retry(FailureId),
     Discard(FailureId),
 }
@@ -76,10 +103,17 @@ impl Phase {
     }
 }
 
+struct FailureRecovery {
+    action: AcceptedAction,
+    receipt: RecoveredFailure,
+}
+
 struct State {
     next_id: u64,
+    last_begin_request: u64,
     phase: Phase,
     review: Option<SessionExitReview>,
+    recovery: Option<FailureRecovery>,
 }
 
 pub(crate) struct SessionExit {
@@ -96,8 +130,10 @@ impl SessionExit {
             disabled: notice.unwrap_or(Notice::LocationUnavailable),
             state: Mutex::new(State {
                 next_id: 0,
+                last_begin_request: 0,
                 phase: Phase::Ready,
                 review: None,
+                recovery: None,
             }),
             finished: Condvar::new(),
         }
@@ -114,41 +150,55 @@ impl SessionExit {
 
     /// Run on a blocking worker while holding the App file-operation barrier,
     /// not on the GTK main context. The barrier must be held until this returns.
+    #[cfg(test)]
     pub(crate) fn try_save(&self, player: &Player) -> ExitAttempt {
-        self.attempt(player, None)
+        self.attempt(player, AcceptedAction::Begin(None))
+    }
+
+    /// Normal GUI Begin with a correlation ID from this window's monotonic
+    /// counter. A repeated ID only recovers its already-authorized permit;
+    /// otherwise use the separate read-only recovery route on a lost reply.
+    pub(crate) fn try_save_request(&self, player: &Player, begin: BeginRequestId) -> ExitAttempt {
+        self.attempt(player, AcceptedAction::Begin(Some(begin)))
     }
 
     /// Only the still-displayed failure can authorize a retry. There is
     /// no retry for a deliberately disabled startup or a replaced target.
     /// The caller owns the same file-operation barrier as for the first attempt.
     pub(crate) fn retry(&self, player: &Player, failure: FailureId) -> ExitAttempt {
-        self.attempt(player, Some(failure))
+        self.attempt(player, AcceptedAction::Retry(failure))
     }
 
-    fn attempt(&self, player: &Player, retry: Option<FailureId>) -> ExitAttempt {
-        let action = retry.map_or(AcceptedAction::Begin, AcceptedAction::Retry);
+    fn attempt(&self, player: &Player, action: AcceptedAction) -> ExitAttempt {
         let (id, prior_review) = {
             let mut state = self.lock();
             if let Some(reply) = state.phase.replay(action) {
                 return reply;
             }
-            match (state.phase, retry) {
+            match (state.phase, action) {
                 (Phase::Working, _) => return ExitAttempt::InFlight,
-                (Phase::Ready | Phase::Staying { .. }, None) => {}
+                (Phase::Ready | Phase::Staying { .. }, AcceptedAction::Begin(_)) => {}
                 (
                     Phase::Failure {
                         id,
                         retryable: true,
                     },
-                    Some(requested),
+                    AcceptedAction::Retry(requested),
                 ) if id == requested => {}
                 _ => return ExitAttempt::Rejected,
             }
             let Some(next) = state.next_id.checked_add(1) else {
                 return ExitAttempt::Rejected;
             };
+            if let AcceptedAction::Begin(Some(begin)) = action {
+                if begin.0 <= state.last_begin_request {
+                    return ExitAttempt::Rejected;
+                }
+                state.last_begin_request = begin.0;
+            }
             state.next_id = next;
             state.phase = Phase::Working;
+            state.recovery = None;
             (FailureId(next), state.review.take())
         };
         drop(prior_review);
@@ -203,8 +253,21 @@ impl SessionExit {
         } else {
             None
         };
+        let recovery = if action == AcceptedAction::Begin(None) {
+            None
+        } else {
+            failure_reason(&reply).map(|reason| FailureRecovery {
+                action,
+                receipt: RecoveredFailure {
+                    failure: id,
+                    can_retry: retryable,
+                    reason,
+                },
+            })
+        };
         let mut state = self.lock();
         state.review = review;
+        state.recovery = recovery;
         state.phase = phase;
         drop(state);
         self.finished.notify_all();
@@ -220,6 +283,7 @@ impl SessionExit {
             return false;
         }
         state.phase = Phase::Staying { failure };
+        state.recovery = None;
         let review = state.review.take();
         drop(state);
         drop(review);
@@ -249,6 +313,7 @@ impl SessionExit {
                 return ExitAttempt::Rejected;
             };
             state.phase = Phase::Working;
+            state.recovery = None;
             (review, retryable)
         };
 
@@ -289,6 +354,23 @@ impl SessionExit {
             },
             retryable,
         )
+    }
+
+    /// After transport loss, recover only this currently displayed failure.
+    /// The request is read-only and can't yield a permit or restore a scope.
+    pub(crate) fn recover_failure(&self, request: ExitFailureRequest) -> Option<RecoveredFailure> {
+        let action = match request {
+            ExitFailureRequest::Begin(begin) => AcceptedAction::Begin(Some(begin)),
+            ExitFailureRequest::Retry(failure) => AcceptedAction::Retry(failure),
+            ExitFailureRequest::Discard(failure) => AcceptedAction::Discard(failure),
+        };
+        let state = self.lock();
+        let Phase::Failure { id, .. } = state.phase else {
+            return None;
+        };
+        let recovery = state.recovery.as_ref()?;
+        (recovery.action == action && recovery.receipt.failure == id)
+            .then(|| recovery.receipt.clone())
     }
 
     pub(crate) fn can_retry(&self, failure: FailureId) -> bool {
@@ -347,6 +429,32 @@ impl SessionExit {
     }
 }
 
+fn failure_reason(reply: &ExitAttempt) -> Option<ExitFailureReason> {
+    let reason = match reply {
+        ExitAttempt::NoWrite { notice, .. } => ExitFailureReason::NoWrite(*notice),
+        ExitAttempt::Stale { .. } => ExitFailureReason::Stale,
+        #[cfg(target_os = "linux")]
+        ExitAttempt::Failed {
+            error: error @ SessionSaveError::TargetChanged(_),
+            ..
+        } => ExitFailureReason::TargetChanged(bounded_reason(error)),
+        ExitAttempt::Failed { error, .. } => ExitFailureReason::Io(bounded_reason(error)),
+        _ => return None,
+    };
+    Some(reason)
+}
+
+fn bounded_reason(error: &SessionSaveError) -> String {
+    // Retain only one small diagnostic, not a source session or raw error chain.
+    const MAX_BYTES: usize = 768;
+    let reason = error.to_string();
+    let mut end = MAX_BYTES.min(reason.len());
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +476,7 @@ mod tests {
         ));
         assert!(phase.replay(AcceptedAction::Retry(FailureId(11))).is_none());
         assert!(phase.replay(AcceptedAction::Discard(original)).is_none());
-        assert!(phase.replay(AcceptedAction::Begin).is_none());
+        assert!(phase.replay(AcceptedAction::Begin(None)).is_none());
     }
 
     #[test]
