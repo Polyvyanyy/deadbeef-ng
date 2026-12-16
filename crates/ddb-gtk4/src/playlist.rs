@@ -503,6 +503,7 @@ mod imp {
     #[derive(Default)]
     pub struct Projection {
         pub(super) results: RefCell<Rc<Results>>,
+        pub(super) live_objects: RefCell<HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>>,
         pub(super) primary: Cell<Option<EntryId>>,
         pub(super) anchor: Cell<Option<EntryId>>,
         pub(super) fresh: Cell<bool>,
@@ -536,16 +537,26 @@ mod imp {
         }
 
         fn item(&self, position: u32) -> Option<glib::Object> {
+            let mut live = self.live_objects.borrow_mut();
+            if let Some(existing) = live.get(&position).and_then(glib::WeakRef::upgrade) {
+                return Some(existing.upcast());
+            }
             let results = self.results.borrow();
             let row = results.row(position)?.clone();
-            self.materialized.set(self.materialized.get() + 1);
-            Some(
-                glib::BoxedAnyObject::new(CellRow {
-                    row,
-                    source: results.source.clone(),
-                })
-                .upcast(),
-            )
+            let item = glib::BoxedAnyObject::new(CellRow {
+                row,
+                source: results.source.clone(),
+            });
+            let count = self.materialized.get().saturating_add(1);
+            self.materialized.set(count);
+            // GListModel requires stable identity while any consumer still
+            // holds the object. Do not evict live weak references, but sweep
+            // dead entries so scrolling the whole playlist stays virtual.
+            if count % 128 == 0 {
+                live.retain(|_, existing| existing.upgrade().is_some());
+            }
+            live.insert(position, item.downgrade());
+            Some(item.upcast())
         }
     }
 }
@@ -559,6 +570,9 @@ impl Projection {
     fn replace(&self, results: Results) {
         let old = self.n_items();
         self.imp().results.replace(Rc::new(results));
+        // This emits a full replacement. Previously held items still carry
+        // their original snapshot; the new generation has its own identity.
+        self.imp().live_objects.borrow_mut().clear();
         self.items_changed(0, old, self.n_items());
     }
 
@@ -2554,6 +2568,54 @@ mod tests {
                 cue: None,
             }),
         }
+    }
+
+    #[test]
+    fn projected_gobjects_keep_identity_per_live_position_and_generation() {
+        let original = row(1, "Studio", "2010", None);
+        let duplicate = Entry {
+            id: EntryId(2),
+            track: original.track.clone(),
+        };
+        let source = PlaylistSnapshot {
+            tab: None,
+            revision: None,
+            entries: [original, duplicate]
+                .into_iter()
+                .chain((3..=640).map(|id| row(id, "Studio", "2010", None)))
+                .collect(),
+            name: "Synthetic".into(),
+        };
+        let projection: Projection = glib::Object::new();
+        projection.replace(project(source.clone(), None, None, || false).unwrap());
+        assert_eq!(projection.n_items(), 640);
+        assert_eq!(projection.imp().materialized.get(), 0);
+        let first = projection.item(0).unwrap();
+        let second = projection.item(1).unwrap();
+        assert_eq!(projection.item(0).as_ref(), Some(&first));
+        assert_eq!(projection.item(1).as_ref(), Some(&second));
+        assert_ne!(first, second, "duplicate URI occurrences share no GTK identity");
+        assert_eq!(projection.imp().materialized.get(), 2);
+        for position in 2..projection.n_items() {
+            assert!(projection.item(position).is_some());
+        }
+        assert!(projection.item(640).is_none());
+        assert_eq!(projection.item(0).as_ref(), Some(&first));
+        assert_eq!(projection.item(1).as_ref(), Some(&second));
+        assert!(projection.imp().live_objects.borrow().len() <= 130);
+
+        let mut replacement = source;
+        let mut reordered = replacement.entries.to_vec();
+        reordered.swap(0, 1);
+        replacement.entries = reordered.into();
+        projection.replace(project(replacement, None, None, || false).unwrap());
+        let new_first = projection.item(0).unwrap();
+        let new_row = new_first.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow::<CellRow>();
+        let old_row = first.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow::<CellRow>();
+        assert_ne!(new_first, first);
+        assert_eq!(projection.item(0).as_ref(), Some(&new_first));
+        assert_eq!(new_row.source.entries[0].id, EntryId(2));
+        assert_eq!(old_row.source.entries[0].id, EntryId(1));
     }
 
     #[test]
