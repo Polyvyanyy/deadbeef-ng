@@ -1189,7 +1189,7 @@ fn build(
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
-    let status = note("Some changes require restarting DeaDBeeF.");
+    let status = note("Save to see when changes take effect.");
     status.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
     let save = gtk::Button::with_label("Save");
@@ -1357,8 +1357,6 @@ fn build(
                 return;
             }
         };
-        let incoming_changed = incoming_files != form.original.incoming_files
-            || form.playback.incoming.has_warning();
         let appearance = match form.appearance.values() {
             Ok(value) => value,
             Err(error) => {
@@ -1420,18 +1418,14 @@ fn build(
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
                     form.appearance.acknowledge_palettes(saved_appearance);
-                    form.playback.incoming.clear_warning();
+                    if form.playback.incoming.has_warning() {
+                        form.playback.incoming.clear_warning();
+                    }
                     title_runtime.saved(&titles);
-                    let titles_changed = titles != form.original.window_titles;
-                    if let FileReply::PreferencesSaved(dsp_status) = reply {
-                        form.status.set_label(&format!("Saved. {dsp_status} Other changes may require a restart."));
+                    if let FileReply::PreferencesSaved(summary) = reply {
+                        form.status.set_label(&summary);
                     } else {
-                        form.status.set_label(match (titles_changed, incoming_changed) {
-                            (false, false) => "Saved. Restart DeaDBeeF to apply changes.",
-                            (true, false) => "Saved. Window titles apply now. Other changes may require restarting DeaDBeeF.",
-                            (false, true) => "Saved. Incoming files settings apply to future opens. Audio changes require a restart.",
-                            (true, true) => "Saved. Window titles and incoming files settings apply now. Audio changes require a restart.",
-                        });
+                        form.status.set_label("Saved.");
                     }
                 }
                 Ok(_) => form

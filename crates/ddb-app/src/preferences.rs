@@ -9,6 +9,54 @@ use ddb_core::{
 };
 use std::io;
 
+/// Shared by the persisted Settings writer and the non-RT playback owner.
+#[cfg(feature = "gtk4")]
+#[derive(Clone)]
+pub(crate) struct NextPcmWidening(std::sync::Arc<std::sync::Mutex<WideningState>>);
+
+#[cfg(feature = "gtk4")]
+struct WideningState {
+    installed: PcmPrecisionPolicy,
+    pending: Option<PcmPrecisionPolicy>,
+}
+
+#[cfg(feature = "gtk4")]
+impl NextPcmWidening {
+    pub(crate) fn new(initial: PcmPrecisionPolicy) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(WideningState {
+            installed: initial,
+            pending: None,
+        })))
+    }
+
+    // None or a reverted choice cancels a pending edit. A hard precision
+    // override is deliberately never delivered through this mailbox.
+    pub(crate) fn publish(&self, policy: Option<PcmPrecisionPolicy>) -> Option<bool> {
+        let mut state = self.0.lock().ok()?;
+        let installed = state.installed;
+        state.pending =
+            policy.filter(|next| next.override_precision.is_none() && *next != installed);
+        Some(state.pending.is_some())
+    }
+
+    // Only call after the normal transport stopped for an unrelated, genuinely
+    // new PCM plan. This configuration setter does not open or probe output.
+    pub(crate) fn configure(
+        &self,
+        audio: &mut ddb_audio::Playback,
+    ) -> Result<(), ddb_audio::PlaybackError> {
+        let Ok(mut state) = self.0.lock() else {
+            return Ok(());
+        };
+        if let Some(policy) = state.pending {
+            audio.configure_pcm_precision_policy(policy)?;
+            state.installed = policy;
+            state.pending = None;
+        }
+        Ok(())
+    }
+}
+
 fn parse_backend(name: &str) -> Option<Output> {
     match name {
         "pipewire" => Some(Output::PipeWire),
@@ -1309,12 +1357,62 @@ mod gtk_settings {
         Eligible(crate::dsp_live::Replacement),
     }
 
+    pub(crate) struct SavedPreferences {
+        pub rack: SavedRack,
+        pub effects: SaveEffects,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct SaveEffects {
+        immediate: Vec<&'static str>,
+        incoming: bool,
+        resume: bool,
+        next_widening: bool,
+        forced_depth: bool,
+        restart: Vec<&'static str>,
+    }
+
+    impl SaveEffects {
+        pub(crate) fn footer(&self, dsp: Option<&str>) -> String {
+            let mut text = String::from("Saved.");
+            let mut append = |sentence: &str| {
+                text.push(' ');
+                text.push_str(sentence);
+            };
+            if let Some(dsp) = dsp {
+                append(dsp);
+            }
+            if !self.immediate.is_empty() {
+                append(&format!("Applied now: {}.", self.immediate.join(", ")));
+            }
+            if self.incoming {
+                append("Incoming files settings apply to future opens.");
+            }
+            if self.next_widening {
+                append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
+            }
+            if self.forced_depth {
+                append("A forced PCM bit depth takes precedence over widening.");
+            }
+            if self.resume {
+                append("Resume settings apply on the next launch.");
+            }
+            if !self.restart.is_empty() {
+                append(&format!(
+                    "Restart the player to apply: {}.",
+                    self.restart.join(", ")
+                ));
+            }
+            text
+        }
+    }
+
     type LiveFields = std::collections::BTreeMap<String, serde_json::Value>;
 
     /// A semantic comparison key, not a new source of playback settings or
     /// authorization to reopen/resolve a device. The running owner keeps its
     /// actual pinned route; aliases, device names and grants stay literal.
-    #[derive(Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq)]
     struct LiveContext {
         backend: Output,
         backend_choice: Option<Output>,
@@ -1332,6 +1430,15 @@ mod gtk_settings {
         // Compare unmodelled/inactive values exactly. Reading a new or
         // dormant field as "the same default" could mask a context change.
         other: [LiveFields; 6],
+    }
+
+    impl LiveContext {
+        fn without_widening(&self) -> Self {
+            let mut copy = self.clone();
+            copy.pcm_precision.widen_8_to_16 = false;
+            copy.pcm_precision.widen_16_to_24 = false;
+            copy
+        }
     }
 
     fn live_context(prefs: &Preferences) -> io::Result<LiveContext> {
@@ -1505,6 +1612,7 @@ mod gtk_settings {
         current: Output,
         bookmarks_available: bool,
         live_startup_context: Option<LiveContext>,
+        next_pcm_widening: Option<NextPcmWidening>,
     }
 
     fn model(backend: Option<Output>) -> AudioBackend {
@@ -1595,6 +1703,7 @@ mod gtk_settings {
                 current,
                 bookmarks_available: false,
                 live_startup_context: None,
+                next_pcm_widening: None,
             }
         }
 
@@ -1613,6 +1722,11 @@ mod gtk_settings {
             self
         }
 
+        pub(crate) fn with_next_pcm_widening(mut self, next: Option<NextPcmWidening>) -> Self {
+            self.next_pcm_widening = next;
+            self
+        }
+
         pub fn with_bookmarks_available(mut self, available: bool) -> Self {
             self.bookmarks_available = available;
             self
@@ -1620,17 +1734,24 @@ mod gtk_settings {
 
         pub fn load(&self) -> io::Result<PreferencesSnapshot> {
             let prefs = Preferences::load(&self.path)?;
-            let audio = saved_options(&prefs);
-            let pipewire_dop_confirmed = confirmed_dop_sink(&prefs).is_some_and(|id| {
-                audio.device.as_deref().is_some_and(|device| {
-                    crate::output_binding::preference_endpoint(Output::PipeWire, device)
-                        .is_ok_and(|effective| effective == id)
-                })
-            });
-            let replay = ReplayPreferences::load(&prefs);
-            let dsp = dsp_settings_snapshot(&prefs);
+            Ok(self.snapshot(&prefs, true))
+        }
+
+        // Classifying a successful Save does not need to re-resolve an alias.
+        // The persisted grant and identity are compared by LiveContext.
+        fn snapshot(&self, prefs: &Preferences, resolve_grant: bool) -> PreferencesSnapshot {
+            let audio = saved_options(prefs);
+            let pipewire_dop_confirmed = resolve_grant
+                && confirmed_dop_sink(prefs).is_some_and(|id| {
+                    audio.device.as_deref().is_some_and(|device| {
+                        crate::output_binding::preference_endpoint(Output::PipeWire, device)
+                            .is_ok_and(|effective| effective == id)
+                    })
+                });
+            let replay = ReplayPreferences::load(prefs);
+            let dsp = dsp_settings_snapshot(prefs);
             let (bookmark_autosave, bookmark_min_duration_seconds) =
-                crate::bookmarks::settings(&prefs);
+                crate::bookmarks::settings(prefs);
             let enabled = |component: &str, name: &str, default: bool| {
                 prefs
                     .components
@@ -1655,24 +1776,24 @@ mod gtk_settings {
                     .filter(|backend| output_kind(Some(*backend)).is_ok())
                     .map(|backend| model(Some(backend))),
             );
-            let pcm_rate = pcm_rate_policy(&prefs);
+            let pcm_rate = pcm_rate_policy(prefs);
             let pcm_rate_warning = pcm_rate.as_ref().err().map(|error| {
                 format!("{error}. Select a valid PCM rate policy and save to repair it.")
             });
-            let pcm_precision = pcm_precision_policy(&prefs);
+            let pcm_precision = pcm_precision_policy(prefs);
             let pcm_precision_warning = pcm_precision.as_ref().err().map(|error| {
                 format!("{error}. Select a supported PCM bit depth policy and save to repair it.")
             });
-            let incoming = crate::incoming::Settings::load(&prefs);
+            let incoming = crate::incoming::Settings::load(prefs);
             let incoming_files_warning = incoming.as_ref().err().map(ToString::to_string);
-            Ok(PreferencesSnapshot {
+            PreferencesSnapshot {
                 values: PreferencesValues {
                     incoming_files: incoming.unwrap_or_default().model(),
                     pcm_rate: pcm_rate_model(pcm_rate.unwrap_or(PcmRatePolicy::Original)),
                     pcm_precision: pcm_precision_model(pcm_precision.unwrap_or_default()),
-                    window_titles: window_titles(&prefs),
-                    appearance: appearance_settings(&prefs),
-                    backend: model(configured_output(&prefs)),
+                    window_titles: window_titles(prefs),
+                    appearance: appearance_settings(prefs),
+                    backend: model(configured_output(prefs)),
                     device: audio.device,
                     dsd: match audio.dsd_mode {
                         DsdMode::Auto => DsdSetting::Auto,
@@ -1683,7 +1804,7 @@ mod gtk_settings {
                     // Malformed explicit settings must refuse conversion at runtime, but
                     // the Sound window must still open so that the user can repair them.
                     #[cfg(feature = "dsd")]
-                    dsd_pcm_fir: dsd_pcm_fir(&prefs).ok().flatten().map(|value| {
+                    dsd_pcm_fir: dsd_pcm_fir(prefs).ok().flatten().map(|value| {
                         ddb_gtk4::files::PcmFirSetting {
                             divisor: value.divisor,
                             cutoff_hz: value.cutoff_hz,
@@ -1692,13 +1813,13 @@ mod gtk_settings {
                     }),
                     #[cfg(not(feature = "dsd"))]
                     dsd_pcm_fir: None,
-                    resume_previous: resume_requested(&prefs).is_some(),
+                    resume_previous: resume_requested(prefs).is_some(),
                     resume_paused: prefs
                         .core
                         .get("resume_paused")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
-                    stop_after_policy: stop_after_policy(&prefs),
+                    stop_after_policy: stop_after_policy(prefs),
                     bookmark_autosave,
                     bookmark_min_duration_seconds,
                     dsp,
@@ -1745,7 +1866,7 @@ mod gtk_settings {
                     ),
                     #[cfg(not(feature = "notifications"))]
                     notification_templates: Default::default(),
-                    prevent_sleep_while_playing: prevent_sleep(&prefs),
+                    prevent_sleep_while_playing: prevent_sleep(prefs),
                 },
                 backends,
                 current_backend: model(Some(self.current)),
@@ -1757,7 +1878,7 @@ mod gtk_settings {
                 medialib_available: cfg!(feature = "medialib"),
                 notifications_available: cfg!(feature = "notifications"),
                 sleep_inhibition_available: cfg!(feature = "sleep-inhibition"),
-            })
+            }
         }
 
         pub fn load_window_titles(&self) -> io::Result<TitleFormats> {
@@ -1908,15 +2029,26 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        #[cfg(test)]
         pub fn save(&self, values: PreferencesValues) -> io::Result<()> {
             self.save_with_live_rack(values, false).map(|_| ())
         }
 
+        #[cfg(test)]
         pub(crate) fn save_with_live_rack(
             &self,
             values: PreferencesValues,
             permit_live_attempt: bool,
         ) -> io::Result<SavedRack> {
+            self.save_report(values, permit_live_attempt)
+                .map(|result| result.rack)
+        }
+
+        pub(crate) fn save_report(
+            &self,
+            values: PreferencesValues,
+            permit_live_attempt: bool,
+        ) -> io::Result<SavedPreferences> {
             values.window_titles.validate().map_err(error)?;
             let output = output_kind(requested(values.backend))?;
             let device = values.device.as_deref().filter(|name| !name.is_empty());
@@ -1942,7 +2074,11 @@ mod gtk_settings {
                 .map(|id| crate::output_binding::preference_endpoint(output, id))
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
-            let before_rack = dsp_settings_snapshot(&prefs);
+            let original_document = prefs.clone();
+            let before = self.snapshot(&prefs, false).values;
+            let prior_incoming = crate::incoming::Settings::load(&prefs).ok();
+            let prior_precision = pcm_precision_policy(&prefs).ok();
+            let before_rack = &before.dsp;
             let prior_context = live_context(&prefs).ok();
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
             store_pcm_precision_policy(&mut prefs, configured_pcm_precision(values.pcm_precision));
@@ -2256,8 +2392,105 @@ mod gtk_settings {
                     Err(_) => SavedRack::RestartRequired,
                 }
             };
+            let after = self.snapshot(&prefs, false).values;
+            let after_precision = pcm_precision_policy(&prefs).ok();
+            let before_context = prior_context.as_ref().map(LiveContext::without_widening);
+            let after_context = saved_context.as_ref().map(LiveContext::without_widening);
+            let startup_context = self
+                .live_startup_context
+                .as_ref()
+                .map(LiveContext::without_widening);
+            let compatible = after_context.is_some() && after_context == startup_context;
+            if prefs == original_document {
+                if !compatible {
+                    if let Some(mailbox) = &self.next_pcm_widening {
+                        let _ = mailbox.publish(None);
+                    }
+                }
+                return Ok(SavedPreferences {
+                    rack: live_attempt,
+                    effects: SaveEffects::default(),
+                });
+            }
+            let flags = |p: PcmPrecisionPolicy| (p.widen_8_to_16, p.widen_16_to_24);
+            let changed_widening = prior_precision.map(flags) != after_precision.map(flags);
+            let mut effects = SaveEffects::default();
+            if before.window_titles != after.window_titles {
+                effects.immediate.push("window titles");
+            }
+            if before.stop_after_policy != after.stop_after_policy {
+                effects.immediate.push("stop-after behavior");
+            }
+            if before.prevent_sleep_while_playing != after.prevent_sleep_while_playing {
+                effects.immediate.push("sleep-inhibition preference");
+            }
+            effects.incoming = prior_incoming != crate::incoming::Settings::load(&prefs).ok();
+            effects.resume = before.resume_previous != after.resume_previous
+                || before.resume_paused != after.resume_paused;
+            if before_context != after_context {
+                effects.restart.push("audio routing or processing");
+            }
+            if before.appearance != after.appearance {
+                effects.restart.push("appearance");
+            }
+            if (
+                before.bookmark_autosave,
+                before.bookmark_min_duration_seconds,
+            ) != (after.bookmark_autosave, after.bookmark_min_duration_seconds)
+            {
+                effects.restart.push("automatic bookmarks");
+            }
+            if (
+                before.network_user_agent,
+                before.network_proxy_enabled,
+                before.network_proxy_endpoint,
+            ) != (
+                after.network_user_agent,
+                after.network_proxy_enabled,
+                after.network_proxy_endpoint,
+            ) {
+                effects.restart.push("network");
+            }
+            if (
+                before.library_enabled,
+                before.library_roots,
+                before.scan_library_on_startup,
+                before.follow_library_links,
+            ) != (
+                after.library_enabled,
+                after.library_roots,
+                after.scan_library_on_startup,
+                after.follow_library_links,
+            ) {
+                effects.restart.push("media library");
+            }
+            if (before.notifications, before.notification_templates)
+                != (after.notifications, after.notification_templates)
+            {
+                effects.restart.push("notifications");
+            }
+            // No inter-thread message on validation or disk-write failure.
             prefs.save(&self.path)?;
-            Ok(live_attempt)
+            let proposed =
+                after_precision.filter(|policy| compatible && policy.override_precision.is_none());
+            let published = self
+                .next_pcm_widening
+                .as_ref()
+                .and_then(|mailbox| mailbox.publish(proposed));
+            if changed_widening {
+                effects.next_widening = published == Some(true);
+                effects.forced_depth =
+                    after_precision.is_some_and(|p| p.override_precision.is_some());
+                if !effects.forced_depth && (proposed.is_none() || published.is_none()) {
+                    effects.restart.push("PCM widening");
+                }
+            } else if before_context != after_context && published == Some(true) {
+                effects.next_widening = true;
+            }
+            Ok(SavedPreferences {
+                rack: live_attempt,
+                effects,
+            })
         }
 
         pub(crate) fn converter_presets_path(&self) -> PathBuf {
@@ -2374,7 +2607,11 @@ mod gtk_settings {
             profiles.set_profile(key.clone(), profile)?;
             profiles.set_dop_confirmed(&key, grant)?;
             profiles.write_preferences(&mut prefs)?;
-            prefs.save(&self.path)
+            prefs.save(&self.path)?;
+            if let Some(mailbox) = &self.next_pcm_widening {
+                let _ = mailbox.publish(None);
+            }
+            Ok(())
         }
 
         pub fn remove_device_profile(
@@ -2388,6 +2625,9 @@ mod gtk_settings {
             if profiles.remove(&key) {
                 profiles.write_preferences(&mut prefs)?;
                 prefs.save(&self.path)?;
+                if let Some(mailbox) = &self.next_pcm_widening {
+                    let _ = mailbox.publish(None);
+                }
             }
             Ok(())
         }
@@ -2966,6 +3206,111 @@ mod gtk_settings {
                 no_live.save_with_live_rack(draft, true)?,
                 SavedRack::RestartRequired
             ));
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn sound_widening_reports_only_confirmed_latest_settings() -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let file = scratch.path().join("preferences.json");
+            let mut startup = Preferences::default();
+            startup.set(Some("output"), "backend", "null".into());
+            startup.save(&file)?;
+            let initial = pcm_precision_policy(&startup)?;
+            let mailbox = NextPcmWidening::new(initial);
+            let settings = Settings::new(file.clone(), Output::Null)
+                .with_dsp_startup_context(&startup, true)
+                .with_next_pcm_widening(Some(mailbox.clone()));
+
+            let mut draft = settings.load()?.values;
+            draft.pcm_precision.widen_16_to_24 = true;
+            let saved = settings.save_report(draft.clone(), false)?;
+            assert!(saved
+                .effects
+                .footer(None)
+                .contains("next eligible new PCM stream"));
+            assert!(!saved.effects.footer(None).contains("Restart"));
+            let wire = pcm_precision_policy(&Preferences::load(&file)?)?;
+            assert!(wire.widen_16_to_24);
+            assert_eq!(mailbox.0.lock().unwrap().pending, Some(wire));
+            assert_eq!(mailbox.0.lock().unwrap().installed, initial);
+            #[cfg(unix)]
+            let inode_before_repeat = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&file)?.ino()
+            };
+            assert_eq!(
+                settings
+                    .save_report(draft.clone(), false)?
+                    .effects
+                    .footer(None),
+                "Saved."
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(std::fs::metadata(&file)?.ino(), inode_before_repeat);
+            }
+            let mut invalid = draft.clone();
+            invalid.network_user_agent = Some("invalid\nagent".into());
+            invalid.pcm_precision.widen_16_to_24 = false;
+            assert!(settings.save_report(invalid, false).is_err());
+            assert_eq!(pcm_precision_policy(&Preferences::load(&file)?)?, wire);
+            assert_eq!(mailbox.0.lock().unwrap().pending, Some(wire));
+
+            // An intervening clock/routing change cannot smuggle in the saved width.
+            let mut changed_clock = draft.clone();
+            changed_clock.pcm_rate = PcmRateSetting::Fixed(96_000);
+            assert!(settings
+                .save_report(changed_clock, false)?
+                .effects
+                .footer(None)
+                .contains("Restart the player to apply: audio routing or processing."));
+            assert_eq!(mailbox.0.lock().unwrap().pending, None);
+
+            // Restore the exact startup route; the still-desired widening can
+            // now be queued. Reverting the toggle cancels it without a restart.
+            assert!(settings
+                .save_report(draft.clone(), false)?
+                .effects
+                .footer(None)
+                .contains("next eligible new PCM stream"));
+            draft.pcm_precision.widen_16_to_24 = false;
+            assert_eq!(
+                settings.save_report(draft, false)?.effects.footer(None),
+                "Saved."
+            );
+            assert_eq!(mailbox.0.lock().unwrap().pending, None);
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn sound_save_reports_independently_applied_future_and_restart_groups() -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let file = scratch.path().join("preferences.json");
+            let mut startup = Preferences::default();
+            startup.set(Some("output"), "backend", "null".into());
+            startup.save(&file)?;
+            let settings =
+                Settings::new(file, Output::Null).with_dsp_startup_context(&startup, true);
+            let mut edit = settings.load()?.values;
+            edit.window_titles.stopped = "Stopped player".into();
+            edit.incoming_files.enqueue_by_default = true;
+            edit.network_user_agent = Some("Local Player/1.0".into());
+            edit.pcm_precision.widen_16_to_24 = true;
+            let result = settings.save_report(edit.clone(), false)?;
+            let footer = result.effects.footer(None);
+            assert!(footer.contains("Applied now: window titles."));
+            assert!(footer.contains("Incoming files settings apply to future opens."));
+            assert!(footer.contains("Restart the player to apply: network, PCM widening."));
+            assert!(!footer.contains("next eligible"));
+            assert_eq!(
+                settings.save_report(edit, false)?.effects.footer(None),
+                "Saved."
+            );
             Ok(())
         }
 

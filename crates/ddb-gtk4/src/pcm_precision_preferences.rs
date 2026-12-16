@@ -39,7 +39,7 @@ impl PrecisionEditor {
             "An override takes precedence over widening. With override disabled, both widening options together turn 8-bit PCM into 24-bit PCM.",
         ));
         widget.append(&note(
-            "The output device must support the requested depth. Save and restart to apply. Strict bit-perfect, Native DSD and DoP bypass these settings.",
+            "The output must support the requested depth. An override needs a restart; widening can take effect on the next eligible PCM stream. Strict bit-perfect, Native DSD and DoP bypass these settings.",
         ));
         let warning_label = note(warning.unwrap_or_default());
         warning_label.remove_css_class("dim-label");

@@ -53,6 +53,8 @@ pub(crate) struct Started {
     pub graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
     #[cfg(feature = "gtk4")]
     pub dsp_live: Option<crate::dsp_live::Sender>,
+    #[cfg(feature = "gtk4")]
+    pub next_pcm_widening: Option<crate::preferences::NextPcmWidening>,
 }
 
 pub(crate) struct Startup {
@@ -110,6 +112,23 @@ pub fn start(
     let mut signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
     signal.alsa_alias = output_binding.is_alias();
     signal.alsa_refusal = output_binding.refusal().map(str::to_owned);
+    #[cfg(feature = "gtk4")]
+    let next_pcm_widening = if headless
+        || profile.profile().bit_perfect
+        || output_binding.refusal().is_some()
+        || !widening_route_is_pinned(kind, options.device.as_deref())
+    {
+        None
+    } else {
+        pcm_precision_policy
+            .as_ref()
+            .ok()
+            .copied()
+            .filter(|initial| initial.override_precision.is_none())
+            .map(crate::preferences::NextPcmWidening::new)
+    };
+    #[cfg(feature = "gtk4")]
+    let widening_for_control = next_pcm_widening.clone();
     let output = output(
         kind,
         &options,
@@ -275,6 +294,8 @@ pub fn start(
                     #[cfg(feature = "gtk4")]
                     dsp_live: dsp_live_worker,
                     #[cfg(feature = "gtk4")]
+                    next_pcm_widening: widening_for_control,
+                    #[cfg(feature = "gtk4")]
                     abx: abx_worker,
                     #[cfg(feature = "gtk4")]
                     bookmark_requests,
@@ -296,7 +317,44 @@ pub fn start(
         graphic_equalizer,
         #[cfg(feature = "gtk4")]
         dsp_live,
+        #[cfg(feature = "gtk4")]
+        next_pcm_widening,
     })
+}
+
+#[cfg(feature = "gtk4")]
+fn widening_route_is_pinned(kind: Output, device: Option<&str>) -> bool {
+    match kind {
+        Output::Null => device.is_none_or(|id| id == "null"),
+        Output::Alsa => device.is_some_and(|id| {
+            id.strip_prefix("hw:")
+                .is_some_and(|address| !address.is_empty())
+        }),
+        Output::PipeWire => device.is_some_and(|id| {
+            !id.starts_with("hw:") && crate::preferences::named_pipewire_sink(id)
+        }),
+    }
+}
+
+#[cfg(feature = "gtk4")]
+fn newly_selected_pcm_entry(
+    previous: Option<(u64, Option<EntryId>)>,
+    head: ddb_core::Playhead,
+) -> bool {
+    // The first observation could be a saved session resume. A local
+    // reopening at the same Core epoch, or a restart of the same still
+    // selected occurrence, also isn't a reliable new playback intent.
+    head.entry.is_some()
+        && previous.is_some_and(|(epoch, id)| epoch != head.epoch && id != head.entry)
+}
+
+#[cfg(feature = "gtk4")]
+fn widening_source_is_whole_pcm(track: &Track, format: Format) -> bool {
+    track.cue.is_none()
+        && track.key.stream.is_none()
+        && track.key.range.start == 0
+        && track.key.range.end.is_none()
+        && matches!(format.encoding, Encoding::S32 { valid_bits: 8 | 16 })
 }
 
 pub(crate) fn output(
@@ -622,6 +680,8 @@ struct LoopSettings {
     #[cfg(feature = "gtk4")]
     dsp_live: Option<crate::dsp_live::Worker>,
     #[cfg(feature = "gtk4")]
+    next_pcm_widening: Option<crate::preferences::NextPcmWidening>,
+    #[cfg(feature = "gtk4")]
     abx: Option<crate::abx::Worker>,
     #[cfg(feature = "gtk4")]
     bookmark_requests: Option<BookmarkRequests>,
@@ -652,6 +712,8 @@ fn drive(
         #[cfg(feature = "gtk4")]
         mut dsp_live,
         #[cfg(feature = "gtk4")]
+        next_pcm_widening,
+        #[cfg(feature = "gtk4")]
         mut abx,
         #[cfg(feature = "gtk4")]
         bookmark_requests,
@@ -665,6 +727,8 @@ fn drive(
     let mut global_eq = global_eq;
     let replaygain = crate::preferences::ReplayPreferences::from(profile.profile().replaygain);
     let mut epoch = None;
+    #[cfg(feature = "gtk4")]
+    let mut last_core_plan = None;
     let mut paused = false;
     let mut gain = None;
     let mut position = None;
@@ -699,6 +763,9 @@ fn drive(
         }
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
+        #[cfg(feature = "gtk4")]
+        let new_pcm_intent =
+            newly_selected_pcm_entry(last_core_plan.replace((head.epoch, head.entry)), head);
         #[cfg(feature = "gtk4")]
         if let Some(edit) = eq_edits.as_ref().and_then(|edits| edits.latest()) {
             use ddb_audio::GlobalEqualizerUpdate as Update;
@@ -986,6 +1053,36 @@ fn drive(
                         0
                     };
                     let absolute = origin.saturating_add(restored);
+                    #[cfg(feature = "gtk4")]
+                    if let Some(widening) = next_pcm_widening.as_ref().filter(|_| {
+                        new_pcm_intent
+                            && !profile.profile().bit_perfect
+                            && widening_source_is_whole_pcm(track, format)
+                            && segments.len() == 1
+                            && head.status != PlaybackStatus::Paused
+                            && !recovery
+                            && resume_from_tail.is_none()
+                            && cross_candidate.is_none()
+                            && bookmark_target.is_none()
+                            && restored == 0
+                            && seek.is_none()
+                    }) {
+                        let now = player.snapshot().playhead;
+                        if now.epoch == head.epoch
+                            && now.entry == Some(id)
+                            && matches!(
+                                now.status,
+                                PlaybackStatus::Buffering | PlaybackStatus::Playing
+                            )
+                            && now.position_frames == 0
+                            && player.latest_seek(head.epoch).is_none()
+                        {
+                            // The old stream was stopped above as part of the
+                            // normal epoch change, not in response to Save.
+                            // Nothing here reopens, seeks or selects an output.
+                            widening.configure(&mut audio)?;
+                        }
+                    }
                     if recovery {
                         // The drain released A. Open the replacement at the
                         // accepted cursor, without a discarded stream or a
@@ -1795,6 +1892,122 @@ mod playback_start_tests {
         Ok(())
     }
 
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn sound_widening_refuses_implicit_or_raw_routes_and_segments() {
+        assert!(widening_route_is_pinned(Output::Null, None));
+        assert!(widening_route_is_pinned(Output::PipeWire, Some("qa.node")));
+        assert!(widening_route_is_pinned(
+            Output::Alsa,
+            Some("hw:CARD=QA,DEV=0")
+        ));
+        for (backend, id) in [
+            (Output::Alsa, Some("plughw:QA")),
+            (Output::PipeWire, None),
+            (Output::PipeWire, Some("@DEFAULT_AUDIO_SINK@")),
+            (Output::PipeWire, Some("hw:CARD=QA,DEV=0")),
+        ] {
+            assert!(!widening_route_is_pinned(backend, id));
+        }
+        let mut track = ddb_playlist::uri_track("/synthetic/input.flac");
+        let mut format = Format {
+            rate: 48_000,
+            channels: 1,
+            channel_mask: 4,
+            encoding: Encoding::S32 { valid_bits: 16 },
+        };
+        assert!(widening_source_is_whole_pcm(&track, format));
+        track.key.range.end = Some(200);
+        assert!(!widening_source_is_whole_pcm(&track, format));
+        track.key.range.end = None;
+        for coding in [
+            Encoding::DsdMsb,
+            Encoding::F32,
+            Encoding::S32 { valid_bits: 24 },
+        ] {
+            format.encoding = coding;
+            assert!(!widening_source_is_whole_pcm(&track, format));
+        }
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn sound_widening_needs_a_new_core_entry_or_an_observed_stop() {
+        let head = ddb_core::Playhead {
+            epoch: 42,
+            entry: Some(EntryId(2)),
+            status: PlaybackStatus::Buffering,
+            ..Default::default()
+        };
+        assert!(
+            !newly_selected_pcm_entry(None, head),
+            "first startup resume"
+        );
+        assert!(
+            !newly_selected_pcm_entry(Some((42, head.entry)), head),
+            "same-epoch reopen"
+        );
+        assert!(
+            !newly_selected_pcm_entry(Some((41, head.entry)), head),
+            "same live occurrence"
+        );
+        assert!(
+            newly_selected_pcm_entry(Some((41, None)), head),
+            "previous real Stop"
+        );
+        assert!(
+            newly_selected_pcm_entry(Some((41, Some(EntryId(3)))), head),
+            "another occurrence"
+        );
+    }
+
+    #[cfg(all(feature = "gtk4", feature = "null-output"))]
+    #[test]
+    fn sound_widening_handoff_preserves_active_wire_and_negotiates_the_next_wire() -> io::Result<()>
+    {
+        use ddb_plugin_api::TrackRange;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.wav");
+        write_pcm(&path, 48_000, 2)?;
+        let track = ddb_playlist::uri_track(path.to_string_lossy());
+        let initial = ddb_audio::PcmPrecisionPolicy::default();
+        let mut audio = Playback::new(
+            Box::new(ddb_output_null::NullOutput::clocked()),
+            PlaybackOptions::default(),
+        );
+        let mailbox = crate::preferences::NextPcmWidening::new(initial);
+        let range = TrackRange::default();
+        audio
+            .play(EntryId(2), open(&track)?.0, range)
+            .map_err(io::Error::other)?;
+        let wire = audio.negotiated_format().unwrap();
+        let epoch = audio.transport_epoch();
+        assert_eq!(wire.encoding, WireEncoding::S16Le);
+        let pending = ddb_audio::PcmPrecisionPolicy {
+            widen_16_to_24: true,
+            ..initial
+        };
+        assert_eq!(mailbox.publish(Some(pending)), Some(true));
+        assert!(mailbox.configure(&mut audio).is_err());
+        assert_eq!(audio.negotiated_format(), Some(wire));
+        assert_eq!(audio.transport_epoch(), epoch);
+
+        audio.stop().map_err(io::Error::other)?;
+        let stopped_epoch = audio.transport_epoch();
+        mailbox.configure(&mut audio).map_err(io::Error::other)?;
+        assert_eq!(audio.negotiated_format(), None);
+        assert_eq!(audio.transport_epoch(), stopped_epoch);
+        audio
+            .play(EntryId(3), open(&track)?.0, range)
+            .map_err(io::Error::other)?;
+        assert!(matches!(
+            audio.negotiated_format().unwrap().encoding,
+            WireEncoding::S24PackedLe | WireEncoding::S24Le
+        ));
+        audio.stop().map_err(io::Error::other)?;
+        Ok(())
+    }
+
     #[cfg(feature = "null-output")]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum AtDrain {
@@ -1954,6 +2167,8 @@ mod playback_start_tests {
                     eq_edits: None,
                     #[cfg(feature = "gtk4")]
                     dsp_live: None,
+                    #[cfg(feature = "gtk4")]
+                    next_pcm_widening: None,
                     #[cfg(feature = "gtk4")]
                     abx: None,
                     #[cfg(feature = "gtk4")]

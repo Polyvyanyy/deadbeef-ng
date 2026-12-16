@@ -393,7 +393,8 @@ fn run(
                             .with_dsp_startup_context(
                                 &prefs,
                                 selection.is_none() && device.is_none(),
-                            ),
+                            )
+                            .with_next_pcm_widening(playback.next_pcm_widening),
                     )
             } else {
                 front
