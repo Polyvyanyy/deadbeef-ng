@@ -1384,6 +1384,8 @@ mod gtk_settings {
     #[derive(Default)]
     pub(crate) struct SaveEffects {
         immediate: Vec<&'static str>,
+        pub(crate) bookmark_policy_changed: bool,
+        pub(crate) bookmark_policy: Option<crate::bookmarks::PolicyApply>,
         incoming: bool,
         #[cfg(feature = "medialib")]
         pub(crate) library_configuration: Option<SavedLibraryConfiguration>,
@@ -1468,6 +1470,21 @@ mod gtk_settings {
             }
             if let Some(note) = self.dither_note {
                 append(note);
+            }
+            use crate::bookmarks::PolicyApply;
+            match self.bookmark_policy {
+                Some(PolicyApply::Disabled) => {
+                    append("Automatic bookmarks are off. Existing bookmarks are kept.");
+                }
+                Some(PolicyApply::NextEligible) => {
+                    append(
+                        "Automatic bookmarks will use these settings on the next eligible track.",
+                    );
+                }
+                Some(PolicyApply::Unavailable) => {
+                    append("Automatic bookmark settings were saved, but bookmark storage is unavailable.");
+                }
+                Some(PolicyApply::Unchanged) | None => {}
             }
             if self.resume {
                 append("Resume settings apply on the next launch.");
@@ -2877,13 +2894,11 @@ mod gtk_settings {
             if tabs_appearance.visualization_palette != after.appearance.visualization_palette {
                 effects.immediate.push("visualization colors");
             }
-            if (
-                before.bookmark_autosave,
-                before.bookmark_min_duration_seconds,
-            ) != (after.bookmark_autosave, after.bookmark_min_duration_seconds)
-            {
-                effects.restart.push("automatic bookmarks");
-            }
+            effects.bookmark_policy_changed =
+                (
+                    before.bookmark_autosave,
+                    before.bookmark_min_duration_seconds,
+                ) != (after.bookmark_autosave, after.bookmark_min_duration_seconds);
             #[cfg(feature = "medialib")]
             {
                 let activation_changed = before.library_enabled != after.library_enabled;
@@ -3968,6 +3983,34 @@ mod gtk_settings {
                 settings.save_report(edit, false)?.effects.footer(None),
                 "Saved."
             );
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn bookmark_policy_is_acknowledged_only_for_a_persisted_edit() -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("preferences.json");
+            let mut prefs = Preferences::default();
+            prefs.set(Some("output"), "backend", "null".into());
+            prefs.save(&path)?;
+            let service = Settings::new(path.clone(), Output::Null).with_bookmarks_available(true);
+            let mut edit = service.load()?.values;
+            edit.bookmark_autosave = true;
+            edit.bookmark_min_duration_seconds = 900;
+            let mut first = service.save_report(edit.clone(), false)?.effects;
+            assert!(first.bookmark_policy_changed);
+            assert_eq!(service.load()?.values.bookmark_min_duration_seconds, 900);
+            assert!(service.load()?.values.bookmark_autosave);
+            assert!(!first.footer(None).contains("Restart"));
+            first.bookmark_policy = Some(crate::bookmarks::PolicyApply::NextEligible);
+            assert!(first.footer(None).contains("next eligible track"));
+            let same = service.save_report(edit.clone(), false)?.effects;
+            assert!(!same.bookmark_policy_changed);
+            assert_eq!(same.footer(None), "Saved.");
+            edit.bookmark_min_duration_seconds = 1;
+            assert!(service.save_report(edit, false).is_err());
+            assert_eq!(service.load()?.values.bookmark_min_duration_seconds, 900);
             Ok(())
         }
 

@@ -384,6 +384,7 @@ fn run(
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
                 .with_bookmarks(playback.bookmarks)
+                .with_bookmark_policy(playback.bookmark_policy)
                 .with_graphic_equalizer(playback.graphic_equalizer)
                 .with_live_dsp(playback.dsp_live);
             #[cfg(feature = "sleep-inhibition")]

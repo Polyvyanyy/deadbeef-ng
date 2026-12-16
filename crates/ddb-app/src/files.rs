@@ -121,6 +121,7 @@ pub struct GtkFiles {
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
+    bookmark_policy: Option<crate::bookmarks::PolicyControl>,
     converter: crate::conversion::Converter,
     cue_reload: crate::cue_reload::CueReloader,
     #[cfg(target_os = "linux")]
@@ -161,6 +162,7 @@ impl GtkFiles {
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
+            bookmark_policy: None,
             converter: crate::conversion::Converter::default(),
             cue_reload: crate::cue_reload::CueReloader::default(),
             #[cfg(target_os = "linux")]
@@ -217,6 +219,14 @@ impl GtkFiles {
         exit: std::sync::Arc<crate::session_exit::SessionExit>,
     ) -> Self {
         self.session_exit = Some(exit);
+        self
+    }
+
+    pub(crate) fn with_bookmark_policy(
+        mut self,
+        policy: Option<crate::bookmarks::PolicyControl>,
+    ) -> Self {
+        self.bookmark_policy = policy;
         self
     }
 
@@ -1053,11 +1063,25 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     #[cfg(feature = "sleep-inhibition")]
                     let prevent_sleep = values.prevent_sleep_while_playing;
                     let target = p.snapshot().playhead;
-                    let saved = prefs.save_report(
+                    let bookmark_policy = crate::bookmarks::AutoPolicy::new(
+                        values.bookmark_autosave,
+                        values.bookmark_min_duration_seconds,
+                    )
+                    .ok();
+                    let mut saved = prefs.save_report(
                         *values,
                         self.live_dsp.is_some()
                             && target.status == ddb_core::PlaybackStatus::Playing,
                     )?;
+                    if saved.effects.bookmark_policy_changed {
+                        use crate::bookmarks::PolicyApply;
+                        saved.effects.bookmark_policy =
+                            Some(match (&self.bookmark_policy, bookmark_policy) {
+                                (Some(handle), Some(policy)) => handle
+                                    .publish_after_save(policy, || p.snapshot().playhead.epoch),
+                                _ => PolicyApply::Unavailable,
+                            });
+                    }
                     #[cfg(feature = "medialib")]
                     let saved = {
                         let mut saved = saved;
