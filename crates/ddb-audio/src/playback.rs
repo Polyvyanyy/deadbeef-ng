@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod release;
+pub use release::{PreparedPlayback, PreparedPlaybackSettings, ReleasedPlayback, RetiredPlayback};
+
 const BLOCK: usize = 4096;
 // DSD positions are bit frames, but its decoder fills bytes. A PCM-sized
 // bit block starves high-rate DoP/native within the bounded producer pump.
@@ -1775,15 +1778,7 @@ impl Playback {
             ))
             .into());
         }
-        if !self.options.device.as_deref().is_some_and(|id| {
-            !id.trim().is_empty()
-                && id.trim() == id
-                && !id.starts_with('@')
-                && !id.ends_with('/')
-                && !["auto", "default", "sysdefault"]
-                    .iter()
-                    .any(|alias| id.eq_ignore_ascii_case(alias))
-        }) {
+        if !release::explicit_endpoint(self.options.device.as_deref()) {
             return Err(PlaybackError::Output(OutputError::Unavailable(
                 "select an explicit endpoint for a new PCM format plan".into(),
             ))
