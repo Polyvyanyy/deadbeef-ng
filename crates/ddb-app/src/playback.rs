@@ -58,6 +58,7 @@ pub(crate) struct Startup {
     pub output_binding: OutputBinding,
     pub profile: ResolvedProfile,
     pub dither: ddb_audio::DitherMode,
+    pub pcm_rate_policy: io::Result<ddb_audio::PcmRatePolicy>,
     pub dsp: crate::dsp_settings::Effects,
     pub bookmarks: Option<crate::bookmarks::Config>,
     #[cfg(feature = "dsd")]
@@ -78,6 +79,7 @@ pub fn start(
         output_binding,
         profile,
         dither,
+        pcm_rate_policy,
         dsp,
         bookmarks,
         #[cfg(feature = "dsd")]
@@ -111,6 +113,14 @@ pub fn start(
         output_binding,
     )?;
     let mut audio = Playback::new(output, options);
+    let pcm_rate_error = pcm_rate_policy
+        .and_then(|policy| {
+            audio
+                .configure_pcm_rate_policy(policy)
+                .map_err(io::Error::other)
+        })
+        .err()
+        .map(|error| error.to_string());
     audio
         .set_bit_perfect(profile.profile().bit_perfect)
         .map_err(io::Error::other)?;
@@ -178,6 +188,7 @@ pub fn start(
                     profile,
                     bookmarks,
                     dsp_error,
+                    pcm_rate_error,
                     graphic_eq,
                     global_eq,
                     #[cfg(feature = "gtk4")]
@@ -504,6 +515,7 @@ struct LoopSettings {
     profile: ResolvedProfile,
     bookmarks: Option<crate::bookmarks::Coordinator>,
     dsp_error: Option<String>,
+    pcm_rate_error: Option<String>,
     graphic_eq: TrackEqOverrides,
     global_eq: Option<ddb_audio::EqPreset>,
     #[cfg(feature = "gtk4")]
@@ -531,6 +543,7 @@ fn drive(
         profile,
         mut bookmarks,
         dsp_error,
+        pcm_rate_error,
         graphic_eq,
         global_eq,
         #[cfg(feature = "gtk4")]
@@ -712,6 +725,12 @@ fn drive(
                     if !profile.profile().bit_perfect
                         && (format.encoding != Encoding::DsdMsb || signal.mode == DsdMode::Auto)
                     {
+                        if let Some(error) = &pcm_rate_error {
+                            return Err(io::Error::other(format!(
+                                "{error}. Repair PCM rate override in Sound preferences and restart"
+                            ))
+                            .into());
+                        }
                         if let Some(error) = &dsp_error {
                             return Err(io::Error::other(format!(
                                 "{error}. Change or disable the affected processing in DSP preferences"
@@ -1796,6 +1815,7 @@ mod playback_start_tests {
                     profile,
                     bookmarks: None,
                     dsp_error: None,
+                    pcm_rate_error: None,
                     graphic_eq: TrackEqOverrides::default(),
                     global_eq: None,
                     #[cfg(feature = "gtk4")]

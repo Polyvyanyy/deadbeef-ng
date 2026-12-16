@@ -1,6 +1,6 @@
 //! Resolve durable audio preferences and serve the GTK preferences window.
 use crate::{error, output_binding::OutputBinding, output_kind};
-use ddb_audio::{DsdMode, PlaybackOptions};
+use ddb_audio::{DsdMode, PcmRatePolicy, PlaybackOptions};
 use ddb_cli::Output;
 use ddb_core::{
     config::Preferences,
@@ -15,6 +15,37 @@ fn parse_backend(name: &str) -> Option<Output> {
         "alsa" => Some(Output::Alsa),
         "null" => Some(Output::Null),
         _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "gtk4"))]
+mod pcm_rate_tests {
+    use super::*;
+
+    #[test]
+    fn saved_pcm_rate_policy_round_trips_and_rejects_invalid_values_atomically() -> io::Result<()> {
+        let mut prefs = Preferences::default();
+        assert_eq!(pcm_rate_policy(&prefs)?, PcmRatePolicy::Original);
+        let family = PcmRatePolicy::Family {
+            fallback_hz: 48_000,
+            hz_44100_family: 176_400,
+            hz_48000_family: 192_000,
+        };
+        store_pcm_rate_policy(&mut prefs, family)?;
+        assert_eq!(pcm_rate_policy(&prefs)?, family);
+        let old = prefs.clone();
+        assert!(store_pcm_rate_policy(&mut prefs, PcmRatePolicy::Fixed(999)).is_err());
+        assert_eq!(prefs, old);
+
+        prefs.set(Some(PCM_RATE_COMPONENT), "hz_48000_family", "not Hz".into());
+        assert!(pcm_rate_policy(&prefs).is_err());
+        store_pcm_rate_policy(&mut prefs, PcmRatePolicy::Fixed(96_000))?;
+        assert_eq!(pcm_rate_policy(&prefs)?, PcmRatePolicy::Fixed(96_000));
+        assert!(!prefs.components[PCM_RATE_COMPONENT].contains_key("hz_48000_family"));
+        store_pcm_rate_policy(&mut prefs, PcmRatePolicy::Original)?;
+        assert_eq!(pcm_rate_policy(&prefs)?, PcmRatePolicy::Original);
+        assert!(!prefs.components.contains_key(PCM_RATE_COMPONENT));
+        Ok(())
     }
 }
 
@@ -42,6 +73,64 @@ fn saved_options(prefs: &Preferences) -> PlaybackOptions {
         };
     }
     options
+}
+
+const PCM_RATE_COMPONENT: &str = "pcm_rate_v1";
+
+/// Missing settings preserve the original PCM rate; malformed explicit settings
+/// remain an error, not an implicit permission to play at another rate.
+pub(crate) fn pcm_rate_policy(prefs: &Preferences) -> io::Result<PcmRatePolicy> {
+    let Some(values) = prefs.components.get(PCM_RATE_COMPONENT) else {
+        return Ok(PcmRatePolicy::Original);
+    };
+    let number = |name| {
+        values
+            .get(name)
+            .and_then(|value| value.as_u64())
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| error(format!("Invalid PCM rate override value: {name}")))
+    };
+    let policy = match values.get("mode").and_then(|mode| mode.as_str()) {
+        Some("original") => PcmRatePolicy::Original,
+        Some("fixed") => PcmRatePolicy::Fixed(number("fixed_hz")?),
+        Some("family") => PcmRatePolicy::Family {
+            fallback_hz: number("fallback_hz")?,
+            hz_44100_family: number("hz_44100_family")?,
+            hz_48000_family: number("hz_48000_family")?,
+        },
+        _ => return Err(error("Invalid PCM rate override mode")),
+    };
+    policy.validate()?;
+    Ok(policy)
+}
+
+#[cfg(feature = "gtk4")]
+fn store_pcm_rate_policy(prefs: &mut Preferences, policy: PcmRatePolicy) -> io::Result<()> {
+    policy.validate()?;
+    prefs.components.remove(PCM_RATE_COMPONENT);
+    let mode = match policy {
+        PcmRatePolicy::Original => return Ok(()),
+        PcmRatePolicy::Fixed(rate) => {
+            prefs.set(Some(PCM_RATE_COMPONENT), "fixed_hz", rate.into());
+            "fixed"
+        }
+        PcmRatePolicy::Family {
+            fallback_hz,
+            hz_44100_family,
+            hz_48000_family,
+        } => {
+            for (name, rate) in [
+                ("fallback_hz", fallback_hz),
+                ("hz_44100_family", hz_44100_family),
+                ("hz_48000_family", hz_48000_family),
+            ] {
+                prefs.set(Some(PCM_RATE_COMPONENT), name, rate.into());
+            }
+            "family"
+        }
+    };
+    prefs.set(Some(PCM_RATE_COMPONENT), "mode", mode.into());
+    Ok(())
 }
 
 pub(crate) fn named_pipewire_sink(name: &str) -> bool {
@@ -535,7 +624,7 @@ mod gtk_settings {
     use super::*;
     use ddb_gtk4::files::{
         AppearanceSettings, AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting,
-        DspSettings, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
+        DspSettings, PcmRateSetting, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
@@ -543,6 +632,38 @@ mod gtk_settings {
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
+
+    fn pcm_rate_model(policy: PcmRatePolicy) -> PcmRateSetting {
+        match policy {
+            PcmRatePolicy::Original => PcmRateSetting::Original,
+            PcmRatePolicy::Fixed(rate) => PcmRateSetting::Fixed(rate),
+            PcmRatePolicy::Family {
+                fallback_hz,
+                hz_44100_family,
+                hz_48000_family,
+            } => PcmRateSetting::Family {
+                fallback_hz,
+                hz_44100_family,
+                hz_48000_family,
+            },
+        }
+    }
+
+    fn configured_pcm_rate(values: PcmRateSetting) -> PcmRatePolicy {
+        match values {
+            PcmRateSetting::Original => PcmRatePolicy::Original,
+            PcmRateSetting::Fixed(rate) => PcmRatePolicy::Fixed(rate),
+            PcmRateSetting::Family {
+                fallback_hz,
+                hz_44100_family,
+                hz_48000_family,
+            } => PcmRatePolicy::Family {
+                fallback_hz,
+                hz_44100_family,
+                hz_48000_family,
+            },
+        }
+    }
 
     pub fn shortcut_settings(prefs: &Preferences) -> HotkeysSnapshot {
         let value = prefs
@@ -737,8 +858,13 @@ mod gtk_settings {
                     .filter(|backend| output_kind(Some(*backend)).is_ok())
                     .map(|backend| model(Some(backend))),
             );
+            let pcm_rate = pcm_rate_policy(&prefs);
+            let pcm_rate_warning = pcm_rate.as_ref().err().map(|error| {
+                format!("{error}. Select a valid PCM rate policy and save to repair it.")
+            });
             Ok(PreferencesSnapshot {
                 values: PreferencesValues {
+                    pcm_rate: pcm_rate_model(pcm_rate.unwrap_or(PcmRatePolicy::Original)),
                     window_titles: window_titles(&prefs),
                     appearance: appearance_settings(&prefs),
                     backend: model(configured_output(&prefs)),
@@ -818,6 +944,7 @@ mod gtk_settings {
                 },
                 backends,
                 current_backend: model(Some(self.current)),
+                pcm_rate_warning,
                 dsd_pcm_fir_available: cfg!(feature = "dsd"),
                 bookmarks_available: self.bookmarks_available,
                 medialib_available: cfg!(feature = "medialib"),
@@ -935,6 +1062,7 @@ mod gtk_settings {
                 .map(|id| crate::output_binding::preference_endpoint(output, id))
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
+            store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
             let alias_dop = output == Output::PipeWire
                 && dsd_mode == DsdMode::Dop
                 && device.is_some_and(|id| id.starts_with("hw:"));
