@@ -312,6 +312,17 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     return crate::conversion_presets::load(&prefs.converter_presets_path())
                         .map(FileReply::ConverterPresets);
                 }
+                FileRequest::ConverterNaming => {
+                    let Some(prefs) = &self.preferences else {
+                        return Ok(FileReply::ConverterNaming {
+                            choices: Default::default(),
+                            problem: None,
+                        });
+                    };
+                    let path = prefs.converter_presets_path().with_file_name("wave-naming");
+                    let (choices, problem) = crate::conversion::naming::load(&path)?;
+                    return Ok(FileReply::ConverterNaming { choices, problem });
+                }
                 FileRequest::ConverterPresetEdit(action) => {
                     let prefs = self
                         .preferences
@@ -396,10 +407,21 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 }
                 FileRequest::ConverterRun { ticket, cancel } => {
                     let summary = self.converter.run(p, ticket, &cancel)?;
+                    let naming_warning = summary.completed_naming.as_ref().and_then(|naming| {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            return None;
+                        }
+                        let prefs = self.preferences.as_ref()?;
+                        let path = prefs.converter_presets_path().with_file_name("wave-naming");
+                        crate::conversion::naming::save(&path, naming)
+                            .err()
+                            .map(|error| error.to_string())
+                    });
                     return Ok(FileReply::ConverterDone {
                         written: summary.written,
                         failures: summary.failures,
                         cancelled: summary.cancelled,
+                        naming_warning,
                     });
                 }
                 FileRequest::DspInspectFir(path) => {

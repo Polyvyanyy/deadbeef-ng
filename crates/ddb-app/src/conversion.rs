@@ -5,10 +5,11 @@ use ddb_core::{
     tf::{Context, Program},
     Control, Player,
 };
-use ddb_gtk4::files::CONVERSION_FILENAME_PATTERN_MAX_BYTES;
+use ddb_gtk4::files::{ConversionNaming, CONVERSION_FILENAME_PATTERN_MAX_BYTES};
 use ddb_plugin_api::{Decoder, EntryId, Track, TrackKey};
 use ddb_vfs::GuardedLocalDirectory;
 mod folders;
+pub(crate) mod naming;
 use folders::{FolderPlan, OpenFolders, Output};
 use std::{
     collections::{HashMap, HashSet},
@@ -136,6 +137,7 @@ struct Prepared {
     outputs: Vec<Output>,
     folders: Option<FolderPlan>,
     preset: WavPreset,
+    naming: ConversionNaming,
 }
 
 struct Dir {
@@ -207,6 +209,7 @@ pub(crate) struct Summary {
     pub written: Vec<PathBuf>,
     pub failures: Vec<String>,
     pub cancelled: bool,
+    pub completed_naming: Option<ConversionNaming>,
 }
 
 impl Converter {
@@ -300,6 +303,10 @@ impl Converter {
             outputs,
             folders,
             preset,
+            naming: ConversionNaming {
+                filename_pattern: filename_pattern.map(str::to_owned),
+                preserve_structure,
+            },
         };
         let preview = prepared.preview()?;
         let mut state = self
@@ -391,6 +398,7 @@ impl Converter {
             written: Vec::new(),
             failures: Vec::new(),
             cancelled: false,
+            completed_naming: None,
         };
         for (outcome, output) in results.into_iter().zip(&prepared.outputs) {
             let name = output.relative_path();
@@ -409,6 +417,13 @@ impl Converter {
                 )),
             }
         }
+        if !result.cancelled
+            && !cancel.load(Ordering::Acquire)
+            && result.failures.is_empty()
+            && result.written.len() == prepared.outputs.len()
+        {
+            result.completed_naming = Some(prepared.naming);
+        }
         Ok(result)
     }
 }
@@ -418,6 +433,7 @@ fn cancelled() -> Summary {
         written: Vec::new(),
         failures: Vec::new(),
         cancelled: true,
+        completed_naming: None,
     }
 }
 
@@ -865,7 +881,21 @@ mod tests {
             filename_pattern: Some("%filename%".into()),
             preserve_structure: true,
         };
-        let files = crate::files::GtkFiles::new(player);
+        let prefs = scratch.path().join("private/preferences.json");
+        let store = prefs.with_file_name("wave-naming");
+        let settings = || crate::preferences::Settings::new(prefs.clone(), ddb_cli::Output::Null);
+        let files = crate::files::GtkFiles::new(player.clone()).with_preferences(settings());
+        assert!(matches!(
+            files.execute(FileRequest::ConverterNaming).map_err(io::Error::other)?,
+            FileReply::ConverterNaming { choices, problem: None }
+                if choices == ConversionNaming::default()
+        ));
+        let mut invalid = options.clone();
+        invalid.filename_pattern = Some("%unterminated".into());
+        assert!(files
+            .execute(FileRequest::ConverterPreview(invalid))
+            .is_err());
+        assert!(!store.exists());
         let expected = [
             output.join("A/Disc/image.wav"),
             output.join("B/image.wav"),
@@ -881,6 +911,7 @@ mod tests {
             assert!(outputs.iter().map(|row| &row.path).eq(&expected));
             assert!(outputs.iter().map(|row| row.frames).eq([3, 8, 5]));
             assert!(!output.join("A/Disc").exists() && !output.join("B").exists());
+            assert!(!store.exists());
             Ok(ticket)
         };
         let ticket = preview()?;
@@ -892,10 +923,11 @@ mod tests {
             .map_err(io::Error::other)?;
         assert!(matches!(
             cancelled,
-            FileReply::ConverterDone { written, failures, cancelled: true }
+            FileReply::ConverterDone { written, failures, cancelled: true, .. }
                 if written.is_empty() && failures.is_empty()
         ));
         assert!(!output.join("A/Disc").exists() && !output.join("B").exists());
+        assert!(!store.exists());
 
         let ticket = preview()?;
         let result = files
@@ -908,12 +940,23 @@ mod tests {
             written,
             failures,
             cancelled,
+            naming_warning,
         } = result
         else {
             panic!("expected typed completion");
         };
         assert!(!cancelled && failures.is_empty(), "{failures:?}");
+        assert!(naming_warning.is_none(), "{naming_warning:?}");
         assert_eq!(written, expected);
+        assert!(store.is_file());
+        assert!(!prefs.exists(), "global preferences must not be written");
+        let reopened = crate::files::GtkFiles::new(player).with_preferences(settings());
+        assert!(matches!(
+            reopened.execute(FileRequest::ConverterNaming).map_err(io::Error::other)?,
+            FileReply::ConverterNaming { choices, problem: None }
+                if choices.filename_pattern.as_deref() == Some("%filename%")
+                    && choices.preserve_structure
+        ));
         assert_eq!(&fs::read(&expected[0])?[44..], &[1, 0, 2, 0, 3, 0]);
         assert_eq!(fs::read(&expected[1])?, wave());
         assert_eq!(
@@ -979,6 +1022,7 @@ mod tests {
             written,
             failures,
             cancelled,
+            ..
         } = done
         else {
             panic!("expected typed completion");

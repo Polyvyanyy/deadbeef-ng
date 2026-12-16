@@ -2,9 +2,9 @@
 use crate::{
     chrome,
     files::{
-        ask, ConversionOptions, ConversionOutput, ConversionPreset, ConversionPresetEdit,
-        ConversionRow, DitherSetting, FileControl, FileReply, FileRequest, WavePreset,
-        CONVERSION_CLASSIC_FILENAME_PATTERN, CONVERSION_FILENAME_PATTERN_MAX_BYTES,
+        ask, ConversionNaming, ConversionOptions, ConversionOutput, ConversionPreset,
+        ConversionPresetEdit, ConversionRow, DitherSetting, FileControl, FileReply, FileRequest,
+        WavePreset, CONVERSION_CLASSIC_FILENAME_PATTERN, CONVERSION_FILENAME_PATTERN_MAX_BYTES,
     },
 };
 use ddb_core::{Control, TabSnapshot};
@@ -185,6 +185,9 @@ struct Form {
     folder: RefCell<Option<PathBuf>>,
     phase: RefCell<Phase>,
     options_epoch: Cell<u64>,
+    naming_loading: Cell<bool>,
+    invalid_saved_pattern: Cell<bool>,
+    naming_notice: gtk::Label,
     named: NamedPresets,
     folder_label: gtk::Label,
     browse: gtk::Button,
@@ -236,8 +239,9 @@ impl Form {
 
     fn refresh(&self) {
         let phase = self.phase.borrow();
-        let ready = !self.named.busy.get() && matches!(*phase, Phase::Ready(_));
-        let editable = !self.named.busy.get() && matches!(*phase, Phase::Editing | Phase::Ready(_));
+        let available = !self.named.busy.get() && !self.naming_loading.get();
+        let ready = available && matches!(*phase, Phase::Ready(_));
+        let editable = available && matches!(*phase, Phase::Editing | Phase::Ready(_));
         self.named.refresh(editable);
         self.browse.set_sensitive(editable);
         self.preset.set_sensitive(editable);
@@ -246,8 +250,9 @@ impl Form {
         self.preserve.set_sensitive(editable);
         self.dither
             .set_sensitive(editable && integer_preset(self.preset()));
-        self.preview
-            .set_sensitive(editable && self.folder.borrow().is_some());
+        self.preview.set_sensitive(
+            editable && !self.invalid_saved_pattern.get() && self.folder.borrow().is_some(),
+        );
         self.convert.set_sensitive(ready);
         self.cancel.set_visible(matches!(*phase, Phase::Running(_)));
         self.cancel.set_sensitive(
@@ -360,6 +365,50 @@ impl Form {
         true
     }
 
+    fn naming_notice(&self, message: &str) {
+        self.naming_notice.set_visible(!message.is_empty());
+        self.naming_notice.set_label(message);
+    }
+
+    fn restore_naming(&self, choices: ConversionNaming, problem: Option<String>) {
+        self.filename
+            .set_text(choices.filename_pattern.as_deref().unwrap_or_default());
+        self.preserve.set_active(choices.preserve_structure);
+        self.invalid_saved_pattern.set(problem.is_some());
+        if let Some(problem) = problem {
+            self.naming_notice(&format!(
+                "Saved filename format: {problem}. Edit it to preview."
+            ));
+        } else {
+            self.naming_notice("");
+        }
+        self.refresh();
+    }
+
+    fn load_naming(self: &Rc<Self>) {
+        self.naming_loading.set(true);
+        self.refresh();
+        let service = self.service.clone();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(service, FileRequest::ConverterNaming).await;
+            let Some(form) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(FileReply::ConverterNaming { choices, problem }) => {
+                    form.restore_naming(choices, problem);
+                }
+                Ok(_) => form.naming_notice("Saved filename choices were not returned."),
+                Err(error) => form.naming_notice(&format!(
+                    "Saved filename choices could not be loaded: {error}"
+                )),
+            }
+            form.naming_loading.set(false);
+            form.refresh();
+        });
+    }
+
     fn load_presets(self: &Rc<Self>) {
         self.named.busy.set(true);
         self.named.status.set_label("Loading saved WAVE presets…");
@@ -464,6 +513,8 @@ impl Form {
 
     fn preview(self: &Rc<Self>) {
         if self.named.busy.get()
+            || self.naming_loading.get()
+            || self.invalid_saved_pattern.get()
             || !matches!(*self.phase.borrow(), Phase::Editing | Phase::Ready(_))
         {
             return;
@@ -523,7 +574,7 @@ impl Form {
     }
 
     fn run(self: &Rc<Self>) {
-        if self.named.busy.get() {
+        if self.named.busy.get() || self.naming_loading.get() || self.invalid_saved_pattern.get() {
             return;
         }
         let Phase::Ready(ticket) = *self.phase.borrow() else {
@@ -546,7 +597,11 @@ impl Form {
                     written,
                     failures,
                     cancelled,
+                    naming_warning,
                 }) => {
+                    if let Some(warning) = naming_warning {
+                        form.naming_notice(&format!("The WAV files were written, but filename choices were not saved: {warning}"));
+                    }
                     let (status, details) = result_text(&written, &failures, cancelled);
                     form.status.set_label(&status);
                     form.details.set_label(&details);
@@ -895,13 +950,16 @@ fn dialog(
     options.attach(&preserve, 1, 8, 2, 1);
     options.attach(
         &label(
-            "Keep subfolders below the selected tracks’ common source folder. Preview creates nothing; Convert creates the listed folders.",
+            "Keep subfolders below the selected tracks’ common source folder. Preview creates nothing. Filename choices are saved after a successful conversion.",
         ),
         1,
         9,
         2,
         1,
     );
+    let naming_notice = label("");
+    naming_notice.set_visible(false);
+    options.attach(&naming_notice, 1, 10, 2, 1);
     body.append(&label("Preview shows the effective encoding and dither. Audio byte counts do not include headers."));
     let details = label("");
     details.set_selectable(true);
@@ -961,6 +1019,9 @@ fn dialog(
         folder: RefCell::default(),
         phase: RefCell::new(Phase::Editing),
         options_epoch: Cell::new(0),
+        naming_loading: Cell::new(false),
+        invalid_saved_pattern: Cell::new(false),
+        naming_notice,
         named,
         folder_label,
         browse,
@@ -1013,6 +1074,9 @@ fn dialog(
     let weak = Rc::downgrade(&form);
     form.filename.connect_changed(move |_| {
         if let Some(form) = weak.upgrade() {
+            if form.invalid_saved_pattern.replace(false) {
+                form.naming_notice("");
+            }
             form.invalidate();
         }
     });
@@ -1104,6 +1168,7 @@ fn open_dialog(
         .collect();
     let (window, form) = dialog(owner, service, rows, &summary);
     window.present();
+    form.load_naming();
     form.load_presets();
     window
 }
@@ -1228,6 +1293,13 @@ mod tests {
                     stock(),
                     fixture_preset(7, "Portable", WavePreset::Pcm16, DitherSetting::Tpdf),
                 ])),
+                FileRequest::ConverterNaming => Ok(FileReply::ConverterNaming {
+                    choices: ConversionNaming {
+                        filename_pattern: Some("%title%".into()),
+                        preserve_structure: true,
+                    },
+                    problem: None,
+                }),
                 FileRequest::ConverterPresetEdit(edit) => {
                     let retained =
                         fixture_preset(7, "Portable", WavePreset::Pcm16, DitherSetting::Tpdf);
@@ -1325,6 +1397,7 @@ mod tests {
                         written: vec!["/synthetic/outputs/already-written.wav".into()],
                         failures: vec!["A destination was not published.".into()],
                         cancelled: true,
+                        naming_warning: None,
                     })
                 }
                 _ => Err("Unexpected request".into()),
@@ -1494,6 +1567,34 @@ mod tests {
         );
         window.present();
         form.apply_folder("/synthetic/out".into());
+        form.load_naming();
+        drive(|| !form.naming_loading.get());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(FileRequest::ConverterNaming)
+        ));
+        assert_eq!(form.filename.text(), "%title%");
+        assert!(form.preserve.is_active());
+
+        form.restore_naming(
+            ConversionNaming {
+                filename_pattern: Some("%unterminated".into()),
+                preserve_structure: true,
+            },
+            Some("invalid fixture pattern".into()),
+        );
+        assert_eq!(form.filename.text(), "%unterminated");
+        assert!(form
+            .naming_notice
+            .text()
+            .contains("invalid fixture pattern"));
+        assert!(!form.preview.is_sensitive());
+        form.preview.emit_clicked();
+        assert!(requests.try_recv().is_err());
+        form.filename.set_text("");
+        form.preserve.set_active(false);
+        assert!(form.preview.is_sensitive());
+
         form.preset.set_selected(4);
         form.load_presets();
         drive(|| form.named.loaded.get());

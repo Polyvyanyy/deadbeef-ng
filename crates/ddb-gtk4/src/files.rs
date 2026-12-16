@@ -165,6 +165,7 @@ pub enum FileRequest {
         key: TrackKey,
     },
     ConverterPresets,
+    ConverterNaming,
     ConverterPresetEdit(ConversionPresetEdit),
     /// Inspect and stage a WAVE export. Does not create output files.
     ConverterPreview(ConversionOptions),
@@ -347,6 +348,10 @@ pub enum FileReply {
     },
     Spectrogram(SpectrogramData),
     ConverterPresets(Vec<ConversionPreset>),
+    ConverterNaming {
+        choices: ConversionNaming,
+        problem: Option<String>,
+    },
     ConverterPresetsSaved {
         entries: Vec<ConversionPreset>,
         selected: u64,
@@ -359,6 +364,7 @@ pub enum FileReply {
         written: Vec<PathBuf>,
         failures: Vec<String>,
         cancelled: bool,
+        naming_warning: Option<String>,
     },
     MigrationPreview(MigrationPreview),
     MigrationPlaylistsImported {
@@ -444,6 +450,12 @@ pub enum ConversionPresetEdit {
 
 pub const CONVERSION_FILENAME_PATTERN_MAX_BYTES: usize = 512;
 pub const CONVERSION_CLASSIC_FILENAME_PATTERN: &str = "[%tracknumber%. ][%artist% - ]%title%";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConversionNaming {
+    pub filename_pattern: Option<String>,
+    pub preserve_structure: bool,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversionOptions {
