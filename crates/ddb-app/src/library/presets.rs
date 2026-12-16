@@ -1,9 +1,6 @@
 //! Built-in library tree modes with scoped, immutable branch pages.
 use super::{lock, MediaLibrary, PAGE};
-use ddb_core::{
-    config::Preferences,
-    tf::{Context, Program},
-};
+use ddb_core::tf::{Context, Program};
 use ddb_gtk4::files::{LibraryPresetKey as UiKey, LibraryPresetNode, LibraryViewPreset as View};
 use ddb_medialib::{Library, PresetAlbumKey, PresetKey, PresetQuery, TreePreset};
 use ddb_plugin_api::Track;
@@ -24,15 +21,15 @@ fn tree_preset(view: View) -> io::Result<TreePreset> {
         View::Artists => Ok(TreePreset::Artists),
         View::Genres => Ok(TreePreset::Genres),
         View::Albums => Ok(TreePreset::Albums),
-        View::Folders => Err(io::Error::new(
+        View::Folders | View::Custom(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Folder view does not have artist or genre nodes",
+            "This library view does not have built-in preset nodes",
         )),
     }
 }
 
-fn preset_key(node: UiKey) -> PresetKey {
-    match node {
+fn preset_key(node: UiKey) -> io::Result<PresetKey> {
+    Ok(match node {
         UiKey::Category(category) => PresetKey::Category(category),
         UiKey::Album {
             category,
@@ -62,7 +59,13 @@ fn preset_key(node: UiKey) -> PresetKey {
             },
             track,
         },
-    }
+        UiKey::Custom { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid built-in library branch key",
+            ));
+        }
+    })
 }
 
 fn album_label(album: &PresetAlbumKey) -> String {
@@ -133,33 +136,11 @@ pub(super) fn library_changed() -> io::Error {
 
 impl MediaLibrary {
     pub(crate) fn load_view_preset(&self) -> io::Result<View> {
-        let prefs = Preferences::load(&self.paths.preferences)?;
-        Ok(
-            match prefs
-                .components
-                .get("medialib")
-                .and_then(|section| section.get("tree_preset"))
-                .and_then(|value| value.as_str())
-            {
-                Some("artists") => View::Artists,
-                Some("genres") => View::Genres,
-                Some("albums") => View::Albums,
-                _ => View::Folders,
-            },
-        )
+        self.load_library_view()
     }
 
     pub(crate) fn save_view_preset(&self, view: View) -> io::Result<View> {
-        let mut prefs = Preferences::load(&self.paths.preferences)?;
-        let name = match view {
-            View::Folders => "folders",
-            View::Artists => "artists",
-            View::Genres => "genres",
-            View::Albums => "albums",
-        };
-        prefs.set(Some("medialib"), "tree_preset", name.into());
-        prefs.save(&self.paths.preferences)?;
-        Ok(view)
+        self.save_library_view(view)
     }
 
     fn tree_query(
@@ -202,7 +183,7 @@ impl MediaLibrary {
     ) -> io::Result<Vec<Arc<Track>>> {
         Ok(self
             .tree_query(index, view, filter)?
-            .selection(&preset_key(node)))
+            .selection(&preset_key(node)?))
     }
 
     pub(crate) fn preset_children(
@@ -217,8 +198,11 @@ impl MediaLibrary {
         if revision.is_some_and(|revision| revision != index.revision()) {
             return Err(library_changed());
         }
+        if let View::Custom(id) = view {
+            return self.custom_children(&index, id, filter, parent, offset);
+        }
         let query = self.tree_query(&index, view, filter)?;
-        let nodes = match parent.map(preset_key) {
+        let nodes = match parent.map(preset_key).transpose()? {
             None if view == View::Albums => album_nodes(&query, None, offset),
             None => query
                 .categories(offset, PAGE)

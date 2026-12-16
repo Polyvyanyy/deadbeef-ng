@@ -820,6 +820,26 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryCustomPresets => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return library
+                        .custom_presets()
+                        .map(FileReply::LibraryCustomPresets);
+                }
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryCustomEdit(edit) => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return library
+                        .edit_custom_presets(edit)
+                        .map(FileReply::LibraryCustomPresets);
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryPresetViewLoad => {
                     let library = self
                         .library
@@ -889,6 +909,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryRescan
                 | FileRequest::LibraryRevision
                 | FileRequest::LibraryGroups { .. }
+                | FileRequest::LibraryCustomPresets
+                | FileRequest::LibraryCustomEdit(_)
                 | FileRequest::LibraryPresetViewLoad
                 | FileRequest::LibraryPresetViewSave(_)
                 | FileRequest::LibraryPresetChildren { .. }

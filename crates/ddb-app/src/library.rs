@@ -1,4 +1,5 @@
 //! Own the local library state and its background scans.
+mod custom;
 mod folders;
 mod presets;
 
@@ -11,7 +12,7 @@ use ddb_core::{
     Command, Control, Player,
 };
 use ddb_gtk4::files::{
-    LibraryArtwork, LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection,
+    LibraryArtwork, LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection, LibraryViewPreset,
 };
 use ddb_medialib::{AlbumKey, Group, GroupKey, Library, ProbedTrack, Root};
 use ddb_plugin_api::{Format, PlaylistId};
@@ -40,6 +41,8 @@ pub struct MediaLibrary {
     pub drafts: Mutex<Drafts>,
     preset_query: Mutex<Option<presets::PresetCache>>,
     folder_query: Mutex<Option<folders::FolderCache>>,
+    custom_access: Mutex<()>,
+    custom_query: Mutex<Option<custom::CustomCache>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -91,6 +94,8 @@ impl MediaLibrary {
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
             folder_query: Mutex::default(),
+            custom_access: Mutex::default(),
+            custom_query: Mutex::default(),
         });
         let worker = library.clone();
         let _ = std::thread::Builder::new()
@@ -247,7 +252,17 @@ impl MediaLibrary {
                 "Library results changed; refresh before selecting.",
             ));
         }
+        let mut custom = None;
         let tracks = match selection.key {
+            LibraryGroupKey::Preset {
+                view: LibraryViewPreset::Custom(id),
+                node,
+            } => {
+                let (record, tracks) =
+                    self.select_custom_tree(&index, id, &selection.filter, node)?;
+                custom = Some(record);
+                tracks
+            }
             LibraryGroupKey::Album { artist, title } => index
                 .query(Group::Album, &selection.filter)
                 .selection([&GroupKey::Album(AlbumKey { artist, title })]),
@@ -272,9 +287,23 @@ impl MediaLibrary {
                 self.select_tree_preset(&index, view, &selection.filter, node)?
             }
         };
+        if let Some(record) = custom {
+            return self.with_current_index(&index, || {
+                self.with_custom_record(&record, || self.publish_selection(player, tracks, play))
+            });
+        }
         if !Arc::ptr_eq(&index, &lock(&self.index)) {
             return Err(presets::library_changed());
         }
+        self.publish_selection(player, tracks, play)
+    }
+
+    fn publish_selection(
+        &self,
+        player: &Player,
+        tracks: Vec<Arc<ddb_plugin_api::Track>>,
+        play: bool,
+    ) -> io::Result<()> {
         if tracks.is_empty() {
             return Err(io::Error::other(
                 "This library selection has no matching tracks.",
@@ -528,6 +557,8 @@ mod tests {
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
             folder_query: Mutex::default(),
+            custom_access: Mutex::default(),
+            custom_query: Mutex::default(),
         };
         let player = Player::new();
         let default = player.snapshot().active.unwrap();
@@ -612,6 +643,8 @@ mod tests {
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
             folder_query: Mutex::default(),
+            custom_access: Mutex::default(),
+            custom_query: Mutex::default(),
         });
         let player = Arc::new(Player::new());
         let service = crate::files::GtkFiles::new(player.clone()).with_library(library.clone());
