@@ -1,6 +1,8 @@
 //! Lazy playlist columns and cancellable search projections.
 #[path = "playlist_selection.rs"]
 mod playlist_selection;
+#[path = "row_context_popup.rs"]
+mod row_context_popup;
 use crate::{
     files::{
         ask, AppearanceSettings, FileControl, FileReply, FileRequest, LegacyReplayGainScope,
@@ -1361,7 +1363,7 @@ fn row_context(
     let cells_ref = cells.downgrade();
     let item = item.downgrade();
     let right = gtk::GestureClick::builder().button(3).build();
-    right.connect_pressed(move |gesture, n_press, x, y| {
+    right.connect_pressed(move |gesture, n_press, _, _| {
         if n_press != 1 {
             return;
         }
@@ -1502,9 +1504,7 @@ fn row_context(
             })
             .flatten();
         let popup = gtk::Popover::new();
-        popup.set_has_arrow(false);
-        popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let has_other_actions = !actions.is_empty()
             || conversion.is_some()
             || compare.is_some()
@@ -1618,8 +1618,8 @@ fn row_context(
             }
             actions.append_rows(&menu, &popup, &entry);
         }
-        popup.set_child(Some(&menu));
         popup.set_parent(&cells);
+        row_context_popup::place(&popup, &menu, &cells);
         popup.connect_closed(|popup| {
             let popup = popup.downgrade();
             glib::idle_add_local_once(move || {
