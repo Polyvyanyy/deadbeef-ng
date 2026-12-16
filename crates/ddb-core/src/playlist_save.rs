@@ -97,7 +97,7 @@ impl SaveScope {
         })
     }
 
-    fn check(&self, state: &State, candidate: &Path) -> io::Result<()> {
+    fn check(&self, state: &State, candidate: &Path, parent: Option<(u64, u64)>) -> io::Result<()> {
         Player::ensure_open(state)?;
         let tab = state
             .tabs
@@ -121,14 +121,41 @@ impl SaveScope {
         }
         if state.tabs.iter().any(|(id, other)| {
             *id != self.tab
-                && other
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin.path == candidate)
+                && other.origin.as_ref().is_some_and(|origin| {
+                    origin.path == candidate
+                        || parent.is_some_and(|parent| {
+                            same_known_slot(
+                                &origin.path,
+                                origin.file_version.as_ref(),
+                                candidate,
+                                parent,
+                            )
+                        })
+                })
         }) {
             return Err(bad("file is already bound to another playlist"));
         }
         Ok(())
+    }
+
+    fn is_bound_alias(&self, candidate: &Path, parent: (u64, u64)) -> bool {
+        let Some(bound) = &self.bound else {
+            return false;
+        };
+        if bound.path == candidate || bound.path.file_name() != candidate.file_name() {
+            return false;
+        }
+        if bound.version.is_some() {
+            return same_known_slot(&bound.path, bound.version.as_ref(), candidate, parent);
+        }
+        // The older session has no fingerprint. Never use the alternate name
+        // as authority to rebaseline the same directory slot.
+        let pinned = bound
+            .path
+            .parent()
+            .and_then(|path| ddb_vfs::GuardedLocalDirectory::open_absolute(path).ok())
+            .and_then(|dir| dir.identity().ok());
+        pinned.is_none_or(|identity| identity == parent)
     }
 
     fn conflict(&self, reason: &'static str) -> io::Error {
@@ -259,7 +286,7 @@ impl Player {
         allow_lossy: bool,
         require_new: bool,
     ) -> io::Result<()> {
-        scope.check(&self.lock(), &candidate)?;
+        scope.check(&self.lock(), &candidate, None)?;
         let bound = scope.bound.as_ref().filter(|bound| bound.path == candidate);
         if bound.is_some_and(|bound| bound.version.is_none()) {
             return Err(scope.conflict("The previously saved file version is unavailable"));
@@ -272,6 +299,12 @@ impl Player {
                     error
                 }
             })?;
+        let parent = current.parent_identity();
+        if scope.is_bound_alias(&candidate, parent) {
+            return Err(
+                scope.conflict("The alternate playlist path refers to the original save location")
+            );
+        }
         if bound.is_some_and(|bound| bound.version.as_ref() != current.observed()) {
             return Err(scope.conflict("The playlist file changed outside the player"));
         }
@@ -292,7 +325,9 @@ impl Player {
             .map(|entry| entry.track.key.clone())
             .collect();
         let staged = current.stage(&bytes).map_err(|err| {
-            if bound.is_some()
+            if bound.is_some() && err.kind() == io::ErrorKind::PermissionDenied {
+                scope.conflict("The playlist file or its directory cannot be safely replaced")
+            } else if bound.is_some()
                 && matches!(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
@@ -304,7 +339,7 @@ impl Player {
             }
         })?;
         let mut state = self.lock();
-        scope.check(&state, &candidate)?;
+        scope.check(&state, &candidate, Some(parent))?;
         let file_version = staged.publish().map_err(|err| {
             if bound.is_some() && err.kind() == io::ErrorKind::WouldBlock {
                 scope.conflict("The playlist file changed outside the player")
@@ -324,6 +359,17 @@ impl Player {
         state.changed();
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn same_known_slot(
+    origin: &Path,
+    version: Option<&ddb_playlist::PlaylistFileVersion>,
+    candidate: &Path,
+    parent: (u64, u64),
+) -> bool {
+    origin.file_name() == candidate.file_name()
+        && version.is_some_and(|version| version.parent_identity() == parent)
 }
 
 #[cfg(target_os = "linux")]
@@ -452,6 +498,37 @@ mod tests {
         assert!(!player.playlist_dirty(tab)?);
         assert_eq!(ddb_playlist::load(&fresh)?.len(), 3);
         assert_eq!(fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_directory_and_basename_are_not_a_new_destination() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bound.json");
+        seed(&path, "/synthetic/a.flac")?;
+        let player = Player::new();
+        let tab = player.open_playlist(&path)?;
+        let snapshot = player.snapshot();
+        let scope =
+            SaveScope::capture(&player.lock(), tab, snapshot.tabs[0].revision, Some(&path))?;
+        let parent = ddb_playlist::load_guarded(&path)?.1.parent_identity();
+
+        // Model a second mount name with the same observed directory identity,
+        // without requiring a real bind mount or elevated permissions.
+        assert!(scope.is_bound_alias(Path::new("/synthetic/mount/bound.json"), parent));
+        assert!(!scope.is_bound_alias(Path::new("/synthetic/mount/copy.json"), parent));
+        assert!(!scope.is_bound_alias(&path, parent));
+
+        let other = player.create_tab("Export")?;
+        let control = player.snapshot();
+        let fresh = SaveScope::capture(&player.lock(), other, control.tabs[1].revision, None)?;
+        assert!(fresh
+            .check(
+                &player.lock(),
+                Path::new("/synthetic/mount/bound.json"),
+                Some(parent)
+            )
+            .is_err());
         Ok(())
     }
 

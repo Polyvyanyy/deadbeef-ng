@@ -162,6 +162,10 @@ impl GuardedPlaylistDestination {
         self.source.as_ref()
     }
 
+    pub fn parent_identity(&self) -> (u64, u64) {
+        self.slot.parent_identity
+    }
+
     /// Encode before calling, then sync staged bytes outside the Core lock.
     /// Pre-publish hashing is bounded and independent of player state.
     pub fn stage(self, bytes: &[u8]) -> io::Result<StagedPlaylist> {

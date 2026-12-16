@@ -743,6 +743,12 @@ pub struct PlaylistFileVersion {
     sha256: [u8; 32],
 }
 
+impl PlaylistFileVersion {
+    pub fn parent_identity(&self) -> (u64, u64) {
+        self.parent
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct PlaylistFileIdentity {
     dev: u64,
