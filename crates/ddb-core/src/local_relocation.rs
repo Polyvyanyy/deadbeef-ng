@@ -1,7 +1,8 @@
 //! Read-only validation and one atomic playlist edit for a moved media folder.
 use super::*;
 use ddb_plugin_api::TrackRange;
-use std::{fs, io::Read, path::Component};
+use ddb_tags::NativeAudioHeader;
+use std::{fs, path::Component};
 
 const PATH_LIMIT: usize = 4096;
 const PLAN_TEXT_LIMIT: usize = 64 * 1024 * 1024;
@@ -162,25 +163,24 @@ fn open_destination(_path: &Path) -> io::Result<(fs::File, CueSourceStamp)> {
 
 fn inspect_destination(path: &Path) -> io::Result<(CueSourceStamp, u32)> {
     let (mut media, stamp) = open_destination(path)?;
-    let mut magic = [0; 4];
-    media.read_exact(&mut magic)?;
-    let supported = path
-        .extension()
-        .and_then(|suffix| suffix.to_str())
-        .is_some_and(|suffix| {
-            (suffix.eq_ignore_ascii_case("flac") && &magic == b"fLaC")
-                || (suffix.eq_ignore_ascii_case("dsf") && &magic == b"DSD ")
-        });
-    if !supported {
-        return Err(bad(
-            "relocation needs a whole local FLAC or DSF destination of the same type",
-        ));
-    }
-    let metadata = ddb_tags::read(media, &ddb_tags::Options::default())?;
-    let rate = metadata
-        .sample_rate
-        .filter(|rate| *rate != 0)
-        .ok_or_else(|| bad("relocation destination has no readable sample rate"))?;
+    let suffix = path.extension().and_then(|suffix| suffix.to_str());
+    let rate = match (suffix, ddb_tags::inspect_native_audio_header(&mut media)?) {
+        (Some(ext), Some(NativeAudioHeader::Flac { sample_rate }))
+            if ext.eq_ignore_ascii_case("flac") =>
+        {
+            sample_rate
+        }
+        (Some(ext), Some(NativeAudioHeader::Dsf { sample_rate }))
+            if ext.eq_ignore_ascii_case("dsf") =>
+        {
+            sample_rate
+        }
+        _ => {
+            return Err(bad(
+                "relocation needs a whole local FLAC or DSF destination of the same type",
+            ))
+        }
+    };
     if open_destination(path)?.1 != stamp {
         return Err(bad("relocation destination changed while reading it"));
     }

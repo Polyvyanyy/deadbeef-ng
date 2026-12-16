@@ -12,9 +12,11 @@ pub mod front_cover;
 #[cfg(target_os = "linux")]
 mod guarded_audio;
 mod id3_metadata;
+mod native_header;
 mod selection;
 mod wave_info;
 
+pub use native_header::{inspect_native_audio_header, NativeAudioHeader};
 pub use selection::{common_values, write_local_track, FieldValues};
 
 use ddb_plugin_api::{Media, MetadataProvider, TagMap, TrackKey};

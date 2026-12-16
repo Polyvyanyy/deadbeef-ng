@@ -121,6 +121,10 @@ fn read_tag(reader: &mut (impl Read + Seek), dsf: &Dsf) -> io::Result<Tag> {
     Tag::read_from2(io::Cursor::new(bytes)).map_err(id3_err)
 }
 
+pub(crate) fn sample_rate(reader: &mut (impl Read + Seek)) -> io::Result<Option<u32>> {
+    header(reader).map(|header| header.map(|dsf| dsf.rate))
+}
+
 pub(crate) fn read(
     reader: &mut (impl Read + Seek),
     options: &Options,
