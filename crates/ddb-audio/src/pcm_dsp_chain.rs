@@ -39,7 +39,7 @@ const DEFAULT_ORDER: [PcmStageKind; 4] = [
     PcmStageKind::Bs2b,
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct PcmDspOrder {
     pub(crate) stages: [PcmStageKind; 4],
     pub(crate) graphic_index: Option<usize>,
@@ -157,7 +157,27 @@ impl PcmDspChain {
     }
 }
 
-/// Actual prepared and submitted PCM order for an open transport epoch.
+/// Outcome of attempting to reorder already prepared, post-SuperEQ PCM
+/// effects without replacing the timeline or resetting any DSP state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LivePcmDspUpdate {
+    StaleEpoch,
+    FormatMismatch,
+    /// Strict PCM, Native DSD, and DoP remain unchanged.
+    Bypassed,
+    /// The current plan or requested change is outside the safe live subset.
+    NeedsNewPlan,
+    Unchanged,
+    Staged {
+        /// Zero-based media frame boundary in the current transport FIFO:
+        /// this many prior frames retain the old order, including bytes
+        /// already formatted but not published. Transport pre-roll and
+        /// underrun padding are excluded. This is not a position on the DAC.
+        first_output_frame: u64,
+    },
+}
+
+/// Actual prepared and last submitted PCM order for an open transport epoch.
 /// A reserved, flat GraphicEq can be present without altering amplitudes.
 /// Arrays are compact and followed by trailing `None`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

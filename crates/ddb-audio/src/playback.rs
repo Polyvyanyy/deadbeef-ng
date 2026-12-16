@@ -1,7 +1,7 @@
 use crate::{
-    pcm_dsp_chain::PcmDspOrder, timeline, AudioProducer, AudioRender, PcmDspChain, PcmDspSnapshot,
-    PcmPostEqChain, PcmPostEqSnapshot, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy,
-    PcmStageKind, PcmStageSpec, VisualRead,
+    pcm_dsp_chain::PcmDspOrder, timeline, AudioProducer, AudioRender, LivePcmDspUpdate,
+    PcmDspChain, PcmDspSnapshot, PcmPostEqChain, PcmPostEqSnapshot, PcmPrecision,
+    PcmPrecisionPolicy, PcmRatePolicy, PcmStageKind, PcmStageSpec, VisualRead,
 };
 use ddb_dsp::{
     Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
@@ -422,6 +422,11 @@ struct TailCheckpoint {
     remaining: OutgoingTail,
 }
 
+struct DspOrderBoundary {
+    old_order: PcmDspOrder,
+    first_output_frame: u64,
+}
+
 struct Session {
     decoder: Box<dyn Decoder>,
     source: Format,
@@ -457,6 +462,7 @@ struct Session {
     bs2b: Option<Bs2bCrossfeed>,
     convolver: Option<FirConvolver>,
     dsp_order: PcmDspOrder,
+    live_dsp_boundary: Option<DspOrderBoundary>,
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
@@ -607,6 +613,7 @@ impl Session {
             bs2b,
             convolver,
             dsp_order: effects.dsp_order,
+            live_dsp_boundary: None,
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
@@ -653,6 +660,60 @@ impl Session {
         prepared
     }
 
+    fn note_submitted_frames(&mut self, media_frames: u64) {
+        self.submitted_frames = media_frames;
+        if self
+            .live_dsp_boundary
+            .as_ref()
+            .is_some_and(|boundary| media_frames > boundary.first_output_frame)
+        {
+            self.live_dsp_boundary = None;
+        }
+    }
+
+    fn submitted_dsp_order(&self) -> PcmDspOrder {
+        self.live_dsp_boundary
+            .as_ref()
+            .map_or(self.dsp_order, |boundary| boundary.old_order)
+    }
+
+    fn safe_live_order_boundary(&self) -> Option<u64> {
+        if self.segments.len() != 1
+            || self.pregaps.iter().any(|&frames| frames != 0)
+            || self.outgoing_tail.is_some()
+            || self.finalized
+            || self.tempo.is_some()
+            || self.resampler.is_some()
+            || self.eq_delay != 0
+            || self.source.rate != self.wire.rate
+            || self.source.channel_mask != self.wire.channel_mask
+            || self.source.channels != self.wire.channels
+            || self.submitted_frames == 0
+            || self.live_dsp_boundary.is_some()
+        {
+            return None;
+        }
+
+        // Do not claim a live change for EOF or any unresolved source tail.
+        let end = match (self.range().end, self.decoder.total_frames()) {
+            (Some(range), Some(total)) => range.min(total),
+            (Some(end), None) | (None, Some(end)) => end,
+            (None, None) => return None,
+        };
+        if self.next >= end {
+            return None;
+        }
+
+        let frame_bytes = self.wire.frame_bytes();
+        let pending = self.output.len().checked_sub(self.output_sent)?;
+        if pending % frame_bytes != 0 {
+            return None;
+        }
+        self.producer
+            .written_frames()
+            .checked_add((pending / frame_bytes) as u64)
+    }
+
     fn pcm_dsp_snapshot(&self, epoch: u64) -> PcmDspSnapshot {
         let prepared = self.prepared_dsp_order(&self.dsp_order.stages);
         PcmDspSnapshot {
@@ -662,7 +723,7 @@ impl Session {
             submitted: if self.submitted_frames == 0 {
                 [None; 4]
             } else {
-                prepared
+                self.prepared_dsp_order(&self.submitted_dsp_order().stages)
             },
         }
     }
@@ -677,7 +738,9 @@ impl Session {
             submitted: if self.submitted_frames == 0 {
                 [None; 3]
             } else {
-                prepared
+                let submitted = self.submitted_dsp_order();
+                let after_eq = submitted.graphic_index.map_or(0, |i| i + 1);
+                self.prepared_dsp_order(&submitted.stages[after_eq..])
             },
         }
     }
@@ -1254,6 +1317,20 @@ struct Effects {
 }
 
 impl Effects {
+    fn matches_prepared_dsp_assets(&self, session: &Session, chain: &PcmDspChain) -> bool {
+        let (mut peq, mut fir, mut bs2b) = (None, None, None);
+        for stage in chain.stages() {
+            match stage {
+                PcmStageSpec::GraphicEq => {}
+                PcmStageSpec::ParametricEq(p) if session.peq.is_some() => peq = Some(p),
+                PcmStageSpec::Fir(impulse) if session.convolver.is_some() => fir = Some(impulse),
+                PcmStageSpec::Bs2b(preset) if session.bs2b.is_some() => bs2b = Some(*preset),
+                _ => return false,
+            }
+        }
+        peq == self.peq.as_ref() && fir == self.convolver.as_ref() && bs2b == self.bs2b
+    }
+
     fn needs_eq(&self) -> bool {
         self.dsp_order.graphic_index.is_some()
             && (self.reserve_global_eq
@@ -1709,7 +1786,7 @@ impl Playback {
             self.current.status = PlaybackStatus::Playing;
         }
         let (stats, heard) = session.producer.position(self.output.delay_frames())?;
-        session.submitted_frames = stats.media_frames;
+        session.note_submitted_frames(stats.media_frames);
         if stats.complete {
             // A device may continue to report its fixed graph latency after
             // the source stops submitting frames. Its drain acknowledgment,
@@ -2150,6 +2227,83 @@ impl Playback {
         self.effects.bs2b = bs2b;
         self.effects.dsp_order = order;
         Ok(())
+    }
+
+    /// Current feedback token for a live order edit. Source is the decoder's
+    /// presentation format (PCM after DSD-to-PCM), not its original container
+    /// format or the observed hardware clock. This does not promise that the
+    /// current plan is eligible to reorder.
+    pub fn live_pcm_dsp_target(&self) -> Option<(u64, Format, WireFormat)> {
+        if self.released {
+            return None;
+        }
+        self.session
+            .as_ref()
+            .map(|s| (self.current.epoch, s.source, s.wire))
+    }
+
+    /// Reorder already prepared effects after the unchanged SuperEQ anchor.
+    /// All stage settings, source/wire geometry, policy, other stage positions
+    /// and the current epoch must stay unchanged. Existing filter histories
+    /// and every previously formatted FIFO frame are retained. This is not a
+    /// crossfade or a promise of an inaudible parameter change.
+    ///
+    /// Adds/removals, settings changes, moving SuperEQ or changing its prefix,
+    /// and plans with gap/tail/clock changes are for the next stopped plan.
+    /// Only one staged order change can await observed submission at a time.
+    pub fn update_pcm_dsp_order(
+        &mut self,
+        expected_epoch: u64,
+        expected_source: Format,
+        expected_wire: WireFormat,
+        chain: &PcmDspChain,
+    ) -> LivePcmDspUpdate {
+        use LivePcmDspUpdate as Update;
+
+        if expected_epoch != self.current.epoch {
+            return Update::StaleEpoch;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Update::NeedsNewPlan;
+        };
+        if session.source != expected_source || session.wire != expected_wire {
+            return Update::FormatMismatch;
+        }
+        if self.effects.bit_perfect || session.wire.is_passthrough() {
+            return Update::Bypassed;
+        }
+        let old = session.dsp_order;
+        let new = chain.order();
+        if !self.effects.matches_prepared_dsp_assets(session, chain)
+            || old.graphic_index != new.graphic_index
+        {
+            return Update::NeedsNewPlan;
+        }
+        let post_eq = old.graphic_index.map_or(0, |i| i + 1);
+        if old.stages[..post_eq] != new.stages[..post_eq] {
+            return Update::NeedsNewPlan;
+        }
+        let old_post = session.prepared_dsp_order::<3>(&old.stages[post_eq..]);
+        let new_post = session.prepared_dsp_order::<3>(&new.stages[post_eq..]);
+        if old_post == new_post {
+            return Update::Unchanged;
+        }
+        if self.current.status != PlaybackStatus::Playing
+            || self.paused_at.is_some()
+            || self.released
+        {
+            return Update::NeedsNewPlan;
+        }
+        let Some(first_output_frame) = session.safe_live_order_boundary() else {
+            return Update::NeedsNewPlan;
+        };
+        session.live_dsp_boundary = Some(DspOrderBoundary {
+            old_order: old,
+            first_output_frame,
+        });
+        session.dsp_order = new;
+        self.effects.dsp_order = new;
+        Update::Staged { first_output_frame }
     }
 
     /// Configure parametric EQ for ordinary PCM; `None` disables the stage.
@@ -3747,6 +3901,15 @@ mod tests {
             assert!(playback.pcm_post_eq_snapshot().is_none());
             assert!(playback.pcm_dsp_snapshot().is_none());
             assert_eq!(
+                playback.update_pcm_dsp_order(
+                    playback.transport_epoch(),
+                    Dsd64 { octet: 0 }.format(),
+                    wire,
+                    &PcmDspChain::default(),
+                ),
+                LivePcmDspUpdate::Bypassed
+            );
+            assert_eq!(
                 playback.pcm_processing().unwrap().prepared,
                 PcmStages::default()
             );
@@ -4547,6 +4710,20 @@ mod tests {
         load(&mut audio);
         assert_eq!(audio.pcm_dsp_snapshot().unwrap().prepared, [None; 4]);
         assert_eq!(audio.pcm_post_eq_snapshot().unwrap().prepared, [None; 3]);
+        assert_eq!(
+            audio.update_pcm_dsp_order(
+                audio.transport_epoch(),
+                Format {
+                    rate: 48_000,
+                    channels: 1,
+                    channel_mask: 0,
+                    encoding: Encoding::F32,
+                },
+                audio.negotiated_format().unwrap(),
+                &PcmDspChain::default(),
+            ),
+            LivePcmDspUpdate::Bypassed
+        );
         wait_eof(&mut audio);
         {
             let trace = trace.lock().unwrap();
@@ -4646,6 +4823,169 @@ mod tests {
             }));
         }
         assert_eq!(trace.lock().unwrap().opens, 3);
+    }
+
+    #[test]
+    fn live_post_eq_reorder_keeps_fifo_bytes_until_the_exact_submitted_boundary() {
+        use LivePcmDspUpdate::*;
+        use PcmStageKind::{Bs2b, Fir};
+        const FRAMES: usize = BLOCK + 1024;
+        let input: Vec<f32> = (0..FRAMES)
+            .flat_map(|i| {
+                [
+                    if i % 113 == 0 { 0.3 } else { 0.025 },
+                    if i % 71 == 0 { -0.21 } else { -0.0125 },
+                ]
+            })
+            .collect();
+        let source = Format {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::F32,
+        };
+        let impulse =
+            FirImpulse::from_samples(48_000, 2, vec![0.75, 0.25, 0.125, -0.0625]).unwrap();
+        let spec = || PcmStageSpec::Fir(impulse.clone());
+        let bs2b = PcmStageSpec::Bs2b(Bs2bPreset::Default);
+        let initial = PcmDspChain::new(vec![spec(), bs2b.clone()]).unwrap();
+        let reversed = PcmDspChain::new(vec![bs2b.clone(), spec()]).unwrap();
+        let output = Harness {
+            quantum_frames: Some(128),
+            ..Default::default()
+        };
+        let trace = output.trace.clone();
+        let mut audio = Playback::new(
+            Box::new(output),
+            PlaybackOptions {
+                buffer_ms: 10,
+                ..Default::default()
+            },
+        );
+        audio.configure_pcm_dsp_chain(initial.clone()).unwrap();
+        audio
+            .play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate: source.rate,
+                    channels: source.channels,
+                    samples: input.clone(),
+                    at: 0,
+                }),
+                TrackRange::new(0, Some(FRAMES as u64)).unwrap(),
+            )
+            .unwrap();
+        let epoch = audio.transport_epoch();
+        let wire = audio.negotiated_format().unwrap();
+        assert_eq!(audio.live_pcm_dsp_target(), Some((epoch, source, wire)));
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch, source, wire, &reversed),
+            NeedsNewPlan, // Staging before accepted media is outside this proof.
+        );
+        audio.poll().unwrap();
+        audio.poll().unwrap();
+
+        let old_order = [Some(Fir), Some(Bs2b), None, None];
+        let new_order = [Some(Bs2b), Some(Fir), None, None];
+        let initial_snapshot = audio.pcm_dsp_snapshot().unwrap();
+        assert_eq!(initial_snapshot.prepared, old_order);
+        assert_eq!(initial_snapshot.submitted, old_order);
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch.wrapping_add(1), source, wire, &reversed),
+            StaleEpoch
+        );
+        assert_eq!(
+            audio.update_pcm_dsp_order(
+                epoch,
+                Format {
+                    rate: 44_100,
+                    ..source
+                },
+                wire,
+                &reversed,
+            ),
+            FormatMismatch
+        );
+        let changed_payload = PcmDspChain::new(vec![
+            bs2b.clone(),
+            PcmStageSpec::Fir(FirImpulse::from_samples(48_000, 2, vec![0.5, 0.5]).unwrap()),
+        ])
+        .unwrap();
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch, source, wire, &changed_payload),
+            NeedsNewPlan
+        );
+        let moved_eq = PcmDspChain::new(vec![bs2b, PcmStageSpec::GraphicEq, spec()]).unwrap();
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch, source, wire, &moved_eq),
+            NeedsNewPlan
+        );
+        assert_eq!(audio.pcm_dsp_snapshot().unwrap(), initial_snapshot);
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch, source, wire, &initial),
+            Unchanged
+        );
+
+        let boundary = BLOCK as u64;
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch, source, wire, &reversed),
+            Staged {
+                first_output_frame: boundary
+            }
+        );
+        assert_eq!(
+            audio.update_pcm_dsp_order(epoch, source, wire, &initial),
+            NeedsNewPlan, // Don't overwrite the still-unobserved boundary.
+        );
+        let staged = audio.pcm_dsp_snapshot().unwrap();
+        assert_eq!(staged.prepared, new_order);
+        assert_eq!(staged.submitted, old_order);
+
+        let mut reached_equality = false;
+        let mut saw_new = false;
+        let mut ended = false;
+        for _ in 0..80 {
+            let pos = audio.poll().unwrap();
+            if pos.ended {
+                assert_eq!(pos.absolute_frames, FRAMES as u64);
+                assert_eq!(pos.underrun_frames, 0);
+                ended = true;
+                break;
+            }
+            let n = audio.session.as_ref().unwrap().submitted_frames;
+            reached_equality |= n == boundary;
+            saw_new |= n > boundary;
+            let snapshot = audio.pcm_dsp_snapshot().unwrap();
+            assert_eq!(snapshot.epoch, epoch);
+            assert_eq!(snapshot.prepared, new_order);
+            assert_eq!(
+                snapshot.submitted,
+                if n > boundary { new_order } else { old_order }
+            );
+        }
+        assert!(reached_equality && saw_new && ended);
+
+        // Reference uses the same individual DSP kernels, with the two
+        // histories retained across the boundary. It is independent of the
+        // Playback FIFO and live-order implementation.
+        let mut reference = input;
+        let mut fir = FirConvolver::new(impulse);
+        fir.prepare(source).unwrap();
+        let mut bs2b = Bs2bCrossfeed::new(Bs2bPreset::Default);
+        bs2b.prepare(source).unwrap();
+        let (old, new) = reference.split_at_mut(boundary as usize * 2);
+        fir.process(old);
+        bs2b.process(old);
+        bs2b.process(new);
+        fir.process(new);
+        let expected = reference
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 1);
+        assert_eq!(trace.requests, [wire]);
+        assert_eq!(trace.wire, expected);
     }
 
     #[test]

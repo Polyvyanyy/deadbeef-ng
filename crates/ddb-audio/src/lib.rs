@@ -29,7 +29,8 @@ pub use live_visual::{
     WaveformColumn,
 };
 pub use pcm_dsp_chain::{
-    PcmDspChain, PcmDspSnapshot, PcmPostEqChain, PcmPostEqSnapshot, PcmStageKind, PcmStageSpec,
+    LivePcmDspUpdate, PcmDspChain, PcmDspSnapshot, PcmPostEqChain, PcmPostEqSnapshot, PcmStageKind,
+    PcmStageSpec,
 };
 pub use pcm_precision::{PcmPrecision, PcmPrecisionPolicy};
 pub use pcm_rate::PcmRatePolicy;
