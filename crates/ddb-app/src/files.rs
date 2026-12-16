@@ -109,6 +109,8 @@ pub struct GtkFiles {
     analysis_scan: std::sync::Mutex<()>,
     replaygain_write: crate::replaygain_write::GainEditor,
     track_gain_batch: crate::track_gain_batch::Editor,
+    #[cfg(target_os = "linux")]
+    legacy_replaygain: crate::legacy_replaygain::Editor,
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
@@ -143,6 +145,8 @@ impl GtkFiles {
             analysis_scan: std::sync::Mutex::new(()),
             replaygain_write: crate::replaygain_write::GainEditor::default(),
             track_gain_batch: crate::track_gain_batch::Editor::default(),
+            #[cfg(target_os = "linux")]
+            legacy_replaygain: crate::legacy_replaygain::Editor::default(),
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
@@ -245,6 +249,10 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         cfg!(target_os = "linux")
     }
 
+    fn can_edit_legacy_replaygain(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn can_convert(&self) -> bool {
         true
     }
@@ -282,6 +290,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::TrackSpectrogram { .. }
                 | FileRequest::AnalyzeTrack { .. }
                 | FileRequest::AnalyzeTrackGainBatch { .. }
+                | FileRequest::PreviewLegacyReplayGain { .. }
                 | FileRequest::LibraryRevision
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
@@ -571,6 +580,36 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 }
                 FileRequest::DiscardTrackGainBatch { ticket } => {
                     self.track_gain_batch.discard(ticket)?
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::PreviewLegacyReplayGain { scope, cancel } => {
+                    let _scan = self.analysis_scan.try_lock().map_err(|_| {
+                        io::Error::other("Another ReplayGain scan is already running")
+                    })?;
+                    return self
+                        .legacy_replaygain
+                        .preview(p, scope, &cancel)
+                        .map(FileReply::LegacyReplayGainPreview);
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::ApplyLegacyReplayGain { ticket } => {
+                    return self
+                        .legacy_replaygain
+                        .apply(p, ticket)
+                        .map(FileReply::LegacyReplayGainSaved);
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::DiscardLegacyReplayGain { ticket } => {
+                    self.legacy_replaygain.discard(ticket)?
+                }
+                #[cfg(not(target_os = "linux"))]
+                FileRequest::PreviewLegacyReplayGain { .. }
+                | FileRequest::ApplyLegacyReplayGain { .. }
+                | FileRequest::DiscardLegacyReplayGain { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Local FLAC ReplayGain requires the Linux file guard.",
+                    ));
                 }
                 FileRequest::PreviewTrackReplayGain { ticket } => {
                     return Ok(FileReply::TrackReplayGainPreview(

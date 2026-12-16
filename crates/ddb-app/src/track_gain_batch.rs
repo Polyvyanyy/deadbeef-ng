@@ -37,7 +37,7 @@ struct Input {
     stamp: FlacSourceStamp,
 }
 
-fn name(path: &Path) -> String {
+pub(crate) fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -92,7 +92,7 @@ fn choose_tracks(
         .collect()
 }
 
-fn path_for(track: &Track) -> io::Result<std::path::PathBuf> {
+pub(crate) fn path_for(track: &Track) -> io::Result<std::path::PathBuf> {
     if track.cue.is_some() || track.key.stream.is_some() || track.key.range != TrackRange::default()
     {
         return Err(io::Error::other(
@@ -147,7 +147,7 @@ fn album_groups(
     Ok(groups)
 }
 
-fn value(gain: ddb_rg::Gain) -> io::Result<ReplayGainValue> {
+pub(crate) fn value(gain: ddb_rg::Gain) -> io::Result<ReplayGainValue> {
     let gain_db = gain.db.filter(|db| db.is_finite()).ok_or_else(|| {
         io::Error::other("A marked track has no measurable gain; no tags were staged")
     })?;

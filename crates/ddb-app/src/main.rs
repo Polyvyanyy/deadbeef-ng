@@ -25,6 +25,8 @@ mod front_cover;
 #[cfg(feature = "gtk4")]
 mod graphic_equalizer;
 mod incoming;
+#[cfg(all(feature = "gtk4", target_os = "linux"))]
+mod legacy_replaygain;
 #[cfg(feature = "medialib")]
 mod library;
 #[cfg(all(feature = "gtk4", target_os = "linux"))]
