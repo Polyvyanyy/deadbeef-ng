@@ -1,12 +1,13 @@
 //! Bounded pages of indexed tracks directly in an expanded folder.
 use super::{lock, presets, MediaLibrary, PAGE};
+use ddb_core::tf::{Context, Program};
 use ddb_gtk4::files::LibraryFolderTrack;
 use ddb_medialib::{Group, GroupKey, Library, Query, Root};
 use ddb_plugin_api::{Track, TrackKey};
 use std::{
     io,
     path::{Component, Path},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 pub(super) struct FolderCache {
@@ -38,6 +39,24 @@ fn validate_scope(roots: &[Root], root: &Path, path: &Path, filter: &str) -> io:
         ));
     }
     Ok(())
+}
+
+fn folder_label(track: &Track) -> String {
+    static PREFIX: OnceLock<Option<Program>> = OnceLock::new();
+    let prefix = PREFIX
+        .get_or_init(|| Program::compile("[%album artist% - ][%album% - ]").ok())
+        .as_ref()
+        .and_then(|program| {
+            program
+                .render(&Context {
+                    track: Some(track),
+                    ..Context::default()
+                })
+                .ok()
+        })
+        .map(|display| display.text)
+        .unwrap_or_default();
+    prefix + &presets::track_label(track)
 }
 
 impl MediaLibrary {
@@ -81,7 +100,7 @@ impl MediaLibrary {
             .take(PAGE)
             .map(|track| LibraryFolderTrack {
                 key: track.key.clone(),
-                title: presets::track_label(track),
+                title: folder_label(track),
             })
             .collect();
         let roots = lock(&self.roots);
