@@ -146,6 +146,19 @@ pub enum EqOverrideRemoval {
     StaleEpoch,
 }
 
+/// Result of editing the global graphic EQ for one transport epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GlobalEqualizerUpdate {
+    StaleEpoch,
+    /// No eligible prepared stage in the current plan. Nothing changed.
+    NeedsNewPlan,
+    /// Exact PCM, native DSD and DoP bypass graphic EQ. Nothing changed.
+    Bypassed,
+    /// The change is available to future decoded blocks in this plan.
+    /// Existing per-entry overrides still take priority.
+    Staged,
+}
+
 #[derive(Debug)]
 pub enum PlaybackError {
     Decode(io::Error),
@@ -1149,6 +1162,7 @@ impl Session {
 #[derive(Default)]
 struct Effects {
     eq_default: EqPreset,
+    reserve_global_eq: bool,
     eq_per_track: BTreeMap<EntryId, EqPreset>,
     peq: Option<PeqPreset>,
     bs2b: Option<Bs2bPreset>,
@@ -1161,7 +1175,8 @@ struct Effects {
 
 impl Effects {
     fn needs_eq(&self) -> bool {
-        self.eq_default != EqPreset::default()
+        self.reserve_global_eq
+            || self.eq_default != EqPreset::default()
             || self
                 .eq_per_track
                 .values()
@@ -1849,6 +1864,69 @@ impl Playback {
                 self.seek(self.current.absolute_frames)?;
             }
         }
+        Ok(())
+    }
+
+    /// Read the transport epoch without pumping the playback controller.
+    pub fn transport_epoch(&self) -> u64 {
+        self.current.epoch
+    }
+
+    /// Configure the global graphic EQ before opening the next plan.
+    /// `Some(flat)` still reserves the ordinary PCM stage and its fixed
+    /// latency. `None` leaves it off unless a per-entry override needs it.
+    pub fn configure_global_equalizer(
+        &mut self,
+        preset: Option<EqPreset>,
+    ) -> Result<(), PlaybackError> {
+        if self.session.is_some() || self.current.status != PlaybackStatus::Stopped {
+            return Err(invalid(
+                "stop playback before configuring the next global equalizer plan",
+            ));
+        }
+        self.store_global_equalizer(preset)
+    }
+
+    /// Stage a global preset, or flat to disable it, only in the exact
+    /// transport whose PCM chain already has the graphic EQ prepared.
+    /// Does not seek, flush queued PCM, reopen the output, or change per-entry
+    /// overrides. A flat update keeps the existing delay and overlap; it is
+    /// not an assertion of source-bit preservation or an instant switch.
+    pub fn update_global_equalizer(
+        &mut self,
+        expected_epoch: u64,
+        preset: Option<EqPreset>,
+    ) -> Result<GlobalEqualizerUpdate, PlaybackError> {
+        if self.current.epoch != expected_epoch {
+            return Ok(GlobalEqualizerUpdate::StaleEpoch);
+        }
+        if self.effects.bit_perfect
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.wire.is_passthrough())
+        {
+            return Ok(GlobalEqualizerUpdate::Bypassed);
+        }
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.eq.is_some() && !session.finalized)
+        {
+            return Ok(GlobalEqualizerUpdate::NeedsNewPlan);
+        }
+        self.store_global_equalizer(preset)?;
+        Ok(GlobalEqualizerUpdate::Staged)
+    }
+
+    fn store_global_equalizer(&mut self, preset: Option<EqPreset>) -> Result<(), PlaybackError> {
+        let next = preset.unwrap_or_default();
+        // Validate without preparing a kernel. The decode owner adapts the
+        // actual, preallocated stage at a block boundary.
+        let mut validation = SuperEq::new(EqPreset::default());
+        validation.set_preset(next)?;
+        self.effects.eq_default = next;
+        self.effects.reserve_global_eq = preset.is_some();
         Ok(())
     }
 
@@ -2573,6 +2651,177 @@ mod tests {
         assert_eq!((window.epoch, window.first_output_frame), (seek_epoch, 14));
         playback.stop().unwrap();
         assert_eq!(playback.read_visual(&mut view), VisualRead::NoStream);
+    }
+
+    #[test]
+    fn live_global_equalizer_applies_at_prepared_boundaries_without_reopening() {
+        use GlobalEqualizerUpdate::*;
+        let sink = Harness {
+            quantum_frames: Some(192),
+            expected_device: Some("fixed-pcm"),
+            ..Default::default()
+        };
+        let trace = sink.trace.clone();
+        let mut audio = Playback::new(
+            Box::new(sink),
+            PlaybackOptions {
+                device: Some("fixed-pcm".into()),
+                buffer_ms: 10,
+                pause_release: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        audio
+            .configure_global_equalizer(Some(EqPreset::default()))
+            .unwrap();
+        let first = EntryId(10);
+        let second = EntryId(11);
+        audio
+            .set_equalizer(Some(first), EqPreset::default())
+            .unwrap();
+        audio
+            .play_sequence(
+                Box::new(FloatPcm {
+                    rate: 48_000,
+                    channels: 1,
+                    samples: vec![0.25; 24_576],
+                    at: 0,
+                }),
+                &[
+                    (first, TrackRange::new(0, Some(8_192)).unwrap()),
+                    (second, TrackRange::new(8_192, Some(24_576)).unwrap()),
+                ],
+            )
+            .unwrap();
+        let transport = audio.transport_epoch();
+        let wire = audio.negotiated_format().unwrap();
+        let preset = EqPreset {
+            preamp_db: 20.0 * 2_f64.log10(),
+            ..Default::default()
+        };
+        assert_eq!(
+            audio
+                .update_global_equalizer(transport - 1, Some(preset))
+                .unwrap(),
+            StaleEpoch
+        );
+        assert_eq!(audio.effects.eq_default, EqPreset::default());
+        audio.poll().unwrap();
+        audio.pause().unwrap();
+        assert_eq!(
+            audio
+                .update_global_equalizer(transport, Some(preset))
+                .unwrap(),
+            Staged
+        );
+        assert!(audio.configure_global_equalizer(None).is_err());
+        assert_eq!(audio.poll().unwrap().status, PlaybackStatus::Paused);
+        audio.resume().unwrap();
+        for _ in 0..170 {
+            if audio.poll().unwrap().absolute_frames >= 10_000 {
+                break;
+            }
+        }
+        assert!(audio.current.absolute_frames >= 10_000);
+        assert_eq!(
+            audio.update_global_equalizer(transport, None).unwrap(),
+            Staged
+        );
+        assert_eq!(audio.transport_epoch(), transport);
+        assert_eq!(audio.negotiated_format(), Some(wire));
+        wait_eof(&mut audio);
+
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.opens, 1);
+        let samples: Vec<_> = trace
+            .wire
+            .chunks_exact(4)
+            .map(|frame| f32::from_le_bytes(frame.try_into().unwrap()))
+            .collect();
+        assert_eq!(samples.len(), 24_576);
+        for (window, want) in [
+            (100..8_000, 0.25),
+            (9_000..9_800, 0.5),
+            (22_000..24_576, 0.25),
+        ] {
+            assert!(samples[window]
+                .iter()
+                .all(|sample| (*sample - want).abs() < 1e-5));
+        }
+    }
+
+    #[test]
+    fn live_global_equalizer_defers_unprepared_pcm_and_bypasses_exact_outputs() {
+        use GlobalEqualizerUpdate::*;
+        let preset = EqPreset {
+            preamp_db: 6.0,
+            ..Default::default()
+        };
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut audio = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let pcm = || {
+            Box::new(FloatPcm {
+                rate: 48_000,
+                channels: 1,
+                samples: vec![0.25; 5000],
+                at: 0,
+            })
+        };
+        audio
+            .play(EntryId(1), pcm(), TrackRange::default())
+            .unwrap();
+        assert_eq!(
+            audio
+                .update_global_equalizer(audio.transport_epoch(), Some(preset))
+                .unwrap(),
+            NeedsNewPlan
+        );
+        assert_eq!(audio.effects.eq_default, EqPreset::default());
+        assert_eq!(trace.lock().unwrap().opens, 1);
+        audio.stop().unwrap();
+        audio.configure_global_equalizer(Some(preset)).unwrap();
+        audio.set_bit_perfect(true).unwrap();
+        audio
+            .play(EntryId(2), pcm(), TrackRange::default())
+            .unwrap();
+        assert_eq!(
+            audio
+                .update_global_equalizer(audio.transport_epoch(), None)
+                .unwrap(),
+            Bypassed
+        );
+        assert_eq!(audio.effects.eq_default, preset);
+        assert!(audio.session.as_ref().unwrap().eq.is_none());
+        assert_eq!(trace.lock().unwrap().opens, 2);
+
+        for dsd_mode in [DsdMode::Native, DsdMode::Dop] {
+            let mut audio = Playback::new(
+                Box::new(Harness::default()),
+                PlaybackOptions {
+                    device: Some("fixed-dsd".into()),
+                    dsd_mode,
+                    ..Default::default()
+                },
+            );
+            audio.configure_global_equalizer(Some(preset)).unwrap();
+            audio
+                .play(
+                    EntryId(3),
+                    Box::new(Dsd64 { octet: 0 }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            assert!(audio.negotiated_format().unwrap().is_passthrough());
+            assert_eq!(
+                audio
+                    .update_global_equalizer(audio.transport_epoch(), None)
+                    .unwrap(),
+                Bypassed
+            );
+            assert_eq!(audio.effects.eq_default, preset);
+            assert!(audio.session.as_ref().unwrap().eq.is_none());
+        }
     }
 
     #[test]
