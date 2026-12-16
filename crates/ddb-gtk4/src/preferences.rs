@@ -2093,7 +2093,21 @@ mod tests {
                 .any(|class| class.starts_with("ddb-bars-palette-"))
         };
         assert!(!playlist_palette_mounted());
+        let tab_override = check_button(&appearance, "Override playlist tab colors");
+        tab_override.set_active(true);
+        check_button(
+            &appearance,
+            "Use a different text color for a playing inactive tab",
+        )
+        .set_active(true);
+        let tab_palette_mounted = || {
+            player_root
+                .css_classes()
+                .iter()
+                .any(|class| class.starts_with("ddb-tab-palette-"))
+        };
         assert!(!bars_palette_mounted());
+        assert!(!tab_palette_mounted());
 
         assert!(!player_root.has_css_class("ddb-relaxed"));
         assert!(!player_root.has_css_class("ddb-alternating"));
@@ -2180,6 +2194,7 @@ mod tests {
         assert!(service.saved.lock().unwrap().is_none());
         assert!(!playlist_palette_mounted());
         assert!(!bars_palette_mounted());
+        assert!(!tab_palette_mounted());
         service.reject_save.store(false, Ordering::Release);
         save.emit_clicked();
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -2194,6 +2209,10 @@ mod tests {
                 .unwrap(),
                 bar_palette: crate::files::PlaybackBarsPalette::parse_pair("#5fd9ac", "#1c2a34")
                     .unwrap(),
+                tab_palette: crate::files::PlaylistTabsPalette::parse_group(
+                    "#1c2735", "#263a52", "#e2f0f6", "#fff9dc", "#ffda64",
+                )
+                .unwrap(),
                 ..Default::default()
             },
             backend: AudioBackend::Auto,
@@ -2278,11 +2297,14 @@ mod tests {
         };
         assert!(playlist_palette_mounted());
         assert!(bars_palette_mounted());
+        assert!(tab_palette_mounted());
         selection_override.set_active(false);
         bar_override.set_active(false);
+        tab_override.set_active(false);
         button(window.upcast_ref(), "Close").emit_clicked();
         assert!(playlist_palette_mounted());
         assert!(bars_palette_mounted());
+        assert!(tab_palette_mounted());
         assert!(service.saved.lock().unwrap().is_none());
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);

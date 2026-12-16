@@ -22,7 +22,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
-use tabs_palette::{attach_tab_palette, TabPaletteEditor};
+use tabs_palette::{PlayingMarker, TabPalette, TabPaletteEditor};
 
 const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Compact,
@@ -60,6 +60,7 @@ pub(crate) struct Runtime {
     colors: Weak<RefCell<Option<PlaylistPaletteScope>>>,
     text: PlaybackTextPalette,
     bars: LiveBars,
+    tabs: TabPalette,
 }
 
 impl Runtime {
@@ -71,12 +72,17 @@ impl Runtime {
         self.bars.clone()
     }
 
+    pub(crate) fn playing_tab_marker(&self) -> PlayingMarker {
+        self.tabs.playing_marker()
+    }
+
     pub(crate) fn saved(&self, settings: AppearanceSettings) {
         let (Some(root), Some(colors)) = (self.root.upgrade(), self.colors.upgrade()) else {
             return;
         };
         decorate_rows(&root, settings);
         self.bars.saved(settings.bar_palette);
+        self.tabs.saved(settings.tab_palette);
         if let Some(scope) = colors.borrow().as_ref() {
             scope.apply((
                 settings.selection_palette,
@@ -97,6 +103,7 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) -> Runtime
         colors: Rc::downgrade(&colors),
         text: PlaybackTextPalette::default(),
         bars: LiveBars::new(settings.bar_palette),
+        tabs: TabPalette::mount(root),
     };
     root.connect_destroy(move |_| {
         // Release the root-scoped provider without keeping the widget alive.
@@ -104,7 +111,6 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) -> Runtime
     });
     runtime.saved(settings);
     runtime.bars.mount(root, BarsSurface::Transport);
-    attach_tab_palette(root, settings.tab_palette);
     runtime
 }
 
@@ -1124,6 +1130,237 @@ mod tests {
         assert!(models[0].is_selected(1));
         assert!(models[1].is_selected(4));
         window.close();
+        check_live_tab_palette_in_overflow(&app);
+    }
+
+    fn check_live_tab_palette_in_overflow(app: &gtk::Application) {
+        use ddb_core::{Control, PlaybackStatus, Playhead, Snapshot, TabSnapshot};
+        use ddb_plugin_api::PlaylistId;
+        use tabs_palette::{PlaylistTabsPalette, PLAYING_TAB_CLASS};
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let live = decorate(&root, AppearanceSettings::default());
+        let mut marker = live.playing_tab_marker();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .default_width(420)
+            .default_height(170)
+            .child(&root)
+            .build();
+        crate::chrome::style(&window);
+        let control = Arc::new(ddb_core::Player::new());
+        let initial_core = control.snapshot();
+        let context = crate::tab_context::TabContext::new(&window, control.clone(), None);
+        let (strip, buttons) = crate::chrome::tabs(&context);
+        let (other_strip, other_buttons) = crate::chrome::tabs(&context);
+        root.append(&strip);
+        // A real tab strip outside the styled root, on the same GDK display.
+        let other_window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .default_width(340)
+            .default_height(85)
+            .child(&other_strip)
+            .build();
+        let button = |text: &str| {
+            let button = gtk::Button::with_label(text);
+            button.add_css_class("flat");
+            button.add_css_class("ddb-tab");
+            button.connect_clicked(|_| panic!("applying tab colors must not activate a button"));
+            button
+        };
+        let other = button("Independent tab");
+        other_buttons.append(&other);
+
+        let track = Arc::new(Track {
+            key: TrackKey {
+                uri: "/synthetic/tab-palette-twin.flac".into(),
+                stream: None,
+                range: TrackRange::default(),
+            },
+            sample_rate: Some(44_100),
+            tags: BTreeMap::new(),
+            cue: None,
+        });
+        let active = PlaylistId(4);
+        let playing = PlaylistId(5);
+        let playing_entry = EntryId(7);
+        let active_entry = EntryId(8);
+        let ids = [PlaylistId(1), PlaylistId(2), PlaylistId(3), active, playing];
+        let views = ids.map(|id| {
+            let tab = button(&format!(
+                "{} · a very long classic playlist tab label",
+                id.0
+            ));
+            if id == active {
+                tab.add_css_class("active");
+            }
+            buttons.append(&tab);
+            tab
+        });
+        let state = Snapshot {
+            version: 19,
+            active: Some(active),
+            playhead: Playhead {
+                status: PlaybackStatus::Playing,
+                entry: Some(playing_entry),
+                ..Default::default()
+            },
+            queue: Arc::from([active_entry]),
+            tabs: ids
+                .map(|id| {
+                    let entry = if id == playing {
+                        Some(playing_entry)
+                    } else if id == active {
+                        Some(active_entry)
+                    } else {
+                        None
+                    };
+                    TabSnapshot {
+                        id,
+                        revision: 41,
+                        title: "Identical title".into(),
+                        entries: entry
+                            .map(|id| {
+                                Arc::<[Entry]>::from([Entry {
+                                    id,
+                                    track: track.clone(),
+                                }])
+                            })
+                            .unwrap_or_else(|| Arc::from([])),
+                        selected: entry
+                            .map(|id| Arc::<[EntryId]>::from([id]))
+                            .unwrap_or_else(|| Arc::from([])),
+                    }
+                })
+                .into(),
+            ..Default::default()
+        };
+        let label = |button: &gtk::Button| button.child().and_downcast::<gtk::Label>().unwrap();
+        let active_label = label(&views[3]);
+        let playing_label = label(&views[4]);
+        let other_label = label(&other);
+        let scroll = strip
+            .first_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let adjustment = scroll.hadjustment();
+        let main = glib::MainContext::default();
+        let wait_for = |check: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !check() {
+                for _ in 0..16 {
+                    if !main.pending() {
+                        break;
+                    }
+                    main.iteration(false);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "tab style or overflow did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        other_window.present();
+        window.present();
+        wait_for(&|| {
+            adjustment.upper() > adjustment.page_size() + 20.0
+                && playing_label.is_mapped()
+                && other_label.is_mapped()
+        });
+        assert!(views[4].grab_focus());
+        adjustment.set_value(adjustment.upper() - adjustment.page_size());
+        wait_for(&|| {
+            playing_label.compute_bounds(&scroll).is_some_and(|rect| {
+                rect.x() >= 0.0 && rect.x() + rect.width() <= scroll.width() as f32 + 1.0
+            })
+        });
+        let before_scroll = adjustment.value();
+        assert!(before_scroll > 0.0);
+        let focused = gtk::prelude::GtkWindowExt::focus(&window);
+        assert_eq!(focused.as_ref(), Some(views[4].upcast_ref::<gtk::Widget>()));
+        let other_theme = WidgetExt::color(&other_label);
+        let theme_playing = WidgetExt::color(&playing_label);
+        let scope = || {
+            root.css_classes()
+                .into_iter()
+                .filter(|class| class.starts_with("ddb-tab-palette-"))
+                .collect::<Vec<_>>()
+        };
+        let read_color = |label: &gtk::Label, expected: PaletteColor| {
+            let expected = expected.gdk();
+            let color = WidgetExt::color(label);
+            (color.red() - expected.red()).abs() < 0.01
+                && (color.green() - expected.green()).abs() < 0.01
+                && (color.blue() - expected.blue()).abs() < 0.01
+        };
+        marker.refresh(&state, &buttons, ids, true);
+        assert!(!views[4].has_css_class(PLAYING_TAB_CLASS));
+
+        let apply = |playing_text: &str| {
+            live.saved(AppearanceSettings {
+                tab_palette: PlaylistTabsPalette::parse_group(
+                    "#201030",
+                    "#fff0c0",
+                    "#b0f0ff",
+                    "#201040",
+                    playing_text,
+                )
+                .unwrap(),
+                ..Default::default()
+            });
+        };
+        apply("#ffdf20");
+        // The snapshot is deliberately unchanged, as when changing colors
+        // while the current stream is paused or before the next Core event.
+        marker.refresh(&state, &buttons, ids, false);
+        wait_for(&|| {
+            read_color(&playing_label, PaletteColor::rgb(255, 223, 32))
+                && read_color(&active_label, PaletteColor::rgb(32, 16, 64))
+        });
+        assert!(views[4].has_css_class(PLAYING_TAB_CLASS));
+        assert!(!views[3].has_css_class(PLAYING_TAB_CLASS));
+        let original_scope = scope();
+        assert_eq!(original_scope.len(), 1);
+        assert_eq!(WidgetExt::color(&other_label), other_theme);
+
+        apply("");
+        marker.refresh(&state, &buttons, ids, false);
+        wait_for(&|| read_color(&playing_label, PaletteColor::rgb(176, 240, 255)));
+        assert!(views
+            .iter()
+            .all(|tab| !tab.has_css_class(PLAYING_TAB_CLASS)));
+        assert_eq!(scope(), original_scope);
+
+        // Save a custom playing token again, then explicit-theme reset while
+        // the same entry still owns the same hidden-at-start tab.
+        apply("#ffdf20");
+        marker.refresh(&state, &buttons, ids, false);
+        assert!(views[4].has_css_class(PLAYING_TAB_CLASS));
+        live.saved(AppearanceSettings::default());
+        marker.refresh(&state, &buttons, ids, false);
+        wait_for(&|| WidgetExt::color(&playing_label) == theme_playing);
+        assert!(scope().is_empty());
+        assert!(views
+            .iter()
+            .all(|tab| !tab.has_css_class(PLAYING_TAB_CLASS)));
+        live.saved(AppearanceSettings {
+            tab_palette: PlaylistTabsPalette::InvalidSaved,
+            ..Default::default()
+        });
+        marker.refresh(&state, &buttons, ids, false);
+        assert!(scope().is_empty());
+        let actual = std::iter::successors(buttons.first_child(), WidgetExt::next_sibling)
+            .map(|item| item.downcast::<gtk::Button>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, views);
+        assert_eq!(scroll.hadjustment(), adjustment);
+        assert!((adjustment.value() - before_scroll).abs() < 0.01);
+        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window), focused);
+        assert_eq!(control.snapshot().as_ref(), initial_core.as_ref());
+        assert_eq!(state.queue.as_ref(), &[active_entry]);
+        window.close();
+        other_window.close();
     }
 
     #[test]
