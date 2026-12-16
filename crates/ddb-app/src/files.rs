@@ -1,7 +1,6 @@
 use crate::playback;
 use ddb_core::{
-    config::Preferences, cue_preferences::CueImportPreferences, Command, Control, ImportOptions,
-    Player,
+    config::Preferences, cue_preferences::CueImportPreferences, Control, ImportOptions, Player,
 };
 use ddb_plugin_api::Track;
 use std::{io, path::PathBuf, sync::OnceLock};
@@ -705,7 +704,15 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         settings.remember_playlist_picker_folder(&folder)?;
                     }
                 }
-                FileRequest::Add(paths) => add(p, paths, true)?,
+                FileRequest::Add(paths) => {
+                    // In-window Add always appends to the exact invoking active tab;
+                    // the external routing preference does not affect this command.
+                    let plan = p.plan_incoming_playlist(
+                        ddb_core::IncomingPlaylistTarget::Active,
+                        ddb_core::IncomingPlaylistMode::Append,
+                    )?;
+                    plan.commit(read_media_tracks(paths)?)?;
+                }
                 FileRequest::MigrationPreview(inputs) => {
                     let wizard = self
                         .migration
@@ -938,6 +945,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
 #[cfg(all(test, feature = "gtk4"))]
 mod tests {
     use super::*;
+    use ddb_core::Command;
     use ddb_gtk4::files::{FileControl, FileReply, FileRequest, SaveRequest};
     use std::sync::Arc;
 
