@@ -2555,6 +2555,36 @@ mod gtk_settings {
         }
 
         #[test]
+        fn playlist_detail_colors_reset_separately_and_preserve_invalid_raw_fields(
+        ) -> io::Result<()> {
+            use ddb_gtk4::files::{PlaylistDetailColor as Color, PlaylistDetailPalette as Palette};
+            let mut prefs = Preferences::default();
+            assert_eq!(playlist_detail_palette(&prefs), Palette::default());
+            prefs.set(
+                Some("appearance"),
+                PLAYLIST_DETAIL_PALETTE,
+                serde_json::json!(["#aabbcc", 23, "#041e0f"]),
+            );
+            let existing = playlist_detail_palette(&prefs);
+            assert_eq!(existing.column_text, Color::InvalidSaved);
+            assert!(matches!(existing.cursor, Color::Custom(_)));
+            let changed = Palette {
+                group_text: Color::ThemeDefault,
+                ..existing
+            };
+            store_playlist_detail_palette(&mut prefs, changed)?;
+            assert_eq!(playlist_detail_palette(&prefs), changed);
+            assert_eq!(
+                prefs.components["appearance"][PLAYLIST_DETAIL_PALETTE][1].as_u64(),
+                Some(23)
+            );
+            store_playlist_detail_palette(&mut prefs, Palette::default())?;
+            assert_eq!(playlist_detail_palette(&prefs), Palette::default());
+            assert!(!prefs.components["appearance"].contains_key(PLAYLIST_DETAIL_PALETTE));
+            Ok(())
+        }
+
+        #[test]
         fn visual_colors_preserve_independent_slots_and_any_unrepaired_raw_value() -> io::Result<()>
         {
             use ddb_gtk4::files::{VisualizationColor as Color, VisualizationPalette as Palette};
