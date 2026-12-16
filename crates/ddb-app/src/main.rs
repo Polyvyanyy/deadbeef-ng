@@ -385,21 +385,17 @@ fn run(
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
             let front = if let Some(paths) = &paths {
+                let no_cli_output = selection.is_none() && device.is_none();
+                let settings = preferences::Settings::new(paths.preferences.clone(), selected)
+                    .with_bookmarks_available(bookmark_available)
+                    .with_dsp_startup_context(&prefs, no_cli_output)
+                    .with_next_pcm_widening(playback.next_pcm_widening)
+                    .with_next_pcm_plan(playback.next_pcm_plan, no_cli_output);
+                #[cfg(feature = "dsd")]
+                let settings = settings.with_next_dsd_fir(playback.next_dsd_fir, no_cli_output);
                 front
                     .with_active_layout(paths.active_layout())
-                    .with_preferences(
-                        preferences::Settings::new(paths.preferences.clone(), selected)
-                            .with_bookmarks_available(bookmark_available)
-                            .with_dsp_startup_context(
-                                &prefs,
-                                selection.is_none() && device.is_none(),
-                            )
-                            .with_next_pcm_widening(playback.next_pcm_widening)
-                            .with_next_pcm_plan(
-                                playback.next_pcm_plan,
-                                selection.is_none() && device.is_none(),
-                            ),
-                    )
+                    .with_preferences(settings)
             } else {
                 front
             };

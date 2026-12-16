@@ -1370,6 +1370,10 @@ mod gtk_settings {
         next_widening: bool,
         next_pcm_format: bool,
         pcm_format_unavailable: bool,
+        #[cfg(feature = "dsd")]
+        next_dsd_fir: bool,
+        #[cfg(feature = "dsd")]
+        dsd_fir_unavailable: bool,
         forced_depth: bool,
         restart: Vec<&'static str>,
     }
@@ -1398,6 +1402,15 @@ mod gtk_settings {
             }
             if self.pcm_format_unavailable {
                 append("The PCM format was saved, but cannot be applied to the selected output in this session.");
+            }
+            #[cfg(feature = "dsd")]
+            {
+                if self.next_dsd_fir {
+                    append("DSD-to-PCM filter settings apply to the next eligible new DSD-to-PCM stream. The current stream is unchanged.");
+                }
+                if self.dsd_fir_unavailable {
+                    append("The DSD-to-PCM filter was saved, but cannot be applied to the selected output in this session.");
+                }
             }
             if self.forced_depth {
                 append("A forced PCM bit depth takes precedence over widening.");
@@ -1461,6 +1474,15 @@ mod gtk_settings {
                 )
             });
             copy
+        }
+
+        #[cfg(feature = "dsd")]
+        fn without_dsd_fir(mut self) -> Self {
+            self.dsd_to_pcm = None;
+            self.other[3].retain(|name, _| {
+                !matches!(name.as_str(), "mode" | "divisor" | "cutoff_hz" | "gain_db")
+            });
+            self
         }
     }
 
@@ -1637,6 +1659,8 @@ mod gtk_settings {
         live_startup_context: Option<LiveContext>,
         next_pcm_widening: Option<NextPcmWidening>,
         next_pcm_plan: Option<crate::playback::pending_pcm_plan::NextPcmPlan>,
+        #[cfg(feature = "dsd")]
+        next_dsd_fir: Option<crate::playback::pending_dsd_fir::NextDsdFir>,
     }
 
     fn model(backend: Option<Output>) -> AudioBackend {
@@ -1729,6 +1753,8 @@ mod gtk_settings {
                 live_startup_context: None,
                 next_pcm_widening: None,
                 next_pcm_plan: None,
+                #[cfg(feature = "dsd")]
+                next_dsd_fir: None,
             }
         }
 
@@ -1766,7 +1792,23 @@ mod gtk_settings {
             self
         }
 
-        fn invalidate_pending_pcm_format(&self) {
+        #[cfg(feature = "dsd")]
+        pub(crate) fn with_next_dsd_fir(
+            mut self,
+            next: Option<crate::playback::pending_dsd_fir::NextDsdFir>,
+            no_cli_output: bool,
+        ) -> Self {
+            if no_cli_output && self.live_startup_context.is_some() {
+                self.next_dsd_fir = next;
+            }
+            self
+        }
+
+        fn invalidate_pending_audio_preferences(&self) {
+            #[cfg(feature = "dsd")]
+            if let Some(mailbox) = &self.next_dsd_fir {
+                let _ = mailbox.cancel_pending();
+            }
             if let Some(mailbox) = &self.next_pcm_plan {
                 let _ = mailbox.publish(None);
             } else if let Some(mailbox) = &self.next_pcm_widening {
@@ -2125,6 +2167,8 @@ mod gtk_settings {
             let before = self.snapshot(&prefs, false).values;
             let prior_incoming = crate::incoming::Settings::load(&prefs).ok();
             let prior_precision = pcm_precision_policy(&prefs).ok();
+            #[cfg(feature = "dsd")]
+            let prior_fir = dsd_pcm_fir(&prefs).ok();
             let before_rack = &before.dsp;
             let prior_context = live_context(&prefs).ok();
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
@@ -2441,18 +2485,25 @@ mod gtk_settings {
             };
             let after = self.snapshot(&prefs, false).values;
             let after_precision = pcm_precision_policy(&prefs).ok();
-            let live_key: fn(&LiveContext) -> LiveContext = if self.next_pcm_plan.is_some() {
-                LiveContext::without_pcm_format
-            } else {
-                LiveContext::without_widening
+            let live_key = |context: &LiveContext| {
+                let key = if self.next_pcm_plan.is_some() {
+                    context.without_pcm_format()
+                } else {
+                    context.without_widening()
+                };
+                #[cfg(feature = "dsd")]
+                if self.next_dsd_fir.is_some() {
+                    return key.without_dsd_fir();
+                }
+                key
             };
-            let before_context = prior_context.as_ref().map(live_key);
-            let after_context = saved_context.as_ref().map(live_key);
-            let startup_context = self.live_startup_context.as_ref().map(live_key);
+            let before_context = prior_context.as_ref().map(&live_key);
+            let after_context = saved_context.as_ref().map(&live_key);
+            let startup_context = self.live_startup_context.as_ref().map(&live_key);
             let compatible = after_context.is_some() && after_context == startup_context;
             if prefs == original_document {
                 if !compatible {
-                    self.invalidate_pending_pcm_format();
+                    self.invalidate_pending_audio_preferences();
                 }
                 return Ok(SavedPreferences {
                     rack: live_attempt,
@@ -2517,7 +2568,36 @@ mod gtk_settings {
                 effects.restart.push("notifications");
             }
             // No inter-thread message on validation or disk-write failure.
+            #[cfg(feature = "dsd")]
+            let saved_fir = dsd_pcm_fir(&prefs).ok();
             prefs.save(&self.path)?;
+            #[cfg(feature = "dsd")]
+            {
+                use crate::playback::pending_dsd_fir::Publication;
+                let changed = prior_fir != saved_fir;
+                let proposed = saved_context
+                    .as_ref()
+                    .filter(|context| compatible && context.dsd == DsdMode::Auto)
+                    .map(|context| context.dsd_to_pcm);
+                let disposition = self.next_dsd_fir.as_ref().map(|mailbox| {
+                    if let Some(options) = proposed {
+                        mailbox.publish(options)
+                    } else {
+                        mailbox.cancel_pending().map(|()| Publication::Current)
+                    }
+                });
+                if proposed.is_some()
+                    && matches!(disposition.as_ref(), Some(Ok(Publication::Deferred)))
+                    && (changed || before_context != after_context)
+                {
+                    effects.next_dsd_fir = true;
+                } else if changed
+                    && (proposed.is_none()
+                        || !disposition.as_ref().is_some_and(|state| state.is_ok()))
+                {
+                    effects.dsd_fir_unavailable = true;
+                }
+            }
             if let Some(mailbox) = &self.next_pcm_plan {
                 use crate::playback::pending_pcm_plan::{PcmFormatRequest, Publication};
                 let proposed = saved_context
@@ -2684,7 +2764,7 @@ mod gtk_settings {
             profiles.write_preferences(&mut prefs)?;
             if prefs != before {
                 prefs.save(&self.path)?;
-                self.invalidate_pending_pcm_format();
+                self.invalidate_pending_audio_preferences();
             }
             Ok(())
         }
@@ -2700,7 +2780,7 @@ mod gtk_settings {
             if profiles.remove(&key) {
                 profiles.write_preferences(&mut prefs)?;
                 prefs.save(&self.path)?;
-                self.invalidate_pending_pcm_format();
+                self.invalidate_pending_audio_preferences();
             }
             Ok(())
         }
