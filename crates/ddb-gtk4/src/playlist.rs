@@ -2500,7 +2500,12 @@ impl PlaylistPane {
         let request = live.clone();
         search_bar.connect_search_mode_enabled_notify(move |bar| {
             request.active.set(bar.is_search_mode());
-            request.refresh();
+            // An empty search has the same projection on either side of the
+            // toggle. Keep any pending source or viewport update intact.
+            let has_query = !request.query.borrow().trim().is_empty();
+            if has_query {
+                request.refresh();
+            }
         });
         let request = live.clone();
         mode.connect_selected_notify(move |picker| {
@@ -3622,6 +3627,27 @@ mod tests {
             })
     }
 
+    fn open_empty_search_in_place(pane: &PlaylistPane, ready: impl FnMut() -> bool) {
+        let imp = pane.live.model.imp();
+        let counters = || {
+            (
+                pane.live.generation.load(Ordering::Relaxed),
+                imp.materialization_trace.borrow().generation,
+                imp.materialized.get(),
+            )
+        };
+        assert!(pane.live.query.borrow().trim().is_empty());
+        let before = counters();
+        pane.search_bar.set_search_mode(true);
+        assert!(pane.live.active.get());
+        await_gtk(ready);
+        assert_eq!(
+            counters(),
+            before,
+            "opening an empty search must not request, replace or materialize its projection"
+        );
+    }
+
     #[test]
     fn jump_reveals_only_the_exact_virtual_occurrence_in_the_target_pane() {
         use ddb_core::TabSnapshot;
@@ -3694,8 +3720,7 @@ mod tests {
             });
         });
         allocations.stage("open-empty-search", || {
-            right.search_bar.set_search_mode(true);
-            await_gtk(|| {
+            open_empty_search_in_place(&right, || {
                 right_model.imp().fresh.get() && row_clipped_into_view(&right, EntryId(4))
             });
         });
@@ -3853,8 +3878,9 @@ mod tests {
             });
         }
         allocations.stage("open-empty-search", || {
-            pane.search_bar.set_search_mode(true);
-            await_gtk(|| model.imp().fresh.get() && model.results().matched == 2_000);
+            open_empty_search_in_place(&pane, || {
+                model.imp().fresh.get() && model.results().matched == 2_000
+            });
         });
         allocations.stage("query-single-row", || {
             pane.search.set_text("album:Encore");
