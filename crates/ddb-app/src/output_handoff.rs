@@ -1,0 +1,246 @@
+//! Tie the existing Sound controls to a single exact saved output proposal.
+//! Preparation is done by FileControl on a non-UI worker, never on the RT path.
+
+use crate::{
+    dsp_settings,
+    output_binding::OutputBinding,
+    playback::route::{CurrentRoute, Facts, PreparedRoute, Publisher, SavedRevision},
+    preferences,
+};
+use ddb_cli::Output;
+use ddb_core::{config::Preferences, PlaybackStatus, Player};
+use ddb_gtk4::files::{AudioBackend, OutputApplyStatus, SavedOutputOffer};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+fn unavailable(reason: &'static str) -> io::Error {
+    io::Error::other(reason)
+}
+
+fn model(backend: Output) -> AudioBackend {
+    match backend {
+        Output::PipeWire => AudioBackend::PipeWire,
+        Output::Alsa => AudioBackend::Alsa,
+        Output::Null => AudioBackend::Null,
+    }
+}
+
+fn logical_device(backend: Output, device: Option<&str>) -> Option<&str> {
+    if backend == Output::Null && device.is_none() {
+        Some("null")
+    } else {
+        device
+    }
+}
+
+struct Pending {
+    offer: SavedOutputOffer,
+    revision: SavedRevision,
+    preferences: Arc<Preferences>,
+}
+
+#[derive(Default)]
+struct Offers {
+    ticket: u64,
+    pending: Option<Arc<Pending>>,
+    applied: Option<(Arc<CurrentRoute>, Arc<Preferences>)>,
+}
+
+pub(crate) struct OutputHandoff {
+    publisher: Publisher,
+    initial: Arc<CurrentRoute>,
+    offers: Mutex<Offers>,
+}
+
+impl OutputHandoff {
+    pub(crate) fn new(publisher: Publisher) -> io::Result<Self> {
+        Ok(Self {
+            initial: publisher.current()?,
+            publisher,
+            offers: Mutex::default(),
+        })
+    }
+
+    fn offers(&self) -> io::Result<MutexGuard<'_, Offers>> {
+        self.offers
+            .lock()
+            .map_err(|_| unavailable("Saved output control is unavailable."))
+    }
+
+    pub(crate) fn is_initial(&self) -> bool {
+        self.publisher
+            .current()
+            .is_ok_and(|current| Arc::ptr_eq(&current, &self.initial))
+    }
+
+    pub(crate) fn live_selection(
+        &self,
+    ) -> io::Result<(Arc<CurrentRoute>, Option<Arc<Preferences>>)> {
+        let current = self.publisher.current()?;
+        let prefs = self
+            .offers()?
+            .applied
+            .as_ref()
+            .filter(|(bound, _)| Arc::ptr_eq(bound, &current))
+            .map(|(_, prefs)| prefs.clone());
+        Ok((current, prefs))
+    }
+
+    /// Run before a potentially relevant preferences commit. Neither an
+    /// in-flight old preparation nor an old saved ticket may cross the write.
+    pub(crate) fn invalidate(&self) -> io::Result<()> {
+        let mut state = self.offers()?;
+        self.publisher.invalidate_saved()?;
+        let stale = state.pending.take();
+        drop(state);
+        drop(stale);
+        Ok(())
+    }
+
+    /// Publish only a documented, already-saved selection. Existing options
+    /// on the same selected route are handled by their own live consumers.
+    pub(crate) fn offer_saved(&self, prefs: &Preferences) -> io::Result<bool> {
+        let Some(target) = preferences::saved_sound_target(prefs)? else {
+            return Ok(false);
+        };
+        let current = self.publisher.current()?;
+        if current.backend == target.backend
+            && logical_device(current.backend, current.device.as_deref())
+                == Some(target.device.as_str())
+        {
+            return Ok(false);
+        }
+        let mut state = self.offers()?;
+        let ticket = state
+            .ticket
+            .checked_add(1)
+            .ok_or_else(|| unavailable("Saved output request limit exhausted."))?;
+        let revision = self.publisher.mark_saved()?;
+        let offer = SavedOutputOffer {
+            ticket,
+            backend: model(target.backend),
+            device: target.device,
+            // A present offer doesn't itself certify transport release.
+            can_apply: false,
+        };
+        state.ticket = ticket;
+        let old = state.pending.replace(Arc::new(Pending {
+            offer,
+            revision,
+            preferences: Arc::new(prefs.clone()),
+        }));
+        drop(state);
+        drop(old);
+        Ok(true)
+    }
+
+    pub(crate) fn status(&self, stopped: bool) -> io::Result<OutputApplyStatus> {
+        let current = self.publisher.current()?;
+        let pending = self.offers()?.pending.as_ref().and_then(|pending| {
+            let mut offer = pending.offer.clone();
+            if model(current.backend) == offer.backend
+                && logical_device(current.backend, current.device.as_deref())
+                    == Some(offer.device.as_str())
+            {
+                return None;
+            }
+            offer.can_apply = stopped;
+            Some(offer)
+        });
+        Ok(OutputApplyStatus {
+            current_backend: model(current.backend),
+            current_device: logical_device(current.backend, current.device.as_deref())
+                .map(str::to_owned),
+            pending,
+        })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        player: &Player,
+        path: &Path,
+        ticket: u64,
+    ) -> io::Result<OutputApplyStatus> {
+        let head = player.snapshot().playhead;
+        if head.status != PlaybackStatus::Stopped || head.entry.is_some() {
+            return Err(unavailable(
+                "Stop playback before applying the saved output.",
+            ));
+        }
+        let pending = self
+            .offers()?
+            .pending
+            .as_ref()
+            .filter(|pending| pending.offer.ticket == ticket)
+            .cloned()
+            .ok_or_else(|| unavailable("The saved output selection changed. Reopen Sound."))?;
+        let prefs = &pending.preferences;
+        let target = preferences::saved_sound_target(prefs)?.ok_or_else(|| {
+            unavailable("The saved output no longer has an exact named endpoint.")
+        })?;
+        let dsp = dsp_settings::prepare_output_route(prefs, &target.profile)?;
+        let prepared = PreparedRoute::prepare(
+            &pending.revision,
+            Facts {
+                explicit_backend: Some(target.backend),
+                options: target.options,
+                binding: OutputBinding::Ordinary,
+                profile: target.profile,
+                dither: preferences::dither_mode(prefs),
+                pcm_rate: preferences::pcm_rate_policy(prefs)?,
+                pcm_precision: preferences::pcm_precision_policy(prefs)?,
+                chain: dsp.chain,
+                global_eq: dsp.global_eq,
+                track_eq: dsp.track_eq,
+                #[cfg(feature = "dsd")]
+                dsd_pcm_fir: preferences::dsd_pcm_fir(prefs)?,
+            },
+        )?;
+        // A user or another process may have edited the file since the offer.
+        // This is an optimistic read, not an external filesystem transaction.
+        // The running owner separately checks its revision after backend release.
+        if Preferences::load(path)? != **prefs {
+            let mut state = self.offers()?;
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|latest| Arc::ptr_eq(latest, &pending))
+            {
+                self.publisher.invalidate_saved()?;
+                state.pending = None;
+            }
+            return Err(unavailable(
+                "Preferences changed after this output was offered. Save the selection again.",
+            ));
+        }
+        let reply = self
+            .publisher
+            .request(&pending.revision, head.epoch, prepared)?;
+        // FileControl invokes this route without holding its preferences mutex.
+        let current = reply
+            .recv()
+            .map_err(|_| unavailable("The player did not confirm the selected output."))?
+            .map_err(io::Error::other)?;
+        {
+            let mut state = self.offers()?;
+            if !Arc::ptr_eq(&current, &self.publisher.current()?) {
+                return Err(unavailable(
+                    "The output changed before this request was confirmed.",
+                ));
+            }
+            state.applied = Some((current, prefs.clone()));
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|latest| Arc::ptr_eq(latest, &pending))
+            {
+                state.pending = None;
+            }
+        }
+        let stopped = player.snapshot().playhead;
+        self.status(stopped.status == PlaybackStatus::Stopped && stopped.entry.is_none())
+    }
+}

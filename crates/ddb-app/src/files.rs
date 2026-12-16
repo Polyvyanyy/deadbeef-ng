@@ -297,6 +297,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::ListEmbeddedArtwork { .. }
                 | FileRequest::TrackSpectrogram { .. }
                 | FileRequest::AnalyzeTrack { .. }
+                | FileRequest::PreferencesOutputStatus
+                | FileRequest::ApplySavedOutput { .. }
                 | FileRequest::AnalyzeTrackGainBatch { .. }
                 | FileRequest::PreviewLegacyReplayGain { .. }
                 | FileRequest::LibraryRevision
@@ -768,6 +770,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    prefs.invalidate_saved_output()?;
                     prefs.save_device_profile(backend, device, profile, dop_confirmed)?;
                     if let Some(sender) = &self.live_dsp {
                         sender.invalidate();
@@ -778,6 +781,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    prefs.invalidate_saved_output()?;
                     prefs.remove_device_profile(backend, device)?;
                     if let Some(sender) = &self.live_dsp {
                         sender.invalidate();
@@ -829,6 +833,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    prefs.invalidate_saved_output()?;
                     let loaded = prefs.dsp_preset_apply(&name, generation)?;
                     if let Some(sender) = &self.live_dsp {
                         sender.invalidate();
@@ -859,6 +864,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     let epoch = p.snapshot().playhead.epoch;
+                    prefs.invalidate_saved_output()?;
                     prefs.save_graphic_equalizer(settings)?;
                     let delivery = self
                         .graphic_equalizer
@@ -945,6 +951,22 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 FileRequest::PreferencesDevices { backend } => {
                     return Ok(FileReply::PreferencesDevices(
                         crate::preferences::Settings::devices(backend)?,
+                    ));
+                }
+                FileRequest::PreferencesOutputStatus => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return Ok(FileReply::PreferencesOutputStatus(prefs.output_status(p)?));
+                }
+                FileRequest::ApplySavedOutput { ticket } => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return Ok(FileReply::PreferencesOutputStatus(
+                        prefs.apply_saved_output(p, ticket)?,
                     ));
                 }
                 FileRequest::PreferencesSave(values) => {
@@ -1080,6 +1102,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .migration
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
+                    if let Some(prefs) = &self.preferences {
+                        prefs.invalidate_saved_output()?;
+                    }
                     let changed = wizard.apply_preferences(ticket, selected)?;
                     if changed != 0 {
                         if let Some(sender) = &self.live_dsp {

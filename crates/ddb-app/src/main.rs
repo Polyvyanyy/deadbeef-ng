@@ -37,6 +37,8 @@ mod metadata_reload;
 mod migration;
 mod network;
 mod output_binding;
+#[cfg(feature = "gtk4")]
+mod output_handoff;
 mod playback;
 #[cfg(feature = "gtk4")]
 mod plugin_inventory;
@@ -393,6 +395,15 @@ fn run(
                     .with_next_pcm_plan(playback.next_pcm_plan, no_cli_output);
                 #[cfg(feature = "dsd")]
                 let settings = settings.with_next_dsd_fir(playback.next_dsd_fir, no_cli_output);
+                let output_handoff = if no_cli_output {
+                    playback
+                        .output_routes
+                        .map(output_handoff::OutputHandoff::new)
+                        .transpose()?
+                } else {
+                    None
+                };
+                let settings = settings.with_output_handoff(output_handoff);
                 front
                     .with_active_layout(paths.active_layout())
                     .with_preferences(settings)
