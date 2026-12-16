@@ -1,7 +1,9 @@
-//! Preview and apply a single embedded front-cover edit to a whole local FLAC.
+//! Inspect native FLAC artwork or explicitly edit its single embedded front cover.
+mod gallery;
 mod image;
 
 use crate::guarded_audio::LocalAudio;
+pub use gallery::{inspect_flac_artwork, EmbeddedFlacArtwork, EmbeddedFlacGallery};
 pub use image::{CoverFormat, CoverImage, MAX_COVER_INPUT_BYTES};
 
 use ddb_plugin_api::{Track, TrackRange};
@@ -91,26 +93,30 @@ impl FrontCoverPlan {
 /// Inspect a single whole local FLAC; does not write or open CUE, streams,
 /// archive media, symlinks or other file formats on behalf of a track.
 pub fn preview(track: &Track) -> io::Result<FrontCoverPreview> {
-    let path = Path::new(&track.key.uri);
-    if track.cue.is_some()
-        || track.key.stream.is_some()
-        || track.key.range != TrackRange::default()
-        || !path.is_absolute()
-        || !path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
-    {
-        return Err(io::Error::new(
+    let path = whole_flac_path(track).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             "embedded front-cover editing supports one whole local FLAC",
-        ));
-    }
+        )
+    })?;
     let mut source = LocalAudio::open(path)?;
     let len = source.len();
     let metadata = Metadata::read(&mut source.file, len)?;
     source.verify_metadata(&metadata.layout.bytes)?;
     Ok(FrontCoverPreview { source, metadata })
+}
+
+fn whole_flac_path(track: &Track) -> Option<&Path> {
+    let path = Path::new(&track.key.uri);
+    (track.cue.is_none()
+        && track.key.stream.is_none()
+        && track.key.range == TrackRange::default()
+        && path.is_absolute()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac")))
+    .then_some(path)
 }
 
 impl FrontCoverPreview {
@@ -275,16 +281,22 @@ fn validate_comments(body: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-struct Front<'a> {
+struct Picture<'a> {
     data: &'a [u8],
     description: &'a [u8],
     info: FrontCoverInfo,
 }
 
-fn decode_front(mut input: &[u8]) -> io::Result<Front<'_>> {
+fn decode_front(mut input: &[u8]) -> io::Result<Picture<'_>> {
     if be_word(&mut input)? != FRONT {
         return Err(invalid("not a FLAC front-cover block"));
     }
+    decode_picture(input)
+}
+
+// The caller has already consumed the physical picture type. Keep this
+// structural reader shared so gallery inspection and editing agree on framing.
+fn decode_picture(mut input: &[u8]) -> io::Result<Picture<'_>> {
     let mime_len = be_word(&mut input)?;
     let mime = field(&mut input, mime_len)?;
     let desc_len = be_word(&mut input)?;
@@ -303,7 +315,7 @@ fn decode_front(mut input: &[u8]) -> io::Result<Front<'_>> {
         b"image/jpeg" => Some(CoverFormat::Jpeg),
         _ => None,
     };
-    Ok(Front {
+    Ok(Picture {
         data,
         description,
         info: FrontCoverInfo {
@@ -412,6 +424,130 @@ mod tests {
             sample_rate: None,
             cue: None,
         }
+    }
+
+    #[test]
+    fn gallery_retains_native_order_and_distinct_ordinals_without_editing() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gallery.flac");
+        let media = track(&path);
+        let original = flac(vec![
+            streaminfo(),
+            picture(4, 51, b"Back first"),
+            comments(&[b"METADATA_BLOCK_PICTURE=not a native picture"]),
+            picture(3, 51, b"Same exact image as the back"),
+            picture(3, 82, b"Repeat front type"),
+        ]);
+        fs::write(&path, &original)?;
+        let before = fs::metadata(&path)?;
+        let gallery = inspect_flac_artwork(&media)?;
+        assert!(!gallery.truncated);
+        let kinds: Vec<_> = gallery
+            .pictures
+            .iter()
+            .map(|art| (art.ordinal, art.picture_type))
+            .collect();
+        assert_eq!(kinds, [(1, 4), (2, 3), (3, 3)]);
+        let images: Vec<_> = gallery
+            .pictures
+            .iter()
+            .map(|art| art.preview.as_ref().unwrap().encoded_bytes())
+            .collect();
+        assert_eq!(images[0], images[1]);
+        assert_eq!(images[0], image::png_fixture(51));
+        assert_ne!(images[0], images[2]);
+        assert!(preview(&media).is_err());
+        let after = fs::metadata(&path)?;
+        assert_eq!(
+            (before.ino(), before.modified()?),
+            (after.ino(), after.modified()?)
+        );
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_lists_unavailable_typed_pictures_and_keeps_physical_ordinals() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("partial.flac");
+        let media = track(&path);
+        let valid = picture(4, 51, b"");
+        let mut url = 4u32.to_be_bytes().to_vec();
+        url.extend_from_slice(&3u32.to_be_bytes());
+        url.extend_from_slice(b"-->");
+        url.extend_from_slice(&valid[12 + b"image/png".len()..]);
+        let wrong_mime = {
+            let mut item = picture(3, 51, b"");
+            item[12..21].copy_from_slice(b"image/gif");
+            item
+        };
+        let mut damaged = picture(4, 51, b"");
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(
+            &path,
+            flac(vec![
+                streaminfo(),
+                block(PICTURE, &[0]),
+                block(PICTURE, &3u32.to_be_bytes()),
+                block(PICTURE, &url),
+                wrong_mime,
+                damaged,
+                valid,
+            ]),
+        )?;
+        let gallery = inspect_flac_artwork(&media)?;
+        assert!(gallery.truncated);
+        let observed: Vec<_> = gallery
+            .pictures
+            .iter()
+            .map(|art| (art.ordinal, art.picture_type, art.preview.is_some()))
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (2, 3, false),
+                (3, 4, false),
+                (4, 3, false),
+                (5, 4, false),
+                (6, 4, true)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_caps_picture_rows_and_rejects_nonwhole_or_redirected_sources() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bounded.flac");
+        let media = track(&path);
+        let mut blocks = vec![streaminfo()];
+        blocks.extend((0..16).map(|red| picture(4, red, b"")));
+        fs::write(&path, flac(blocks.clone()))?;
+        let gallery = inspect_flac_artwork(&media)?;
+        assert_eq!(gallery.pictures.len(), 16);
+        assert!(!gallery.truncated);
+        assert!(gallery.pictures.iter().all(|art| art.preview.is_some()));
+        blocks.push(picture(3, 80, b"Further block"));
+        fs::write(&path, flac(blocks))?;
+        let gallery = inspect_flac_artwork(&media)?;
+        assert_eq!(gallery.pictures.len(), 16);
+        assert_eq!(gallery.pictures.last().unwrap().ordinal, 16);
+        assert!(gallery.truncated);
+
+        let alias = dir.path().join("alias.flac");
+        symlink(&path, &alias)?;
+        assert!(inspect_flac_artwork(&track(&alias)).is_err());
+        let alias = dir.path().join("alias-parent");
+        symlink(dir.path(), &alias)?;
+        assert!(inspect_flac_artwork(&track(&alias.join("bounded.flac"))).is_err());
+        let mut range = media;
+        range.key.range = TrackRange::new(0, Some(16))?;
+        assert!(inspect_flac_artwork(&range).is_err());
+        range.key.range = TrackRange::default();
+        range.key.stream = Some(0);
+        assert!(inspect_flac_artwork(&range).is_err());
+        Ok(())
     }
 
     #[test]
