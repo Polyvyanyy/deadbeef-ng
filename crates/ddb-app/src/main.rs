@@ -23,6 +23,7 @@ mod library;
 #[cfg(feature = "gtk4")]
 mod migration;
 mod network;
+mod output_binding;
 mod playback;
 #[cfg(feature = "gtk4")]
 mod plugin_inventory;
@@ -244,8 +245,8 @@ fn run(
     network::configure(&prefs);
     files::configure_cue_preferences(paths.as_ref().map(|paths| paths.preferences.clone()));
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
-    let (selected, audio_options, device_profile) =
-        preferences::audio_setup(selection, device.as_deref(), &prefs)?;
+    let (selected, audio_options, device_profile, output_binding) =
+        preferences::runtime_audio_setup(selection, device.as_deref(), &prefs)?;
     let (player, state_path) = match state_path {
         Some(path) => match Player::load_session(&path) {
             Ok(player) => (player, Some(path)),
@@ -297,6 +298,7 @@ fn run(
         selected,
         playback::Startup {
             options: audio_options,
+            output_binding,
             profile: device_profile,
             dither: preferences::dither_mode(&prefs),
             dsp: dsp_settings::Settings::load(&prefs)

@@ -1,5 +1,5 @@
 //! Resolve durable audio preferences and serve the GTK preferences window.
-use crate::{error, output_kind};
+use crate::{error, output_binding::OutputBinding, output_kind};
 use ddb_audio::{DsdMode, PlaybackOptions};
 use ddb_cli::Output;
 use ddb_core::{
@@ -395,11 +395,11 @@ impl ReplayPreferences {
     }
 }
 
-pub fn audio_setup(
+fn requested_audio(
     selection: Option<Output>,
     device: Option<&str>,
     prefs: &Preferences,
-) -> io::Result<(Output, PlaybackOptions, ResolvedProfile)> {
+) -> io::Result<(Output, PlaybackOptions)> {
     let backend = output_kind(selection.or(configured_output(prefs)))?;
     let bound_to = prefs
         .components
@@ -416,6 +416,14 @@ pub fn audio_setup(
     if let Some(device) = device {
         options.device = Some(device.to_owned());
     }
+    Ok((backend, options))
+}
+
+fn profile_audio(
+    backend: Output,
+    mut options: PlaybackOptions,
+    prefs: &Preferences,
+) -> io::Result<(PlaybackOptions, ResolvedProfile)> {
     let profile_backend = match backend {
         Output::PipeWire => OutputBackend::PipeWire,
         Output::Alsa => OutputBackend::Alsa,
@@ -435,7 +443,91 @@ pub fn audio_setup(
         options.device.as_deref(),
         profile.dop_allowed(),
     )?;
+    Ok((options, profile))
+}
+
+#[cfg(test)]
+pub(crate) fn audio_setup(
+    selection: Option<Output>,
+    device: Option<&str>,
+    prefs: &Preferences,
+) -> io::Result<(Output, PlaybackOptions, ResolvedProfile)> {
+    let (backend, options) = requested_audio(selection, device, prefs)?;
+    let (options, profile) = profile_audio(backend, options, prefs)?;
     Ok((backend, options, profile))
+}
+
+/// Move the selected legacy mode to the resolved node, not the DoP grant.
+/// The latter already has to name the exact PipeWire sink independently.
+#[cfg(feature = "pipewire")]
+fn alias_profile(prefs: &Preferences, requested: &str, node: &str) -> Preferences {
+    let mut effective = prefs.clone();
+    if saved_options(prefs).device.as_deref() == Some(requested) {
+        effective.set(Some("output"), "device", node.into());
+    }
+    effective
+}
+
+pub(crate) fn runtime_audio_setup(
+    selection: Option<Output>,
+    device: Option<&str>,
+    prefs: &Preferences,
+) -> io::Result<(Output, PlaybackOptions, ResolvedProfile, OutputBinding)> {
+    let (backend, options) = requested_audio(selection, device, prefs)?;
+    #[cfg(feature = "pipewire")]
+    let mut options = options;
+    let binding = OutputBinding::resolve(backend, options.device.as_deref());
+    #[cfg(feature = "pipewire")]
+    let mut binding = binding;
+    #[cfg(feature = "pipewire")]
+    {
+        let named = options.device.as_deref().zip(binding.node_name());
+        let effective = named.map(|(requested, node)| alias_profile(prefs, requested, node));
+        let wanted_raw = named
+            .filter(|(requested, _)| saved_options(prefs).device.as_deref() == Some(*requested))
+            .and_then(|_| {
+                matches!(options.dsd_mode, DsdMode::Native | DsdMode::Dop)
+                    .then_some(options.dsd_mode)
+            });
+        if let Some(node) = binding.node_name() {
+            options.device = Some(node.to_owned());
+        }
+        if binding.is_alias() {
+            let (resolved_options, profile) = match profile_audio(
+                backend,
+                options.clone(),
+                effective.as_ref().unwrap_or(prefs),
+            ) {
+                Ok((mut resolved, profile)) => {
+                    if let Some(mode) = wanted_raw.filter(|mode| *mode != resolved.dsd_mode) {
+                        if binding.node_name().is_some() {
+                            binding.refuse("The named PipeWire profile conflicts with the explicit DSD mode for this ALSA ID");
+                        }
+                        resolved.dsd_mode = mode;
+                    }
+                    (resolved, profile)
+                }
+                Err(reason) => {
+                    if binding.node_name().is_some() {
+                        binding.refuse(&reason.to_string());
+                    }
+                    // Keep the GUI available for fixing an unavailable
+                    // route or an unconfirmed DoP setting. This profile is
+                    // inert: the rejected binding cannot open any output.
+                    let profile = profile_audio(
+                        backend,
+                        PlaybackOptions::default(),
+                        &Preferences::default(),
+                    )?
+                    .1;
+                    (options, profile)
+                }
+            };
+            return Ok((backend, resolved_options, profile, binding));
+        }
+    }
+    let (options, profile) = profile_audio(backend, options, prefs)?;
+    Ok((backend, options, profile, binding))
 }
 
 #[cfg(feature = "gtk4")]
@@ -529,15 +621,20 @@ mod gtk_settings {
         backend: AudioBackend,
         device: String,
     ) -> io::Result<device_profiles::DeviceKey> {
-        let backend = match backend {
-            AudioBackend::PipeWire => OutputBackend::PipeWire,
-            AudioBackend::Alsa => OutputBackend::Alsa,
+        let (output, backend) = match backend {
+            AudioBackend::PipeWire => (Output::PipeWire, OutputBackend::PipeWire),
+            AudioBackend::Alsa => (Output::Alsa, OutputBackend::Alsa),
             AudioBackend::Auto | AudioBackend::Null => {
                 return Err(error(
                     "Select an explicit PipeWire sink or direct ALSA device",
                 ));
             }
         };
+        if output == Output::PipeWire && device.starts_with("hw:") {
+            return Err(error(
+                "Select the named PipeWire sink itself to view or edit its device profile",
+            ));
+        }
         device_profiles::DeviceKey::new(backend, device)
     }
 
@@ -592,8 +689,12 @@ mod gtk_settings {
         pub fn load(&self) -> io::Result<PreferencesSnapshot> {
             let prefs = Preferences::load(&self.path)?;
             let audio = saved_options(&prefs);
-            let pipewire_dop_confirmed =
-                confirmed_dop_sink(&prefs).is_some_and(|id| audio.device.as_deref() == Some(id));
+            let pipewire_dop_confirmed = confirmed_dop_sink(&prefs).is_some_and(|id| {
+                audio.device.as_deref().is_some_and(|device| {
+                    crate::output_binding::preference_endpoint(Output::PipeWire, device)
+                        .is_ok_and(|effective| effective == id)
+                })
+            });
             let replay = ReplayPreferences::load(&prefs);
             let dsp = crate::dsp_settings::Settings::load(&prefs);
             let dsp = DspSettings {
@@ -830,7 +931,35 @@ mod gtk_settings {
                     "Native DSD and DoP require a DSD-enabled build and a hardware output backend",
                 ));
             }
-            validate_dsd_choice(output, dsd_mode, device, values.pipewire_dop_confirmed)?;
+            let effective_device = device
+                .map(|id| crate::output_binding::preference_endpoint(output, id))
+                .transpose()?;
+            let alias_dop = output == Output::PipeWire
+                && dsd_mode == DsdMode::Dop
+                && device.is_some_and(|id| id.starts_with("hw:"));
+            if alias_dop {
+                let effective = effective_device
+                    .as_deref()
+                    .ok_or_else(|| error("No exact sink for DoP"))?;
+                let existing = Preferences::load(&self.path)?;
+                let exact_grant = confirmed_dop_sink(&existing) == Some(effective)
+                    || device_profiles::DeviceKey::new(OutputBackend::PipeWire, effective)
+                        .is_ok_and(|key| {
+                            DeviceProfiles::from_preferences(&existing)
+                                .is_ok_and(|profiles| profiles.dop_confirmed(&key))
+                        });
+                if !exact_grant {
+                    return Err(error(format!(
+                        "Confirm DoP on the named PipeWire sink {effective} before using its ALSA ID",
+                    )));
+                }
+            }
+            validate_dsd_choice(
+                output,
+                dsd_mode,
+                effective_device.as_deref(),
+                values.pipewire_dop_confirmed,
+            )?;
             if [values.rg_preamp_db, values.rg_missing_preamp_db]
                 .iter()
                 .any(|db| !(-12.0..=12.0).contains(db))
@@ -930,7 +1059,7 @@ mod gtk_settings {
                 && dsd_mode == DsdMode::Dop
                 && values.pipewire_dop_confirmed
             {
-                device.unwrap_or_default()
+                effective_device.as_deref().unwrap_or_default()
             } else {
                 ""
             };
@@ -1154,17 +1283,33 @@ mod gtk_settings {
                 #[cfg(feature = "pipewire")]
                 Output::PipeWire => {
                     use ddb_plugin_api::AudioOutput;
-                    ddb_output_pipewire::PipeWireOutput::default()
+                    let choices: Vec<_> = ddb_output_pipewire::PipeWireOutput::default()
                         .devices()
-                        .map(|rows| {
-                            rows.into_iter()
-                                .map(|row| DeviceChoice {
-                                    id: row.id,
-                                    label: row.name,
-                                })
-                                .collect()
+                        .map_err(io::Error::other)?
+                        .into_iter()
+                        .map(|row| DeviceChoice {
+                            id: row.id,
+                            label: row.name,
                         })
-                        .map_err(io::Error::other)
+                        .collect();
+                    #[cfg(feature = "alsa")]
+                    let choices = choices
+                        .into_iter()
+                        .chain(
+                            alsa_choices(Path::new("/proc/asound"))
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(64)
+                                .map(|choice| DeviceChoice {
+                                    id: choice.id,
+                                    label: format!(
+                                        "{} (match ALSA ID through PipeWire)",
+                                        choice.label
+                                    ),
+                                }),
+                        )
+                        .collect();
+                    Ok(choices)
                 }
                 #[cfg(feature = "alsa")]
                 Output::Alsa => alsa_choices(Path::new("/proc/asound")),
@@ -1678,3 +1823,39 @@ mod gtk_settings {
 pub use gtk_settings::{appearance_settings, shortcut_settings, Settings};
 #[cfg(feature = "gtk4")]
 pub(crate) use gtk_settings::{set_window_title, window_title_value, window_titles};
+
+#[cfg(all(test, feature = "pipewire"))]
+mod alias_profile_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_alias_keeps_selected_mode_but_never_transfers_dop_consent() -> io::Result<()> {
+        let mut prefs = Preferences::default();
+        let alias = "hw:CARD=Fixture,DEV=0";
+        prefs.set(Some("output"), "device_backend", "pipewire".into());
+        prefs.set(Some("output"), "device", alias.into());
+        prefs.set(Some("output"), "dsd_mode", "native".into());
+        let (_, options) = requested_audio(Some(Output::PipeWire), None, &prefs)?;
+        let opts = |node: &str| PlaybackOptions {
+            device: Some(node.to_owned()),
+            ..options.clone()
+        };
+        let first = "alsa_output.synthetic.fixture";
+        let other = "alsa_output.synthetic.other";
+        let effective = alias_profile(&prefs, alias, first);
+        let (ready, _) = profile_audio(Output::PipeWire, opts(first), &effective)?;
+        assert_eq!(ready.dsd_mode, DsdMode::Native);
+        prefs.set(Some("output"), "dsd_mode", "dop".into());
+        prefs.set(Some("output"), "pipewire_dop_device", alias.into());
+        let effective = alias_profile(&prefs, alias, first);
+        assert!(profile_audio(Output::PipeWire, opts(first), &effective).is_err());
+        prefs.set(Some("output"), "pipewire_dop_device", first.into());
+        let effective = alias_profile(&prefs, alias, first);
+        let (ready, allowed) = profile_audio(Output::PipeWire, opts(first), &effective)?;
+        assert_eq!(ready.dsd_mode, DsdMode::Dop);
+        assert!(allowed.dop_allowed());
+        let effective = alias_profile(&prefs, alias, other);
+        assert!(profile_audio(Output::PipeWire, opts(other), &effective).is_err());
+        Ok(())
+    }
+}

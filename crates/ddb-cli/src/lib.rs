@@ -17,6 +17,9 @@ pub const HELP: &str =
        deadbeef-rs --probe-audio
        deadbeef-rs --remote-api --remote-token-file FILE [--remote-bind IP:PORT] (optional build)
        deadbeef-rs --help | --version
+
+With PipeWire, --device hw:CARD=NAME,DEV=N matches a single exact playback sink.
+This does not enable DoP or choose another output if the match fails.
 ";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

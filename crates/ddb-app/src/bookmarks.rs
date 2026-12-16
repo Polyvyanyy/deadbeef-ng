@@ -537,6 +537,7 @@ mod tests {
             stop.clone(),
             output,
             crate::playback::Startup {
+                output_binding: crate::output_binding::OutputBinding::Ordinary,
                 options,
                 profile,
                 dither: ddb_audio::DitherMode::Off,

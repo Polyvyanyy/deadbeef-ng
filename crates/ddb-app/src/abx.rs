@@ -28,6 +28,7 @@ type Token = Arc<AtomicBool>;
 struct Route {
     kind: Output,
     device: String,
+    binding: crate::output_binding::OutputBinding,
     peq: Option<PeqPreset>,
 }
 
@@ -59,6 +60,7 @@ impl Route {
         Ok(Self {
             kind,
             device: device.into(),
+            binding: crate::output_binding::OutputBinding::Ordinary,
             peq: peq.filter(|preset| {
                 preset.preamp_db != 0.0 || preset.bands.iter().any(|band| band.enabled)
             }),
@@ -73,7 +75,12 @@ impl Route {
         };
         // Never borrow the normal DoP opt-in. A direct ALSA request must
         // inspect the opened handle and must not go through a plug alias.
-        crate::playback::output(self.kind, &options, self.kind == Output::Alsa)
+        crate::playback::output(
+            self.kind,
+            &options,
+            self.kind == Output::Alsa,
+            self.binding.clone(),
+        )
     }
 }
 
@@ -181,10 +188,18 @@ pub fn connect(
     shutdown: Arc<AtomicBool>,
     kind: Output,
     options: &PlaybackOptions,
+    binding: crate::output_binding::OutputBinding,
     bit_perfect: bool,
     peq: Option<PeqPreset>,
 ) -> (Arc<Bridge>, Worker) {
-    let route = Route::new(kind, options, bit_perfect, peq).map(Arc::new);
+    let route = if let Some(reason) = binding.refusal() {
+        Err(reason.to_owned())
+    } else {
+        Route::new(kind, options, bit_perfect, peq).map(|mut route| {
+            route.binding = binding;
+            Arc::new(route)
+        })
+    };
     let (tx, rx) = mpsc::sync_channel(4);
     let published = Shared::default();
     (

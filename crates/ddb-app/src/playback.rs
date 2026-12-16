@@ -1,5 +1,6 @@
 //! Bridge from player intent to the non-real-time audio controller.
 
+use crate::output_binding::OutputBinding;
 use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment};
 use ddb_cli::Output;
 use ddb_core::{
@@ -52,6 +53,7 @@ pub(crate) struct Started {
 
 pub(crate) struct Startup {
     pub options: PlaybackOptions,
+    pub output_binding: OutputBinding,
     pub profile: ResolvedProfile,
     pub dither: ddb_audio::DitherMode,
     pub dsp: crate::dsp_settings::Effects,
@@ -71,6 +73,7 @@ pub fn start(
 ) -> io::Result<Started> {
     let Startup {
         options,
+        output_binding,
         profile,
         dither,
         dsp,
@@ -90,13 +93,21 @@ pub fn start(
             stop.clone(),
             kind,
             &options,
+            output_binding.clone(),
             profile.profile().bit_perfect,
             profile.profile().peq.as_ref().map(peq_preset),
         );
         (Some(bridge), Some(worker))
     };
-    let output = output(kind, &options, profile.profile().bit_perfect)?;
-    let signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
+    let mut signal = SignalReporter::new(kind, options.dsd_mode, options.device.clone());
+    signal.alsa_alias = output_binding.is_alias();
+    signal.alsa_refusal = output_binding.refusal().map(str::to_owned);
+    let output = output(
+        kind,
+        &options,
+        profile.profile().bit_perfect,
+        output_binding,
+    )?;
     let mut audio = Playback::new(output, options);
     audio
         .set_bit_perfect(profile.profile().bit_perfect)
@@ -189,11 +200,22 @@ pub(crate) fn output(
     kind: Output,
     _options: &PlaybackOptions,
     _exact: bool,
+    _binding: OutputBinding,
 ) -> io::Result<Box<dyn AudioOutput>> {
     Ok(match kind {
         #[cfg(feature = "pipewire")]
         Output::PipeWire => {
+            use crate::output_binding::UnavailableAlias;
             let mut output = ddb_output_pipewire::PipeWireOutput::default();
+            match _binding {
+                OutputBinding::Ordinary => {}
+                OutputBinding::PipeWireAlsa(sink) => {
+                    output.bind_alsa_sink(sink).map_err(io::Error::other)?;
+                }
+                OutputBinding::RefusedAlsa(reason) => {
+                    return Ok(Box::new(UnavailableAlias(reason)));
+                }
+            }
             // audio_setup has verified the opt-in for this exact sink.
             output.allow_dop = _options.dsd_mode == DsdMode::Dop && _options.device.is_some();
             output.strict_pcm = _exact;
@@ -392,6 +414,8 @@ struct SignalReporter {
     backend: Output,
     mode: DsdMode,
     device: Option<String>,
+    alsa_alias: bool,
+    alsa_refusal: Option<String>,
     last: Option<Observation>,
 }
 
@@ -401,6 +425,8 @@ impl SignalReporter {
             backend,
             mode,
             device,
+            alsa_alias: false,
+            alsa_refusal: None,
             last: None,
         }
     }
@@ -583,6 +609,12 @@ fn drive(
                 let drained_tail = consumed_cross_tail.take();
                 let recovery = recover_cross_seek.take() == Some(head.epoch);
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
+                    if let Some(reason) = &signal.alsa_refusal {
+                        return Err(ddb_audio::PlaybackError::Output(
+                            ddb_plugin_api::OutputError::Unavailable(reason.clone()),
+                        )
+                        .into());
+                    }
                     let resume_from_tail =
                         drained_tail.filter(|tail| tail.targets(head.epoch, id, track));
                     cross_error_is_terminal = recovery || resume_from_tail.is_some();
@@ -1032,7 +1064,12 @@ fn drive(
             }
             let forced_dsd = signal.mode != DsdMode::Auto
                 && source_format.is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb);
-            if forced_dsd {
+            let aliased_output_failed = signal.alsa_alias
+                && matches!(
+                    error.downcast_ref::<ddb_audio::PlaybackError>(),
+                    Some(ddb_audio::PlaybackError::Output(_))
+                );
+            if forced_dsd || aliased_output_failed {
                 signal.observe(
                     player,
                     Observation {
@@ -1058,7 +1095,10 @@ fn drive(
             } else {
                 error.to_string()
             };
-            let reported = if forced_dsd || cross_error_is_terminal || profile.profile().bit_perfect
+            let reported = if forced_dsd
+                || aliased_output_failed
+                || cross_error_is_terminal
+                || profile.profile().bit_perfect
             {
                 player.report_terminal_error(head.epoch, reason.clone())
             } else {
