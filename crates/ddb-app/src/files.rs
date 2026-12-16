@@ -619,6 +619,40 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     return prefs.load_window_titles().map(FileReply::WindowTitles);
                 }
+                FileRequest::DspPresetsList => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return prefs.dsp_presets().map(FileReply::DspPresets);
+                }
+                FileRequest::DspPresetSaveCurrent { name, replace } => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return prefs
+                        .dsp_preset_save_current(&name, replace)
+                        .map(FileReply::DspPresets);
+                }
+                FileRequest::DspPresetApply { name, generation } => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return prefs
+                        .dsp_preset_apply(&name, generation)
+                        .map(FileReply::DspPresetApplied);
+                }
+                FileRequest::DspPresetRemove { name, generation } => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return prefs
+                        .dsp_preset_remove(&name, generation)
+                        .map(FileReply::DspPresets);
+                }
                 FileRequest::GlobalEqualizerLoad => {
                     let prefs = self
                         .preferences

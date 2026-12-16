@@ -1,4 +1,6 @@
 //! Opt-in PCM DSP choices. FIR parsing is bounded before the audio worker starts.
+#[cfg(feature = "gtk4")]
+pub(crate) mod named;
 mod rack;
 use ddb_audio::{Bs2bPreset, FirImpulse, MAX_IR_WAV_BYTES};
 use ddb_core::{

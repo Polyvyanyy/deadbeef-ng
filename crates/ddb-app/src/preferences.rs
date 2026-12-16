@@ -701,7 +701,7 @@ mod gtk_settings {
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
     use ddb_gtk4::files::{
-        DspRackSetting, DspRackStage, PcmPrecisionOverride, PcmPrecisionSetting,
+        DspPresetInfo, DspRackSetting, DspRackStage, PcmPrecisionOverride, PcmPrecisionSetting,
     };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
     use ddb_gtk4::window_title::{TitleFormats, WindowTitleMode};
@@ -959,6 +959,57 @@ mod gtk_settings {
         Ok(())
     }
 
+    const BAR_PALETTE: &str = "bar_palette";
+
+    fn bar_palette(prefs: &Preferences) -> ddb_gtk4::files::PlaybackBarsPalette {
+        use ddb_gtk4::files::PlaybackBarsPalette as Palette;
+        let Some(saved) = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(BAR_PALETTE))
+        else {
+            return Palette::ThemeDefault;
+        };
+        let Some(pair) = saved.as_array().filter(|pair| pair.len() == 2) else {
+            return Palette::InvalidSaved;
+        };
+        let (Some(foreground), Some(background)) = (pair[0].as_str(), pair[1].as_str()) else {
+            return Palette::InvalidSaved;
+        };
+        match Palette::parse_pair(foreground, background) {
+            Ok(value @ Palette::Custom(_)) => value,
+            _ => Palette::InvalidSaved,
+        }
+    }
+
+    fn store_bar_palette(
+        prefs: &mut Preferences,
+        value: ddb_gtk4::files::PlaybackBarsPalette,
+    ) -> io::Result<()> {
+        use ddb_gtk4::files::PlaybackBarsPalette as Palette;
+        match value {
+            Palette::ThemeDefault => {
+                if let Some(settings) = prefs.components.get_mut("appearance") {
+                    settings.remove(BAR_PALETTE);
+                }
+            }
+            Palette::InvalidSaved if bar_palette(prefs) == Palette::InvalidSaved => {}
+            Palette::InvalidSaved => {
+                return Err(error("Reload changed seek and volume bar colors"))
+            }
+            Palette::Custom(colors) => prefs.set(
+                Some("appearance"),
+                BAR_PALETTE,
+                vec![
+                    colors.foreground().canonical_hex(),
+                    colors.background().canonical_hex(),
+                ]
+                .into(),
+            ),
+        }
+        Ok(())
+    }
+
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
         let playlist_density = settings
@@ -977,7 +1028,38 @@ mod gtk_settings {
             alternating_rows,
             selection_palette: selection_palette(prefs),
             row_palette: row_palette(prefs),
+            bar_palette: bar_palette(prefs),
         }
+    }
+
+    fn dsp_settings_snapshot(prefs: &Preferences) -> DspSettings {
+        let dsp = crate::dsp_settings::Settings::load(prefs);
+        DspSettings {
+            bs2b: match dsp.bs2b {
+                None => Bs2bSetting::Off,
+                Some(ddb_audio::Bs2bPreset::Default) => Bs2bSetting::Default,
+                Some(ddb_audio::Bs2bPreset::ChuMoy) => Bs2bSetting::ChuMoy,
+                Some(ddb_audio::Bs2bPreset::JanMeier) => Bs2bSetting::JanMeier,
+            },
+            fir_wav: dsp.fir_wav,
+            rack: dsp_rack_model(prefs),
+            dither: match dither_mode(prefs) {
+                ddb_audio::DitherMode::Off => DitherSetting::Off,
+                ddb_audio::DitherMode::Tpdf => DitherSetting::Tpdf,
+                ddb_audio::DitherMode::NoiseShaped => DitherSetting::NoiseShaped,
+            },
+        }
+    }
+
+    fn dsp_preset_rows(catalog: &crate::dsp_settings::named::Catalog) -> Vec<DspPresetInfo> {
+        catalog
+            .entries()
+            .iter()
+            .map(|preset| DspPresetInfo {
+                name: preset.name.clone(),
+                generation: preset.generation,
+            })
+            .collect()
     }
 
     pub struct Settings {
@@ -1091,22 +1173,7 @@ mod gtk_settings {
                 })
             });
             let replay = ReplayPreferences::load(&prefs);
-            let dsp = crate::dsp_settings::Settings::load(&prefs);
-            let dsp = DspSettings {
-                bs2b: match dsp.bs2b {
-                    None => Bs2bSetting::Off,
-                    Some(ddb_audio::Bs2bPreset::Default) => Bs2bSetting::Default,
-                    Some(ddb_audio::Bs2bPreset::ChuMoy) => Bs2bSetting::ChuMoy,
-                    Some(ddb_audio::Bs2bPreset::JanMeier) => Bs2bSetting::JanMeier,
-                },
-                fir_wav: dsp.fir_wav,
-                rack: dsp_rack_model(&prefs),
-                dither: match dither_mode(&prefs) {
-                    ddb_audio::DitherMode::Off => DitherSetting::Off,
-                    ddb_audio::DitherMode::Tpdf => DitherSetting::Tpdf,
-                    ddb_audio::DitherMode::NoiseShaped => DitherSetting::NoiseShaped,
-                },
-            };
+            let dsp = dsp_settings_snapshot(&prefs);
             let (bookmark_autosave, bookmark_min_duration_seconds) =
                 crate::bookmarks::settings(&prefs);
             let enabled = |component: &str, name: &str, default: bool| {
@@ -1468,6 +1535,7 @@ mod gtk_settings {
             }
             store_selection_palette(&mut prefs, values.appearance.selection_palette)?;
             store_row_palette(&mut prefs, values.appearance.row_palette)?;
+            store_bar_palette(&mut prefs, values.appearance.bar_palette)?;
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),
@@ -1607,6 +1675,46 @@ mod gtk_settings {
 
         pub(crate) fn converter_presets_path(&self) -> PathBuf {
             self.path.with_file_name("wave-presets")
+        }
+
+        pub fn dsp_presets(&self) -> io::Result<Vec<DspPresetInfo>> {
+            let prefs = Preferences::load(&self.path)?;
+            let catalog = crate::dsp_settings::named::Catalog::load(&prefs)?;
+            Ok(dsp_preset_rows(&catalog))
+        }
+
+        pub fn dsp_preset_save_current(
+            &self,
+            name: &str,
+            replace: Option<u64>,
+        ) -> io::Result<Vec<DspPresetInfo>> {
+            let mut prefs = Preferences::load(&self.path)?;
+            let mut catalog = crate::dsp_settings::named::Catalog::load(&prefs)?;
+            catalog.save_current(&prefs, name, replace)?;
+            catalog.store(&mut prefs);
+            prefs.save(&self.path)?;
+            Ok(dsp_preset_rows(&catalog))
+        }
+
+        pub fn dsp_preset_apply(&self, name: &str, generation: u64) -> io::Result<DspSettings> {
+            let mut prefs = Preferences::load(&self.path)?;
+            let catalog = crate::dsp_settings::named::Catalog::load(&prefs)?;
+            catalog.apply(&mut prefs, name, generation)?;
+            prefs.save(&self.path)?;
+            Ok(dsp_settings_snapshot(&prefs))
+        }
+
+        pub fn dsp_preset_remove(
+            &self,
+            name: &str,
+            generation: u64,
+        ) -> io::Result<Vec<DspPresetInfo>> {
+            let mut prefs = Preferences::load(&self.path)?;
+            let mut catalog = crate::dsp_settings::named::Catalog::load(&prefs)?;
+            catalog.remove(name, generation)?;
+            catalog.store(&mut prefs);
+            prefs.save(&self.path)?;
+            Ok(dsp_preset_rows(&catalog))
         }
 
         pub fn load_graphic_equalizer(&self) -> io::Result<ddb_core::track_eq::GlobalSuperEq> {
