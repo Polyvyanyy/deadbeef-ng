@@ -1862,7 +1862,7 @@ mod gtk_settings {
                     notifications: enabled("desktop", "notifications", false),
                     #[cfg(feature = "notifications")]
                     notification_templates: ddb_desktop::notification_format::Templates::load(
-                        &prefs,
+                        prefs,
                     ),
                     #[cfg(not(feature = "notifications"))]
                     notification_templates: Default::default(),
