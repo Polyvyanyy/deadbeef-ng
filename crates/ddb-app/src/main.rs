@@ -27,7 +27,7 @@ mod graphic_equalizer;
 mod incoming;
 #[cfg(feature = "medialib")]
 mod library;
-#[cfg(feature = "gtk4")]
+#[cfg(all(feature = "gtk4", target_os = "linux"))]
 mod metadata_reload;
 #[cfg(feature = "gtk4")]
 mod migration;
@@ -37,7 +37,7 @@ mod playback;
 #[cfg(feature = "gtk4")]
 mod plugin_inventory;
 mod preferences;
-#[cfg(feature = "gtk4")]
+#[cfg(all(feature = "gtk4", target_os = "linux"))]
 mod relocation;
 #[cfg(feature = "remote-api")]
 mod remote;

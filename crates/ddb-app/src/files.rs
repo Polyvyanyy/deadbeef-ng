@@ -102,6 +102,7 @@ pub struct GtkFiles {
     bookmarks: Option<crate::bookmarks::Requester>,
     converter: crate::conversion::Converter,
     cue_reload: crate::cue_reload::CueReloader,
+    #[cfg(target_os = "linux")]
     relocation: crate::relocation::Relocator,
     #[cfg(target_os = "linux")]
     front_cover: crate::front_cover::CoverEditor,
@@ -133,6 +134,7 @@ impl GtkFiles {
             bookmarks: None,
             converter: crate::conversion::Converter::default(),
             cue_reload: crate::cue_reload::CueReloader::default(),
+            #[cfg(target_os = "linux")]
             relocation: crate::relocation::Relocator::default(),
             #[cfg(target_os = "linux")]
             front_cover: crate::front_cover::CoverEditor::default(),
@@ -474,10 +476,12 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     control.submit(request)?;
                     return Ok(FileReply::Done);
                 }
+                #[cfg(target_os = "linux")]
                 FileRequest::TrackMetadataReload(target) => {
                     let updated = crate::metadata_reload::reload(p, &target)?;
                     return Ok(FileReply::TrackMetadataReloaded { updated });
                 }
+                #[cfg(target_os = "linux")]
                 FileRequest::RelocatePreview {
                     source,
                     destination,
@@ -492,11 +496,23 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         playlists,
                     });
                 }
+                #[cfg(target_os = "linux")]
                 FileRequest::RelocateApply { ticket } => {
                     let occurrences = self.relocation.apply(p, ticket)?;
                     return Ok(FileReply::Relocated { occurrences });
                 }
+                #[cfg(target_os = "linux")]
                 FileRequest::RelocateDiscard { ticket } => self.relocation.discard(ticket)?,
+                #[cfg(not(target_os = "linux"))]
+                FileRequest::TrackMetadataReload(_)
+                | FileRequest::RelocatePreview { .. }
+                | FileRequest::RelocateApply { .. }
+                | FileRequest::RelocateDiscard { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Local metadata reload and relocation require the Linux file guard.",
+                    ));
+                }
                 FileRequest::TrackPropertiesLoad { entries } => {
                     return Ok(FileReply::TrackProperties(crate::track_properties::load(
                         p, entries,
