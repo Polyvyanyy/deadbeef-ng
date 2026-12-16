@@ -1360,6 +1360,8 @@ mod tests {
             generation: Cell::new(0),
             rendered_revision: Cell::new(None),
             checking_revision: Cell::new(false),
+            expansion: RefCell::default(),
+            restoring_branches: Cell::new(false),
             content: glib::WeakRef::new(),
             notice: glib::WeakRef::new(),
             preset_notice: glib::WeakRef::new(),
