@@ -1362,12 +1362,20 @@ mod gtk_settings {
         pub effects: SaveEffects,
     }
 
+    #[cfg(feature = "medialib")]
+    pub(crate) struct SavedLibraryConfiguration {
+        pub(crate) enabled: bool,
+        pub(crate) activation_changed: bool,
+        pub(crate) roots: Vec<PathBuf>,
+        pub(crate) follow_links: bool,
+    }
+
     #[derive(Default)]
     pub(crate) struct SaveEffects {
         immediate: Vec<&'static str>,
         incoming: bool,
         #[cfg(feature = "medialib")]
-        pub(crate) library_scan_configuration: Option<(Vec<PathBuf>, bool)>,
+        pub(crate) library_configuration: Option<SavedLibraryConfiguration>,
         #[cfg(feature = "medialib")]
         pub(crate) library_refresh_notice: Option<String>,
         #[cfg(feature = "medialib")]
@@ -2469,18 +2477,18 @@ mod gtk_settings {
             #[cfg(feature = "medialib")]
             {
                 let activation_changed = before.library_enabled != after.library_enabled;
-                if activation_changed {
-                    effects.restart.push("media library enablement");
-                }
                 effects.library_startup_scan_changed =
                     before.scan_library_on_startup != after.scan_library_on_startup;
-                if after.library_enabled
-                    && (activation_changed
-                        || before.library_roots != after.library_roots
-                        || before.follow_library_links != after.follow_library_links)
+                if activation_changed
+                    || before.library_roots != after.library_roots
+                    || before.follow_library_links != after.follow_library_links
                 {
-                    effects.library_scan_configuration =
-                        Some((after.library_roots.clone(), after.follow_library_links));
+                    effects.library_configuration = Some(SavedLibraryConfiguration {
+                        enabled: after.library_enabled,
+                        activation_changed,
+                        roots: after.library_roots.clone(),
+                        follow_links: after.follow_library_links,
+                    });
                 }
             }
             if (before.notifications, before.notification_templates)
@@ -3588,6 +3596,47 @@ mod gtk_settings {
             assert_eq!(options.dsd_mode, DsdMode::Auto);
             assert_eq!(profile.profile().pre_roll_ms, 0);
             assert!(!profile.is_exact_profile());
+            Ok(())
+        }
+
+        #[cfg(all(feature = "null-output", feature = "medialib"))]
+        #[test]
+        fn library_activation_and_disabled_scope_are_published_after_preferences_save(
+        ) -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("preferences.json");
+            let settings = Settings::new(path.clone(), Output::Null);
+            let mut values = settings.load()?.values;
+            values.library_enabled = false;
+            let disabled = settings.save_report(values, false)?;
+            let config = disabled.effects.library_configuration.unwrap();
+            assert!(!config.enabled && config.activation_changed);
+            assert!(!library_enabled(&Preferences::load(&path)?));
+
+            let mut values = settings.load()?.values;
+            let new_root = dir.path().join("future music");
+            values.library_roots = vec![new_root.clone()];
+            values.follow_library_links = true;
+            let edited = settings.save_report(values, false)?;
+            let config = edited.effects.library_configuration.unwrap();
+            assert!(!config.enabled && !config.activation_changed && config.follow_links);
+            assert_eq!(config.roots, [new_root.clone()]);
+
+            let mut values = settings.load()?.values;
+            values.library_enabled = true;
+            values.scan_library_on_startup = !values.scan_library_on_startup;
+            let enabled = settings.save_report(values, false)?;
+            assert!(!enabled.effects.footer(None).contains("Restart"));
+            assert!(enabled.effects.library_startup_scan_changed);
+            let config = enabled.effects.library_configuration.unwrap();
+            assert!(config.enabled && config.activation_changed && config.follow_links);
+            assert_eq!(config.roots, [new_root]);
+            assert!(library_enabled(&Preferences::load(&path)?));
+            assert!(settings
+                .save_report(settings.load()?.values, false)?
+                .effects
+                .library_configuration
+                .is_none());
             Ok(())
         }
 

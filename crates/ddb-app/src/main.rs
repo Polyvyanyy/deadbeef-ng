@@ -404,8 +404,7 @@ fn run(
                 _ => front,
             };
             #[cfg(feature = "medialib")]
-            let front = if let Some(paths) = paths.filter(|_| preferences::library_enabled(&prefs))
-            {
+            let front = if let Some(paths) = paths {
                 front.with_library(library::MediaLibrary::start(
                     paths,
                     &prefs,

@@ -965,19 +965,52 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     #[cfg(feature = "medialib")]
                     let saved = {
                         let mut saved = saved;
-                        if let Some((roots, follow_links)) =
-                            saved.effects.library_scan_configuration.take()
-                        {
-                            if let Some(library) = &self.library {
-                                saved.effects.library_refresh_notice =
-                                    match library.apply_saved_scan_configuration(roots, follow_links) {
-                                        Ok(true) => Some("Media Library rescan requested.".into()),
-                                        Ok(false) => None,
-                                        Err(error) => Some(format!(
-                                            "Media Library settings were saved, but refresh was not scheduled: {error}"
-                                        )),
-                                    };
-                            }
+                        if let Some(config) = saved.effects.library_configuration.take() {
+                            use crate::library::LibraryMode;
+                            saved.effects.library_refresh_notice = match &self.library {
+                                Some(library) => match library.apply_saved_lifecycle(
+                                    config.enabled,
+                                    config.roots,
+                                    config.follow_links,
+                                ) {
+                                    Ok(status) => match status.mode {
+                                        LibraryMode::Disabled if config.activation_changed => {
+                                            Some("Media Library disabled.".into())
+                                        }
+                                        LibraryMode::Disabled => None,
+                                        LibraryMode::Stopping => Some(
+                                            "Media Library is stopping; new queries are disabled."
+                                                .into(),
+                                        ),
+                                        LibraryMode::NeedsScan if config.activation_changed => Some(
+                                            "Media Library enabled. Refresh to scan its folders."
+                                                .into(),
+                                        ),
+                                        LibraryMode::NeedsScan => Some(
+                                            "Media Library folder changes saved; a rescan is pending."
+                                                .into(),
+                                        ),
+                                        LibraryMode::Scanning => Some(
+                                            "Media Library settings applied; a rescan is in progress."
+                                                .into(),
+                                        ),
+                                        LibraryMode::Ready => {
+                                            Some("Media Library settings applied.".into())
+                                        }
+                                        LibraryMode::Unavailable => Some(
+                                            "Media Library settings were saved, but its worker is unavailable."
+                                                .into(),
+                                        ),
+                                    },
+                                    Err(error) => Some(format!(
+                                        "Media Library settings were saved, but could not be applied: {error}"
+                                    )),
+                                },
+                                None => Some(
+                                    "Media Library settings were saved, but the runtime service is unavailable."
+                                        .into(),
+                                ),
+                            };
                         }
                         saved
                     };
