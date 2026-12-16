@@ -276,6 +276,7 @@ impl Player {
                     Ok(Origin {
                         path: origin.path,
                         tags_dirty: origin.tags_dirty,
+                        binding: Arc::new(()),
                         signature: origin
                             .entries
                             .into_iter()

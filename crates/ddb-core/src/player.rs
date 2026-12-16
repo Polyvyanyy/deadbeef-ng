@@ -110,6 +110,8 @@ struct Origin {
     path: PathBuf,
     signature: Vec<TrackKey>,
     tags_dirty: bool,
+    // A Save establishes a new baseline even when path and row keys match.
+    binding: Arc<()>,
 }
 
 #[derive(Clone)]
@@ -207,6 +209,13 @@ impl Tab {
             .map_or(!self.data.entries.is_empty(), |origin| {
                 origin.tags_dirty || origin.signature != self.signature()
             })
+    }
+
+    fn tag_export_format(&self) -> Option<PlaylistFormat> {
+        self.origin
+            .as_ref()
+            .and_then(|origin| origin.path.to_str())
+            .and_then(|path| PlaylistFormat::from_name(path).ok())
     }
 
     fn refresh_tracks(&mut self, tracks: &BTreeMap<EntryId, Arc<Track>>) -> bool {
@@ -811,7 +820,21 @@ impl State {
         };
         for (id, saved) in changes {
             if let Some(current) = self.tabs.get_mut(id) {
-                let origin = current.origin.take();
+                let mut origin = current.origin.take();
+                // A relocation can change the file behind an occurrence ID.
+                // Restore the archived metadata dirty bit only if the archived
+                // row snapshot was compared with the very same export.
+                if let Some((live, archived)) =
+                    origin
+                        .as_mut()
+                        .zip(saved.origin.as_ref())
+                        .filter(|(live, archived)| {
+                            transaction.relocates_media
+                                && Arc::ptr_eq(&live.binding, &archived.binding)
+                        })
+                {
+                    live.tags_dirty = archived.tags_dirty;
+                }
                 let revision = current.data.revision;
                 let viewport = current.viewport;
                 *current = saved.clone();
@@ -1865,6 +1888,7 @@ impl Player {
             signature: tab.signature(),
             path,
             tags_dirty: false,
+            binding: Arc::new(()),
         });
         state.tabs.insert(id, tab);
         state.active = id;
@@ -1963,6 +1987,7 @@ impl Player {
                 path: candidate,
                 signature,
                 tags_dirty,
+                binding: Arc::new(()),
             });
         }
         state.changed();
@@ -2309,12 +2334,7 @@ impl Player {
             if tab.smart.is_some() {
                 continue;
             }
-            let format = tab.origin.as_ref().and_then(|origin| {
-                origin
-                    .path
-                    .to_str()
-                    .and_then(|path| PlaylistFormat::from_name(path).ok())
-            });
+            let format = tab.tag_export_format();
             let mut tags_dirty = false;
             for row in tab.data.entries.iter() {
                 let Some(&values) = tags.get(&row.id) else {
@@ -2355,6 +2375,8 @@ impl Player {
         let State { undo, redo, .. } = state;
         for edit in undo.iter_mut().chain(redo.iter_mut()) {
             for tab in edit.before.values_mut().chain(edit.after.values_mut()) {
+                let format = tab.tag_export_format();
+                let mut tags_dirty = false;
                 let replacements = tab
                     .data
                     .entries
@@ -2364,11 +2386,19 @@ impl Player {
                         if track.key != row.track.key || track.tags == row.track.tags {
                             return None;
                         }
+                        tags_dirty |= format.is_some_and(|format| {
+                            exported_tags_changed(format, &row.track, &track.tags)
+                        });
                         let mut saved = (*row.track).clone();
                         saved.tags = track.tags.clone();
                         Some((row.id, Arc::new(saved)))
                     })
                     .collect();
+                if tags_dirty {
+                    if let Some(origin) = &mut tab.origin {
+                        origin.tags_dirty = true;
+                    }
+                }
                 tab.refresh_tracks(&replacements);
             }
         }
