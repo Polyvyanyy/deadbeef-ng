@@ -10,6 +10,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "session/guarded_slot.rs"]
+mod guarded_slot;
+#[cfg(target_os = "linux")]
+pub use guarded_slot::ExistingSessionSlot;
+
 pub(super) const MAX_SESSION_TABS: usize = 10_000;
 const SESSION_LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -107,6 +113,22 @@ fn unpack_tracks(value: &serde_json::Value) -> io::Result<Vec<Track>> {
 
 impl Player {
     pub fn save_session(&self, path: &Path) -> io::Result<()> {
+        let session = self.session_checkpoint()?;
+        write_limited_session_json(path, &session, SESSION_LIMIT)
+    }
+
+    /// Save the existing file authorized at load, not a freshly resolved
+    /// destination. Refuses changed, missing or relinked paths without
+    /// establishing new authority. This is one final checkpoint, not a
+    /// reusable binding or a filesystem compare-and-swap.
+    #[cfg(target_os = "linux")]
+    pub fn save_existing_session_guarded(&self, slot: &ExistingSessionSlot) -> io::Result<()> {
+        slot.verify()?;
+        let session = self.session_checkpoint()?;
+        slot.replace(|file| stream_session_json(file, &session, SESSION_LIMIT))
+    }
+
+    fn session_checkpoint(&self) -> io::Result<Session> {
         let (tabs, active, queue, playhead, resume, shuffle, repeat, all_tabs, recent) = {
             let state = self.lock();
             (
@@ -179,7 +201,7 @@ impl Player {
                 paused: playhead.status == PlaybackStatus::Paused,
             })
             .or(resume);
-        let session = Session {
+        Ok(Session {
             version: 1,
             active: active.0,
             queue: queue.into_iter().map(|id| id.0).collect(),
@@ -195,13 +217,28 @@ impl Player {
             repeat: repeat as u8,
             all_tabs,
             history,
-        };
-        write_limited_session_json(path, &session, SESSION_LIMIT)
+        })
     }
 
     /// Restore session and per-tab save targets, never start output on load.
     pub fn load_session(path: &Path) -> io::Result<Self> {
-        let session: Session = read_json(path)?;
+        Self::restore_session(read_json(path)?)
+    }
+
+    /// Load an existing session and capture write authority from the very
+    /// same bounded descriptor. A load failure never yields authority to
+    /// save, and a missing file is not a first-run authorization here.
+    #[cfg(target_os = "linux")]
+    pub fn load_existing_session_guarded(path: &Path) -> io::Result<(Self, ExistingSessionSlot)> {
+        let (slot, data) = ExistingSessionSlot::open_read(path)?;
+        let session = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        drop(data);
+        let player = Self::restore_session(session)?;
+        slot.verify()?;
+        Ok((player, slot))
+    }
+
+    fn restore_session(session: Session) -> io::Result<Self> {
         if session.version != 1 || session.tabs.is_empty() || session.tabs.len() > MAX_SESSION_TABS
         {
             return Err(bad("unsupported session data"));
@@ -420,14 +457,16 @@ impl Write for SessionWriter<'_> {
 fn write_limited_session_json(path: &Path, value: &impl Serialize, limit: u64) -> io::Result<()> {
     // Never replace a usable session with one the loader will reject, even
     // if ordinary marks now occupy a larger share of the existing budget.
-    write_atomic(path, |file| {
-        let mut writer = SessionWriter {
-            file,
-            remaining: limit,
-        };
-        serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
-        writer.write_all(b"\n")
-    })
+    write_atomic(path, |file| stream_session_json(file, value, limit))
+}
+
+fn stream_session_json(file: &mut fs::File, value: &impl Serialize, limit: u64) -> io::Result<()> {
+    let mut writer = SessionWriter {
+        file,
+        remaining: limit,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
+    writer.write_all(b"\n")
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
@@ -460,15 +499,17 @@ pub(crate) fn write_atomic(
     Ok(())
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+fn read_session_bytes(reader: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(SESSION_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(SESSION_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > SESSION_LIMIT {
         return Err(bad("session exceeds size limit"));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    Ok(bytes)
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    serde_json::from_slice(&read_session_bytes(fs::File::open(path)?)?).map_err(io::Error::other)
 }
 
 #[cfg(test)]
