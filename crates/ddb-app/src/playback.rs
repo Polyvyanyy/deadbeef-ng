@@ -455,6 +455,25 @@ fn local_raw_dsd_whole(
         && track.key.range == ddb_plugin_api::TrackRange::default()
 }
 
+#[cfg(all(feature = "gtk4", feature = "dsd"))]
+fn report_dsd_fir_failure(
+    owner: &pending_dsd_fir::Control,
+    admission: pending_dsd_fir::Admission,
+    player: &Player,
+    head: ddb_core::Playhead,
+    track: &Track,
+    error: &dyn std::fmt::Display,
+) -> io::Result<pending_dsd_fir::Completion> {
+    owner.reject(admission, || {
+        head.entry.is_some_and(|entry| {
+            let reason = format!(
+                "The saved DSD-to-PCM FIR plan could not start: {error}. Playback stopped without advancing the queue."
+            );
+            player.report_fresh_plan_error(head.epoch, entry, &track.key, reason)
+        })
+    })
+}
+
 #[cfg(feature = "dsd")]
 fn dsd_pcm_converter(
     decoder: Box<dyn Decoder>,
@@ -857,6 +876,8 @@ fn drive(
     let mut epoch = None;
     #[cfg(feature = "gtk4")]
     let mut last_core_plan = None;
+    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+    let mut reconsider_dsd_fir = None;
     let mut paused = false;
     let mut gain = None;
     let mut position = None;
@@ -894,6 +915,8 @@ fn drive(
         #[cfg(feature = "gtk4")]
         let new_pcm_intent =
             newly_selected_pcm_entry(last_core_plan.replace((head.epoch, head.entry)), head);
+        #[cfg(all(feature = "gtk4", feature = "dsd"))]
+        let retry_dsd_fir = reconsider_dsd_fir.take();
         #[cfg(feature = "gtk4")]
         if let Some(edit) = eq_edits.as_ref().and_then(|edits| edits.latest()) {
             use ddb_audio::GlobalEqualizerUpdate as Update;
@@ -1110,7 +1133,10 @@ fn drive(
                     {
                         #[cfg(feature = "gtk4")]
                         if let Some(owner) = dsd_fir_control.as_ref().filter(|_| {
-                            new_pcm_intent
+                            (new_pcm_intent
+                                || retry_dsd_fir.as_ref().is_some_and(|(epoch, entry, key)| {
+                                    *epoch == head.epoch && *entry == id && key == &track.key
+                                }))
                                 && !head.seekable
                                 && !profile.profile().bit_perfect
                                 && local_raw_dsd_whole(track, decoder.as_ref(), seekable, metadata.as_ref())
@@ -1146,17 +1172,6 @@ fn drive(
                             epoch = None;
                             return Ok(());
                         }
-                        #[cfg(feature = "gtk4")]
-                        let pcm = pcm.map_err(|error| {
-                            if dsd_fir_admission.is_some() {
-                                io::Error::new(
-                                    error.kind(),
-                                    format!("Saved DSD-to-PCM FIR cannot be used for this source: {error}"),
-                                )
-                            } else {
-                                error
-                            }
-                        });
                         let pcm = pcm?;
                         divisor = u64::from(format.rate / pcm.format().rate);
                         let mut mapped = segments;
@@ -1399,9 +1414,17 @@ fn drive(
                     let ready = if let (Some(owner), Some(admission)) =
                         (&dsd_fir_control, dsd_fir_admission)
                     {
-                        owner.accept(admission, || {
+                        use pending_dsd_fir::Completion;
+                        match owner.accept(admission, || {
                             player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
-                        })?
+                        })? {
+                            Completion::Committed => true,
+                            Completion::Superseded => {
+                                reconsider_dsd_fir = Some((head.epoch, id, track.key.clone()));
+                                false
+                            }
+                            Completion::CoreChanged => false,
+                        }
                     } else {
                         ready()
                     };
@@ -1689,6 +1712,38 @@ fn drive(
             dsp_runtime = None;
         }
         if let Err(error) = result {
+            #[cfg(all(feature = "gtk4", feature = "dsd"))]
+            if let (Some(owner), Some(admission)) = (&dsd_fir_control, dsd_fir_admission.take()) {
+                use pending_dsd_fir::Completion;
+                // A pre-ready FIR failure is distinct from an ordinary media
+                // failure: nothing has been submitted to the sink, and an
+                // obsolete attempt must not consume a row or the queue.
+                let _ = audio.stop();
+                epoch = None;
+                if let (Some(entry), Some(track)) = (head.entry, snapshot.playing.as_ref()) {
+                    match report_dsd_fir_failure(owner, admission, player, head, track, &error) {
+                        Ok(Completion::Committed) => {
+                            // Core acknowledged Stop (including for an immediate
+                            // same-occurrence Play before our next snapshot).
+                            last_core_plan = Some((head.epoch, None));
+                        }
+                        Ok(Completion::Superseded) => {
+                            // This occurrence was never acknowledged ready.
+                            // Reconsider only the exact pristine start, not a
+                            // replacement, paused program, or seek.
+                            reconsider_dsd_fir = Some((head.epoch, entry, track.key.clone()));
+                        }
+                        Ok(Completion::CoreChanged) => (),
+                        Err(error) => {
+                            eprintln!(
+                                "deadbeef-rs: could not finish the deferred DSD FIR plan: {error}"
+                            );
+                        }
+                    }
+                }
+                owner.discard(admission);
+                continue;
+            }
             #[cfg(feature = "gtk4")]
             if let Some(reply) = resume_reply.take() {
                 let _ = reply.send(Err(error.to_string()));
@@ -2721,6 +2776,104 @@ mod playback_start_tests {
         let result = dsd_pcm_converter(read()?.decoder, Ok(Some(too_high)));
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read(path)?, data);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "gtk4", feature = "dsd"))]
+    #[test]
+    fn deferred_dsd_fir_failure_keeps_the_exact_row_and_queue() -> io::Result<()> {
+        use ddb_core::Command;
+        use ddb_dsd::PcmPlaybackOptions;
+        use pending_dsd_fir::Completion;
+
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let track = ddb_playlist::uri_track("/synthetic/native.dsf");
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![
+                track.clone(),
+                track.clone(),
+                ddb_playlist::uri_track("/synthetic/later.flac"),
+            ],
+        })?;
+        let rows = player.snapshot();
+        let first = rows.tabs[0].entries[0].id;
+        let exact = rows.tabs[0].entries[1].id;
+        let later = rows.tabs[0].entries[2].id;
+        player.enqueue(&[later, first])?;
+        player.apply(Command::PlayEntry(exact))?;
+
+        let (publisher, owner) = pending_dsd_fir::channel(&Ok(None));
+        let initial = PcmPlaybackOptions {
+            divisor: 32,
+            cutoff_hz: 50_000,
+            gain_db: 0.0,
+        };
+        let latest = PcmPlaybackOptions {
+            gain_db: 1.0,
+            ..initial
+        };
+        let incompatibility = io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "selected DSD cutoff leaves too little transition band below PCM Nyquist",
+        );
+
+        publisher.publish(Some(initial))?;
+        let opening = owner.prepare()?.unwrap();
+        publisher.publish(Some(latest))?;
+        let before = player.snapshot();
+        assert_eq!(
+            report_dsd_fir_failure(
+                &owner,
+                opening,
+                &player,
+                before.playhead,
+                &track,
+                &incompatibility
+            )?,
+            Completion::Superseded
+        );
+        assert_eq!(player.snapshot(), before);
+
+        let opening = owner.prepare()?.unwrap();
+        player.apply(Command::Pause)?;
+        player.apply(Command::Play)?;
+        let paused_then_resumed = player.snapshot();
+        assert_eq!(paused_then_resumed.playhead.epoch, before.playhead.epoch);
+        assert_eq!(
+            report_dsd_fir_failure(
+                &owner,
+                opening,
+                &player,
+                before.playhead,
+                &track,
+                &incompatibility
+            )?,
+            Completion::CoreChanged
+        );
+        assert_eq!(player.snapshot(), paused_then_resumed);
+
+        player.apply(Command::Stop)?;
+        player.apply(Command::PlayEntry(exact))?;
+        let new = player.snapshot().playhead;
+        let opening = owner.prepare()?.unwrap();
+        assert_eq!(opening.options(), Some(latest));
+        assert_eq!(
+            report_dsd_fir_failure(&owner, opening, &player, new, &track, &incompatibility)?,
+            Completion::Committed
+        );
+        let stopped = player.snapshot();
+        assert_eq!(stopped.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(stopped.queue.as_ref(), &[later, first]);
+        let reason = &stopped.signal_path_failure.as_ref().unwrap().reason;
+        assert!(reason.contains("could not start"));
+        assert!(reason.contains("transition band"));
+        assert_eq!(owner.prepare()?.unwrap().options(), Some(latest));
+        player.apply(Command::Play)?;
+        assert_eq!(player.snapshot().playhead.entry, Some(exact));
+        assert_eq!(player.snapshot().queue.as_ref(), &[later, first]);
         Ok(())
     }
 

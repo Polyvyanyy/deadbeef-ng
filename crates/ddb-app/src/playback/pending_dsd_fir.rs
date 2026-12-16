@@ -17,6 +17,13 @@ pub(crate) struct NextDsdFir(Arc<Mutex<State>>);
 
 pub(super) struct Control(NextDsdFir);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Completion {
+    Committed,
+    Superseded,
+    CoreChanged,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Setting(Option<PcmPlaybackOptions>);
 
@@ -117,24 +124,48 @@ impl Control {
         Ok(Some(admission))
     }
 
-    /// The callback must only commit ready state in Core, without I/O.
-    /// Serialize the ready point against a Save or cancellation racing with
-    /// source validation or output negotiation.
     pub(super) fn accept(
         &self,
         admission: Admission,
         ready: impl FnOnce() -> bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Completion> {
+        self.complete(admission, true, ready)
+    }
+
+    pub(super) fn reject(
+        &self,
+        admission: Admission,
+        fail: impl FnOnce() -> bool,
+    ) -> io::Result<Completion> {
+        // A current failure is terminal for transport, not for the saved
+        // policy. A later explicit retry still sees the desired settings.
+        self.complete(admission, false, fail)
+    }
+
+    /// The callback must commit either ready or guarded terminal state in
+    /// Core, without I/O. Serialize that decision against Save/cancellation
+    /// racing with source validation or output negotiation.
+    fn complete(
+        &self,
+        admission: Admission,
+        accept_setting: bool,
+        commit: impl FnOnce() -> bool,
+    ) -> io::Result<Completion> {
         let mut state = self.0.lock()?;
         if state.opening != Some(admission) {
-            return Ok(false);
+            return Ok(Completion::Superseded);
         }
         state.opening = None;
-        let accepted = state.revision == admission.revision && ready();
-        if accepted {
+        if state.revision != admission.revision {
+            return Ok(Completion::Superseded);
+        }
+        if !commit() {
+            return Ok(Completion::CoreChanged);
+        }
+        if accept_setting {
             state.accepted = Some(admission.setting);
         }
-        Ok(accepted)
+        Ok(Completion::Committed)
     }
 
     pub(super) fn discard(&self, admission: Admission) {
@@ -162,13 +193,16 @@ mod tests {
         let stale = control.prepare()?.unwrap();
         publisher.cancel_pending()?;
         publisher.publish(Some(setting))?;
-        assert!(!control.accept(stale, || panic!("old revision reached Core"))?);
+        assert_eq!(
+            control.accept(stale, || panic!("old revision reached Core"))?,
+            Completion::Superseded
+        );
 
         let fresh = control.prepare()?.unwrap();
         assert_eq!(fresh.options(), stale.options());
         assert_ne!(fresh.revision, stale.revision);
         publisher.publish(Some(setting))?; // identical publication does not invalidate
-        assert!(control.accept(fresh, || true)?);
+        assert_eq!(control.accept(fresh, || true)?, Completion::Committed);
         assert_eq!(publisher.publish(Some(setting))?, Publication::Current);
         Ok(())
     }
@@ -191,24 +225,30 @@ mod tests {
         let pending = control.prepare()?.unwrap();
         assert_eq!(pending.options(), Some(first));
         publisher.cancel_pending()?;
-        assert!(!control.accept(pending, || panic!("cancelled open reached Core"))?);
+        assert_eq!(
+            control.accept(pending, || panic!("cancelled open reached Core"))?,
+            Completion::Superseded
+        );
         assert!(control.prepare()?.is_none());
 
         assert_eq!(publisher.publish(Some(first))?, Publication::Deferred);
         let pending = control.prepare()?.unwrap();
         assert_eq!(publisher.publish(Some(later))?, Publication::Deferred);
-        assert!(!control.accept(pending, || panic!("superseded open reached Core"))?);
+        assert_eq!(
+            control.accept(pending, || panic!("superseded open reached Core"))?,
+            Completion::Superseded
+        );
         let pending = control.prepare()?.unwrap();
         assert_eq!(pending.options(), Some(later));
-        assert!(!control.accept(pending, || false)?); // Core became stale.
+        assert_eq!(control.accept(pending, || false)?, Completion::CoreChanged); // Core became stale.
         let pending = control.prepare()?.unwrap();
-        assert!(control.accept(pending, || true)?);
+        assert_eq!(control.accept(pending, || true)?, Completion::Committed);
         assert_eq!(publisher.publish(Some(later))?, Publication::Current);
 
         assert_eq!(publisher.publish(None)?, Publication::Deferred);
         let pending = control.prepare()?.unwrap();
         assert_eq!(pending.options(), None);
-        assert!(control.accept(pending, || true)?);
+        assert_eq!(control.accept(pending, || true)?, Completion::Committed);
         assert!(control.prepare()?.is_none());
         assert_eq!(publisher.publish(None)?, Publication::Current);
         Ok(())
