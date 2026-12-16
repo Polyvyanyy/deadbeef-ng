@@ -99,15 +99,41 @@ impl Motion {
     }
 }
 
+struct SurfacePoint<S> {
+    surface: S,
+    x: f64,
+}
+
+impl<S: PartialEq> SurfacePoint<S> {
+    fn new(surface: S, x: f64) -> Option<Self> {
+        x.is_finite().then_some(Self { surface, x })
+    }
+
+    fn delta_to(&self, current: &Self) -> Option<f64> {
+        let dx = current.x - self.x;
+        (self.surface == current.surface && dx.is_finite()).then_some(dx)
+    }
+}
+
+impl SurfacePoint<gdk::Surface> {
+    fn from_event(event: &gdk::Event) -> Option<Self> {
+        let (x, _) = event.position()?;
+        Self::new(event.surface()?, x)
+    }
+}
+
 struct Drag {
     index: usize,
     motion: Motion,
     direction: f64,
+    origin: SurfacePoint<gdk::Surface>,
     focus: glib::WeakRef<gtk::Widget>,
 }
 
 impl Drag {
-    fn target(&self, dx: f64) -> Option<u8> {
+    fn target(&self, event: Option<&gdk::Event>) -> Option<u8> {
+        let current = SurfacePoint::from_event(event?)?;
+        let dx = self.origin.delta_to(&current)?;
         self.motion.target(dx * self.direction)
     }
 
@@ -214,8 +240,9 @@ impl Header {
             handle.set_tooltip_text(Some("Drag to adjust column width."));
         }
 
-        // Track in the stationary header's coordinate space, not the moving
-        // handle's. Handle widgets are siblings of sorting targets.
+        // The header is useful for hit-testing, but it is not stationary:
+        // layout and its horizontal adjustment move it during a live preview.
+        // Measure pointer motion in the native surface's logical coordinates.
         let gesture = gtk::GestureDrag::builder()
             .button(1)
             .propagation_phase(gtk::PropagationPhase::Capture)
@@ -252,6 +279,14 @@ impl Header {
                 gesture.set_state(gtk::EventSequenceState::Denied);
                 return;
             }
+            let Some(origin) = gesture
+                .current_event()
+                .as_ref()
+                .and_then(SurfacePoint::from_event)
+            else {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+                return;
+            };
             let original = Width {
                 chars: label.width_chars(),
                 expand: label.hexpands(),
@@ -285,6 +320,7 @@ impl Header {
                 } else {
                     1.0
                 },
+                origin,
                 focus,
             }));
             gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -292,9 +328,12 @@ impl Header {
         });
         let in_progress = active.clone();
         let sizes = self.sizes.clone();
-        gesture.connect_drag_update(move |_, dx, _| {
+        gesture.connect_drag_update(move |gesture, _, _| {
+            let event = gesture.current_event();
             let pending = in_progress.borrow().as_ref().map(|drag| {
-                let width = drag.target(dx).map_or(drag.motion.original, Width::fixed);
+                let width = drag
+                    .target(event.as_ref())
+                    .map_or(drag.motion.original, Width::fixed);
                 (drag.index, width)
             });
             if let Some((index, width)) = pending {
@@ -304,24 +343,23 @@ impl Header {
         let in_progress = active.clone();
         let sizes = self.sizes.clone();
         let columns = self.columns.clone();
-        gesture.connect_drag_end(move |gesture, dx, _| {
+        gesture.connect_drag_end(move |gesture, _, _| {
             let Some(drag) = in_progress.take() else {
                 return;
             };
             let header = gesture.widget().and_downcast::<gtk::Box>();
             // A cancelled/reset gesture can also emit drag-end. Only a
-            // physical release of the primary sequence commits the preview.
-            let released = gesture.current_event().is_some_and(|event| {
+            // physical release on the original surface commits the preview.
+            let released = gesture.current_event().filter(|event| {
                 matches!(
                     event.event_type(),
                     gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
                 )
             });
-            let width = drag.target(dx).filter(|_| {
-                released
-                    && header
-                        .as_ref()
-                        .is_some_and(gtk::prelude::WidgetExt::is_mapped)
+            let width = drag.target(released.as_ref()).filter(|_| {
+                header
+                    .as_ref()
+                    .is_some_and(gtk::prelude::WidgetExt::is_mapped)
             });
             let committed = width.filter(|&width| {
                 let expected = columns.borrow().clone();
@@ -403,5 +441,40 @@ mod tests {
         };
         assert_eq!(expand.target(0.0), None);
         assert_eq!(expand.target(-16.0), Some(30));
+    }
+    #[test]
+    fn surface_motion_does_not_accumulate_horizontal_header_scroll() {
+        let first = SurfacePoint::new(1, 532.0).unwrap();
+        let moved = SurfacePoint::new(1, 585.0).unwrap();
+        let still = SurfacePoint::new(1, 532.0).unwrap();
+        let forward = Motion {
+            original: Width::fixed(12),
+            chars: 12.0,
+            logical_px_per_char: 8.0,
+        };
+        // The header has been shifted left between the captured GtkWidget
+        // coordinates. That delta would slam the column into the max width.
+        let local_delta = moved.x + 420.0 - first.x;
+        assert_eq!(forward.target(local_delta), Some(MAX_WIDTH_CHARS));
+        assert_eq!(forward.target(first.delta_to(&moved).unwrap()), Some(19));
+        assert_eq!(
+            forward.target(still.x + 420.0 - first.x),
+            Some(MAX_WIDTH_CHARS)
+        );
+        assert_eq!(forward.target(first.delta_to(&still).unwrap()), None);
+
+        let reverse = Motion {
+            original: Width::fixed(64),
+            chars: 64.0,
+            logical_px_per_char: 8.0,
+        };
+        let moved = SurfacePoint::new(1, 477.0).unwrap();
+        let local_delta = moved.x - 420.0 - first.x;
+        assert_eq!(reverse.target(local_delta), Some(MIN_WIDTH_CHARS));
+        assert_eq!(reverse.target(first.delta_to(&moved).unwrap()), Some(57));
+        // RTL uses the same coordinates with reversed direction.
+        assert_eq!(forward.target(-first.delta_to(&moved).unwrap()), Some(19));
+        assert_eq!(first.delta_to(&SurfacePoint::new(2, 585.0).unwrap()), None);
+        assert!(SurfacePoint::new(1, f64::NAN).is_none());
     }
 }
