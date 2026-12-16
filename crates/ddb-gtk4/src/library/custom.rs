@@ -1,9 +1,10 @@
 //! Editor for the app's named, revisioned library queries.
-use super::Panel;
+use super::{stock, Panel};
 use crate::{
     files::{
         ask, FileReply, FileRequest, LibraryCustomEdit, LibraryCustomPreset, LibraryPresetKey,
-        LibraryPresetNode, LibraryViewPreset,
+        LibraryPresetNode, LibraryStockCatalog, LibraryStockEdit, LibraryStockPreset,
+        LibraryViewPreset,
     },
     preferences::{heading, note, preference_size, row},
 };
@@ -29,7 +30,7 @@ fn valid_name(name: &str) -> bool {
         && !STOCK.iter().any(|stock| stock.eq_ignore_ascii_case(name))
 }
 
-fn valid_levels(levels: &[String]) -> bool {
+pub(super) fn valid_levels(levels: &[String]) -> bool {
     !levels.is_empty()
         && levels.len() <= MAX_LEVELS
         && levels.iter().all(|expr| {
@@ -100,8 +101,38 @@ pub(super) fn child_of(
 
 enum Preferred {
     Current,
-    Id(u64),
+    View(LibraryViewPreset),
     Name(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ManagedPreset {
+    Stock(LibraryStockPreset),
+    Custom(LibraryCustomPreset),
+}
+
+impl ManagedPreset {
+    fn view(&self) -> LibraryViewPreset {
+        match self {
+            Self::Stock(row) => row.view,
+            Self::Custom(row) => LibraryViewPreset::Custom(row.id),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Stock(row) if row.visible => format!("{} (built-in)", row.name),
+            Self::Stock(row) => format!("{} (hidden built-in)", row.name),
+            Self::Custom(row) => row.name.clone(),
+        }
+    }
+
+    fn can_use(&self) -> bool {
+        match self {
+            Self::Stock(row) => stock::can_browse(row),
+            Self::Custom(_) => true,
+        }
+    }
 }
 
 struct Manager {
@@ -115,58 +146,149 @@ struct Manager {
     copy: gtk::Button,
     remove: gtk::Button,
     reset: gtk::Button,
+    reset_stock: gtk::Button,
+    restore_stock: gtk::Button,
+    up: gtk::Button,
+    down: gtk::Button,
     reload: gtk::Button,
     use_preset: gtk::Button,
-    inventory: RefCell<Vec<LibraryCustomPreset>>,
-    loaded: Cell<bool>,
+    entries: RefCell<Vec<ManagedPreset>>,
+    custom_loaded: Cell<bool>,
     busy: Cell<bool>,
 }
 
 impl Manager {
-    fn selected(&self) -> Option<LibraryCustomPreset> {
-        self.inventory
+    fn selected(&self) -> Option<ManagedPreset> {
+        self.entries
             .borrow()
             .get(self.picker.selected() as usize)
             .cloned()
     }
 
-    fn set_inventory(&self, entries: Vec<LibraryCustomPreset>, preferred: Preferred) {
+    fn catalog(&self) -> Option<LibraryStockCatalog> {
+        self.panel.upgrade()?.stock_catalog.borrow().clone()
+    }
+
+    fn rebuild(&self, preferred: Preferred) {
+        let Some(panel) = self.panel.upgrade() else {
+            return;
+        };
+        let mut entries: Vec<_> = panel
+            .stock_catalog
+            .borrow()
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .rows
+                    .iter()
+                    .cloned()
+                    .map(ManagedPreset::Stock)
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.extend(
+            panel
+                .inventory
+                .borrow()
+                .iter()
+                .cloned()
+                .map(ManagedPreset::Custom),
+        );
         let index = match preferred {
             Preferred::Current => self
                 .selected()
-                .and_then(|current| entries.iter().position(|preset| preset.id == current.id)),
-            Preferred::Id(id) => entries.iter().position(|preset| preset.id == id),
-            Preferred::Name(name) => entries.iter().position(|preset| preset.name == name),
+                .and_then(|row| entries.iter().position(|entry| row.view() == entry.view())),
+            Preferred::View(view) => entries.iter().position(|row| row.view() == view),
+            Preferred::Name(name) => entries
+                .iter()
+                .position(|row| matches!(row, ManagedPreset::Custom(value) if value.name == name)),
         };
-        let list = gtk::StringList::new(&[]);
-        for preset in &entries {
-            list.append(&preset.name);
+        let labels = gtk::StringList::new(&[]);
+        for entry in &entries {
+            labels.append(&entry.label());
         }
-        self.inventory.replace(entries);
-        self.picker.set_model(Some(&list));
+        self.entries.replace(entries);
+        self.picker.set_model(Some(&labels));
         self.picker.set_selected(index.unwrap_or(0) as u32);
-        self.loaded.set(true);
         self.sync();
     }
 
     fn sync(&self) {
         let idle = !self.busy.get();
-        let selected = self.selected();
-        let has_selection = idle && self.loaded.get() && selected.is_some();
-        let room = self.inventory.borrow().len() < MAX_PRESETS;
+        let item = self.selected();
+        let stock_catalog = self.catalog();
+        let stock_position = match (&item, &stock_catalog) {
+            (Some(ManagedPreset::Stock(row)), Some(catalog)) => {
+                catalog.rows.iter().position(|slot| slot.view == row.view)
+            }
+            _ => None,
+        };
+        let has_selection = idle && item.is_some();
+        let custom_count = self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|item| matches!(item, ManagedPreset::Custom(_)))
+            .count();
+        let room = self.custom_loaded.get() && custom_count < MAX_PRESETS;
         self.picker.set_sensitive(has_selection);
-        self.add.set_sensitive(idle && self.loaded.get() && room);
-        self.edit.set_sensitive(has_selection);
-        self.copy.set_sensitive(has_selection && room);
-        self.remove.set_sensitive(has_selection);
+        self.add.set_sensitive(idle && room);
+        self.edit.set_sensitive(
+            has_selection
+                && match &item {
+                    Some(ManagedPreset::Stock(row)) => row.visible,
+                    Some(ManagedPreset::Custom(_)) => true,
+                    None => false,
+                },
+        );
+        self.copy.set_sensitive(
+            has_selection
+                && room
+                && match &item {
+                    Some(ManagedPreset::Stock(row)) => {
+                        row.visible && !stock::has_folder_tree(&row.expressions)
+                    }
+                    Some(ManagedPreset::Custom(_)) => true,
+                    None => false,
+                },
+        );
+        self.remove.set_sensitive(
+            has_selection
+                && match &item {
+                    Some(ManagedPreset::Stock(row)) => row.visible,
+                    Some(ManagedPreset::Custom(_)) => true,
+                    None => false,
+                },
+        );
         self.reset
-            .set_sensitive(idle && self.loaded.get() && !self.inventory.borrow().is_empty());
+            .set_sensitive(idle && self.custom_loaded.get() && custom_count > 0);
+        self.reset_stock
+            .set_sensitive(idle && stock_catalog.is_some());
+        self.restore_stock.set_sensitive(
+            idle && matches!(&item, Some(ManagedPreset::Stock(row)) if stock::has_default(row)),
+        );
+        self.up
+            .set_sensitive(idle && stock_position.is_some_and(|position| position > 0));
+        self.down.set_sensitive(
+            idle && stock_position.is_some_and(|position| position + 1 < super::PRESETS.len()),
+        );
         self.reload.set_sensitive(idle);
-        self.use_preset.set_sensitive(has_selection);
-        self.layout.set_label(&selected.map_or_else(
-            || "There are no custom presets to edit.".into(),
-            |entry| format!("Levels: {}", entry.expressions.join("  →  ")),
-        ));
+        self.use_preset
+            .set_sensitive(idle && item.as_ref().is_some_and(ManagedPreset::can_use));
+        self.layout.set_label(&match item {
+            Some(ManagedPreset::Custom(row)) => format!("Levels: {}", row.expressions.join("  →  ")),
+            Some(ManagedPreset::Stock(row)) if stock::has_folder_tree(&row.expressions) => format!(
+                "Folder tree · {}. Rename or reorder this view, or replace its levels with ordinary Title Formatting. Changing or copying the special folder-tree recipe is unavailable.",
+                if row.visible { "shown" } else { "hidden" },
+            ),
+            Some(ManagedPreset::Stock(row)) => {
+                let help = if stock::has_default(&row) { "" } else {
+                    " This name has no individual default. Reset Built-ins restores the shipped catalog."
+                };
+                format!("Levels: {}.{help}", row.expressions.join("  →  "))
+            },
+            None => "There are no query presets available to edit.".into(),
+        });
     }
 
     fn request(
@@ -181,26 +303,83 @@ impl Manager {
         if self.busy.replace(true) {
             return;
         }
+        let preferred = match preferred {
+            Preferred::Current => self
+                .selected()
+                .map_or(Preferred::Current, |row| Preferred::View(row.view())),
+            selected => selected,
+        };
         self.sync();
         self.status.set_label("Working…");
         let draft = draft.map(Rc::downgrade);
         let service = panel.service.clone();
         let weak = Rc::downgrade(self);
+        let reload_both = matches!(&request, FileRequest::LibraryCustomPresets);
+        let stock_duplicate = matches!(
+            &request,
+            FileRequest::LibraryStockEdit {
+                edit: LibraryStockEdit::Duplicate { .. },
+                ..
+            }
+        );
         glib::MainContext::default().spawn_local(async move {
-            let result = match ask(service, request).await {
-                Ok(FileReply::LibraryCustomPresets(entries)) => panel
-                    .install_inventory(entries.clone())
-                    .map(|()| entries)
-                    .map_err(str::to_owned),
+            let reply = ask(service.clone(), request).await;
+            let mut loaded_custom = false;
+            let result = match reply {
+                Ok(FileReply::LibraryCustomPresets(entries)) => {
+                    let result = panel.install_inventory(entries).map_err(str::to_owned);
+                    loaded_custom = result.is_ok();
+                    result.map(|()| None)
+                }
+                Ok(FileReply::LibraryStockCatalog(catalog)) => panel.install_stock(catalog).await,
                 Ok(_) => Err("The player did not confirm the query preset inventory.".into()),
                 Err(error) => Err(error),
             };
+            let result = if reload_both {
+                let second = match ask(service.clone(), FileRequest::LibraryStockCatalog).await {
+                    Ok(FileReply::LibraryStockCatalog(catalog)) => {
+                        panel.install_stock(catalog).await
+                    }
+                    Ok(_) => Err("The player did not return its built-in presets.".into()),
+                    Err(error) => Err(error),
+                };
+                // Both reads are independent; one invalid inventory must not
+                // make a confirmed catalog unavailable.
+                Ok(result.err().or(match second {
+                    Ok(warning) => warning,
+                    Err(error) => Some(format!("Could not load built-in presets: {error}")),
+                }))
+            } else if stock_duplicate && result.is_ok() {
+                // Duplicate commits once. A failed inventory refresh is not
+                // a failed write and must not invite resubmitting the copy.
+                let readback = match ask(service, FileRequest::LibraryCustomPresets).await {
+                    Ok(FileReply::LibraryCustomPresets(entries)) => {
+                        panel.install_inventory(entries).map_err(str::to_owned)
+                    }
+                    Ok(_) => Err("The player did not return its custom presets.".into()),
+                    Err(error) => Err(error),
+                };
+                loaded_custom = readback.is_ok();
+                Ok(readback
+                    .err()
+                    .map(|error| {
+                        format!("Copied the preset, but could not reload custom presets: {error}")
+                    })
+                    .or(result.ok().flatten()))
+            } else {
+                result
+            };
             if let Some(manager) = weak.upgrade() {
                 manager.busy.set(false);
+                if loaded_custom {
+                    manager.custom_loaded.set(true);
+                }
                 match &result {
-                    Ok(entries) => {
-                        manager.status.set_label("");
-                        manager.set_inventory(entries.clone(), preferred);
+                    Ok(warning) => {
+                        manager
+                            .status
+                            .set_label(warning.as_deref().unwrap_or_default());
+                        manager.rebuild(preferred);
                     }
                     Err(error) => {
                         manager.status.set_label(error);
@@ -216,12 +395,37 @@ impl Manager {
                             window.close();
                         }
                     }
-                    Err(error) => {
-                        draft.status.set_label(&error);
-                    }
+                    Err(error) => draft.status.set_label(&error),
                 }
             }
         });
+    }
+
+    fn stock_edit(self: &Rc<Self>, edit: LibraryStockEdit, preferred: Preferred) {
+        if let Some(catalog) = self.catalog() {
+            self.request(
+                FileRequest::LibraryStockEdit {
+                    expected_revision: catalog.revision,
+                    edit,
+                },
+                preferred,
+                None,
+            );
+        }
+    }
+
+    fn move_stock(self: &Rc<Self>, delta: isize) {
+        let (Some(ManagedPreset::Stock(row)), Some(catalog)) = (self.selected(), self.catalog())
+        else {
+            return;
+        };
+        let Some(rows) = stock::reorder(&catalog, row.view, delta) else {
+            return;
+        };
+        self.stock_edit(
+            LibraryStockEdit::Reorder { rows },
+            Preferred::View(row.view),
+        );
     }
 
     fn show_draft(self: &Rc<Self>, mode: EditMode) {
@@ -232,18 +436,33 @@ impl Manager {
         }
     }
 
-    fn confirm(self: &Rc<Self>, edit: LibraryCustomEdit, message: &str, detail: &str) {
+    fn confirm(self: &Rc<Self>, request: FileRequest, message: &str, detail: &str) {
         let Some(owner) = self.window.upgrade() else {
             return;
         };
         if self.busy.get() {
             return;
         }
+        let action = match &request {
+            FileRequest::LibraryStockEdit {
+                edit: LibraryStockEdit::RestoreDefault { .. },
+                ..
+            } => "Restore",
+            FileRequest::LibraryStockEdit {
+                edit: LibraryStockEdit::Remove { .. },
+                ..
+            } => "Hide",
+            FileRequest::LibraryStockEdit {
+                edit: LibraryStockEdit::ResetAll,
+                ..
+            } => "Reset",
+            _ => "Remove",
+        };
         let dialog = gtk::AlertDialog::builder()
             .modal(true)
             .message(message)
             .detail(detail)
-            .buttons(["Cancel", "Remove"])
+            .buttons(["Cancel", action])
             .cancel_button(0)
             .default_button(0)
             .build();
@@ -251,11 +470,7 @@ impl Manager {
         glib::MainContext::default().spawn_local(async move {
             if dialog.choose_future(Some(&owner)).await == Ok(1) {
                 if let Some(manager) = manager.upgrade() {
-                    manager.request(
-                        FileRequest::LibraryCustomEdit(edit),
-                        Preferred::Current,
-                        None,
-                    );
+                    manager.request(request, Preferred::Current, None);
                 }
             }
         });
@@ -294,14 +509,14 @@ pub(super) fn manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> gtk:
 fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Window, Rc<Manager>) {
     let window = editor_window(owner, "Edit Library Query Presets");
     let body = crate::preferences::page();
-    body.append(&heading("Custom tree presets"));
+    body.append(&heading("Library Query Presets"));
     body.append(&note(
-        "Built-in views are available in the library and cannot be edited here. Custom presets group the library using ordered Title Formatting expressions.",
+        "Edit built-in or custom query presets. Removing a built-in hides it; restore its default to show it again. Saved order here affects the built-in choices in the library.",
     ));
     let picker = gtk::DropDown::from_strings(&[]);
     picker.set_widget_name("library-custom-inventory");
     let grid = gtk::Grid::builder().column_spacing(12).build();
-    row(&grid, 0, "Custom preset", &picker);
+    row(&grid, 0, "Query preset", &picker);
     body.append(&grid);
     let layout = note("");
     layout.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -317,6 +532,14 @@ fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Win
     .map(gtk::Button::with_label);
     let [add, edit, copy, remove, reset, reload] = &buttons;
     body.append(&toolbar(&[add, edit, copy, remove, reset, reload]));
+    let [up, down, restore_stock, reset_stock] = [
+        "Move Built-in Up",
+        "Move Built-in Down",
+        "Restore Selected Default…",
+        "Reset Built-ins…",
+    ]
+    .map(gtk::Button::with_label);
+    body.append(&toolbar(&[&up, &down, &restore_stock, &reset_stock]));
     let status = note("");
     status.set_selectable(true);
     body.append(&status);
@@ -347,10 +570,14 @@ fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Win
         copy: copy.clone(),
         remove: remove.clone(),
         reset: reset.clone(),
+        reset_stock: reset_stock.clone(),
+        restore_stock: restore_stock.clone(),
+        up: up.clone(),
+        down: down.clone(),
         reload: reload.clone(),
         use_preset: use_preset.clone(),
-        inventory: RefCell::default(),
-        loaded: Cell::new(false),
+        entries: RefCell::default(),
+        custom_loaded: Cell::new(false),
         busy: Cell::new(false),
     });
     let weak = Rc::downgrade(&state);
@@ -365,53 +592,126 @@ fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Win
             state.show_draft(EditMode::Add);
         }
     });
-    for (button, mode) in [
-        (
-            edit,
-            EditMode::Replace as fn(LibraryCustomPreset) -> EditMode,
-        ),
-        (copy, EditMode::Copy),
-    ] {
+    for (button, copying) in [(edit, false), (copy, true)] {
         let weak = Rc::downgrade(&state);
         button.connect_clicked(move |_| {
-            if let Some(state) = weak.upgrade() {
-                if let Some(preset) = state.selected() {
-                    state.show_draft(mode(preset));
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let mode = match state.selected() {
+                Some(ManagedPreset::Stock(row)) => {
+                    let Some(catalog) = state.catalog() else {
+                        return;
+                    };
+                    if copying {
+                        EditMode::CopyStock(row, catalog.revision)
+                    } else {
+                        EditMode::ReplaceStock(row, catalog.revision)
+                    }
                 }
-            }
+                Some(ManagedPreset::Custom(row)) if copying => EditMode::Copy(row),
+                Some(ManagedPreset::Custom(row)) => EditMode::Replace(row),
+                None => return,
+            };
+            state.show_draft(mode);
         });
     }
     let weak = Rc::downgrade(&state);
     remove.connect_clicked(move |_| {
-        if let Some(state) = weak.upgrade() {
-            if let Some(preset) = state.selected() {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        match state.selected() {
+            Some(ManagedPreset::Stock(row)) => {
+                let Some(catalog) = state.catalog() else {
+                    return;
+                };
                 state.confirm(
-                    LibraryCustomEdit::Remove {
-                        id: preset.id,
-                        generation: preset.generation,
+                    FileRequest::LibraryStockEdit {
+                        expected_revision: catalog.revision,
+                        edit: LibraryStockEdit::Remove {
+                            view: row.view,
+                            generation: row.generation,
+                        },
                     },
-                    "Remove this query preset?",
-                    &format!("Remove “{}”. Music files will not be changed.", preset.name),
+                    "Hide this built-in query preset?",
+                    &format!(
+                        "Hide “{}” from the library choices. Restore its default to show it again.",
+                        row.name
+                    ),
                 );
             }
+            Some(ManagedPreset::Custom(row)) => state.confirm(
+                FileRequest::LibraryCustomEdit(LibraryCustomEdit::Remove {
+                    id: row.id,
+                    generation: row.generation,
+                }),
+                "Remove this query preset?",
+                &format!("Remove “{}”. Music files will not be changed.", row.name),
+            ),
+            None => {}
         }
     });
     let weak = Rc::downgrade(&state);
     reset.connect_clicked(move |_| {
-        if let Some(state) = weak.upgrade() {
-            let expected = state
-                .inventory
-                .borrow()
-                .iter()
-                .map(|preset| (preset.id, preset.generation))
-                .collect();
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let Some(panel) = state.panel.upgrade() else {
+            return;
+        };
+        let expected = panel
+            .inventory
+            .borrow()
+            .iter()
+            .map(|preset| (preset.id, preset.generation))
+            .collect();
+        state.confirm(
+            FileRequest::LibraryCustomEdit(LibraryCustomEdit::Reset { expected }),
+            "Remove all custom query presets?",
+            "Built-in views and music files will not be changed.",
+        );
+    });
+    let weak = Rc::downgrade(&state);
+    reset_stock.connect_clicked(move |_| {
+        let Some(state) = weak.upgrade() else { return; };
+        if let Some(catalog) = state.catalog() {
             state.confirm(
-                LibraryCustomEdit::Reset { expected },
-                "Remove all custom query presets?",
-                "Built-in views and music files will not be changed.",
+                FileRequest::LibraryStockEdit { expected_revision: catalog.revision, edit: LibraryStockEdit::ResetAll },
+                "Reset all built-in query presets?",
+                "Restore original built-in names, expressions, visibility and order. Custom presets are not removed.",
             );
         }
     });
+    let weak = Rc::downgrade(&state);
+    restore_stock.connect_clicked(move |_| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        if let (Some(ManagedPreset::Stock(row)), Some(catalog)) =
+            (state.selected(), state.catalog())
+        {
+            state.confirm(
+                FileRequest::LibraryStockEdit {
+                    expected_revision: catalog.revision,
+                    edit: LibraryStockEdit::RestoreDefault {
+                        view: row.view,
+                        generation: row.generation,
+                    },
+                },
+                "Restore the selected built-in default?",
+                "Restore the shipped recipe matching its name and show this view again.",
+            );
+        }
+    });
+    for (button, delta) in [(&up, -1), (&down, 1)] {
+        let weak = Rc::downgrade(&state);
+        button.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.move_stock(delta);
+            }
+        });
+    }
     let weak = Rc::downgrade(&state);
     reload.connect_clicked(move |_| {
         if let Some(state) = weak.upgrade() {
@@ -424,11 +724,19 @@ fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Win
             return;
         };
         if let (Some(panel), Some(preset)) = (state.panel.upgrade(), state.selected()) {
-            let mode = LibraryViewPreset::Custom(preset.id);
-            if panel.custom_shape(mode) != Some((preset.generation, preset.expressions.len())) {
-                state
-                    .status
-                    .set_label("The preset changed. Reload presets before using it.");
+            let mode = preset.view();
+            let current = match &preset {
+                ManagedPreset::Stock(row) => panel
+                    .stock_scope(mode)
+                    .is_some_and(|scope| scope.generation == row.generation),
+                ManagedPreset::Custom(row) => {
+                    panel.custom_shape(mode) == Some((row.generation, row.expressions.len()))
+                }
+            };
+            if !current || !preset.can_use() {
+                state.status.set_label(
+                    "The preset changed or is unavailable. Reload presets before using it.",
+                );
                 return;
             }
             panel.use_preset(mode, false);
@@ -462,6 +770,14 @@ enum EditMode {
     Add,
     Replace(LibraryCustomPreset),
     Copy(LibraryCustomPreset),
+    ReplaceStock(LibraryStockPreset, u64),
+    CopyStock(LibraryStockPreset, u64),
+}
+
+impl EditMode {
+    fn copies(&self) -> bool {
+        matches!(self, Self::Copy(_) | Self::CopyStock(..))
+    }
 }
 
 struct Level {
@@ -531,38 +847,80 @@ impl Draft {
             return;
         }
         let name = self.name.text().to_string();
-        if !valid_name(&name) {
-            self.status.set_label("Choose a nonempty name up to 256 bytes, without outer spaces or control characters. Built-in names are reserved.");
+        let is_stock_edit = matches!(&self.mode, EditMode::ReplaceStock(..));
+        if !(if is_stock_edit {
+            stock::valid_stock_name(&name)
+        } else {
+            valid_name(&name)
+        }) {
+            let problem = if is_stock_edit {
+                "Choose a nonempty name up to 256 bytes, without outer spaces or control characters."
+            } else {
+                "Choose a nonempty name up to 256 bytes, without outer spaces or control characters. Built-in names are reserved."
+            };
+            self.status.set_label(problem);
             self.name.grab_focus();
             return;
         }
         let expressions = self.expressions();
-        if !matches!(&self.mode, EditMode::Copy(_)) && !valid_levels(&expressions) {
-            self.status.set_label("Enter 1–8 nonempty Title Formatting levels. Each may contain up to 4096 bytes; %folder_tree% is reserved.");
-            return;
+        if !self.mode.copies() && !valid_levels(&expressions) {
+            match &self.mode {
+                EditMode::ReplaceStock(row, _) if expressions == row.expressions => {}
+                EditMode::ReplaceStock(..) if stock::has_folder_tree(&expressions) => {
+                    self.status.set_label("Editing the special folder hierarchy or its sort is unavailable. Keep the existing expressions to rename this view, or replace them with ordinary Title Formatting.");
+                    return;
+                }
+                _ => {
+                    self.status.set_label("Enter 1–8 nonempty Title Formatting levels. Each may contain up to 4096 bytes; %folder_tree% is reserved.");
+                    return;
+                }
+            }
         }
-        let (edit, preferred) = match &self.mode {
+        let (request, preferred) = match &self.mode {
             EditMode::Add => (
-                LibraryCustomEdit::Add {
+                FileRequest::LibraryCustomEdit(LibraryCustomEdit::Add {
                     name: name.clone(),
                     expressions,
-                },
+                }),
                 Preferred::Name(name),
             ),
             EditMode::Replace(preset) => (
-                LibraryCustomEdit::Replace {
+                FileRequest::LibraryCustomEdit(LibraryCustomEdit::Replace {
                     id: preset.id,
                     generation: preset.generation,
                     name,
                     expressions,
-                },
-                Preferred::Id(preset.id),
+                }),
+                Preferred::View(LibraryViewPreset::Custom(preset.id)),
             ),
             EditMode::Copy(preset) => (
-                LibraryCustomEdit::Copy {
+                FileRequest::LibraryCustomEdit(LibraryCustomEdit::Copy {
                     id: preset.id,
                     generation: preset.generation,
                     name: name.clone(),
+                }),
+                Preferred::Name(name),
+            ),
+            EditMode::ReplaceStock(row, expected_revision) => (
+                FileRequest::LibraryStockEdit {
+                    expected_revision: *expected_revision,
+                    edit: LibraryStockEdit::Replace {
+                        view: row.view,
+                        generation: row.generation,
+                        name,
+                        expressions,
+                    },
+                },
+                Preferred::View(row.view),
+            ),
+            EditMode::CopyStock(row, expected_revision) => (
+                FileRequest::LibraryStockEdit {
+                    expected_revision: *expected_revision,
+                    edit: LibraryStockEdit::Duplicate {
+                        view: row.view,
+                        generation: row.generation,
+                        name: name.clone(),
+                    },
                 },
                 Preferred::Name(name),
             ),
@@ -570,7 +928,7 @@ impl Draft {
         if let Some(manager) = self.manager.upgrade().filter(|manager| !manager.busy.get()) {
             self.set_busy(true);
             self.status.set_label("Saving…");
-            manager.request(FileRequest::LibraryCustomEdit(edit), preferred, Some(self));
+            manager.request(request, preferred, Some(self));
         }
     }
 }
@@ -580,6 +938,8 @@ fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Wi
         EditMode::Add => "Add Query Preset",
         EditMode::Replace(_) => "Edit Query Preset",
         EditMode::Copy(_) => "Copy Query Preset",
+        EditMode::ReplaceStock(..) => "Edit Built-in Query Preset",
+        EditMode::CopyStock(..) => "Duplicate Built-in Query Preset",
     };
     let window = editor_window(owner, title);
     let body = crate::preferences::page();
@@ -588,7 +948,7 @@ fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Wi
     name.set_widget_name("library-custom-name");
     row(&grid, 0, "Preset name", &name);
     body.append(&grid);
-    let copy = matches!(&mode, EditMode::Copy(_));
+    let copy = mode.copies();
     let add_level = gtk::Button::with_label("Add Grouping Level");
     let mut levels = Vec::new();
     if !copy {
@@ -668,8 +1028,17 @@ fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Wi
             editor.name.set_text(&preset.name);
             editor.set_levels(&preset.expressions);
         }
-        EditMode::Copy(preset) => {
-            let suggested = format!("Copy of {}", preset.name);
+        EditMode::ReplaceStock(row, _) => {
+            editor.name.set_text(&row.name);
+            editor.set_levels(&row.expressions);
+        }
+        mode => {
+            let name = match mode {
+                EditMode::Copy(row) => &row.name,
+                EditMode::CopyStock(row, _) => &row.name,
+                _ => unreachable!("copy mode"),
+            };
+            let suggested = format!("Copy of {name}");
             if suggested.len() <= NAME_BYTES {
                 editor.name.set_text(&suggested);
             }
@@ -819,6 +1188,29 @@ mod tests {
         struct Probe {
             presets: Mutex<Vec<LibraryCustomPreset>>,
             edits: Mutex<Vec<LibraryCustomEdit>>,
+            stock: Mutex<Option<LibraryStockCatalog>>,
+            stock_edits: Mutex<Vec<(u64, LibraryStockEdit)>>,
+        }
+
+        fn stock_fixture() -> LibraryStockCatalog {
+            LibraryStockCatalog {
+                revision: 1,
+                rows: super::super::PRESETS
+                    .iter()
+                    .map(|&(name, view)| LibraryStockPreset {
+                        view,
+                        generation: 1,
+                        name: name.into(),
+                        expressions: if view == LibraryViewPreset::Folders {
+                            vec!["%folder_tree%".into(), "%title%".into()]
+                        } else {
+                            vec!["%album%".into(), "%title%".into()]
+                        },
+                        visible: true,
+                        tree: crate::files::LibraryStockTree::Native(view),
+                    })
+                    .collect(),
+            }
         }
 
         impl FileControl for Probe {
@@ -827,6 +1219,47 @@ mod tests {
                     FileRequest::LibraryCustomPresets => Ok(FileReply::LibraryCustomPresets(
                         self.presets.lock().unwrap().clone(),
                     )),
+                    FileRequest::LibraryStockCatalog => Ok(FileReply::LibraryStockCatalog(
+                        self.stock
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(stock_fixture)
+                            .clone(),
+                    )),
+                    FileRequest::LibraryStockEdit {
+                        expected_revision,
+                        edit,
+                    } => {
+                        self.stock_edits
+                            .lock()
+                            .unwrap()
+                            .push((expected_revision, edit.clone()));
+                        let LibraryStockEdit::Replace {
+                            view,
+                            generation,
+                            name,
+                            expressions,
+                        } = edit
+                        else {
+                            return Err("Unexpected stock edit".into());
+                        };
+                        let mut stock = self.stock.lock().unwrap();
+                        let catalog = stock.as_mut().unwrap();
+                        if expected_revision != catalog.revision {
+                            return Err("Stock catalog changed; reload.".into());
+                        }
+                        let row = catalog
+                            .rows
+                            .iter_mut()
+                            .find(|row| row.view == view && row.generation == generation)
+                            .ok_or("Stock row changed; reload.")?;
+                        row.generation += 1;
+                        row.name = name;
+                        row.expressions = expressions;
+                        row.tree = crate::files::LibraryStockTree::TitleFormat;
+                        catalog.revision += 1;
+                        Ok(FileReply::LibraryStockCatalog(catalog.clone()))
+                    }
                     FileRequest::LibraryCustomEdit(edit) => {
                         self.edits.lock().unwrap().push(edit.clone());
                         if let LibraryCustomEdit::Add { name, expressions } = edit {
@@ -867,6 +1300,7 @@ mod tests {
             albums: false,
             preset: Cell::new(LibraryViewPreset::Folders),
             inventory: RefCell::default(),
+            stock_catalog: RefCell::default(),
             preset_controls: None,
             preset_editor: glib::WeakRef::new(),
             saving_preset: Cell::new(false),
@@ -886,7 +1320,45 @@ mod tests {
         let (manager_window, manager) = build_manager(&owner, &panel);
         manager_window.present();
         wait(|| manager.add.is_sensitive());
-        assert!(!manager.edit.is_sensitive());
+        assert!(manager.edit.is_sensitive(), "a shipped preset is selected");
+        assert!(
+            !manager.copy.is_sensitive(),
+            "stock Folders cannot be copied yet"
+        );
+        let Some(ManagedPreset::Stock(folders)) = manager.selected() else {
+            panic!("expected the built-in Folders slot");
+        };
+        let (stock_window, editor) = draft(
+            &manager_window,
+            &manager,
+            EditMode::ReplaceStock(folders, 1),
+        );
+        stock_window.present();
+        editor.name.set_text("Genres in Folders slot");
+        editor.levels[0].entry.set_text("%genre%");
+        editor.save.emit_clicked();
+        wait(|| !editor.busy.get());
+        assert_eq!(
+            probe.stock_edits.lock().unwrap().as_slice(),
+            &[(
+                1,
+                LibraryStockEdit::Replace {
+                    view: LibraryViewPreset::Folders,
+                    generation: 1,
+                    name: "Genres in Folders slot".into(),
+                    expressions: ["%genre%".into(), "%title%".into()].to_vec(),
+                }
+            )]
+        );
+        assert_eq!(panel.query_shape(LibraryViewPreset::Folders), Some((2, 2)));
+        assert!(!panel.uses_folders());
+        assert_eq!(
+            panel
+                .stock_scope(LibraryViewPreset::Folders)
+                .unwrap()
+                .generation,
+            2
+        );
         let (add_window, editor) = draft(&manager_window, &manager, EditMode::Add);
         add_window.present();
         editor.save.emit_clicked();
@@ -906,7 +1378,9 @@ mod tests {
                     .to_vec(),
             }]
         );
-        let old = manager.selected().unwrap();
+        let Some(ManagedPreset::Custom(old)) = manager.selected() else {
+            panic!("the new custom preset was not selected");
+        };
         let (replace_window, editor) =
             draft(&manager_window, &manager, EditMode::Replace(old.clone()));
         replace_window.present();
@@ -914,7 +1388,7 @@ mod tests {
         editor.save.emit_clicked();
         wait(|| !editor.busy.get());
         assert!(editor.status.label().contains("Preset changed"));
-        assert_eq!(manager.selected().as_ref(), Some(&old));
+        assert_eq!(manager.selected(), Some(ManagedPreset::Custom(old.clone())));
         assert_eq!(
             panel.inventory.borrow().as_slice(),
             std::slice::from_ref(&old)

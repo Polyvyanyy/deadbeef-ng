@@ -1,6 +1,7 @@
 use crate::files::{
     ask, FileControl, FileReply, FileRequest, LibraryCustomPreset, LibraryFolderTrack,
     LibraryGroup, LibraryGroupKey, LibraryPresetKey, LibraryPresetNode, LibrarySelection,
+    LibraryStockCatalog, LibraryStockPreset, LibraryStockScope, LibraryStockTree,
     LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
@@ -13,6 +14,7 @@ use std::{
 };
 
 mod custom;
+mod stock;
 
 const PAGE: usize = 512;
 
@@ -80,6 +82,7 @@ fn group_label(group: &LibraryGroup) -> String {
         LibraryGroupKey::Folder { path, .. } | LibraryGroupKey::FolderTrack { path, .. } => {
             format!("{} ({})", path.display(), group.track_count)
         }
+        LibraryGroupKey::Stock { .. } => "Library preset".into(),
         LibraryGroupKey::Preset { node, .. } => match node {
             LibraryPresetKey::Category(Some(value)) => value.clone(),
             LibraryPresetKey::Album {
@@ -241,6 +244,7 @@ impl FolderBranch {
 #[derive(Clone)]
 struct FolderQuery {
     panel: Weak<Panel>,
+    scope: Option<LibraryStockScope>,
     generation: u64,
     revision: u64,
     filter: String,
@@ -250,7 +254,8 @@ impl FolderQuery {
     fn current(&self) -> Option<Rc<Panel>> {
         self.panel.upgrade().filter(|panel| {
             !panel.albums
-                && panel.preset.get() == LibraryViewPreset::Folders
+                && panel.uses_folders()
+                && panel.stock_scope(panel.preset.get()) == self.scope
                 && panel.generation.get() == self.generation
                 && panel.rendered_revision.get() == Some(self.revision)
                 && panel
@@ -270,12 +275,28 @@ impl FolderQuery {
         };
         branch.page.set(loading);
         branch.tail(Some(FolderRow::Message("Loading…")));
-        let request = FileRequest::LibraryFolderTracks {
-            root: folder.data.root.clone(),
-            path: folder.data.scope.clone(),
-            filter: self.filter.clone(),
-            revision: self.revision,
-            offset: loading.offset() as usize,
+        let root = folder.data.root.clone();
+        let path = folder.data.scope.clone();
+        let filter = self.filter.clone();
+        let revision = self.revision;
+        let offset = loading.offset() as usize;
+        let request = if let Some(scope) = self.scope {
+            FileRequest::LibraryStockFolderTracks {
+                scope,
+                root,
+                path,
+                filter,
+                revision,
+                offset,
+            }
+        } else {
+            FileRequest::LibraryFolderTracks {
+                root,
+                path,
+                filter,
+                revision,
+                offset,
+            }
         };
         let service = panel.service.clone();
         let query = self.clone();
@@ -677,6 +698,8 @@ struct PresetTree {
     service: Arc<dyn FileControl>,
     generation: u64,
     view: LibraryViewPreset,
+    native_view: LibraryViewPreset,
+    scope: Option<LibraryStockScope>,
     custom_shape: Option<(u64, usize)>,
     filter: String,
     revision: Cell<Option<u64>>,
@@ -690,7 +713,7 @@ fn row_item(row: Option<glib::Object>) -> Option<glib::BoxedAnyObject> {
 
 impl PresetTree {
     fn page_size(&self) -> usize {
-        if matches!(self.view, LibraryViewPreset::Custom(_)) {
+        if self.custom_shape.is_some() {
             custom::PAGE
         } else {
             PAGE
@@ -698,12 +721,10 @@ impl PresetTree {
     }
 
     fn accepts(&self, parent: Option<&LibraryPresetKey>, node: &LibraryPresetNode) -> bool {
-        if matches!(self.view, LibraryViewPreset::Custom(_)) {
-            self.custom_shape.is_some_and(|(generation, levels)| {
-                custom::child_of(generation, levels, parent, node)
-            })
+        if let Some((generation, levels)) = self.custom_shape {
+            custom::child_of(generation, levels, parent, node)
         } else {
-            child_of(self.view, parent, node)
+            child_of(self.native_view, parent, node)
         }
     }
 
@@ -711,6 +732,7 @@ impl PresetTree {
         self.panel.upgrade().filter(|panel| {
             panel.generation.get() == self.generation
                 && panel.preset.get() == self.view
+                && panel.stock_scope(self.view) == self.scope
                 && panel
                     .search
                     .upgrade()
@@ -728,12 +750,25 @@ impl PresetTree {
         let service = self.service.clone();
         let branch = branch.clone();
         let expected = self.revision.get();
-        let request = FileRequest::LibraryPresetChildren {
-            view: self.view,
-            filter: self.filter.clone(),
-            parent: branch.parent.clone(),
-            revision: expected,
-            offset: branch.loaded.get() as usize,
+        let filter = self.filter.clone();
+        let parent = branch.parent.clone();
+        let offset = branch.loaded.get() as usize;
+        let request = if let Some(scope) = self.scope {
+            FileRequest::LibraryStockChildren {
+                scope,
+                filter,
+                parent,
+                revision: expected,
+                offset,
+            }
+        } else {
+            FileRequest::LibraryPresetChildren {
+                view: self.view,
+                filter,
+                parent,
+                revision: expected,
+                offset,
+            }
         };
         glib::MainContext::default().spawn_local(async move {
             let result = ask(service, request).await;
@@ -810,7 +845,9 @@ impl PresetTree {
             service: panel.service.clone(),
             generation,
             view: panel.preset.get(),
-            custom_shape: panel.custom_shape(panel.preset.get()),
+            native_view: panel.native_view(panel.preset.get()),
+            scope: panel.stock_scope(panel.preset.get()),
+            custom_shape: panel.query_shape(panel.preset.get()),
             filter,
             revision: Cell::new(None),
         });
@@ -959,6 +996,7 @@ struct Panel {
     albums: bool,
     preset: Cell<LibraryViewPreset>,
     inventory: RefCell<Vec<LibraryCustomPreset>>,
+    stock_catalog: RefCell<Option<LibraryStockCatalog>>,
     preset_controls: Option<PresetControls>,
     preset_editor: glib::WeakRef<gtk::Window>,
     saving_preset: Cell<bool>,
@@ -1016,6 +1054,19 @@ impl Panel {
         {
             return;
         }
+        let scope = if self.albums {
+            None
+        } else {
+            self.stock_scope(self.preset.get())
+        };
+        let key = if let Some(scope) = scope {
+            LibraryGroupKey::Stock {
+                scope,
+                node: Box::new(key),
+            }
+        } else {
+            key
+        };
         let selection = LibrarySelection {
             revision,
             filter: filter.to_owned(),
@@ -1087,20 +1138,97 @@ impl Panel {
             .map(|preset| (preset.generation, preset.expressions.len()))
     }
 
-    fn displayed_mode(&self, index: u32) -> Option<LibraryViewPreset> {
-        let index = index as usize;
-        if let Some(&(_, mode)) = PRESETS.get(index) {
-            return Some(mode);
-        }
-        self.inventory
+    fn stock_row(&self, view: LibraryViewPreset) -> Option<LibraryStockPreset> {
+        self.stock_catalog
             .borrow()
-            .get(index.checked_sub(PRESETS.len())?)
-            .map(|preset| LibraryViewPreset::Custom(preset.id))
+            .as_ref()?
+            .rows
+            .iter()
+            .find(|entry| entry.view == view)
+            .cloned()
+    }
+
+    fn stock_scope(&self, view: LibraryViewPreset) -> Option<LibraryStockScope> {
+        self.stock_row(view)
+            .filter(stock::can_browse)
+            .map(|row| LibraryStockScope {
+                view,
+                generation: row.generation,
+            })
+    }
+
+    fn native_view(&self, view: LibraryViewPreset) -> LibraryViewPreset {
+        match self.stock_row(view).map(|row| row.tree) {
+            Some(LibraryStockTree::Native(source)) => source,
+            _ => view,
+        }
+    }
+
+    fn uses_folders(&self) -> bool {
+        let view = self.preset.get();
+        match self.stock_row(view) {
+            Some(row) => {
+                row.visible && row.tree == LibraryStockTree::Native(LibraryViewPreset::Folders)
+            }
+            None => view == LibraryViewPreset::Folders,
+        }
+    }
+
+    fn query_shape(&self, view: LibraryViewPreset) -> Option<(u64, usize)> {
+        self.custom_shape(view).or_else(|| {
+            let row = self.stock_row(view)?;
+            (row.tree == LibraryStockTree::TitleFormat)
+                .then_some((row.generation, row.expressions.len()))
+        })
+    }
+
+    fn view_choices(&self) -> Vec<(LibraryViewPreset, String)> {
+        let mut choices: Vec<_> = match self.stock_catalog.borrow().as_ref() {
+            Some(catalog) => catalog
+                .rows
+                .iter()
+                .filter(|row| stock::can_browse(row))
+                .map(|row| (row.view, row.name.clone()))
+                .collect(),
+            None => PRESETS
+                .iter()
+                .map(|&(name, view)| (view, name.into()))
+                .collect(),
+        };
+        choices.extend(
+            self.inventory
+                .borrow()
+                .iter()
+                .map(|preset| (LibraryViewPreset::Custom(preset.id), preset.name.clone())),
+        );
+        choices
+    }
+
+    fn available(&self, view: LibraryViewPreset) -> bool {
+        self.view_choices()
+            .iter()
+            .any(|&(candidate, _)| view == candidate)
+    }
+
+    fn fallback(&self) -> Option<LibraryViewPreset> {
+        let choices = self.view_choices();
+        if choices
+            .iter()
+            .any(|&(view, _)| view == LibraryViewPreset::Folders)
+        {
+            Some(LibraryViewPreset::Folders)
+        } else {
+            choices.first().map(|&(view, _)| view)
+        }
+    }
+
+    fn displayed_mode(&self, index: u32) -> Option<LibraryViewPreset> {
+        self.view_choices().get(index as usize).map(|entry| entry.0)
     }
 
     fn update_preset_pager(&self) {
         if let Some(controls) = &self.preset_controls {
-            let show = self.preset.get() == LibraryViewPreset::Folders;
+            let show = self.uses_folders();
             for button in [controls.previous.upgrade(), controls.next.upgrade()]
                 .into_iter()
                 .flatten()
@@ -1118,25 +1246,81 @@ impl Panel {
         else {
             return;
         };
-        let inventory = self.inventory.borrow();
+        let choices = self.view_choices();
         let current = self.preset.get();
-        let index = match current {
-            LibraryViewPreset::Custom(id) => inventory
-                .iter()
-                .position(|preset| preset.id == id)
-                .map(|index| PRESETS.len() + index),
-            _ => PRESETS.iter().position(|&(_, mode)| mode == current),
-        };
+        let index = choices.iter().position(|&(view, _)| view == current);
         self.restoring_preset.set(true);
         if rebuild {
-            let labels = gtk::StringList::new(&PRESETS.map(|(name, _)| name));
-            for preset in inventory.iter() {
-                labels.append(&preset.name);
+            let labels = gtk::StringList::new(&[]);
+            for (_, name) in choices {
+                labels.append(&name);
             }
             picker.set_model(Some(&labels));
         }
-        picker.set_selected(index.unwrap_or(0) as u32);
+        picker.set_selected(index.map_or(gtk::INVALID_LIST_POSITION, |index| index as u32));
         self.restoring_preset.set(false);
+    }
+
+    /// Install just the confirmed catalog. If the selected slot was removed,
+    /// ask App for the transaction's replacement instead of guessing a view.
+    async fn install_stock(
+        self: &Rc<Self>,
+        catalog: LibraryStockCatalog,
+    ) -> Result<Option<String>, String> {
+        if !stock::valid_catalog(&catalog) {
+            return Err("The player did not return a valid built-in preset catalog.".into());
+        }
+        let superseded = || {
+            self.stock_catalog
+                .borrow()
+                .as_ref()
+                .is_some_and(|old| catalog.revision < old.revision)
+        };
+        if superseded() {
+            return Err(
+                "The built-in preset catalog changed while updating the library view.".into(),
+            );
+        }
+        let active = self.preset.get();
+        let before = self.stock_row(active);
+        let now_hidden = !matches!(active, LibraryViewPreset::Custom(_))
+            && !catalog
+                .rows
+                .iter()
+                .any(|row| row.view == active && stock::can_browse(row));
+        let restored = if now_hidden {
+            Some(ask(self.service.clone(), FileRequest::LibraryPresetViewLoad).await)
+        } else {
+            None
+        };
+        if superseded() {
+            return Err(
+                "The built-in preset catalog changed while updating the library view.".into(),
+            );
+        }
+        self.stock_catalog.replace(Some(catalog));
+        let current = self.preset.get();
+        let mut warning = None;
+        if current == active && now_hidden {
+            if self.pending_preset.get() == Some(active) {
+                self.pending_preset.set(None);
+            }
+            match restored {
+                Some(Ok(FileReply::LibraryPresetView(view))) if self.available(view) => {
+                    self.use_preset(view, false);
+                }
+                _ => {
+                    self.refresh();
+                    warning = Some("The presets were updated, but the player's replacement view was not confirmed. Choose a visible preset or reload.".into());
+                }
+            }
+        } else if before != self.stock_row(current) {
+            self.offset.set(0);
+            self.refresh();
+        }
+        self.sync_picker(true);
+        self.update_preset_pager();
+        Ok(warning)
     }
 
     fn use_preset(self: &Rc<Self>, view: LibraryViewPreset, save: bool) {
@@ -1170,7 +1354,11 @@ impl Panel {
                 if self.pending_preset.get() == Some(active) {
                     self.pending_preset.set(None);
                 }
-                self.use_preset(LibraryViewPreset::Folders, false);
+                if let Some(view) = self.fallback() {
+                    self.use_preset(view, false);
+                } else {
+                    self.refresh();
+                }
             } else if before != after {
                 self.offset.set(0);
                 self.refresh();
@@ -1185,6 +1373,7 @@ impl Panel {
         let service = self.service.clone();
         glib::MainContext::default().spawn_local(async move {
             let inventory = ask(service.clone(), FileRequest::LibraryCustomPresets).await;
+            let stock = ask(service.clone(), FileRequest::LibraryStockCatalog).await;
             let saved = ask(service, FileRequest::LibraryPresetViewLoad).await;
             let Some(this) = weak.upgrade() else {
                 return;
@@ -1194,14 +1383,24 @@ impl Panel {
                 Ok(_) => Some("The player did not return its custom library presets.".into()),
                 Err(error) => Some(format!("Could not load custom library presets: {error}")),
             };
+            let stock_warning = match stock {
+                Ok(FileReply::LibraryStockCatalog(catalog)) => match this.install_stock(catalog).await {
+                    Ok(warning) => warning,
+                    Err(error) => Some(error),
+                },
+                Ok(_) => Some("The player did not return its built-in preset catalog.".into()),
+                Err(error) => Some(format!("Could not load built-in presets: {error}")),
+            };
             match saved {
-                Ok(FileReply::LibraryPresetView(view)) => {
-                    if matches!(view, LibraryViewPreset::Custom(_)) && this.custom_shape(view).is_none() {
-                        this.preset_notice("The saved query preset is unavailable. Showing Folders; the saved preference was not changed.");
-                    } else {
-                        this.use_preset(view, false);
-                        this.preset_notice(warning.as_deref().unwrap_or_default());
+                Ok(FileReply::LibraryPresetView(view)) if this.available(view) => {
+                    this.use_preset(view, false);
+                    this.preset_notice(warning.or(stock_warning).as_deref().unwrap_or_default());
+                }
+                Ok(FileReply::LibraryPresetView(_)) => {
+                    if !this.available(this.preset.get()) {
+                        this.refresh();
                     }
+                    this.preset_notice("The saved query preset is unavailable. Choose a visible preset; the saved preference was not changed.");
                 }
                 Ok(_) => this.preset_notice("The saved library view was not available."),
                 Err(error) => this.preset_notice(&format!("Could not restore library view: {error}")),
@@ -1257,7 +1456,16 @@ impl Panel {
             .upgrade()
             .map(|entry| entry.text().into())
             .unwrap_or_default();
-        if !self.albums && self.preset.get() != LibraryViewPreset::Folders {
+        if !self.albums && !self.available(self.preset.get()) {
+            self.rendered_revision.set(None);
+            if let Some(content) = self.content.upgrade() {
+                content.set_child(Some(&gtk::Label::new(Some(
+                    "Select an available library preset.",
+                ))));
+            }
+            return;
+        }
+        if !self.albums && !self.uses_folders() {
             self.rendered_revision.set(None);
             if let Some(content) = self.content.upgrade() {
                 let (widget, tree) = PresetTree::view(self, generation, filter);
@@ -1307,6 +1515,7 @@ impl Panel {
                                 generation,
                                 revision: page.revision,
                                 filter: filter.clone(),
+                                scope: this.stock_scope(this.preset.get()),
                             },
                         )
                     };
@@ -1413,6 +1622,7 @@ pub fn panel(
         albums,
         preset: Cell::new(LibraryViewPreset::Folders),
         inventory: RefCell::default(),
+        stock_catalog: RefCell::default(),
         preset_controls: picker
             .as_ref()
             .zip(edit_presets.as_ref())
