@@ -126,6 +126,8 @@ pub struct GtkFiles {
     artwork_gallery_read: std::sync::Mutex<()>,
     startup_output: Option<ddb_cli::Output>,
     preferences: Option<crate::preferences::Settings>,
+    #[cfg(feature = "notifications")]
+    notification_control: Option<crate::notification_policy::Control>,
     active_layout: Option<PathBuf>,
     migration: Option<crate::migration::Wizard>,
     #[cfg(feature = "sleep-inhibition")]
@@ -164,6 +166,8 @@ impl GtkFiles {
             artwork_gallery_read: std::sync::Mutex::new(()),
             startup_output: None,
             preferences: None,
+            #[cfg(feature = "notifications")]
+            notification_control: None,
             active_layout: None,
             migration: None,
             #[cfg(feature = "sleep-inhibition")]
@@ -201,6 +205,15 @@ impl GtkFiles {
 
     pub fn with_bookmarks(mut self, bookmarks: Option<crate::bookmarks::Requester>) -> Self {
         self.bookmarks = bookmarks;
+        self
+    }
+
+    #[cfg(feature = "notifications")]
+    pub(crate) fn with_notification_control(
+        mut self,
+        control: Option<crate::notification_policy::Control>,
+    ) -> Self {
+        self.notification_control = control;
         self
     }
 
@@ -956,11 +969,26 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     #[cfg(feature = "sleep-inhibition")]
                     let prevent_sleep = values.prevent_sleep_while_playing;
                     let target = p.snapshot().playhead;
+                    #[cfg(feature = "notifications")]
+                    let notification = self.notification_control.as_ref().map(|_| {
+                        crate::notification_policy::Snapshot::new(
+                            values.notifications,
+                            values.notification_templates.clone(),
+                        )
+                    });
                     let saved = prefs.save_report(
                         *values,
                         self.live_dsp.is_some()
                             && target.status == ddb_core::PlaybackStatus::Playing,
                     )?;
+                    #[cfg(feature = "notifications")]
+                    if saved.effects.notification_policy_changed {
+                        if let (Some(control), Some(prepared)) =
+                            (&self.notification_control, notification)
+                        {
+                            control.publish_after_save(prepared);
+                        }
+                    }
                     p.set_stop_after_policy(stop_after);
                     #[cfg(feature = "sleep-inhibition")]
                     if let Some(enabled) = &self.sleep_enabled {

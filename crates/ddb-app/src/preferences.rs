@@ -1365,6 +1365,8 @@ mod gtk_settings {
     #[derive(Default)]
     pub(crate) struct SaveEffects {
         immediate: Vec<&'static str>,
+        #[cfg(feature = "notifications")]
+        pub(crate) notification_policy_changed: bool,
         incoming: bool,
         resume: bool,
         next_widening: bool,
@@ -1387,6 +1389,10 @@ mod gtk_settings {
             }
             if self.incoming {
                 append("Incoming files settings apply to future opens.");
+            }
+            #[cfg(feature = "notifications")]
+            if self.notification_policy_changed {
+                append("Notification settings apply to upcoming tracks when the desktop service is available.");
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
@@ -2464,10 +2470,11 @@ mod gtk_settings {
             ) {
                 effects.restart.push("media library");
             }
-            if (before.notifications, before.notification_templates)
-                != (after.notifications, after.notification_templates)
+            #[cfg(feature = "notifications")]
             {
-                effects.restart.push("notifications");
+                effects.notification_policy_changed =
+                    (before.notifications, before.notification_templates)
+                        != (after.notifications, after.notification_templates);
             }
             // No inter-thread message on validation or disk-write failure.
             prefs.save(&self.path)?;
