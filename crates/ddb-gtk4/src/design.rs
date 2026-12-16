@@ -755,14 +755,19 @@ pub fn surface(
         let Some(view) = weak.upgrade() else {
             return;
         };
-        for target in view.search_targets.borrow().iter() {
-            if let (Some(bar), Some(entry)) = (target.bar.upgrade(), target.entry.upgrade()) {
-                if bar.is_mapped() {
-                    bar.set_search_mode(true);
-                    entry.grab_focus();
-                    break;
-                }
+        let Some(list) = view.playlist_with_focus() else {
+            return;
+        };
+        let search = view.search_targets.borrow().iter().find_map(|target| {
+            if target.list.upgrade().as_ref() != Some(&list) {
+                return None;
             }
+            Some((target.bar.upgrade()?, target.entry.upgrade()?))
+        });
+        // Release the target registry borrow before GTK dispatches focus.
+        if let Some((bar, entry)) = search.filter(|(bar, _)| bar.is_mapped()) {
+            bar.set_search_mode(true);
+            entry.grab_focus();
         }
     });
     window.add_action(&find);
