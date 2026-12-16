@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use ddb_core::{Control, TabSnapshot};
-use ddb_plugin_api::{Entry, EntryId, PlaylistId};
+use ddb_plugin_api::{Entry, PlaylistId};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -1105,7 +1105,7 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ddb_plugin_api::{Track, TrackKey, TrackRange};
+    use ddb_plugin_api::{EntryId, Track, TrackKey, TrackRange};
     use std::{
         sync::mpsc,
         time::{Duration, Instant},

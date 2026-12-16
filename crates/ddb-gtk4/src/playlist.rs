@@ -586,6 +586,8 @@ impl Projection {
         if startup.selection.is_cancelled()
             || data.source.tab != Some(target.tab)
             || startup.marks.len() > MAX_PROPERTIES_SELECTION
+            || startup.marks.len() == MAX_PROPERTIES_SELECTION
+                && !startup.marks.contains(&target.entry)
             || self.imp().primary.get().is_some()
         {
             return;
