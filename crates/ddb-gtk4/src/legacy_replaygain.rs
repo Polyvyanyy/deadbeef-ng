@@ -2,9 +2,9 @@
 use super::{format_gain, note, valid_review};
 use crate::files::{
     ask, FileControl, FileReply, FileRequest, LegacyReplayGainReview, LegacyReplayGainRow,
-    LegacyReplayGainScope, TrackGainBatchMode, TrackGainBatchOutcome,
+    LegacyReplayGainScope, TrackGainBatchMode, TrackGainBatchOutcome, MAX_LEGACY_REPLAYGAIN_ROWS,
 };
-use ddb_core::{replaygain_write::MAX_FLAC_REPLAYGAIN_BATCH_FILES, Control, PlaybackStatus};
+use ddb_core::{Control, PlaybackStatus};
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -54,7 +54,7 @@ fn valid_receipt(scope: &LegacyReplayGainScope, review: &LegacyReplayGainReview)
     .into_iter()
     .try_fold(review.rows.len(), usize::checked_add);
     if accounted != Some(review.scanned)
-        || review.scanned > MAX_FLAC_REPLAYGAIN_BATCH_FILES
+        || review.scanned > MAX_LEGACY_REPLAYGAIN_ROWS
         || review.rows.is_empty() != review.ticket.is_none()
         || review.ticket == Some(0)
     {
@@ -107,7 +107,7 @@ impl Review {
         let remove = is_remove(&scope);
         let description = match &scope {
             LegacyReplayGainScope::UnscannedPlaylist { .. } => format!(
-                "Inspect the entire active playlist, regardless of marks or search. At most {MAX_FLAC_REPLAYGAIN_BATCH_FILES} rows. Already-present Track Gain and all Album Gain fields are kept."
+                "Inspect the entire active playlist, regardless of marks or search. At most {MAX_LEGACY_REPLAYGAIN_ROWS} rows. Already-present Track Gain and all Album Gain fields are kept."
             ),
             LegacyReplayGainScope::RemoveMarked(target) => format!(
                 "Only the {} marked rows captured from this playlist are in scope. Preview lists exact file paths and ReplayGain fields before any removal.",
@@ -378,7 +378,7 @@ impl Review {
 
     fn show_outcomes(&self, outcomes: &[TrackGainBatchOutcome]) {
         self.clear_results();
-        for row in outcomes.iter().take(MAX_FLAC_REPLAYGAIN_BATCH_FILES) {
+        for row in outcomes.iter().take(MAX_LEGACY_REPLAYGAIN_ROWS) {
             self.add_result(&row.file_name, &row.result);
         }
     }

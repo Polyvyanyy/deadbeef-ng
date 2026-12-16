@@ -881,6 +881,9 @@ pub struct TrackGainBatchTarget {
     pub tracks: Vec<TrackActionTarget>,
 }
 
+/// Maximum number of action occurrences in a checked ReplayGain review.
+pub const MAX_LEGACY_REPLAYGAIN_ROWS: usize = 256;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LegacyReplayGainScope {
     UnscannedPlaylist { tab: PlaylistId, revision: u64 },

@@ -3082,15 +3082,14 @@ impl PlaylistPane {
         selection: &Projection,
         data: &Results,
     ) -> Result<LegacyReplayGainScope, String> {
-        use crate::files::TrackGainBatchTarget;
-        use ddb_core::replaygain_write::MAX_FLAC_REPLAYGAIN_BATCH_FILES;
+        use crate::files::{TrackGainBatchTarget, MAX_LEGACY_REPLAYGAIN_ROWS};
         let (tab, revision) = data
             .source
             .tab
             .zip(data.source.revision)
             .ok_or("Wait for the active playlist selection to finish updating.")?;
-        let ids = Self::bounded_selected(selection, data, MAX_FLAC_REPLAYGAIN_BATCH_FILES)
-            .map_err(|()| format!("Mark at most {MAX_FLAC_REPLAYGAIN_BATCH_FILES} visible rows for ReplayGain removal."))?;
+        let ids = Self::bounded_selected(selection, data, MAX_LEGACY_REPLAYGAIN_ROWS)
+            .map_err(|()| format!("Mark at most {MAX_LEGACY_REPLAYGAIN_ROWS} visible rows for ReplayGain removal."))?;
         if ids.is_empty() {
             return Err("Mark at least one visible playlist row for ReplayGain removal.".into());
         }
