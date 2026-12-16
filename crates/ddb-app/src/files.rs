@@ -201,12 +201,15 @@ impl GtkFiles {
         self
     }
 
-    pub(crate) fn with_bookmarks(
+    pub fn with_bookmarks(mut self, bookmarks: Option<crate::bookmarks::Requester>) -> Self {
+        self.bookmarks = bookmarks;
+        self
+    }
+
+    pub(crate) fn with_bookmark_policy(
         mut self,
-        bookmarks: Option<crate::bookmarks::Requester>,
         policy: Option<crate::bookmarks::PolicyControl>,
     ) -> Self {
-        self.bookmarks = bookmarks;
         self.bookmark_policy = policy;
         self
     }
