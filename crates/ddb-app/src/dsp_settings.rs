@@ -218,6 +218,7 @@ mod tests {
                     profile,
                     dither: ddb_audio::DitherMode::Off,
                     pcm_rate_policy: Ok(ddb_audio::PcmRatePolicy::Original),
+                    pcm_precision_policy: Ok(ddb_audio::PcmPrecisionPolicy::default()),
                     dsp: Settings::load(prefs).prepare().with_graphic_eq(prefs),
                     bookmarks: None,
                     #[cfg(feature = "dsd")]

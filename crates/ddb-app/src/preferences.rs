@@ -1,6 +1,6 @@
 //! Resolve durable audio preferences and serve the GTK preferences window.
 use crate::{error, output_binding::OutputBinding, output_kind};
-use ddb_audio::{DsdMode, PcmRatePolicy, PlaybackOptions};
+use ddb_audio::{DsdMode, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy, PlaybackOptions};
 use ddb_cli::Output;
 use ddb_core::{
     config::Preferences,
@@ -130,6 +130,79 @@ fn store_pcm_rate_policy(prefs: &mut Preferences, policy: PcmRatePolicy) -> io::
         }
     };
     prefs.set(Some(PCM_RATE_COMPONENT), "mode", mode.into());
+    Ok(())
+}
+
+const PCM_PRECISION_COMPONENT: &str = "pcm_precision_v1";
+
+pub(crate) fn pcm_precision_policy(prefs: &Preferences) -> io::Result<PcmPrecisionPolicy> {
+    let Some(values) = prefs.components.get(PCM_PRECISION_COMPONENT) else {
+        return Ok(PcmPrecisionPolicy::default());
+    };
+    let boolean = |name| match values.get(name) {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| error(format!("Invalid PCM precision setting: {name}"))),
+        None => Ok(false),
+    };
+    let override_precision = match values.get("override") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some("s16") => Some(PcmPrecision::S16),
+            Some("s24") => Some(PcmPrecision::S24),
+            Some("s32") => Some(PcmPrecision::S32),
+            _ => return Err(error("Unsupported PCM precision override")),
+        },
+    };
+    Ok(PcmPrecisionPolicy {
+        widen_8_to_16: boolean("widen_8_to_16")?,
+        widen_16_to_24: boolean("widen_16_to_24")?,
+        override_precision,
+    })
+}
+
+#[cfg(feature = "gtk4")]
+fn store_pcm_precision_policy(prefs: &mut Preferences, policy: PcmPrecisionPolicy) {
+    prefs.components.remove(PCM_PRECISION_COMPONENT);
+    if policy == PcmPrecisionPolicy::default() {
+        return;
+    }
+    prefs.set(
+        Some(PCM_PRECISION_COMPONENT),
+        "widen_8_to_16",
+        policy.widen_8_to_16.into(),
+    );
+    prefs.set(
+        Some(PCM_PRECISION_COMPONENT),
+        "widen_16_to_24",
+        policy.widen_16_to_24.into(),
+    );
+    let name = match policy.override_precision {
+        Some(PcmPrecision::S16) => "s16",
+        Some(PcmPrecision::S24) => "s24",
+        Some(PcmPrecision::S32) => "s32",
+        None => return,
+    };
+    prefs.set(Some(PCM_PRECISION_COMPONENT), "override", name.into());
+}
+
+#[cfg(all(test, feature = "gtk4"))]
+#[test]
+fn saved_precision_preferences_round_trip_and_fail_closed_for_unsupported_override(
+) -> io::Result<()> {
+    let mut prefs = Preferences::default();
+    assert_eq!(pcm_precision_policy(&prefs)?, PcmPrecisionPolicy::default());
+    let chosen = PcmPrecisionPolicy {
+        widen_8_to_16: true,
+        widen_16_to_24: true,
+        override_precision: Some(PcmPrecision::S24),
+    };
+    store_pcm_precision_policy(&mut prefs, chosen);
+    assert_eq!(pcm_precision_policy(&prefs)?, chosen);
+    prefs.set(Some(PCM_PRECISION_COMPONENT), "override", "s8".into());
+    assert!(pcm_precision_policy(&prefs).is_err());
+    store_pcm_precision_policy(&mut prefs, PcmPrecisionPolicy::default());
+    assert_eq!(pcm_precision_policy(&prefs)?, PcmPrecisionPolicy::default());
     Ok(())
 }
 
@@ -627,11 +700,36 @@ mod gtk_settings {
         DspSettings, PcmRateSetting, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
         ReplayGainProcessingSetting, ReplayGainSourceSetting,
     };
+    use ddb_gtk4::files::{PcmPrecisionOverride, PcmPrecisionSetting};
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
     use ddb_gtk4::window_title::{TitleFormats, WindowTitleMode};
     #[cfg(feature = "alsa")]
     use std::path::Path;
     use std::path::PathBuf;
+
+    fn pcm_precision_model(policy: PcmPrecisionPolicy) -> PcmPrecisionSetting {
+        PcmPrecisionSetting {
+            widen_8_to_16: policy.widen_8_to_16,
+            widen_16_to_24: policy.widen_16_to_24,
+            override_precision: policy.override_precision.map(|value| match value {
+                PcmPrecision::S16 => PcmPrecisionOverride::S16,
+                PcmPrecision::S24 => PcmPrecisionOverride::S24,
+                PcmPrecision::S32 => PcmPrecisionOverride::S32,
+            }),
+        }
+    }
+
+    fn configured_pcm_precision(values: PcmPrecisionSetting) -> PcmPrecisionPolicy {
+        PcmPrecisionPolicy {
+            widen_8_to_16: values.widen_8_to_16,
+            widen_16_to_24: values.widen_16_to_24,
+            override_precision: values.override_precision.map(|value| match value {
+                PcmPrecisionOverride::S16 => PcmPrecision::S16,
+                PcmPrecisionOverride::S24 => PcmPrecision::S24,
+                PcmPrecisionOverride::S32 => PcmPrecision::S32,
+            }),
+        }
+    }
 
     fn pcm_rate_model(policy: PcmRatePolicy) -> PcmRateSetting {
         match policy {
@@ -862,12 +960,17 @@ mod gtk_settings {
             let pcm_rate_warning = pcm_rate.as_ref().err().map(|error| {
                 format!("{error}. Select a valid PCM rate policy and save to repair it.")
             });
+            let pcm_precision = pcm_precision_policy(&prefs);
+            let pcm_precision_warning = pcm_precision.as_ref().err().map(|error| {
+                format!("{error}. Select a supported PCM bit depth policy and save to repair it.")
+            });
             let incoming = crate::incoming::Settings::load(&prefs);
             let incoming_files_warning = incoming.as_ref().err().map(ToString::to_string);
             Ok(PreferencesSnapshot {
                 values: PreferencesValues {
                     incoming_files: incoming.unwrap_or_default().model(),
                     pcm_rate: pcm_rate_model(pcm_rate.unwrap_or(PcmRatePolicy::Original)),
+                    pcm_precision: pcm_precision_model(pcm_precision.unwrap_or_default()),
                     window_titles: window_titles(&prefs),
                     appearance: appearance_settings(&prefs),
                     backend: model(configured_output(&prefs)),
@@ -948,6 +1051,7 @@ mod gtk_settings {
                 backends,
                 current_backend: model(Some(self.current)),
                 pcm_rate_warning,
+                pcm_precision_warning,
                 incoming_files_warning,
                 dsd_pcm_fir_available: cfg!(feature = "dsd"),
                 bookmarks_available: self.bookmarks_available,
@@ -1067,6 +1171,7 @@ mod gtk_settings {
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
+            store_pcm_precision_policy(&mut prefs, configured_pcm_precision(values.pcm_precision));
             crate::incoming::Settings::from(values.incoming_files.clone()).store(&mut prefs)?;
             let alias_dop = output == Output::PipeWire
                 && dsd_mode == DsdMode::Dop

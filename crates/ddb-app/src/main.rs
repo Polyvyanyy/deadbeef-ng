@@ -310,6 +310,7 @@ fn run(
             profile: device_profile,
             dither: preferences::dither_mode(&prefs),
             pcm_rate_policy: preferences::pcm_rate_policy(&prefs),
+            pcm_precision_policy: preferences::pcm_precision_policy(&prefs),
             dsp: dsp_settings::Settings::load(&prefs)
                 .prepare()
                 .with_graphic_eq(&prefs),

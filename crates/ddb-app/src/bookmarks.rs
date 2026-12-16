@@ -543,6 +543,7 @@ mod tests {
                 profile,
                 dither: ddb_audio::DitherMode::Off,
                 pcm_rate_policy: Ok(ddb_audio::PcmRatePolicy::Original),
+                pcm_precision_policy: Ok(ddb_audio::PcmPrecisionPolicy::default()),
                 dsp: crate::dsp_settings::Settings::default().prepare(),
                 bookmarks: Some(config),
                 #[cfg(feature = "dsd")]
