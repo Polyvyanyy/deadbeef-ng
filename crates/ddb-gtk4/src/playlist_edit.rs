@@ -53,6 +53,9 @@ pub(crate) fn append_selection(parent: &gio::Menu, playlist_clipboard: bool) {
         );
         clipboard.append(Some("Paste Tracks at End"), Some("win.playlist-paste-end"));
         options.append_section(None, &clipboard);
+        let analysis = gio::Menu::new();
+        analysis.append(Some("Scan ReplayGain…"), Some("win.track-gain-batch"));
+        options.append_section(None, &analysis);
     }
     parent.append_submenu(Some("Selection"), &options);
 }
@@ -293,7 +296,15 @@ mod tests {
         append_selection(&edit, true);
         assert_eq!(edit.n_items(), 1);
         let options = edit.item_link(0, "submenu").unwrap();
-        assert_eq!(options.n_items(), 2);
+        assert_eq!(options.n_items(), 3);
+        let analysis = options.item_link(2, "section").unwrap();
+        assert_eq!(
+            analysis
+                .item_attribute_value(0, "action", Some(glib::VariantTy::STRING))
+                .unwrap()
+                .str(),
+            Some("win.track-gain-batch"),
+        );
         let edits = options.item_link(0, "section").unwrap();
         assert_eq!(edits.n_items(), 2);
         let clipboard = options.item_link(1, "section").unwrap();

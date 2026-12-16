@@ -34,6 +34,7 @@ struct View {
     bookmarks: Option<Rc<bookmarks::Actions>>,
     clipboard: Option<Rc<playlist_clipboard::Actions>>,
     abx: Option<Rc<crate::abx::Actions>>,
+    gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     model: PlaylistModel,
     content: glib::WeakRef<gtk::Box>,
@@ -444,6 +445,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 settings,
                 view.bookmarks.clone(),
                 view.abx.clone(),
+                view.gain_batch.clone(),
                 view.notice.upgrade().as_ref(),
                 move |entry| {
                     let _ = player.try_command(Command::PlayEntry(entry.id));
@@ -713,12 +715,16 @@ pub fn surface(
         });
         window.add_controller(input);
     }
+    let gain_batch = files.as_ref().map(|service| {
+        crate::track_gain_batch::Actions::new(window, notice, player.clone(), service.clone())
+    });
     let view = Rc::new(View {
         editor: Rc::new(RefCell::new(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
         )),
         player,
         history,
+        gain_batch,
         abx: files
             .as_ref()
             .and_then(|service| service.abx())
@@ -831,6 +837,28 @@ pub fn surface(
             notice,
             move || weak.upgrade().and_then(|view| view.selected_entry()),
         );
+    }
+    if let Some(batch) = &view.gain_batch {
+        let weak = Rc::downgrade(&view);
+        let batch = batch.clone();
+        chrome::action(window, "track-gain-batch", move || {
+            let target = weak
+                .upgrade()
+                .ok_or("The playlist has closed.".to_owned())
+                .and_then(|view| {
+                    let state = view.player.snapshot();
+                    let tab = state
+                        .tabs
+                        .iter()
+                        .find(|tab| Some(tab.id) == state.active)
+                        .ok_or("No active playlist.")?;
+                    let list = view
+                        .playlist_with_focus()
+                        .ok_or("Show the active playlist first.")?;
+                    PlaylistPane::gain_batch_target(&list, tab)
+                });
+            batch.open(target);
+        });
     }
     if let Some(abx) = &view.abx {
         let weak = Rc::downgrade(&view);

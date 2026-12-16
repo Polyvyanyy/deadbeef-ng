@@ -37,6 +37,7 @@ mod signal_path;
 mod smart_playlists;
 mod spectrogram;
 mod track_analysis;
+mod track_gain_batch;
 mod track_properties;
 pub mod window_title;
 

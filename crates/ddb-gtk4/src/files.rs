@@ -101,6 +101,17 @@ pub enum FileRequest {
     DiscardTrackReplayGain {
         ticket: u64,
     },
+    AnalyzeTrackGainBatch {
+        target: TrackGainBatchTarget,
+        mode: TrackGainBatchMode,
+        cancel: Arc<AtomicBool>,
+    },
+    ApplyTrackGainBatch {
+        ticket: u64,
+    },
+    DiscardTrackGainBatch {
+        ticket: u64,
+    },
     LoadFrontCover {
         target: TrackActionTarget,
     },
@@ -243,6 +254,11 @@ pub enum FileReply {
         replaygain_ticket: Option<u64>,
     },
     TrackReplayGainPreview(TrackReplayGainPreview),
+    TrackGainBatchPreview {
+        ticket: u64,
+        rows: Vec<TrackGainBatchRow>,
+    },
+    TrackGainBatchSaved(Vec<TrackGainBatchOutcome>),
     TrackReplayGainSaved {
         destination: ReplayGainDestination,
         changed: bool,
@@ -573,6 +589,35 @@ pub struct TrackPropertiesSnapshot {
 pub struct TrackActionTarget {
     pub entry: EntryId,
     pub key: TrackKey,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackGainBatchTarget {
+    pub tab: PlaylistId,
+    pub revision: u64,
+    pub tracks: Vec<TrackActionTarget>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrackGainBatchMode {
+    PerTrack,
+    SingleAlbum,
+    ByTags,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackGainBatchRow {
+    pub title: String,
+    pub track_db: f64,
+    pub track_peak: f64,
+    pub album_db: Option<f64>,
+    pub album_peak: Option<f64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackGainBatchOutcome {
+    pub file_name: String,
+    pub result: String,
 }
 
 #[derive(Clone, Debug)]

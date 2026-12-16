@@ -10,7 +10,7 @@ use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -875,6 +875,7 @@ fn row_context(
     selection: glib::WeakRef<gtk::MultiSelection>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
     abx: Option<Rc<crate::abx::Actions>>,
+    gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
 ) {
     let cells_ref = cells.downgrade();
     let item = item.downgrade();
@@ -933,7 +934,21 @@ fn row_context(
                     .ok()?;
             Some((abx.clone(), targets))
         });
-        if actions.is_empty() && bookmarks.is_none() && compare.is_none() {
+        // The scan uses the existing marks in this exact pane. Opening an
+        // ordinary context menu on an unmarked row must not redefine a batch.
+        let gain_batch = gain_batch.as_ref().and_then(|actions| {
+            let selection = selection.upgrade()?;
+            if !selection.is_selected(item.position()) {
+                return None;
+            }
+            let projection = selection.model().and_downcast::<Projection>()?;
+            if !projection.imp().fresh.get() {
+                return None;
+            }
+            let target = PlaylistPane::projected_gain_batch(&selection, &projection.results());
+            Some((actions.clone(), target))
+        });
+        if actions.is_empty() && bookmarks.is_none() && compare.is_none() && gain_batch.is_none() {
             return;
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -952,7 +967,7 @@ fn row_context(
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        let has_track_actions = !actions.is_empty() || compare.is_some();
+        let has_track_actions = !actions.is_empty() || compare.is_some() || gain_batch.is_some();
         for (title, _, action) in actions {
             let item = gtk::Button::with_label(title);
             item.set_has_frame(false);
@@ -979,6 +994,18 @@ fn row_context(
                     popup.popdown();
                 }
                 abx.open(Ok(targets.clone()));
+            });
+            menu.append(&item);
+        }
+        if let Some((batch, target)) = gain_batch {
+            let item = gtk::Button::with_label("Scan ReplayGain…");
+            item.set_has_frame(false);
+            let popup = popup.downgrade();
+            item.connect_clicked(move |_| {
+                if let Some(popup) = popup.upgrade() {
+                    popup.popdown();
+                }
+                batch.open(target.clone());
             });
             menu.append(&item);
         }
@@ -1018,6 +1045,7 @@ fn make_columns(
     bound: Rc<RefCell<BoundRows>>,
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
     abx: Option<Rc<crate::abx::Actions>>,
+    gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
 ) -> Result<(gtk::Box, gtk::ListView), &'static str> {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("ddb-playlist-header");
@@ -1080,6 +1108,7 @@ fn make_columns(
             select_for_context.clone(),
             bookmarks.clone(),
             abx.clone(),
+            gain_batch.clone(),
         );
         let item_ref = item.downgrade();
         let selection_ref = select_for_context.clone();
@@ -1377,7 +1406,7 @@ impl PlaylistPane {
         settings: &PlaylistSettings,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
-        Self::with_bookmarks(source, settings, None, None, None, activate)
+        Self::with_bookmarks(source, settings, None, None, None, None, activate)
     }
 
     pub(crate) fn with_bookmarks(
@@ -1385,6 +1414,7 @@ impl PlaylistPane {
         settings: &PlaylistSettings,
         bookmarks: Option<Rc<crate::bookmarks::Actions>>,
         abx: Option<Rc<crate::abx::Actions>>,
+        gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
         notice: Option<&gtk::Label>,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
@@ -1401,6 +1431,7 @@ impl PlaylistPane {
             bound.clone(),
             bookmarks,
             abx,
+            gain_batch,
         )?;
         let status = gtk::Label::builder()
             .xalign(0.0)
@@ -1717,6 +1748,74 @@ impl PlaylistPane {
         Ok(found)
     }
 
+    pub(crate) fn gain_batch_target(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        let (selection, projection) = Self::visible_selection(view, &tab.entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let data = projection.results();
+        if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
+            return Err("Wait for the current playlist revision to finish updating.".into());
+        }
+        Self::projected_gain_batch(&selection, &data)
+    }
+
+    fn projected_gain_batch(
+        selection: &gtk::MultiSelection,
+        data: &Results,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        let ids = Self::bounded_selected(selection, data, MAX_PROPERTIES_SELECTION)
+            .map_err(|()| SELECTION_LIMIT_NOTICE.to_owned())?;
+        Self::gain_batch_for_ids(data, ids)
+    }
+
+    fn gain_batch_for_ids(
+        data: &Results,
+        ids: Vec<EntryId>,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        if ids.is_empty() {
+            return Err("Mark at least one whole FLAC track first.".into());
+        }
+        let (Some(tab), Some(revision)) = (data.source.tab, data.source.revision) else {
+            return Err("Wait for the active playlist selection to finish updating.".into());
+        };
+        let mut sources = HashSet::with_capacity(ids.len());
+        let mut tracks = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = data
+                .positions
+                .get(&id)
+                .and_then(|&pos| data.entry(pos))
+                .ok_or("A marked track is no longer in this playlist projection.")?;
+            let track = &entry.track;
+            if track.cue.is_some()
+                || track.key.stream.is_some()
+                || track.key.range != Default::default()
+            {
+                return Err(
+                    "Select only whole FLAC files. CUE tracks and other ranges cannot be included."
+                        .into(),
+                );
+            }
+            if !sources.insert(track.key.uri.as_str()) {
+                return Err(
+                    "The marked rows include the same file more than once. No files were scanned."
+                        .into(),
+                );
+            }
+            tracks.push(crate::files::TrackActionTarget {
+                entry: id,
+                key: track.key.clone(),
+            });
+        }
+        Ok(crate::files::TrackGainBatchTarget {
+            tab,
+            revision,
+            tracks,
+        })
+    }
+
     /// The primary is an independently focused occurrence, not the first mark
     /// in a bitset. Clicking a new row or using the keyboard can move it.
     pub(crate) fn selected_entry(
@@ -1860,6 +1959,35 @@ mod tests {
                 cue: None,
             }),
         }
+    }
+
+    #[test]
+    fn batch_gain_scope_does_not_drop_or_substitute_marked_occurrences() {
+        use ddb_plugin_api::PlaylistId;
+
+        let first = row(1, "Studio", "2010", None);
+        let second = row(2, "Live", "2013", None);
+        let duplicate = Entry {
+            id: EntryId(3),
+            track: first.track.clone(),
+        };
+        let mut range = row(4, "Concert", "2017", None);
+        Arc::make_mut(&mut range.track).key.range.end = Some(1000);
+        let source = PlaylistSnapshot {
+            tab: Some(PlaylistId(18)),
+            revision: Some(21),
+            entries: Arc::from([first, second, duplicate, range]),
+            name: Arc::from("Example"),
+        };
+        let data = project(source, None, None, || false).unwrap();
+        let requested = [EntryId(2), EntryId(1)];
+        let selection = PlaylistPane::gain_batch_for_ids(&data, requested.to_vec()).unwrap();
+        assert_eq!(selection.tab, PlaylistId(18));
+        assert_eq!(selection.revision, 21);
+        assert!(selection.tracks.iter().map(|row| row.entry).eq(requested));
+        assert!(PlaylistPane::gain_batch_for_ids(&data, vec![EntryId(1), EntryId(3)]).is_err());
+        assert!(PlaylistPane::gain_batch_for_ids(&data, vec![EntryId(1), EntryId(4)]).is_err());
+        assert!(PlaylistPane::gain_batch_for_ids(&data, vec![EntryId(1), EntryId(98)]).is_err());
     }
 
     #[test]
