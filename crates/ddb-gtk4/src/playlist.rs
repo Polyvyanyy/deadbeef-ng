@@ -500,6 +500,13 @@ struct StartupMark {
     marks: Arc<[EntryId]>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct MaterializationTrace {
+    generation: u64,
+    visited: Option<HashSet<(u64, u32)>>,
+}
+
 mod imp {
     use super::*;
 
@@ -521,6 +528,8 @@ mod imp {
         pub(super) notice: glib::WeakRef<gtk::Label>,
         pub(super) bound: RefCell<Option<std::rc::Weak<RefCell<BoundRows>>>>,
         pub(super) materialized: Cell<u64>,
+        #[cfg(test)]
+        pub(super) materialization_trace: RefCell<MaterializationTrace>,
     }
 
     #[glib::object_subclass]
@@ -557,6 +566,14 @@ mod imp {
             });
             let count = self.materialized.get().saturating_add(1);
             self.materialized.set(count);
+            #[cfg(test)]
+            {
+                let mut trace = self.materialization_trace.borrow_mut();
+                let generation = trace.generation;
+                if let Some(visited) = &mut trace.visited {
+                    visited.insert((generation, position));
+                }
+            }
             // GListModel requires stable identity while any consumer still
             // holds the object. Do not evict live weak references, but sweep
             // dead entries so scrolling the whole playlist stays virtual.
@@ -582,6 +599,10 @@ impl Projection {
         // This emits a full replacement. Previously held items still carry
         // their original snapshot; the new generation has its own identity.
         self.imp().live_objects.borrow_mut().clear();
+        #[cfg(test)]
+        {
+            self.imp().materialization_trace.borrow_mut().generation += 1;
+        }
         self.items_changed(0, old, self.n_items());
     }
 
@@ -3522,6 +3543,84 @@ mod tests {
         window.close();
     }
 
+    const NAVIGATION_MATERIALIZATION_LIMIT: u64 = 1024;
+
+    struct MaterializationProbe<'a> {
+        projection: &'a Projection,
+        scenario: &'static str,
+        over_limit: Vec<String>,
+    }
+
+    impl<'a> MaterializationProbe<'a> {
+        fn new(projection: &'a Projection, scenario: &'static str) -> Self {
+            Self {
+                projection,
+                scenario,
+                over_limit: Vec::new(),
+            }
+        }
+
+        fn stage(&mut self, name: &str, action_and_settle: impl FnOnce()) {
+            let imp = self.projection.imp();
+            let baseline = imp.materialized.get();
+            let generation = {
+                let mut trace = imp.materialization_trace.borrow_mut();
+                assert!(trace.visited.replace(HashSet::new()).is_none());
+                trace.generation
+            };
+            action_and_settle();
+            let mut trace = imp.materialization_trace.borrow_mut();
+            let distinct = trace.visited.take().unwrap().len() as u64;
+            let delta = imp.materialized.get() - baseline;
+            let live = imp
+                .live_objects
+                .borrow()
+                .values()
+                .filter(|weak| weak.upgrade().is_some())
+                .count() as u64;
+            let diagnostic = format!(
+                "{} {name}: new={delta} distinct={distinct} live={live} total={} rows={} generations={generation}..{}",
+                self.scenario,
+                imp.materialized.get(),
+                self.projection.n_items(),
+                trace.generation
+            );
+            eprintln!("{diagnostic}");
+            if [delta, distinct, live]
+                .into_iter()
+                .any(|value| value >= NAVIGATION_MATERIALIZATION_LIMIT)
+            {
+                self.over_limit.push(diagnostic);
+            }
+        }
+
+        fn assert_bounded(self) {
+            // Preserve the original lifetime check while diagnosing its failure.
+            // Distinct allocations within each operation and currently live
+            // objects provide independent evidence of full-list realization.
+            let total = self.projection.imp().materialized.get();
+            assert!(
+                self.over_limit.is_empty() && total < NAVIGATION_MATERIALIZATION_LIMIT,
+                "{} viewport materialized {total} objects in total; over-limit stages: {:?}",
+                self.scenario,
+                self.over_limit
+            );
+        }
+    }
+
+    fn row_clipped_into_view(pane: &PlaylistPane, id: EntryId) -> bool {
+        let Some(row) = pane.live.model.bound_widget(id) else {
+            return false;
+        };
+        row.is_mapped()
+            && row.is_child_visible()
+            && row.compute_bounds(&pane.scroll).is_some_and(|rect| {
+                rect.height() > 0.0
+                    && rect.y() < pane.scroll.height() as f32
+                    && rect.y() + rect.height() > 0.0
+            })
+    }
+
     #[test]
     fn jump_reveals_only_the_exact_virtual_occurrence_in_the_target_pane() {
         use ddb_core::TabSnapshot;
@@ -3563,62 +3662,100 @@ mod tests {
             entries: entries.into(),
             selected: Arc::from([target]),
         };
+        let right_model = &right.live.model;
+        let mut allocations = MaterializationProbe::new(right_model, "jump");
         // Identical entries under another tab are not sufficient to reveal.
-        source.replace_tab(&TabSnapshot {
-            id: PlaylistId(77),
-            ..tab.clone()
+        allocations.stage("initial-other-tab", || {
+            source.replace_tab(&TabSnapshot {
+                id: PlaylistId(77),
+                ..tab.clone()
+            });
+            await_gtk(|| {
+                right_model.imp().fresh.get()
+                    && right_model.results().source.tab == Some(PlaylistId(77))
+                    && row_clipped_into_view(&right, EntryId(4))
+            });
         });
-        await_gtk(|| right.live.model.imp().fresh.get());
-        assert_eq!(
-            PlaylistPane::reveal_current(&right.view, &tab, target, || true),
-            CurrentRowReveal::WaitingForProjection
-        );
-        source.replace_tab(&tab);
-        await_gtk(|| {
-            [&left, &right].into_iter().all(|pane| {
-                pane.live.model.imp().fresh.get()
-                    && pane.live.model.results().source.tab == Some(tab.id)
-            })
+        allocations.stage("reject-other-tab", || {
+            assert_eq!(
+                PlaylistPane::reveal_current(&right.view, &tab, target, || true),
+                CurrentRowReveal::WaitingForProjection
+            );
         });
-        right.search_bar.set_search_mode(true);
-        right.search.set_text("album:Encore");
-        await_gtk(|| right.live.model.imp().fresh.get() && right.live.model.results().matched == 1);
+        allocations.stage("bind-target-tab", || {
+            source.replace_tab(&tab);
+            await_gtk(|| {
+                [&left, &right].into_iter().all(|pane| {
+                    pane.live.model.imp().fresh.get()
+                        && pane.live.model.results().source.tab == Some(tab.id)
+                        && row_clipped_into_view(pane, EntryId(4))
+                })
+            });
+        });
+        allocations.stage("open-empty-search", || {
+            right.search_bar.set_search_mode(true);
+            await_gtk(|| {
+                right_model.imp().fresh.get() && row_clipped_into_view(&right, EntryId(4))
+            });
+        });
+        allocations.stage("query-single-row", || {
+            right.search.set_text("album:Encore");
+            await_gtk(|| {
+                right_model.imp().fresh.get()
+                    && right_model.results().matched == 1
+                    && row_clipped_into_view(&right, EntryId(4))
+            });
+        });
         let select = right.view.model().and_downcast::<Projection>().unwrap();
-        select.select_item(right.live.model.results().positions[&EntryId(4)], true);
-        assert_eq!(
-            PlaylistPane::reveal_current(&right.view, &tab, target, || true),
-            CurrentRowReveal::HiddenBySearch
-        );
-        assert!(select.selection().is_empty());
-        assert!(right.search_bar.is_search_mode());
-        right.search_bar.set_search_mode(false);
-        await_gtk(|| {
-            right.live.model.imp().fresh.get() && right.live.model.results().matched == 10_000
+        allocations.stage("reject-hidden-target", || {
+            select.select_item(right_model.results().positions[&EntryId(4)], true);
+            assert_eq!(
+                PlaylistPane::reveal_current(&right.view, &tab, target, || true),
+                CurrentRowReveal::HiddenBySearch
+            );
+            assert!(select.selection().is_empty());
+            assert!(right.search_bar.is_search_mode());
         });
-        assert_eq!(
-            PlaylistPane::reveal_current(&right.view, &tab, target, || false),
-            CurrentRowReveal::Missing
-        );
-        assert!(select.selection().is_empty());
-        assert_eq!(
-            PlaylistPane::reveal_current(&right.view, &tab, target, || true),
-            CurrentRowReveal::Revealed
-        );
-        assert_eq!(
-            PlaylistPane::property_selection(&right.view, &tab.entries),
-            Ok(vec![target])
-        );
-        assert!(left
-            .view
-            .model()
-            .and_downcast::<Projection>()
-            .unwrap()
-            .selection()
-            .is_empty());
-        await_gtk(|| right.live.model.focused_row(&right.view) == Some(target));
-        assert!(right.view.vadjustment().unwrap().value() > 1000.0);
-        assert!(right.live.model.imp().materialized.get() < 1024);
+        allocations.stage("reset-query", || {
+            right.search_bar.set_search_mode(false);
+            await_gtk(|| {
+                right_model.imp().fresh.get()
+                    && right_model.results().matched == 10_000
+                    && row_clipped_into_view(&right, EntryId(4))
+            });
+        });
+        allocations.stage("reject-cancelled-reveal", || {
+            assert_eq!(
+                PlaylistPane::reveal_current(&right.view, &tab, target, || false),
+                CurrentRowReveal::Missing
+            );
+            assert!(select.selection().is_empty());
+        });
+        allocations.stage("reveal-and-focus-exact-row", || {
+            assert_eq!(
+                PlaylistPane::reveal_current(&right.view, &tab, target, || true),
+                CurrentRowReveal::Revealed
+            );
+            assert_eq!(
+                PlaylistPane::property_selection(&right.view, &tab.entries),
+                Ok(vec![target])
+            );
+            assert!(left
+                .view
+                .model()
+                .and_downcast::<Projection>()
+                .unwrap()
+                .selection()
+                .is_empty());
+            await_gtk(|| {
+                right_model.focused_row(&right.view) == Some(target)
+                    && row_clipped_into_view(&right, target)
+            });
+            assert!(right.view.vadjustment().unwrap().value() > 1000.0);
+            assert!(!row_clipped_into_view(&left, target));
+        });
         assert_eq!(activations.get(), 0);
+        allocations.assert_bounded();
         window.close();
     }
 
@@ -3662,72 +3799,104 @@ mod tests {
             entries: entries.into(),
             selected: Arc::from([exact]),
         };
-        source.replace_tab(&tab);
-        await_gtk(|| model.imp().fresh.get() && model.results().source.tab == Some(tab.id));
-        let top = model.results().positions[&EntryId(4)];
+        let mut allocations = MaterializationProbe::new(model, "follow");
+        let top_id = EntryId(4);
+        allocations.stage("initial-projection", || {
+            source.replace_tab(&tab);
+            await_gtk(|| {
+                model.imp().fresh.get()
+                    && model.results().source.tab == Some(tab.id)
+                    && row_clipped_into_view(&pane, top_id)
+            });
+        });
+        let top = model.results().positions[&top_id];
         let far = model.results().positions[&exact];
         let adjust = pane.view.vadjustment().unwrap();
         for (cursor, scroll) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(toolbar.grab_focus());
-            adjust.set_value(0.0);
-            model.select_item(top, true);
+            allocations.stage(
+                &format!("reset-top cursor={cursor} scroll={scroll}"),
+                || {
+                    assert!(toolbar.grab_focus());
+                    adjust.set_value(0.0);
+                    await_gtk(|| row_clipped_into_view(&pane, top_id));
+                    model.select_item(top, true);
+                },
+            );
+            allocations.stage(&format!("apply cursor={cursor} scroll={scroll}"), || {
+                assert_eq!(
+                    PlaylistPane::follow_playback(
+                        &pane.view,
+                        &tab,
+                        exact,
+                        PlaybackFollowSettings { cursor, scroll },
+                    ),
+                    CurrentRowReveal::Revealed
+                );
+                if scroll {
+                    await_gtk(|| adjust.value() > 1000.0 && row_clipped_into_view(&pane, exact));
+                } else {
+                    let context = glib::MainContext::default();
+                    while context.pending() {
+                        context.iteration(false);
+                    }
+                    assert!(adjust.value() < 1000.0);
+                    assert!(row_clipped_into_view(&pane, top_id));
+                    assert!(!row_clipped_into_view(&pane, exact));
+                }
+                assert_eq!(model.selection().size(), 1);
+                assert!(model.selection().contains(if cursor { far } else { top }));
+                assert_eq!(
+                    gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+                    Some(toolbar.upcast_ref::<gtk::Widget>())
+                );
+            });
+        }
+        allocations.stage("open-empty-search", || {
+            pane.search_bar.set_search_mode(true);
+            await_gtk(|| model.imp().fresh.get() && model.results().matched == 2_000);
+        });
+        allocations.stage("query-single-row", || {
+            pane.search.set_text("album:Encore");
+            await_gtk(|| {
+                model.imp().fresh.get()
+                    && model.results().matched == 1
+                    && row_clipped_into_view(&pane, top_id)
+            });
+        });
+        let visible = model.results().positions[&top_id];
+        let before = adjust.value();
+        allocations.stage("hidden-scroll-only", || {
+            model.select_item(visible, true);
             assert_eq!(
                 PlaylistPane::follow_playback(
                     &pane.view,
                     &tab,
                     exact,
-                    PlaybackFollowSettings { cursor, scroll },
+                    PlaybackFollowSettings {
+                        cursor: false,
+                        scroll: true
+                    },
                 ),
-                CurrentRowReveal::Revealed
+                CurrentRowReveal::HiddenBySearch
             );
-            if scroll {
-                await_gtk(|| adjust.value() > 1000.0);
-            } else {
-                let context = glib::MainContext::default();
-                while context.pending() {
-                    context.iteration(false);
-                }
-                assert!(adjust.value() < 1000.0);
-            }
-            assert_eq!(model.selection().size(), 1);
-            assert!(model.selection().contains(if cursor { far } else { top }));
+            assert!(model.is_selected(visible));
+            assert_eq!(adjust.value(), before);
+        });
+        allocations.stage("hidden-cursor-and-scroll", || {
             assert_eq!(
-                gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
-                Some(toolbar.upcast_ref::<gtk::Widget>())
+                PlaylistPane::follow_playback(
+                    &pane.view,
+                    &tab,
+                    exact,
+                    PlaybackFollowSettings::default()
+                ),
+                CurrentRowReveal::HiddenBySearch
             );
-        }
-        pane.search_bar.set_search_mode(true);
-        pane.search.set_text("album:Encore");
-        await_gtk(|| model.imp().fresh.get() && model.results().matched == 1);
-        let visible = model.results().positions[&EntryId(4)];
-        model.select_item(visible, true);
-        let before = adjust.value();
-        assert_eq!(
-            PlaylistPane::follow_playback(
-                &pane.view,
-                &tab,
-                exact,
-                PlaybackFollowSettings {
-                    cursor: false,
-                    scroll: true
-                },
-            ),
-            CurrentRowReveal::HiddenBySearch
-        );
-        assert!(model.is_selected(visible));
-        assert_eq!(adjust.value(), before);
-        assert_eq!(
-            PlaylistPane::follow_playback(
-                &pane.view,
-                &tab,
-                exact,
-                PlaybackFollowSettings::default()
-            ),
-            CurrentRowReveal::HiddenBySearch
-        );
-        assert!(model.selection().is_empty() && pane.search_bar.is_search_mode());
+            assert!(model.selection().is_empty() && pane.search_bar.is_search_mode());
+            assert!(!row_clipped_into_view(&pane, exact));
+        });
         assert_eq!(activations.get(), 0);
-        assert!(model.imp().materialized.get() < 1024);
+        allocations.assert_bounded();
         window.close();
     }
 
