@@ -130,7 +130,11 @@ fn check_status_column_alignment(pane: &PlaylistPane, view: &gtk::Widget) {
         queue_label.property::<gtk::pango::EllipsizeMode>("ellipsize"),
         gtk::pango::EllipsizeMode::End,
     );
-    let next_header = header.first_child().unwrap().next_sibling().unwrap();
+    // Header children also include the dividers between adjacent columns.
+    let next_header = std::iter::successors(header.first_child(), |child| child.next_sibling())
+        .filter_map(|child| child.downcast::<gtk::Label>().ok())
+        .nth(1)
+        .expect("the first text heading follows the playback heading");
     let next_cell = status.next_sibling().unwrap();
     await_gtk(|| {
         next_header
