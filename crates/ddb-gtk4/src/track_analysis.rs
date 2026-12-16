@@ -72,7 +72,9 @@ impl AnalysisPane {
         widget.set_margin_start(12);
         widget.set_margin_end(12);
         widget.append(&label(
-            "Measure the selected track or CUE range without writing tags or starting playback. Analysis requires seekable local PCM.",
+            "Analyze seekable local PCM tracks and supported CUE ranges without starting playback \
+             or writing tags. With DSD support enabled, whole local DSF files are decoded to PCM \
+             for analysis only. DSF subtracks are not supported.",
         ));
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let start = gtk::Button::with_label("Analyze Track");
