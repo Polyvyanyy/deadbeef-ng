@@ -1,6 +1,7 @@
 //! Context actions belong to the tab under the pointer, not the active playlist.
 use crate::files::{ask, FileControl, FileReply, FileRequest};
-use ddb_core::{Control, PlaybackStatus, PlaylistId};
+use ddb_core::{Control, PlaybackStatus};
+use ddb_plugin_api::PlaylistId;
 use gtk::{gdk, glib, prelude::*};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
