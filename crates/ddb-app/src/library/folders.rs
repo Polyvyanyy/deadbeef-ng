@@ -5,15 +5,149 @@ use ddb_gtk4::files::LibraryFolderTrack;
 use ddb_medialib::{Group, GroupKey, Library, Query, Root};
 use ddb_plugin_api::{Track, TrackKey};
 use std::{
+    cmp::Ordering,
     io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock, Weak},
 };
+
+const MAX_FORMATTED_ROWS: usize = 100_000;
+const MAX_FORMATTED_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct FolderCache {
     index: Weak<Library>,
     filter: String,
     query: Arc<Query>,
+    formatted: Option<FormattedFolder>,
+}
+
+struct FormattedFolder {
+    path: PathBuf,
+    levels: Vec<String>,
+    rows: Arc<[OrderedLeaf]>,
+}
+
+struct OrderedLeaf {
+    track: Arc<Track>,
+    label: String,
+}
+
+/// Folder recipes do not turn rendered text into paths or grouping keys.
+/// Their last TF level labels a leaf, while the ordered levels together
+/// determine order inside each already indexed directory.
+pub(super) struct FolderFormat {
+    levels: Vec<String>,
+    sort: Program,
+    leaf: Program,
+}
+
+impl FolderFormat {
+    pub(super) fn compile(levels: &[String], default_leaf: &str) -> io::Result<Self> {
+        let leaf = Program::compile(levels.last().map_or(default_leaf, String::as_str))?;
+        let sort = if levels.is_empty() {
+            leaf.clone()
+        } else {
+            // Compile the combined sort program, not each evaluated column
+            // independently: local TF variables can cross sort levels.
+            Program::compile(&levels.join("'/'"))?
+        };
+        Ok(Self {
+            levels: levels.to_vec(),
+            sort,
+            leaf,
+        })
+    }
+
+    fn sorted(
+        &self,
+        tracks: &[Arc<Track>],
+        budget: &mut FolderBudget,
+    ) -> io::Result<Vec<OrderedLeaf>> {
+        budget.reserve_rows(tracks.len())?;
+        let mut rows = tracks
+            .iter()
+            .map(|track| {
+                let sort = self
+                    .sort
+                    .render(&Context {
+                        track: Some(track),
+                        sortable_track_number: true,
+                        ..Context::default()
+                    })?
+                    .text
+                    .to_lowercase();
+                let label = self
+                    .leaf
+                    .render(&Context {
+                        track: Some(track),
+                        ..Context::default()
+                    })?
+                    .text;
+                budget.reserve_strings(sort.len().saturating_add(label.len()))?;
+                Ok((
+                    sort,
+                    OrderedLeaf {
+                        track: track.clone(),
+                        label,
+                    },
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if self.levels.is_empty() {
+            rows.sort_by(|a, b| leading_number_order(&a.0, &b.0));
+        } else {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+}
+
+#[derive(Default)]
+struct FolderBudget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl FolderBudget {
+    fn reserve_rows(&mut self, amount: usize) -> io::Result<()> {
+        self.rows = self.rows.saturating_add(amount);
+        if self.rows > MAX_FORMATTED_ROWS {
+            return Err(io::Error::other(
+                "Folder formatting exceeds the track limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve_strings(&mut self, amount: usize) -> io::Result<()> {
+        self.bytes = self.bytes.saturating_add(amount);
+        if self.bytes > MAX_FORMATTED_BYTES {
+            return Err(io::Error::other("Folder formatting exceeds the text limit"));
+        }
+        Ok(())
+    }
+}
+
+fn leading_number_order(a: &str, b: &str) -> Ordering {
+    fn parts(s: &str) -> Option<(&str, &str)> {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        (digits != 0).then(|| (s[..digits].trim_start_matches('0'), &s[digits..]))
+    }
+    match (parts(a), parts(b)) {
+        (Some((a_n, a_suffix)), Some((b_n, b_suffix))) => a_n
+            .len()
+            .cmp(&b_n.len())
+            .then_with(|| a_n.cmp(b_n))
+            .then_with(|| a_suffix.cmp(b_suffix)),
+        _ => a.cmp(b),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FolderPath<'a> {
+    pub(super) root: &'a Path,
+    pub(super) path: &'a Path,
+    pub(super) filter: &'a str,
 }
 
 /// A request is scoped to the root under which this path was displayed (the
@@ -26,10 +160,7 @@ fn validate_scope(roots: &[Root], root: &Path, path: &Path, filter: &str) -> io:
             "Library filter exceeds 2048 bytes",
         ));
     }
-    let owner = roots
-        .iter()
-        .filter(|entry| path.starts_with(&entry.path))
-        .max_by_key(|entry| entry.path.components().count());
+    let owner = folder_owner(roots, path);
     if !path.is_absolute()
         || path.components().any(|part| part == Component::ParentDir)
         || owner.is_none_or(|entry| entry.path != root)
@@ -39,6 +170,13 @@ fn validate_scope(roots: &[Root], root: &Path, path: &Path, filter: &str) -> io:
         ));
     }
     Ok(())
+}
+
+fn folder_owner<'a>(roots: &'a [Root], path: &Path) -> Option<&'a Root> {
+    roots
+        .iter()
+        .filter(|entry| path.starts_with(&entry.path))
+        .max_by_key(|entry| entry.path.components().count())
 }
 
 fn folder_label(track: &Track) -> String {
@@ -75,6 +213,7 @@ impl MediaLibrary {
             index: weak,
             filter: filter.into(),
             query: query.clone(),
+            formatted: None,
         });
         query
     }
@@ -108,6 +247,117 @@ impl MediaLibrary {
         self.with_current_index(&index, || Ok((revision, tracks)))
     }
 
+    pub(super) fn with_folder_scope<T>(
+        &self,
+        folder: FolderPath<'_>,
+        run: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let roots = lock(&self.roots);
+        validate_scope(&roots, folder.root, folder.path, folder.filter)?;
+        run()
+    }
+
+    pub(super) fn formatted_folder_tracks(
+        &self,
+        index: &Arc<Library>,
+        folder: FolderPath<'_>,
+        format: &FolderFormat,
+        offset: usize,
+    ) -> io::Result<Vec<LibraryFolderTrack>> {
+        validate_scope(&lock(&self.roots), folder.root, folder.path, folder.filter)?;
+        let query = self.folder_query(index, folder.filter);
+        let rows = self.formatted_folder_rows(&query, folder.path, format)?;
+        Ok(rows
+            .iter()
+            .skip(offset)
+            .take(PAGE)
+            .map(|row| LibraryFolderTrack {
+                key: row.track.key.clone(),
+                title: row.label.clone(),
+            })
+            .collect())
+    }
+
+    fn formatted_folder_rows(
+        &self,
+        query: &Arc<Query>,
+        path: &Path,
+        format: &FolderFormat,
+    ) -> io::Result<Arc<[OrderedLeaf]>> {
+        if let Some(rows) = lock(&self.folder_query)
+            .as_ref()
+            .filter(|entry| Arc::ptr_eq(&entry.query, query))
+            .and_then(|entry| entry.formatted.as_ref())
+            .filter(|entry| entry.path == path && entry.levels == format.levels)
+            .map(|entry| entry.rows.clone())
+        {
+            return Ok(rows);
+        }
+        let rows: Arc<[_]> = format
+            .sorted(
+                query.group_tracks(&GroupKey::Folder(path.to_owned())),
+                &mut FolderBudget::default(),
+            )?
+            .into();
+        if let Some(entry) = lock(&self.folder_query)
+            .as_mut()
+            .filter(|entry| Arc::ptr_eq(&entry.query, query))
+        {
+            entry.formatted = Some(FormattedFolder {
+                path: path.to_owned(),
+                levels: format.levels.clone(),
+                rows: rows.clone(),
+            });
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn select_formatted_leaf(
+        &self,
+        index: &Arc<Library>,
+        folder: FolderPath<'_>,
+        format: &FolderFormat,
+        key: &TrackKey,
+    ) -> io::Result<Vec<Arc<Track>>> {
+        validate_scope(&lock(&self.roots), folder.root, folder.path, folder.filter)?;
+        let query = self.folder_query(index, folder.filter);
+        self.formatted_folder_rows(&query, folder.path, format)?
+            .iter()
+            .find(|row| row.track.key == *key)
+            .map(|row| vec![row.track.clone()])
+            .ok_or_else(|| io::Error::other("This track is not in the filtered folder"))
+    }
+
+    pub(super) fn select_formatted_folder(
+        &self,
+        index: &Arc<Library>,
+        folder: FolderPath<'_>,
+        format: &FolderFormat,
+    ) -> io::Result<Vec<Arc<Track>>> {
+        let roots = lock(&self.roots).clone();
+        validate_scope(&roots, folder.root, folder.path, folder.filter)?;
+        let query = self.folder_query(index, folder.filter);
+        let mut budget = FolderBudget::default();
+        let mut tracks = Vec::new();
+        for (key, _) in query.groups(0, usize::MAX) {
+            let GroupKey::Folder(path) = key else {
+                continue;
+            };
+            if !path.starts_with(folder.path)
+                || folder_owner(&roots, path).is_none_or(|owner| owner.path != folder.root)
+            {
+                continue;
+            }
+            tracks.extend(
+                format
+                    .sorted(query.group_tracks(key), &mut budget)?
+                    .into_iter()
+                    .map(|row| row.track),
+            );
+        }
+        Ok(tracks)
+    }
+
     pub(super) fn select_folder_track(
         &self,
         index: &Arc<Library>,
@@ -133,7 +383,10 @@ impl MediaLibrary {
 mod tests {
     use super::*;
     use ddb_core::{config::Paths, Control, Player};
-    use ddb_gtk4::files::{LibraryGroupKey, LibrarySelection};
+    use ddb_gtk4::files::{
+        LibraryGroupKey, LibrarySelection, LibraryStockEdit, LibraryStockScope, LibraryStockTree,
+        LibraryViewPreset,
+    };
     use ddb_plugin_api::TrackRange;
     use std::sync::{atomic::AtomicU64, Mutex};
 
@@ -170,6 +423,10 @@ mod tests {
                     track
                         .tags
                         .insert("title".into(), vec!["Shared caption".into()]);
+                    track.tags.insert(
+                        "track".into(),
+                        vec![if row == 0 { "10".into() } else { "2".into() }],
+                    );
                     track
                 })
                 .collect())
@@ -214,7 +471,7 @@ mod tests {
         let mut selection = LibrarySelection {
             key: LibraryGroupKey::FolderTrack {
                 root: root.clone(),
-                path: folder,
+                path: folder.clone(),
                 track: tracks[1].key.clone(),
             },
             filter: "not a match".into(),
@@ -229,6 +486,139 @@ mod tests {
         assert_eq!(state.tabs[1].entries[0].track.key, tracks[1].key);
         assert!(state.playing.is_none());
         assert!(state.queue.is_empty());
+
+        let view = LibraryViewPreset::Folders;
+        let stock_before = LibraryStockScope {
+            view,
+            generation: 1,
+        };
+        let catalog = library.edit_stock_catalog(
+            1,
+            LibraryStockEdit::Replace {
+                view,
+                generation: 1,
+                name: "Folders".into(),
+                expressions: vec![
+                    "%folder_tree%".into(),
+                    "%tracknumber%".into(),
+                    "%title%".into(),
+                ],
+            },
+        )?;
+        let row = catalog.rows.iter().find(|row| row.view == view).unwrap();
+        assert_eq!(row.tree, LibraryStockTree::FolderTree);
+        let scope = LibraryStockScope {
+            view,
+            generation: row.generation,
+        };
+        assert!(library
+            .stock_folder_tracks(stock_before, &root, &folder, filter, revision, 0)
+            .is_err());
+        let edited = library
+            .stock_folder_tracks(scope, &root, &folder, filter, revision, 0)?
+            .1;
+        assert_eq!(edited.len(), 2);
+        assert_eq!(edited[0].key.range.start, 100);
+        assert_eq!(edited[1].key.range.start, 0);
+        assert!(edited.iter().all(|row| row.title == "Shared caption"));
+        assert_eq!(
+            library
+                .stock_folder_tracks(scope, &root, &folder, filter, revision, 1)?
+                .1,
+            edited[1..],
+        );
+        assert!(library
+            .stock_folder_tracks(scope, &root, &folder, "missing", revision, 0)?
+            .1
+            .is_empty());
+
+        let mut edited_selection = LibrarySelection {
+            revision,
+            filter: filter.into(),
+            key: LibraryGroupKey::Stock {
+                scope,
+                node: Box::new(LibraryGroupKey::Folder {
+                    root: root.clone(),
+                    path: folder.clone(),
+                }),
+            },
+        };
+        library.select(&player, edited_selection.clone(), false)?;
+        let state = player.snapshot();
+        assert_eq!(
+            state.tabs[1]
+                .entries
+                .iter()
+                .map(|entry| &entry.track.key)
+                .collect::<Vec<_>>(),
+            [&edited[0].key, &edited[1].key]
+        );
+        assert!(state.playing.is_none());
+        assert!(state.queue.is_empty());
+
+        edited_selection.key = LibraryGroupKey::Stock {
+            scope,
+            node: Box::new(LibraryGroupKey::FolderTrack {
+                root: root.clone(),
+                path: folder.clone(),
+                track: edited[1].key.clone(),
+            }),
+        };
+        library.select(&player, edited_selection.clone(), false)?;
+        assert_eq!(
+            player.snapshot().tabs[1].entries[0].track.key,
+            edited[1].key
+        );
+
+        let catalog = library.edit_stock_catalog(
+            catalog.revision,
+            LibraryStockEdit::RestoreDefault {
+                view,
+                generation: scope.generation,
+            },
+        )?;
+        let restored = catalog.rows.iter().find(|row| row.view == view).unwrap();
+        assert_eq!(restored.tree, LibraryStockTree::Native(view));
+        assert_ne!(restored.generation, scope.generation);
+        assert!(library.select(&player, edited_selection, true).is_err());
+        assert!(player.snapshot().playing.is_none());
+        let fresh_scope = LibraryStockScope {
+            view,
+            generation: restored.generation,
+        };
+        let default = library
+            .stock_folder_tracks(fresh_scope, &root, &folder, filter, revision, 0)?
+            .1;
+        assert_eq!(default, tracks);
+        Ok(())
+    }
+
+    #[test]
+    fn marker_only_keeps_the_default_leaf_and_combined_levels_share_tf_variables() -> io::Result<()>
+    {
+        let make = |track: &str, number: &str| {
+            let mut item = ddb_playlist::uri_track(track);
+            item.tags.insert("track".into(), vec![number.into()]);
+            Arc::new(item)
+        };
+        let first = make("a.flac", "10");
+        let second = make("b.flac", "2");
+        let tracks = [first, second];
+        let format = FolderFormat::compile(&[], "[%tracknumber%. ]%title%")?;
+        let rows = format.sorted(&tracks, &mut FolderBudget::default())?;
+        assert_eq!(rows[0].track.key, tracks[1].key);
+        assert_eq!(rows[0].label, "02. b");
+        let format = FolderFormat::compile(
+            &[
+                "$puts(ordinal,%tracknumber%)".into(),
+                "$get(ordinal)".into(),
+                "%title%".into(),
+            ],
+            "%title%",
+        )?;
+        let rows = format.sorted(&tracks, &mut FolderBudget::default())?;
+        assert_eq!(rows[0].track.key, tracks[1].key);
+        assert_eq!(rows[0].label, "b");
         Ok(())
     }
 }

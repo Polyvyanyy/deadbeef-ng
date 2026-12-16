@@ -1,5 +1,9 @@
 //! Durable overlays for the four shipped library query slots.
-use super::{custom, lock, MediaLibrary};
+use super::{
+    custom,
+    folders::{FolderFormat, FolderPath},
+    lock, MediaLibrary,
+};
 use ddb_core::{
     config::Preferences,
     tf::{ContextInput, Program},
@@ -11,7 +15,7 @@ use ddb_gtk4::files::{
     LibraryStockScope as Scope, LibraryStockTree as UiTree, LibraryViewPreset as View,
 };
 use ddb_medialib::{CustomKey, CustomPath, CustomPreset, CustomQuery, Library, MAX_CUSTOM_LEVELS};
-use ddb_plugin_api::Track;
+use ddb_plugin_api::{Track, TrackKey};
 use serde_json::{json, Value};
 use std::{collections::HashSet, io, path::Path, sync::Arc};
 
@@ -134,6 +138,9 @@ impl Recipe {
             Self::TitleFormat(expressions)
         };
         recipe.programs()?;
+        if let Self::FolderTree(levels) = &recipe {
+            FolderFormat::compile(levels, FOLDER_DEFAULT_LEAF)?;
+        }
         Ok(recipe)
     }
 
@@ -573,10 +580,10 @@ fn slot(view: View) -> io::Result<Slot> {
     Slot::from_view(view).ok_or_else(|| invalid("This is not a shipped library preset"))
 }
 
-fn unavailable_folder_recipe() -> io::Error {
+fn unavailable_folder_duplicate() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "Custom folder captions and sorting are not available yet; use the shipped folder recipe",
+        "Folder-tree presets cannot be copied to the custom title-format catalog",
     )
 }
 
@@ -650,7 +657,7 @@ fn edit_prefs(path: &Path, revision: u64, edit: UiEdit) -> io::Result<UiCatalog>
                 draft.recipe,
                 Recipe::FolderTree(_) | Recipe::NativeDefault(Slot::Folders)
             ) {
-                return Err(unavailable_folder_recipe());
+                return Err(unavailable_folder_duplicate());
             }
             let mut next = previous.clone();
             custom::append_custom_duplicate(&mut next, draft.name, draft.recipe.expressions())?;
@@ -662,13 +669,6 @@ fn edit_prefs(path: &Path, revision: u64, edit: UiEdit) -> io::Result<UiCatalog>
     let Some(next_catalog) = saved.apply(revision, edit)? else {
         return Ok(ui_catalog(&saved));
     };
-    if next_catalog
-        .rows()
-        .iter()
-        .any(|row| row.visible && matches!(row.recipe, Recipe::FolderTree(_)))
-    {
-        return Err(unavailable_folder_recipe());
-    }
     let names = custom::custom_names(&previous)?;
     if next_catalog.rows().iter().any(|row| {
         row.visible
@@ -828,13 +828,27 @@ impl MediaLibrary {
         offset: usize,
     ) -> io::Result<(u64, Vec<LibraryFolderTrack>)> {
         let row = self.stock_row(scope)?;
-        if row.recipe != Recipe::NativeDefault(Slot::Folders) {
-            return Err(invalid(
-                "This preset does not show the shipped directory tree",
-            ));
+        match &row.recipe {
+            Recipe::NativeDefault(Slot::Folders) => {
+                let result = self.folder_tracks(root, path, filter, revision, offset)?;
+                self.with_stock_row(&row, || Ok(result))
+            }
+            Recipe::FolderTree(levels) => {
+                let index = self.index();
+                if revision != index.revision() {
+                    return Err(super::presets::library_changed());
+                }
+                let format = FolderFormat::compile(levels, FOLDER_DEFAULT_LEAF)?;
+                let folder = FolderPath { root, path, filter };
+                let tracks = self.formatted_folder_tracks(&index, folder, &format, offset)?;
+                self.with_folder_scope(folder, || {
+                    self.with_current_index(&index, || {
+                        self.with_stock_row(&row, || Ok((revision, tracks)))
+                    })
+                })
+            }
+            _ => Err(invalid("This preset does not show a directory tree")),
         }
-        let result = self.folder_tracks(root, path, filter, revision, offset)?;
-        self.with_stock_row(&row, || Ok(result))
     }
 
     pub(super) fn select_stock(
@@ -860,6 +874,34 @@ impl MediaLibrary {
                 let query = self.stock_tree_query(index, &row, filter)?;
                 query.selection(query.scope(), &key)?
             }
+            (Recipe::FolderTree(_), LibraryGroupKey::Folder { root, path }) => {
+                return self.select_stock_formatted_folder(
+                    player,
+                    index,
+                    &row,
+                    FolderPath {
+                        root: &root,
+                        path: &path,
+                        filter,
+                    },
+                    None,
+                    play,
+                );
+            }
+            (Recipe::FolderTree(_), LibraryGroupKey::FolderTrack { root, path, track }) => {
+                return self.select_stock_formatted_folder(
+                    player,
+                    index,
+                    &row,
+                    FolderPath {
+                        root: &root,
+                        path: &path,
+                        filter,
+                    },
+                    Some(&track),
+                    play,
+                );
+            }
             (Recipe::NativeDefault(Slot::Folders), LibraryGroupKey::Folder { root, path }) => {
                 self.select_folder(index, &root, &path, filter)?
             }
@@ -876,6 +918,32 @@ impl MediaLibrary {
         };
         self.with_current_index(index, || {
             self.with_stock_row(&row, || self.publish_selection(player, tracks, play))
+        })
+    }
+
+    fn select_stock_formatted_folder(
+        &self,
+        player: &Player,
+        index: &Arc<Library>,
+        row: &Row,
+        folder: FolderPath<'_>,
+        track: Option<&TrackKey>,
+        play: bool,
+    ) -> io::Result<()> {
+        let Recipe::FolderTree(levels) = &row.recipe else {
+            return Err(invalid(
+                "This preset does not show an edited directory tree",
+            ));
+        };
+        let format = FolderFormat::compile(levels, FOLDER_DEFAULT_LEAF)?;
+        let tracks = match track {
+            Some(track) => self.select_formatted_leaf(index, folder, &format, track)?,
+            None => self.select_formatted_folder(index, folder, &format)?,
+        };
+        self.with_folder_scope(folder, || {
+            self.with_current_index(index, || {
+                self.with_stock_row(row, || self.publish_selection(player, tracks, play))
+            })
         })
     }
 }
@@ -1015,7 +1083,7 @@ mod tests {
                 view: View::Folders,
                 generation: 1,
                 name: "Folders".into(),
-                expressions: vec![FOLDER_MARKER.into(), "%title%".into()],
+                expressions: vec![FOLDER_MARKER.into(), "$unsupported_library_expr()".into()],
             },
         ] {
             assert!(edit_prefs(&path, 2, bad).is_err());
