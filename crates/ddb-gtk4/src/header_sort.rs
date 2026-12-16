@@ -185,18 +185,7 @@ pub(crate) fn install(
     player: Arc<dyn Control>,
     notice: Option<&gtk::Label>,
 ) {
-    let mut child = pane.header.first_child();
-    let mut labels = Vec::with_capacity(columns.len());
-    for _ in columns {
-        let Some(widget) = child.take() else {
-            return;
-        };
-        child = widget.next_sibling();
-        let Ok(label) = widget.downcast::<gtk::Label>() else {
-            return;
-        };
-        labels.push(label);
-    }
+    let labels = pane.headings();
     let this = Rc::new(HeaderSort {
         source: source.clone(),
         subscription: RefCell::new(None),
@@ -245,7 +234,7 @@ pub(crate) fn install(
                 header.reflect();
             }
         });
-    for (index, (label, column)) in labels.into_iter().zip(columns).enumerate() {
+    for (index, (label, column)) in labels.iter().zip(columns).enumerate() {
         let Some(expression) = column.sort_expression() else {
             continue;
         };

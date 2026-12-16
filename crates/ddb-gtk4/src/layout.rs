@@ -179,6 +179,7 @@ pub(crate) enum ColumnChange {
     Replace(usize, crate::playlist::Column),
     Insert(usize, crate::playlist::Column),
     Remove(usize),
+    Resize(usize, u8),
 }
 
 pub struct Editor {
@@ -285,6 +286,21 @@ impl Editor {
                     return Ok(false);
                 }
                 *selected = replacement;
+            }
+            ColumnChange::Resize(index, chars) => {
+                use crate::playlist::{MAX_WIDTH_CHARS, MIN_WIDTH_CHARS};
+                if !(MIN_WIDTH_CHARS..=MAX_WIDTH_CHARS).contains(&chars) {
+                    return Err("Playlist column width is outside the resize limits.");
+                }
+                let selected = columns.get_mut(index).ok_or("Unknown playlist column.")?;
+                if selected.is_playback_marker() {
+                    return Err("The playback indicator is not a text column.");
+                }
+                if selected.width_chars == Some(chars) && !selected.expand {
+                    return Ok(false);
+                }
+                selected.width_chars = Some(chars);
+                selected.expand = false;
             }
             ColumnChange::Insert(index, column) => {
                 if index > columns.len() || columns.len() >= crate::playlist::MAX_COLUMNS {
@@ -524,6 +540,83 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn resized_column_preserves_custom_fields_and_other_panel_and_round_trips_v1() {
+        fn columns(kind: &Kind) -> &[crate::playlist::Column] {
+            let Kind::PlaylistColumns { settings } = kind else {
+                panic!("expected playlist columns");
+            };
+            &settings.columns
+        }
+
+        let mut first = crate::playlist::PlaylistSettings::classic();
+        let custom = &mut first.columns[3];
+        custom.title = "Long custom column · テスト".into();
+        custom.format = "%album%".into();
+        custom.sort_format = Some("%artist%".into());
+        custom.width_chars = Some(18);
+        custom.expand = true;
+        let baseline = first.columns.clone();
+        let layout = Layout {
+            version: VERSION,
+            root: Node {
+                id: 1,
+                kind: Kind::Split {
+                    vertical: false,
+                    ratio: 0.5,
+                    children: Box::new([
+                        Node {
+                            id: 2,
+                            kind: Kind::PlaylistColumns {
+                                settings: first.clone(),
+                            },
+                        },
+                        Node {
+                            id: 3,
+                            kind: Kind::PlaylistColumns { settings: first },
+                        },
+                    ]),
+                },
+            },
+        };
+        let mut editor = Editor::new(layout.clone()).unwrap();
+        for (index, width) in [(0, 20), (3, 3), (3, 65), (10, 20)] {
+            assert!(editor
+                .change_columns(2, &baseline, ColumnChange::Resize(index, width))
+                .is_err());
+        }
+        assert_eq!(editor.layout(), &layout);
+        assert_eq!(
+            editor.change_columns(2, &baseline, ColumnChange::Resize(3, 29)),
+            Ok(true)
+        );
+        assert!(editor
+            .change_columns(2, &baseline, ColumnChange::Resize(3, 32))
+            .is_err());
+
+        let mut resized = baseline.clone();
+        resized[3].width_chars = Some(29);
+        resized[3].expand = false;
+        assert_eq!(
+            editor.change_columns(2, &resized, ColumnChange::Resize(3, 29)),
+            Ok(false)
+        );
+
+        let restored = Layout::from_json(&editor.layout().to_json().unwrap()).unwrap();
+        assert_eq!(restored.version, 1);
+        let Kind::Split { children, .. } = &restored.root.kind else {
+            panic!("expected split");
+        };
+        assert_eq!(columns(&children[0].kind), resized.as_slice());
+        assert_eq!(columns(&children[1].kind), baseline.as_slice());
+        assert!(editor.undo());
+        assert_eq!(editor.layout(), &layout);
+        assert!(
+            !editor.undo(),
+            "no invalid, stale or no-op resize created history"
+        );
+    }
+
     #[test]
     fn classic_uses_a_flat_compact_band_without_reinterpreting_existing_layouts() {
         let classic = Layout::preset(Preset::Classic);

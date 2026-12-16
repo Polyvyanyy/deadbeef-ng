@@ -1,4 +1,6 @@
 //! Lazy playlist columns and cancellable search projections.
+#[path = "playlist_column_resize.rs"]
+mod column_resize;
 #[path = "playlist_selection.rs"]
 mod playlist_selection;
 #[path = "row_context_popup.rs"]
@@ -120,6 +122,7 @@ pub(crate) const TRACK_NUMBER_FORMAT: &str = "%tracknumber%";
 pub(crate) const MAX_COLUMNS: usize = 16;
 pub(crate) const COLUMN_TITLE_LIMIT: usize = 160;
 pub(crate) const COLUMN_FORMAT_LIMIT: usize = 2048;
+pub(crate) use column_resize::{MAX_WIDTH_CHARS, MIN_WIDTH_CHARS};
 
 fn compile(source: &str) -> Result<Program, &'static str> {
     if source.len() > COLUMN_FORMAT_LIMIT {
@@ -163,7 +166,7 @@ impl PlaylistSettings {
         for column in &self.columns {
             if column
                 .width_chars
-                .is_some_and(|width| !(1..=64).contains(&width))
+                .is_some_and(|width| !(1..=MAX_WIDTH_CHARS).contains(&width))
             {
                 return Err("playlist column width must be between 1 and 64 characters");
             }
@@ -952,8 +955,8 @@ fn repaint_palette_text(
     }
 }
 
-fn column_label(column: &Column) -> gtk::Label {
-    let chars = if let Some(width) = column.width_chars {
+fn column_chars(column: &Column) -> i32 {
+    if let Some(width) = column.width_chars {
         i32::from(width)
     } else {
         match column.title.as_str() {
@@ -965,7 +968,11 @@ fn column_label(column: &Column) -> gtk::Label {
             _ if column.expand => 22,
             _ => 14,
         }
-    };
+    }
+}
+
+fn column_label(column: &Column) -> gtk::Label {
+    let chars = column_chars(column);
     gtk::Label::builder()
         .xalign(match column.alignment() {
             Alignment::Left => 0.0,
@@ -1651,20 +1658,8 @@ fn make_columns(
     abx: Option<Rc<crate::abx::Actions>>,
     gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
     palette: PlaybackTextPalette,
-) -> Result<(gtk::Box, gtk::ListView), &'static str> {
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    header.add_css_class("ddb-playlist-header");
-    let sizes: Vec<_> = columns
-        .iter()
-        .map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
-        .collect();
-    for (column, size) in columns.iter().zip(&sizes) {
-        let label = column_label(column);
-        size.add_widget(&label);
-        label.set_label(&column.title);
-        label.add_css_class("heading");
-        header.append(&label);
-    }
+) -> Result<(column_resize::Header, gtk::ListView), &'static str> {
+    let header = column_resize::Header::new(columns);
     let compiled: Vec<_> = columns
         .iter()
         .map(|column| {
@@ -1676,6 +1671,7 @@ fn make_columns(
     let compiled = Rc::new(compiled);
     let palette_items: Option<BoundPaletteItems> = palette.enabled().then(Default::default);
     let columns = columns.to_vec();
+    let sizes = header.sizes.clone();
     let factory = gtk::SignalListItemFactory::new();
     let select_for_context = selection.downgrade();
     factory.connect_setup(move |_, item| {
@@ -1707,10 +1703,13 @@ fn make_columns(
                 cells.append(&cell);
             } else {
                 let label = column_label(column);
-                size.add_widget(&label);
+                size.add_label(&label);
                 cells.append(&label);
             }
         }
+        // Match the narrow handle after the final header even when the list
+        // is horizontally scrolled to the last column.
+        cells.append(&column_resize::last_gap());
         row_context(
             &cells,
             item,
@@ -2475,7 +2474,7 @@ pub struct PlaylistPane {
     pub search_bar: gtk::SearchBar,
     pub search: gtk::SearchEntry,
     pub(crate) grouping: gtk::CheckButton,
-    pub(crate) header: gtk::Box,
+    header: column_resize::Header,
     scroll: gtk::ScrolledWindow,
     live: Rc<Live>,
 }
@@ -2559,7 +2558,7 @@ impl PlaylistPane {
             .build();
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 4);
         widget.append(&search_bar);
-        widget.append(&header);
+        widget.append(&header.scroller(&scroll));
         let scroll_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         scroll_frame.set_vexpand(true);
         scroll_frame.append(&scroll);
@@ -2814,6 +2813,25 @@ impl PlaylistPane {
             scroll,
             live,
         })
+    }
+
+    pub(crate) fn header(&self) -> &gtk::Box {
+        &self.header.widget
+    }
+
+    pub(crate) fn headings(&self) -> &[gtk::Label] {
+        &self.header.labels
+    }
+
+    pub(crate) fn column_snapshot(&self) -> Rc<RefCell<Vec<Column>>> {
+        self.header.columns.clone()
+    }
+
+    pub(crate) fn install_column_resize(
+        &self,
+        save: impl Fn(&[Column], usize, u8) -> Result<(), &'static str> + 'static,
+    ) {
+        self.header.install(save);
     }
 
     pub(crate) fn find_mode(&self) -> impl Fn(bool) -> bool + 'static {
@@ -3736,11 +3754,7 @@ mod tests {
         let projection = selection.clone();
         selection.select_item(2, true);
         projection.primary(ids[2], true);
-        let mut heading = pane.header.first_child().unwrap();
-        for _ in 0..3 {
-            heading = heading.next_sibling().unwrap();
-        }
-        let heading = heading.downcast::<gtk::Label>().unwrap();
+        let heading = &pane.headings()[3];
         let controllers = heading.observe_controllers();
         let gesture = (0..controllers.n_items())
             .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureClick>())

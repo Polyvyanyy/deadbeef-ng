@@ -1,8 +1,8 @@
 use crate::{
     layout::ColumnChange,
     playlist::{
-        Alignment, Column, ARTIST_ALBUM_FORMAT, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT,
-        MAX_COLUMNS, TRACK_NUMBER_FORMAT,
+        Alignment, Column, PlaylistPane, ARTIST_ALBUM_FORMAT, COLUMN_FORMAT_LIMIT,
+        COLUMN_TITLE_LIMIT, MAX_COLUMNS, TRACK_NUMBER_FORMAT,
     },
 };
 use gtk::{gdk, glib, prelude::*};
@@ -64,7 +64,7 @@ impl FormatDraft {
 }
 
 struct ColumnMenu {
-    columns: Vec<Column>,
+    columns: Rc<RefCell<Vec<Column>>>,
     save: Rc<SaveColumn>,
     notice: glib::WeakRef<gtk::Label>,
 }
@@ -83,13 +83,15 @@ impl ColumnMenu {
         let Some(parent) = widget.root().and_downcast::<gtk::Window>() else {
             return;
         };
-        let at = index.unwrap_or(self.columns.len());
-        let column = index.and_then(|idx| self.columns.get(idx)).cloned();
+        // Resizing does not rebuild the pane. Capture its current column
+        // revision when this menu opens, not when controllers are installed.
+        let columns = Rc::new(self.columns.borrow().clone());
+        let at = index.unwrap_or(columns.len());
+        let column = index.and_then(|idx| columns.get(idx)).cloned();
         let can_edit = column
             .as_ref()
             .is_some_and(|column| !column.is_playback_marker());
-        let text_count = self
-            .columns
+        let text_count = columns
             .iter()
             .filter(|column| !column.is_playback_marker())
             .count();
@@ -97,7 +99,7 @@ impl ColumnMenu {
         let add = gtk::Button::with_label("Add column");
         let edit = gtk::Button::with_label("Edit column");
         let remove = gtk::Button::with_label("Remove column");
-        add.set_sensitive(self.columns.len() < MAX_COLUMNS);
+        add.set_sensitive(columns.len() < MAX_COLUMNS);
         edit.set_sensitive(can_edit);
         remove.set_sensitive(can_edit && text_count > 1);
         for button in [&add, &edit, &remove] {
@@ -119,24 +121,28 @@ impl ColumnMenu {
         let weak_menu = menu.downgrade();
         let weak_parent = parent.downgrade();
         let actions = self.clone();
+        let expected = columns.clone();
         add.connect_clicked(move |_| {
             close_menu(&weak_menu);
             if let Some(parent) = weak_parent.upgrade() {
                 let actions = actions.clone();
+                let expected = expected.clone();
                 dialog(&parent, true, default_column(), move |column| {
-                    (actions.save)(&actions.columns, ColumnChange::Insert(at, column))
+                    (actions.save)(&expected, ColumnChange::Insert(at, column))
                 });
             }
         });
         let weak_menu = menu.downgrade();
         let weak_parent = parent.downgrade();
         let actions = self.clone();
+        let expected = columns.clone();
         edit.connect_clicked(move |_| {
             close_menu(&weak_menu);
             if let (Some(parent), Some(column)) = (weak_parent.upgrade(), column.clone()) {
                 let actions = actions.clone();
+                let expected = expected.clone();
                 dialog(&parent, false, column, move |column| {
-                    (actions.save)(&actions.columns, ColumnChange::Replace(at, column))
+                    (actions.save)(&expected, ColumnChange::Replace(at, column))
                 });
             }
         });
@@ -144,7 +150,7 @@ impl ColumnMenu {
         let actions = self.clone();
         remove.connect_clicked(move |_| {
             close_menu(&weak_menu);
-            if let Err(error) = (actions.save)(&actions.columns, ColumnChange::Remove(at)) {
+            if let Err(error) = (actions.save)(&columns, ColumnChange::Remove(at)) {
                 if let Some(notice) = actions.notice.upgrade() {
                     notice.set_label(error);
                 }
@@ -174,22 +180,17 @@ fn default_column() -> Column {
 }
 
 pub(crate) fn install(
-    header: &gtk::Box,
-    columns: &[Column],
+    pane: &PlaylistPane,
     notice: Option<&gtk::Label>,
     save: impl Fn(&[Column], ColumnChange) -> Result<(), &'static str> + 'static,
 ) {
     let menu = Rc::new(ColumnMenu {
-        columns: columns.to_vec(),
+        columns: pane.column_snapshot(),
         save: Rc::new(save),
         notice: notice.map_or_else(glib::WeakRef::new, |notice| notice.downgrade()),
     });
-    let mut child = header.first_child();
-    for (index, column) in columns.iter().enumerate() {
-        let Some(widget) = child else {
-            break;
-        };
-        child = widget.next_sibling();
+    let columns = menu.columns.borrow().clone();
+    for (index, (widget, column)) in pane.headings().iter().zip(columns).enumerate() {
         widget.set_focusable(true);
         widget.set_tooltip_text(Some(&format!(
             "{}\nRight-click or press Shift+F10 for column options.",
@@ -237,7 +238,7 @@ pub(crate) fn install(
             }
         }
     });
-    header.add_controller(blank);
+    pane.header().add_controller(blank);
 }
 
 fn field(grid: &gtk::Grid, row: i32, text: &str, widget: &impl IsA<gtk::Widget>) {

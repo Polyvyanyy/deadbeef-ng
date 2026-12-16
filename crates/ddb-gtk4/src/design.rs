@@ -677,8 +677,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     });
                     let owner = Rc::downgrade(view);
                     crate::column_editor::install(
-                        &pane.header,
-                        &settings.columns,
+                        &pane,
                         view.notice.upgrade().as_ref(),
                         move |expected, change| {
                             let owner = owner.upgrade().ok_or("The playlist has closed.")?;
@@ -693,6 +692,27 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                             Ok(())
                         },
                     );
+                    let owner = Rc::downgrade(view);
+                    pane.install_column_resize(move |expected, index, width| {
+                        let owner = owner.upgrade().ok_or("The playlist has closed.")?;
+                        let result = owner.editor.borrow_mut().change_columns(
+                            panel,
+                            expected,
+                            crate::layout::ColumnChange::Resize(index, width),
+                        );
+                        match result {
+                            Ok(changed) => {
+                                if changed {
+                                    owner.persist_layout();
+                                }
+                                Ok(())
+                            }
+                            Err(error) => {
+                                owner.notice(error);
+                                Err(error)
+                            }
+                        }
+                    });
                     crate::header_sort::install(
                         &pane,
                         &settings.columns,
