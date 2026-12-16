@@ -642,7 +642,10 @@ mod tests {
             Some(service.clone()),
             &notice,
             Default::default(),
-            (Default::default(), work.clone()),
+            (
+                crate::live_visual::LivePaint::new(Default::default()),
+                work.clone(),
+            ),
         );
         parent.set_child(Some(&layout));
         parent.present();
