@@ -2216,11 +2216,64 @@ impl Player {
         if updates.is_empty() {
             return 0;
         }
-        let tags: BTreeMap<_, _> = updates.iter().map(|(id, tags)| (*id, tags)).collect();
+        let tags = updates.iter().map(|(id, tags)| (*id, tags)).collect();
         let mut state = self.lock();
         if state.closed {
             return 0;
         }
+        Self::refresh_tags_locked(&mut state, tags)
+    }
+
+    /// Commit a complete read-only metadata refresh to the exact scoped rows.
+    ///
+    /// The caller must verify the media read before calling this method. The
+    /// revision, row identities and captured track objects are validated under
+    /// the same lock that applies the tags. A stale or invalid row rejects the
+    /// entire request without touching the playlist or playback.
+    pub fn refresh_tags_for_entries_checked(
+        &self,
+        tab: PlaylistId,
+        expected_revision: u64,
+        updates: &[(EntryId, Arc<Track>, TagMap)],
+    ) -> io::Result<usize> {
+        if updates.is_empty() || updates.len() > MAX_EXPLICIT_PLAYLIST_MARKS {
+            return Err(bad("choose a bounded selection of tracks to reload"));
+        }
+        let mut remaining = HashMap::with_capacity(updates.len());
+        for (id, expected, _) in updates {
+            if remaining.insert(*id, expected).is_some() {
+                return Err(bad("duplicate occurrence in metadata reload"));
+            }
+        }
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "player has shut down",
+            ));
+        }
+        let current = state.editable(tab)?;
+        if state.active != tab || current.data.revision != expected_revision {
+            return Err(bad("playlist changed; reload its metadata again"));
+        }
+        for row in current.data.entries.iter() {
+            if let Some(expected) = remaining.remove(&row.id) {
+                if !Arc::ptr_eq(&row.track, expected) {
+                    return Err(bad("track changed; reload its metadata again"));
+                }
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(bad("metadata reload row is no longer in this playlist"));
+        }
+        let tags = updates.iter().map(|(id, _, tags)| (*id, tags)).collect();
+        Ok(Self::refresh_tags_locked(&mut state, tags))
+    }
+
+    fn refresh_tags_locked(state: &mut State, tags: BTreeMap<EntryId, &TagMap>) -> usize {
         let mut refreshed = BTreeMap::new();
         for tab in state.tabs.values_mut() {
             if tab.smart.is_some() {
@@ -2259,15 +2312,34 @@ impl Player {
             return 0;
         }
         if let Some(row) = &mut state.playing {
-            if let Some(track) = refreshed.get(&row.id) {
+            if let Some(track) = refreshed
+                .get(&row.id)
+                .filter(|new| new.key == row.track.key)
+            {
                 row.track = track.clone();
             }
         }
-        // Playlist undo/redo restores structure, not an old view of on-disk tags.
-        let State { undo, redo, .. } = &mut *state;
+        // Keep tags fresh across structural Undo/Redo where that occurrence
+        // still names the same source. Do not replace an older source or its
+        // provenance just because it has the same entry ID.
+        let State { undo, redo, .. } = state;
         for edit in undo.iter_mut().chain(redo.iter_mut()) {
             for tab in edit.before.values_mut().chain(edit.after.values_mut()) {
-                tab.refresh_tracks(&refreshed);
+                let replacements = tab
+                    .data
+                    .entries
+                    .iter()
+                    .filter_map(|row| {
+                        let track = refreshed.get(&row.id)?;
+                        if track.key != row.track.key || track.tags == row.track.tags {
+                            return None;
+                        }
+                        let mut saved = (*row.track).clone();
+                        saved.tags = track.tags.clone();
+                        Some((row.id, Arc::new(saved)))
+                    })
+                    .collect();
+                tab.refresh_tracks(&replacements);
             }
         }
         state.changed();
@@ -6331,7 +6403,14 @@ mod tests {
         assert!(!player.playlist_dirty(tab)?);
 
         let tags = TagMap::from([("title".into(), vec!["After".into(), "Encore".into()])]);
-        assert_eq!(player.refresh_tags_for_entries(&[(a, tags.clone())]), 1);
+        assert_eq!(
+            player.refresh_tags_for_entries_checked(
+                tab,
+                before.tabs[0].revision,
+                &[(a, before.tabs[0].entries[0].track.clone(), tags.clone())],
+            )?,
+            1
+        );
         let after = player.snapshot();
         assert_eq!(after.playhead, before.playhead);
         assert_eq!(after.active, before.active);
@@ -6371,6 +6450,69 @@ mod tests {
         let removed = player.snapshot();
         assert_eq!(player.refresh_tags_for_entries(&[(a, TagMap::new())]), 0);
         assert_eq!(player.snapshot(), removed);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_metadata_refresh_rejects_partial_and_stale_batches() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let other = player.create_tab("Other")?;
+        let track = ddb_playlist::uri_track("/music/one.dsf");
+        for owner in [tab, other] {
+            player.apply(Command::Insert {
+                tab: owner,
+                at: None,
+                tracks: vec![track.clone(), track.clone()],
+            })?;
+        }
+        player.apply(Command::Select {
+            tab,
+            entries: vec![],
+        })?;
+        let before = player.snapshot();
+        let first = &before.tabs[0].entries[0];
+        let second = &before.tabs[0].entries[1];
+        let foreign = &before.tabs[1].entries[0];
+        let revision = before.tabs[0].revision;
+        let fresh = TagMap::from([("title".into(), vec!["fresh".into()])]);
+        let update = |row: &Entry| (row.id, row.track.clone(), fresh.clone());
+        let forged = (second.id, Arc::new((*second.track).clone()), fresh.clone());
+        for batch in [
+            vec![update(first), forged],
+            vec![update(first), update(foreign)],
+            vec![update(first), update(first)],
+        ] {
+            assert!(player
+                .refresh_tags_for_entries_checked(tab, revision, &batch)
+                .is_err());
+            assert_eq!(player.snapshot(), before);
+        }
+        assert!(player
+            .refresh_tags_for_entries_checked(tab, revision.wrapping_add(1), &[update(first)])
+            .is_err());
+        assert!(player
+            .refresh_tags_for_entries_checked(other, before.tabs[1].revision, &[update(foreign)],)
+            .is_err());
+        assert_eq!(player.snapshot(), before);
+
+        let both = vec![update(first), update(second)];
+        assert_eq!(
+            player.refresh_tags_for_entries_checked(tab, revision, &both)?,
+            2
+        );
+        let after = player.snapshot();
+        assert_eq!(after.version, before.version + 1);
+        assert_eq!(after.tabs[1], before.tabs[1]);
+        assert!(player
+            .refresh_tags_for_entries_checked(tab, revision, &both)
+            .is_err());
+        let no_change: Vec<_> = after.tabs[0].entries.iter().map(update).collect();
+        assert_eq!(
+            player.refresh_tags_for_entries_checked(tab, after.tabs[0].revision, &no_change,)?,
+            0
+        );
+        assert_eq!(player.snapshot(), after);
         Ok(())
     }
 
