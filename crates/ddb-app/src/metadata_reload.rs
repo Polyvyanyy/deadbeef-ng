@@ -13,6 +13,7 @@ use std::{
 
 const MAX_READ_BYTES_PER_SOURCE: usize = 16 * 1024 * 1024;
 const MAX_BATCH_TAG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FLAC_HEADER_BLOCKS: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum NativeFormat {
@@ -141,7 +142,8 @@ impl Source {
     fn read(path: &Path, format: NativeFormat) -> io::Result<Self> {
         let directory = parent(path)?;
         let mut handle = directory.open_regular(path.file_name().ok_or_else(unsupported)?)?;
-        let stamp = CueSourceStamp::from_open_metadata(&handle.metadata()?)?;
+        let file = handle.metadata()?;
+        let stamp = CueSourceStamp::from_open_metadata(&file)?;
         let mut magic = [0; 4];
         handle.read_exact(&mut magic)?;
         if &magic != format.magic() {
@@ -150,14 +152,15 @@ impl Source {
                 "The file is not native FLAC or DSF as named",
             ));
         }
-        handle.rewind()?;
-        let disk = ddb_tags::read(
-            ReadBudget {
-                handle: &mut handle,
-                remaining: MAX_READ_BYTES_PER_SOURCE,
-            },
-            &ddb_tags::Options::default(),
-        )?;
+        let mut reader = ReadBudget {
+            handle: &mut handle,
+            remaining: MAX_READ_BYTES_PER_SOURCE,
+        };
+        if matches!(format, NativeFormat::Flac) {
+            confirm_flac_comments(&mut reader, file.len())?;
+        }
+        reader.rewind()?;
+        let disk = ddb_tags::read(reader, &ddb_tags::Options::default())?;
         let source_rate = disk
             .sample_rate
             .filter(|rate| *rate > 0 && disk.channels.is_some_and(|channels| channels > 0))
@@ -211,6 +214,90 @@ impl Seek for ReadBudget<'_> {
     fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
         self.handle.seek(target)
     }
+}
+
+fn malformed_flac() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Malformed FLAC metadata; cached tags were not changed",
+    )
+}
+
+fn comment_length(bytes: &mut &[u8]) -> io::Result<usize> {
+    let mut length = [0; 4];
+    bytes
+        .read_exact(&mut length)
+        .map_err(|_| malformed_flac())?;
+    Ok(u32::from_le_bytes(length) as usize)
+}
+
+fn comment_text<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a str> {
+    let len = comment_length(bytes)?;
+    if len > bytes.len() {
+        return Err(malformed_flac());
+    }
+    let current = *bytes;
+    let (text, rest) = current.split_at(len);
+    *bytes = rest;
+    std::str::from_utf8(text).map_err(|_| malformed_flac())
+}
+
+fn validate_comments(mut bytes: &[u8]) -> io::Result<()> {
+    // The common tag reader is deliberately tolerant for imports. Reload
+    // replaces cached fields, so its silently discarded text is not safely
+    // distinguishable from a deliberate removal without this check.
+    comment_text(&mut bytes)?;
+    let count = comment_length(&mut bytes)?;
+    if count > bytes.len() / 4 {
+        return Err(malformed_flac());
+    }
+    for _ in 0..count {
+        let (key, _) = comment_text(&mut bytes)?
+            .split_once('=')
+            .ok_or_else(malformed_flac)?;
+        if key.is_empty() || !key.bytes().all(|b| (b' '..=b'}').contains(&b)) {
+            return Err(malformed_flac());
+        }
+    }
+    if !bytes.is_empty() {
+        return Err(malformed_flac());
+    }
+    Ok(())
+}
+
+/// Validate just the metadata chain and the single comment block; decoding
+/// and normalizing its fields is still the responsibility of ddb-tags.
+fn confirm_flac_comments(reader: &mut ReadBudget<'_>, file_len: u64) -> io::Result<()> {
+    let mut seen_comments = false;
+    for index in 0..MAX_FLAC_HEADER_BLOCKS {
+        let mut header = [0; 4];
+        reader.read_exact(&mut header)?;
+        let kind = header[0] & 0x7f;
+        let len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        if kind == 127 || (index == 0 && (kind != 0 || len != 34)) || (index > 0 && kind == 0) {
+            return Err(malformed_flac());
+        }
+        let end = reader
+            .stream_position()?
+            .checked_add(u64::from(len))
+            .filter(|end| *end <= file_len)
+            .ok_or_else(malformed_flac)?;
+        if kind == 4 {
+            if seen_comments || len as usize > reader.remaining {
+                return Err(malformed_flac());
+            }
+            seen_comments = true;
+            let mut comments = vec![0; len as usize];
+            reader.read_exact(&mut comments)?;
+            validate_comments(&comments)?;
+        } else {
+            reader.seek(SeekFrom::Start(end))?;
+        }
+        if header[0] & 0x80 != 0 {
+            return Ok(());
+        }
+    }
+    Err(malformed_flac())
 }
 
 fn track_tags(track: &Track, source: &Source) -> io::Result<TagMap> {
@@ -276,6 +363,16 @@ mod tests {
     use std::fs;
 
     fn flac() -> Vec<u8> {
+        flac_with_comments(&[
+            b"TITLE=Updated",
+            b"ARTIST=First",
+            b"ARTIST=Second",
+            b"DURATION=99",
+            b"DURATION_MS=99999",
+        ])
+    }
+
+    fn flac_with_comments(values: &[&[u8]]) -> Vec<u8> {
         let mut stream = [0; 34];
         stream[..4].copy_from_slice(&[0, 16, 0, 16]);
         stream[10..18].copy_from_slice(&((44_100_u64 << 44) | (15 << 36) | 16).to_be_bytes());
@@ -287,14 +384,8 @@ mod tests {
             text.extend(value);
         };
         put(b"Synthetic metadata");
-        text.extend(5_u32.to_le_bytes());
-        for value in [
-            b"TITLE=Updated".as_slice(),
-            b"ARTIST=First",
-            b"ARTIST=Second",
-            b"DURATION=99",
-            b"DURATION_MS=99999",
-        ] {
+        text.extend((values.len() as u32).to_le_bytes());
+        for value in values {
             text.extend((value.len() as u32).to_le_bytes());
             text.extend(value);
         }
@@ -423,16 +514,28 @@ mod tests {
     }
 
     #[test]
+    fn distinguish_empty_flac_comments_from_a_discardable_field() {
+        assert!(validate_comments(&[0; 8]).is_ok());
+        assert!(validate_comments(&[0; 4]).is_err());
+    }
+
+    #[test]
     fn reject_full_batch_when_a_source_is_malformed_or_alias_only() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let good = root.join("good.flac");
         let bad = root.join("bad.dsf");
+        let comments = root.join("bad-comments.flac");
         let link = root.join("link.flac");
         fs::write(&good, flac())?;
         fs::write(&bad, b"DSD \0\0")?;
+        fs::write(&comments, flac_with_comments(&[b"TITLE", b"ARTIST=Valid"]))?;
         std::os::unix::fs::symlink(&good, &link)?;
-        for invalid in [row(&bad, 2_822_400), row(&link, 44_100)] {
+        for invalid in [
+            row(&bad, 2_822_400),
+            row(&comments, 44_100),
+            row(&link, 44_100),
+        ] {
             let player = Player::new();
             let target = mark(&player, vec![row(&good, 44_100), invalid], &[0, 1])?;
             let before = player.snapshot();
