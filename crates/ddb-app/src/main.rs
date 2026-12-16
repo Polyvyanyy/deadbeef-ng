@@ -38,6 +38,7 @@ mod shortcuts;
 mod sleep;
 #[cfg(feature = "medialib")]
 mod smart_playlists;
+mod source_info;
 #[cfg(feature = "gtk4")]
 mod spectrogram;
 #[cfg(feature = "gtk4")]

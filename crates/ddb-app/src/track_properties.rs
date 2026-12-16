@@ -152,6 +152,10 @@ fn technical(rows: &[Arc<Track>], local: Option<(&PathBuf, &Metadata)>) -> Vec<(
             info.push(("Sample rate".into(), format!("{rate} Hz")));
         }
     }
+    info.extend(crate::source_info::technical_fields(
+        &track.key.uri,
+        track.key.stream,
+    ));
     info
 }
 
