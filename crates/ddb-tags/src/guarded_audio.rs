@@ -1,4 +1,8 @@
 //! Held-descriptor optimistic replacement for large local audio files.
+use rustix::{
+    fs::{self as linux_fs, Mode, OFlags},
+    io::Errno,
+};
 use std::{
     ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
@@ -95,18 +99,52 @@ impl LocalAudio {
     }
 
     pub fn keep_checked(self, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<File> {
-        self.verify_name()?;
+        self.ensure_writable()?;
         recheck()?;
+        self.ensure_writable()?;
         self.verify_name()?;
         Ok(self.file)
     }
 
     pub fn ensure_writable(&self) -> io::Result<()> {
+        self.replacement_authority().map(|_| ())
+    }
+
+    fn replacement_authority(&self) -> io::Result<Option<Vec<u8>>> {
         if self.stamp.mode & 0o222 == 0 || self.stamp.links != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "audio metadata update requires a writable file with no other hard links",
             ));
+        }
+        self.verify_name()?;
+        // Directory rename permission is not effective permission to write
+        // this file. Ask the kernel without truncating or changing the data.
+        let writable = File::from(linux_fs::open(
+            self.name_in_directory(),
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let current = writable.metadata()?;
+        if !current.is_file() || Stamp::from(&current) != self.stamp {
+            return Err(stale());
+        }
+        let label = replacement_label(&writable)?;
+        if Stamp::from(&writable.metadata()?) != self.stamp {
+            return Err(stale());
+        }
+        Ok(label)
+    }
+
+    fn verify_replacement_security(
+        &self,
+        staged: &File,
+        original_label: Option<&[u8]>,
+    ) -> io::Result<()> {
+        if replacement_label(staged)?.as_deref() != original_label
+            || self.replacement_authority()?.as_deref() != original_label
+        {
+            return Err(unsupported_attributes());
         }
         Ok(())
     }
@@ -147,8 +185,7 @@ impl LocalAudio {
         stage: impl FnOnce(&mut File, &mut File) -> io::Result<()>,
         recheck: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<File> {
-        self.verify_name()?;
-        self.ensure_writable()?;
+        let label = self.replacement_authority()?;
         let mut temp = tempfile::NamedTempFile::new_in(fd_path(&self.directory))?;
         stage(&mut self.file, temp.as_file_mut())?;
 
@@ -173,6 +210,7 @@ impl LocalAudio {
         temp.as_file().sync_all()?;
         self.verify_name()?;
         recheck()?;
+        self.verify_replacement_security(temp.as_file(), label.as_deref())?;
         self.verify_name()?;
         Ok(temp.persist(self.name_in_directory())?)
     }
@@ -184,7 +222,7 @@ impl LocalAudio {
         recheck: impl FnOnce() -> io::Result<G>,
     ) -> io::Result<()> {
         self.verify_metadata(original)?;
-        self.ensure_writable()?;
+        let label = self.replacement_authority()?;
         let mut temp = tempfile::NamedTempFile::new_in(fd_path(&self.directory))?;
         temp.write_all(replacement)?;
         let offset = original.len() as u64;
@@ -211,6 +249,7 @@ impl LocalAudio {
         }
         temp.as_file().sync_all()?;
         self.verify_metadata(original)?;
+        self.verify_replacement_security(temp.as_file(), label.as_deref())?;
         // A caller may return a scope guard to keep its authorization valid
         // through the final name check and publication, not during the copy.
         let _authorization = recheck()?;
@@ -218,6 +257,43 @@ impl LocalAudio {
         temp.persist(self.name_in_directory())?;
         Ok(())
     }
+}
+
+fn unsupported_attributes() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "cannot safely preserve media ACLs or extended attributes",
+    )
+}
+
+/// Reject ACLs and observed attributes we do not preserve. The ordinary
+/// SELinux label is allowed only when the filesystem gives the staged file
+/// the same bytes. Never copy attributes or set a label.
+fn replacement_label(file: &File) -> io::Result<Option<Vec<u8>>> {
+    match linux_fs::fgetxattr_query(file, "system.posix_acl_access") {
+        Ok(_) => return Err(unsupported_attributes()),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut names = [0; 4096];
+    let read = match linux_fs::flistxattr(file, &mut names[..]) {
+        Ok(read) => read,
+        Err(Errno::OPNOTSUPP) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut label = None;
+    for name in names[..read]
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        if name != b"security.selinux" || label.is_some() {
+            return Err(unsupported_attributes());
+        }
+        let mut label_bytes = [0; 4096];
+        let read = linux_fs::fgetxattr(file, "security.selinux", &mut label_bytes[..])?;
+        label = Some(label_bytes[..read].to_vec());
+    }
+    Ok(label)
 }
 
 fn fd_path(file: &File) -> PathBuf {
