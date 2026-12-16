@@ -956,43 +956,41 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     #[cfg(feature = "sleep-inhibition")]
                     let prevent_sleep = values.prevent_sleep_while_playing;
                     let target = p.snapshot().playhead;
-                    let saved_rack = if self.live_dsp.is_some() {
-                        prefs.save_with_live_rack(
-                            *values,
-                            target.status == ddb_core::PlaybackStatus::Playing,
-                        )?
-                    } else {
-                        prefs.save(*values)?;
-                        crate::preferences::SavedRack::NotChanged
-                    };
+                    let saved = prefs.save_report(
+                        *values,
+                        self.live_dsp.is_some()
+                            && target.status == ddb_core::PlaybackStatus::Playing,
+                    )?;
                     p.set_stop_after_policy(stop_after);
                     #[cfg(feature = "sleep-inhibition")]
                     if let Some(enabled) = &self.sleep_enabled {
                         enabled.store(prevent_sleep, std::sync::atomic::Ordering::Release);
                     }
                     use crate::{dsp_live::Delivery, preferences::SavedRack};
-                    let state = match saved_rack {
-                        SavedRack::NotChanged => return Ok(FileReply::Done),
+                    let state = match saved.rack {
+                        SavedRack::NotChanged => None,
                         SavedRack::ClearPending => {
                             if let Some(sender) = &self.live_dsp {
                                 sender.invalidate();
                             }
-                            return Ok(FileReply::Done);
+                            None
                         }
                         SavedRack::RestartRequired => {
                             if let Some(sender) = &self.live_dsp {
                                 sender.invalidate();
                             }
-                            Delivery::RestartRequired
+                            Some(Delivery::RestartRequired)
                         }
                         SavedRack::Eligible(replacement) => {
                             let tx = self.live_dsp.as_ref().expect("live context exists");
-                            tx.submit(target.epoch, target.entry, replacement)
-                                .recv_timeout(std::time::Duration::from_millis(160))
-                                .unwrap_or(Delivery::Unavailable)
+                            Some(
+                                tx.submit(target.epoch, target.entry, replacement)
+                                    .recv_timeout(std::time::Duration::from_millis(160))
+                                    .unwrap_or(Delivery::Unavailable),
+                            )
                         }
                     };
-                    let message = match state {
+                    let message = state.map(|state| match state {
                         Delivery::Queued { first_output_frame } => format!("DSP order queued from PCM frame {first_output_frame}; see Signal Path for what has played."),
                         Delivery::Unchanged => "The current stream already uses this DSP order.".to_owned(),
                         Delivery::Bypassed => "The current stream bypasses PCM effects; the DSP settings were saved.".to_owned(),
@@ -1000,8 +998,10 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         Delivery::Superseded => "This live DSP request was superseded. Check Signal Path for the current stream.".to_owned(),
                         Delivery::PreparationFailed(reason) => format!("This DSP change did not apply live: {reason}. Restart to use saved settings."),
                         Delivery::Unavailable => "Live DSP was not confirmed; check Signal Path or restart to apply the saved order.".to_owned(),
-                    };
-                    return Ok(FileReply::PreferencesSaved(message));
+                    });
+                    return Ok(FileReply::PreferencesSaved(
+                        saved.effects.footer(message.as_deref()),
+                    ));
                 }
                 FileRequest::Inspect { tab } => {
                     return Ok(FileReply::Info {
