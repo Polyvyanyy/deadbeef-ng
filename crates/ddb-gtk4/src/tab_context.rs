@@ -252,7 +252,13 @@ impl TabContext {
             glib::Propagation::Stop
         });
         dialog.add_controller(keys);
-        let hold = std::cell::RefCell::new(Some(modal));
+        let hold = Rc::new(std::cell::RefCell::new(Some(modal)));
+        // Closing a transient can destroy it without a separate hide signal.
+        let on_close = hold.clone();
+        dialog.connect_close_request(move |_| {
+            on_close.borrow_mut().take();
+            glib::Propagation::Proceed
+        });
         dialog.connect_hide(move |_| {
             hold.borrow_mut().take();
         });
