@@ -648,27 +648,67 @@ mod tests {
                 .iter()
                 .any(|label| label.text().contains(snippet))
         };
-        drive(|| list.row_at_index(3).is_some() && button("Apply").height() > 0);
+        let rows = || -> Vec<[String; 3]> {
+            (0..)
+                .map_while(|index| list.row_at_index(index))
+                .map(|row| {
+                    let cells = row.child().unwrap().downcast::<gtk::Box>().unwrap();
+                    let mut next = cells.first_child();
+                    let values = std::array::from_fn(|_| {
+                        let cell = next.take().unwrap().downcast::<gtk::Label>().unwrap();
+                        next = cell.next_sibling();
+                        cell.text().to_string()
+                    });
+                    assert!(next.is_none());
+                    values
+                })
+                .collect()
+        };
+        let expected = |bindings: &[HotkeyBinding]| -> Vec<[String; 3]> {
+            bindings
+                .iter()
+                .map(|binding| {
+                    [
+                        binding.combination.to_string(),
+                        binding.action.label().to_owned(),
+                        binding.context.label().to_owned(),
+                    ]
+                })
+                .collect()
+        };
+        let original = expected(&custom);
+        drive(|| rows().len() == custom.len() && button("Apply").height() > 0);
+        assert_eq!(rows(), original);
         for control in widgets::<gtk::Button>(hotkeys.footer.upcast_ref()) {
             let bounds = control.compute_bounds(&owner).unwrap();
             assert!(bounds.x() + bounds.width() <= owner.width() as f32);
             assert!(bounds.y() + bounds.height() <= owner.height() as f32);
         }
-        assert!(status("F9"));
         assert!(!button("Apply").is_sensitive());
         assert!(runtime.matches(&custom));
 
-        list.select_row(list.row_at_index(0).as_ref());
+        let removed = original.iter().position(|row| row[0] == "F9").unwrap();
+        list.select_row(list.row_at_index(removed as i32).as_ref());
         button("Remove").emit_clicked();
-        assert!(list.row_at_index(3).is_none());
+        let actual = rows();
+        assert_eq!(actual.len(), original.len() - 1);
+        assert!(actual.iter().all(|row| row[0] != "F9"));
+        let mut remaining = original.clone();
+        remaining.remove(removed);
+        assert_eq!(actual, remaining);
         assert!(button("Apply").is_sensitive());
         assert!(runtime.matches(&custom));
+        assert_eq!(*service.saved.lock().unwrap(), custom);
+        assert_eq!(service.tries.load(Ordering::Relaxed), 0);
+
         button("Revert").emit_clicked();
-        assert!(status("F9"));
+        assert_eq!(rows(), original);
+        assert!(!button("Apply").is_sensitive());
+        assert!(runtime.matches(&custom));
         assert_eq!(service.tries.load(Ordering::Relaxed), 0);
 
         button("Defaults").emit_clicked();
-        assert!(status("Ctrl+Space"));
+        assert_eq!(rows(), expected(&hotkeys::defaults()));
         assert!(runtime.matches(&custom));
         button("Apply").emit_clicked();
         drive(|| status("synthetic settings write failed"));
