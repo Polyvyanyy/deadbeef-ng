@@ -96,7 +96,10 @@ impl LocalCueFiles {
                 choices.insert(hint.to_owned());
             }
             if choices.len() > 1 {
-                return Err(invalid(&format!("ambiguous local CUE FILE: {name}")));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("ambiguous local CUE FILE: {name}"),
+                ));
             }
             let file = choices.pop_first().ok_or_else(|| {
                 io::Error::new(
