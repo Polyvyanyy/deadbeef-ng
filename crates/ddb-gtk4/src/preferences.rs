@@ -1305,6 +1305,11 @@ fn build(
             form.status.set_label("Wait for impulse response validation before saving.");
             return;
         }
+        if let Some(problem) = form.dsp.save_problem() {
+            tabs.set_current_page(Some(2));
+            form.status.set_label(problem);
+            return;
+        }
         let pcm_rate = match form.pcm_rate.value() {
             Ok(value) => value,
             Err(invalid) => {
@@ -1905,9 +1910,21 @@ mod tests {
             .set_value(-3.4);
 
         let dsp = notebook.nth_page(Some(2)).unwrap();
-        let dsp_pickers = descendants::<gtk::DropDown>(&dsp);
-        dsp_pickers[0].set_selected(3);
-        dsp_pickers[1].set_selected(2);
+        let dsp_picker = |name| {
+            descendants::<gtk::DropDown>(&dsp)
+                .into_iter()
+                .find(|picker| picker.widget_name() == name)
+                .unwrap()
+        };
+        dsp_picker("dsp-crossfeed").set_selected(3);
+        dsp_picker("dsp-dither").set_selected(2);
+        button(&dsp, "Customize Order").emit_clicked();
+        let rack = descendants::<gtk::ListBox>(&dsp)
+            .into_iter()
+            .find(|list| list.widget_name() == "pcm-dsp-rack-list")
+            .unwrap();
+        rack.select_row(rack.row_at_index(2).as_ref());
+        button(&dsp, "Move Up").emit_clicked();
         let gui = notebook.nth_page(Some(3)).unwrap();
         let enable = check_button(&gui, "Show a desktop notification when the track changes");
         let section = descendants::<gtk::Expander>(&gui)
@@ -2029,6 +2046,11 @@ mod tests {
                 enqueue_by_default: true,
             },
             dsp: crate::files::DspSettings {
+                rack: crate::files::DspRackSetting::Custom(vec![
+                    crate::files::DspRackStage::GraphicEq,
+                    crate::files::DspRackStage::Bs2b,
+                    crate::files::DspRackStage::ParametricEq,
+                ]),
                 bs2b: crate::files::Bs2bSetting::JanMeier,
                 dither: crate::files::DitherSetting::NoiseShaped,
                 fir_wav: None,

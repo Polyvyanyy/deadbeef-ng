@@ -6,7 +6,10 @@ use crate::{
     },
     preferences::{heading, note, page, picker, row, selected},
 };
+
+mod rack;
 use gtk::{gio, glib, prelude::*};
+use rack::RackEditor;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -49,6 +52,8 @@ pub(crate) struct DspPage {
     crossfeed: gtk::DropDown,
     dither: gtk::DropDown,
     impulse: RefCell<Option<PathBuf>>,
+    verified_impulse: Cell<bool>,
+    rack: Rc<RackEditor>,
     name: gtk::Label,
     details: gtk::Label,
     feedback: gtk::Label,
@@ -65,7 +70,11 @@ impl DspPage {
     ) -> Rc<Self> {
         let content = page();
         content.append(&heading("PCM playback processing"));
-        content.append(&note("Changes take effect after restarting DeaDBeeF. Bit-perfect playback, Native DSD and DoP bypass PCM processing."));
+        content.append(&note("Save and restart DeaDBeeF to apply rack changes. Strict bit-perfect playback, Native DSD and DoP bypass these PCM effects."));
+        let choose = gtk::Button::with_label("Choose WAV…");
+        let rack = RackEditor::new(settings.rack.clone(), &choose);
+        content.append(&rack.widget);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
         content.append(&heading("Stereo crossfeed"));
         let grid = gtk::Grid::builder()
@@ -73,6 +82,7 @@ impl DspPage {
             .row_spacing(8)
             .build();
         let crossfeed = picker(&CROSSFEED, settings.bs2b);
+        crossfeed.set_widget_name("dsp-crossfeed");
         row(&grid, 0, "BS2B preset", &crossfeed);
         content.append(&grid);
         content.append(&note(
@@ -89,7 +99,6 @@ impl DspPage {
         details.set_visible(false);
         content.append(&details);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let choose = gtk::Button::with_label("Choose WAV…");
         let clear = gtk::Button::with_label("Clear Impulse Response");
         buttons.append(&choose);
         buttons.append(&clear);
@@ -110,16 +119,19 @@ impl DspPage {
             .row_spacing(8)
             .build();
         let dither = picker(&DITHER, settings.dither);
+        dither.set_widget_name("dsp-dither");
         row(&grid, 0, "Dither", &dither);
         content.append(&grid);
-        content.append(&note("Dither applies only when playback reduces precision for integer PCM output. It does not affect WAV exports."));
+        content.append(&note("Dither is a fixed output stage, not part of the reorderable rack. It applies only when shrinking precision to integer PCM output and does not affect WAV exports."));
 
         let page = Rc::new(Self {
             widget: content,
             service,
-            crossfeed,
+            crossfeed: crossfeed.clone(),
             dither,
             impulse: RefCell::new(settings.fir_wav.clone()),
+            verified_impulse: Cell::new(false),
+            rack,
             name,
             details,
             feedback,
@@ -128,6 +140,12 @@ impl DspPage {
             loading: Cell::new(false),
         });
         page.refresh();
+        let weak = Rc::downgrade(&page);
+        crossfeed.connect_selected_notify(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.refresh();
+            }
+        });
         let weak = Rc::downgrade(&page);
         clear.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
@@ -153,10 +171,15 @@ impl DspPage {
 
     pub(crate) fn values(&self) -> DspSettings {
         DspSettings {
+            rack: self.rack.value(),
             bs2b: selected(&CROSSFEED, &self.crossfeed),
             fir_wav: self.impulse.borrow().clone(),
             dither: selected(&DITHER, &self.dither),
         }
+    }
+
+    pub(crate) fn save_problem(&self) -> Option<&'static str> {
+        self.rack.save_problem()
     }
 
     fn status(&self, value: &str, error: bool) {
@@ -179,6 +202,11 @@ impl DspPage {
         self.choose.set_sensitive(!self.loading.get());
         self.clear
             .set_sensitive(!self.loading.get() && impulse.is_some());
+        self.rack.set_configuration(
+            self.verified_impulse.get(),
+            self.loading.get(),
+            selected(&CROSSFEED, &self.crossfeed) != Bs2bSetting::Off,
+        );
     }
 
     fn set_loading(&self, loading: bool) {
@@ -191,10 +219,11 @@ impl DspPage {
             return;
         }
         self.impulse.replace(None);
+        self.verified_impulse.set(false);
         self.details.set_visible(false);
         self.refresh();
         self.status(
-            "Impulse response cleared from the draft. Save and restart to remove it from playback; the WAV is not deleted.",
+            "Impulse response cleared from the draft. The WAV file was not deleted.",
             false,
         );
     }
@@ -243,6 +272,10 @@ impl DspPage {
     }
 
     fn inspect(self: &Rc<Self>, path: PathBuf, replace: bool) {
+        if !replace || self.impulse.borrow().as_ref() == Some(&path) {
+            self.verified_impulse.set(false);
+            self.details.set_visible(false);
+        }
         self.set_loading(true);
         self.status("Checking the impulse response…", false);
         let service = self.service.clone();
@@ -255,6 +288,7 @@ impl DspPage {
                     if replace {
                         page.impulse.replace(Some(path));
                     }
+                    page.verified_impulse.set(true);
                     page.details.set_label(&fir_details(info));
                     page.details.set_visible(true);
                     page.status(
@@ -383,6 +417,7 @@ mod tests {
         assert_eq!(
             page.values(),
             DspSettings {
+                rack: Default::default(),
                 bs2b: Bs2bSetting::ChuMoy,
                 fir_wav: Some(replacement.clone()),
                 dither: DitherSetting::Tpdf,

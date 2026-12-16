@@ -560,8 +560,26 @@ pub enum DitherSetting {
     NoiseShaped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DspRackStage {
+    GraphicEq,
+    ParametricEq,
+    Fir,
+    Bs2b,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DspRackSetting {
+    #[default]
+    Automatic,
+    Custom(Vec<DspRackStage>),
+    /// Preserve malformed on-disk state until the user explicitly repairs it.
+    Invalid(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DspSettings {
+    pub rack: DspRackSetting,
     pub bs2b: Bs2bSetting,
     pub fir_wav: Option<PathBuf>,
     pub dither: DitherSetting,
