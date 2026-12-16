@@ -13,6 +13,8 @@ pub mod front_cover;
 mod guarded_audio;
 mod id3_metadata;
 mod native_header;
+#[cfg(target_os = "linux")]
+pub mod reviewed_tags;
 mod selection;
 mod wave_info;
 
@@ -384,18 +386,46 @@ fn write_path_with_alias_scope(input: &Path, edit: &Edit, includes_alias: bool) 
             "not a writable regular media file",
         ));
     }
-    match wave_info::plan(&mut file, original.len(), edit)? {
-        wave_info::Plan::Other => (),
-        wave_info::Plan::Unchanged => return Ok(()),
-        wave_info::Plan::Replace(patch) => {
-            let mut temp = tag_temp(&path)?;
-            patch.write(&mut file, &mut temp)?;
-            return publish_tag(&path, &original, temp);
+    let Some(patch) = plan_tag_patch(&mut file, original.len(), edit)? else {
+        return Ok(());
+    };
+    let mut temp = tag_temp(&path)?;
+    patch.write(&mut file, temp.as_file_mut())?;
+    publish_tag(&path, &original, temp)
+}
+
+enum TagPatch {
+    Wave(wave_info::Patch),
+    Generic(Tag),
+}
+
+impl TagPatch {
+    fn write(self, file: &mut fs::File, staged: &mut fs::File) -> io::Result<()> {
+        match self {
+            Self::Wave(patch) => patch.write(file, staged),
+            Self::Generic(tag) => {
+                file.rewind()?;
+                io::copy(file, staged)?;
+                staged.rewind()?;
+                tag.save_to(staged, WriteOptions::default()).map_err(error)
+            }
         }
+    }
+}
+
+fn plan_tag_patch(
+    file: &mut fs::File,
+    physical_len: u64,
+    edit: &Edit,
+) -> io::Result<Option<TagPatch>> {
+    match wave_info::plan(file, physical_len, edit)? {
+        wave_info::Plan::Other => (),
+        wave_info::Plan::Unchanged => return Ok(None),
+        wave_info::Plan::Replace(patch) => return Ok(Some(TagPatch::Wave(patch))),
     }
     file.rewind()?;
     let mut parsed = parse(
-        &mut file,
+        &mut *file,
         &Options {
             include_artwork: true,
             ..Default::default()
@@ -416,7 +446,7 @@ fn write_path_with_alias_scope(input: &Path, edit: &Edit, includes_alias: bool) 
         .tag_mut(format)
         .ok_or_else(|| invalid("cannot create tag"))?;
     if flac_vorbis {
-        flac_comments::remove_projected_vendor(&mut file, tag)?;
+        flac_comments::remove_projected_vendor(file, tag)?;
     }
     apply_tags(tag, &edit.tags)?;
     if let Some(artwork) = &edit.artwork {
@@ -440,13 +470,10 @@ fn write_path_with_alias_scope(input: &Path, edit: &Edit, includes_alias: bool) 
             tag.push_picture(picture);
         }
     }
-    let mut temp = tag_temp(&path)?;
-    file.rewind()?;
-    io::copy(&mut file, &mut temp)?;
-    temp.as_file_mut().rewind()?;
-    tag.save_to(temp.as_file_mut(), WriteOptions::default())
-        .map_err(error)?;
-    publish_tag(&path, &original, temp)
+    let tag = parsed
+        .remove(format)
+        .ok_or_else(|| invalid("cannot take edited tag"))?;
+    Ok(Some(TagPatch::Generic(tag)))
 }
 
 fn tag_temp(path: &Path) -> io::Result<tempfile::NamedTempFile> {

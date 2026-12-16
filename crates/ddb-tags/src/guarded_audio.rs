@@ -90,6 +90,17 @@ impl LocalAudio {
         self.stamp
     }
 
+    pub fn directory_stamp(&self) -> io::Result<(u64, u64)> {
+        directory_identity(&self.directory)
+    }
+
+    pub fn keep_checked(self, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<File> {
+        self.verify_name()?;
+        recheck()?;
+        self.verify_name()?;
+        Ok(self.file)
+    }
+
     pub fn ensure_writable(&self) -> io::Result<()> {
         if self.stamp.mode & 0o222 == 0 || self.stamp.links != 1 {
             return Err(io::Error::new(
@@ -131,10 +142,11 @@ impl LocalAudio {
 
     /// Stage a container rewrite via the held directory. The final stamp
     /// recheck is optimistic: ordinary rename is not a filesystem CAS.
-    pub(crate) fn replace_streamed(
+    pub(crate) fn replace_streamed_checked(
         mut self,
         stage: impl FnOnce(&mut File, &mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
+        recheck: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<File> {
         self.verify_name()?;
         self.ensure_writable()?;
         let mut temp = tempfile::NamedTempFile::new_in(fd_path(&self.directory))?;
@@ -160,8 +172,9 @@ impl LocalAudio {
         }
         temp.as_file().sync_all()?;
         self.verify_name()?;
-        temp.persist(self.name_in_directory())?;
-        Ok(())
+        recheck()?;
+        self.verify_name()?;
+        Ok(temp.persist(self.name_in_directory())?)
     }
 
     pub fn replace_metadata_checked<G>(
