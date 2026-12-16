@@ -403,6 +403,7 @@ impl Transport {
         widget.add_css_class("ddb-transport");
         playback_buttons(&player, &widget);
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.001);
+        seek.add_css_class(crate::appearance::palette::SEEK_BAR_CLASS);
         seek.update_property(&[gtk::accessible::Property::Label("Seek position")]);
         seek.set_draw_value(false);
         seek.set_hexpand(true);
@@ -410,6 +411,7 @@ impl Transport {
         time.add_css_class("numeric");
         let speaker = gtk::Image::from_icon_name("audio-volume-high-symbolic");
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        volume.add_css_class(crate::appearance::palette::VOLUME_BAR_CLASS);
         volume.update_property(&[gtk::accessible::Property::Label("Volume")]);
         volume.set_draw_value(false);
         volume.set_width_request(86);

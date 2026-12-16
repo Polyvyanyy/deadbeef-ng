@@ -1,5 +1,6 @@
 //! The global graphic equalizer edits the live service, never audio buffers.
 use crate::{
+    appearance::palette::{attach_bars, BarsSurface, PlaybackBarsPalette, EQ_BAR_CLASS},
     chrome,
     files::{ask, EqualizerDelivery, FileControl, FileReply, FileRequest},
 };
@@ -22,6 +23,7 @@ const DEBOUNCE: Duration = Duration::from_millis(180);
 pub(crate) struct Launcher {
     service: Arc<dyn FileControl>,
     current: Rc<glib::WeakRef<gtk::Window>>,
+    bar_palette: PlaybackBarsPalette,
 }
 
 impl Launcher {
@@ -32,17 +34,22 @@ impl Launcher {
             window.present();
             return;
         }
-        let (window, editor) = Editor::build(parent, self.service.clone());
+        let (window, editor) = Editor::build(parent, self.service.clone(), self.bar_palette);
         self.current.set(Some(&window));
         window.present();
         editor.load();
     }
 }
 
-pub(crate) fn install(window: &gtk::ApplicationWindow, service: Arc<dyn FileControl>) -> Launcher {
+pub(crate) fn install(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    bar_palette: PlaybackBarsPalette,
+) -> Launcher {
     let launcher = Launcher {
         service,
         current: Rc::new(glib::WeakRef::new()),
+        bar_palette,
     };
     let callback = launcher.clone();
     let parent = window.downgrade();
@@ -114,6 +121,7 @@ fn gain_control(parent: &gtk::Box, label: &str, accessible: &str) -> gtk::Scale 
         SUPER_EQ_GAIN_MAX_DB,
         0.5,
     );
+    scale.add_css_class(EQ_BAR_CLASS);
     scale.set_vexpand(true);
     scale.set_size_request(32, 154);
     scale.set_inverted(true);
@@ -149,8 +157,13 @@ fn hz_caption(hz: u32) -> String {
 }
 
 impl Editor {
-    fn build(parent: &gtk::Window, service: Arc<dyn FileControl>) -> (gtk::Window, Rc<Self>) {
+    fn build(
+        parent: &gtk::Window,
+        service: Arc<dyn FileControl>,
+        bar_palette: PlaybackBarsPalette,
+    ) -> (gtk::Window, Rc<Self>) {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        attach_bars(&root, bar_palette, BarsSurface::GraphicEqualizer);
         root.set_margin_top(12);
         root.set_margin_bottom(12);
         root.set_margin_start(12);
@@ -748,7 +761,7 @@ mod tests {
         let service = Arc::new(Probe::default());
         let parent = gtk::Window::new();
         parent.present();
-        let (window, editor) = Editor::build(&parent, service.clone());
+        let (window, editor) = Editor::build(&parent, service.clone(), PlaybackBarsPalette::ThemeDefault);
         window.present();
         editor.load();
         await_gtk(|| editor.controls.is_sensitive());

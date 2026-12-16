@@ -1,9 +1,13 @@
-//! Opt-in selection colors; persisted input never becomes CSS source text.
+//! Opt-in player colors; persisted input never becomes CSS source text.
 use gtk::{gdk, glib, prelude::*};
 use std::{
     fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+pub(crate) const SEEK_BAR_CLASS: &str = "ddb-transport-seek";
+pub(crate) const VOLUME_BAR_CLASS: &str = "ddb-transport-volume";
+pub(crate) const EQ_BAR_CLASS: &str = "ddb-graphic-eq-gain";
 
 const SELECTED_CLASS: &str = "ddb-custom-selected-palette";
 const ROWS_CLASS: &str = "ddb-custom-normal-palette";
@@ -108,6 +112,9 @@ pub enum SelectionPaletteError {
     IncompleteRows,
     TransparentRows,
     LowContrastRows,
+    IncompleteBars,
+    TransparentBars,
+    LowContrastBars,
 }
 
 impl fmt::Display for SelectionPaletteError {
@@ -120,6 +127,9 @@ impl fmt::Display for SelectionPaletteError {
             Self::IncompleteRows => "Choose normal text and both row backgrounds, or use the GTK theme.",
             Self::TransparentRows => "Playlist text and row backgrounds must be opaque.",
             Self::LowContrastRows => "Normal and playing text must each have at least 4.5:1 contrast on both row backgrounds.",
+            Self::IncompleteBars => "Choose both bar colors, or use the GTK theme.",
+            Self::TransparentBars => "Bar colors must be opaque.",
+            Self::LowContrastBars => "Bar fill and track need at least 3:1 contrast.",
         })
     }
 }
@@ -186,9 +196,13 @@ impl PlaylistSelectionPalette {
 }
 
 fn readable_pair(foreground: PaletteColor, background: PaletteColor) -> bool {
+    contrast_ratio(foreground, background) >= 4.5
+}
+
+fn contrast_ratio(foreground: PaletteColor, background: PaletteColor) -> f64 {
     let a = foreground.luminance();
     let b = background.luminance();
-    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -269,6 +283,118 @@ impl PlaylistRowsPalette {
             _ => Err(SelectionPaletteError::IncompleteRows),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaybackBarColors {
+    foreground: PaletteColor,
+    background: PaletteColor,
+}
+
+impl PlaybackBarColors {
+    pub fn new(
+        foreground: PaletteColor,
+        background: PaletteColor,
+    ) -> Result<Self, SelectionPaletteError> {
+        if foreground.0[3] != u8::MAX || background.0[3] != u8::MAX {
+            return Err(SelectionPaletteError::TransparentBars);
+        }
+        if contrast_ratio(foreground, background) < 3.0 {
+            return Err(SelectionPaletteError::LowContrastBars);
+        }
+        Ok(Self { foreground, background })
+    }
+
+    pub const fn foreground(self) -> PaletteColor {
+        self.foreground
+    }
+
+    pub const fn background(self) -> PaletteColor {
+        self.background
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaybackBarsPalette {
+    #[default]
+    ThemeDefault,
+    InvalidSaved,
+    Custom(PlaybackBarColors),
+}
+
+impl PlaybackBarsPalette {
+    pub fn parse_pair(foreground: &str, background: &str) -> Result<Self, SelectionPaletteError> {
+        match (
+            PaletteColor::parse_optional(foreground)?,
+            PaletteColor::parse_optional(background)?,
+        ) {
+            (None, None) => Ok(Self::ThemeDefault),
+            (Some(foreground), Some(background)) => {
+                PlaybackBarColors::new(foreground, background).map(Self::Custom)
+            }
+            _ => Err(SelectionPaletteError::IncompleteBars),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BarsSurface {
+    Transport,
+    GraphicEqualizer,
+}
+
+fn bars_selector(scope: u64) -> String {
+    format!("ddb-bars-palette-{scope}")
+}
+
+fn bars_stylesheet(scope: u64, palette: PlaybackBarsPalette, surface: BarsSurface) -> String {
+    let PlaybackBarsPalette::Custom(colors) = palette else {
+        return String::new();
+    };
+    let foreground = colors.foreground().canonical_hex();
+    let background = colors.background().canonical_hex();
+    let root = bars_selector(scope);
+    let mut rules = String::new();
+    if let BarsSurface::Transport = surface {
+        for class in [SEEK_BAR_CLASS, VOLUME_BAR_CLASS] {
+            rules.push_str(&bar_rule(&format!(".{root} .ddb-transport scale.{class}"), &foreground, &background));
+        }
+    } else {
+        rules.push_str(&bar_rule(&format!(".{root} scale.{EQ_BAR_CLASS}"), &foreground, &background));
+    }
+    rules
+}
+
+fn bar_rule(scale: &str, foreground: &str, background: &str) -> String {
+    // GtkScale exposes an origin highlight, not the optional, semantically
+    // different fill level. Thumb, focus ring, marks and disabled colors
+    // belong to the theme, as do every unmarked scale and Cairo visualizer.
+    let trough = format!("{scale}:not(:disabled) > trough");
+    format!(
+        "{trough} {{ background-color: {background}; background-image: none; }}\n\
+         {trough} > highlight {{ background-color: {foreground}; background-image: none; }}\n"
+    )
+}
+
+pub(crate) fn attach_bars(root: &gtk::Box, palette: PlaybackBarsPalette, surface: BarsSurface) {
+    if !matches!(palette, PlaybackBarsPalette::Custom(_)) {
+        return;
+    }
+    let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
+    let class = bars_selector(scope);
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(&bars_stylesheet(scope, palette, surface));
+    let display = WidgetExt::display(root);
+    root.add_css_class(&class);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+    );
+    root.connect_destroy(move |root| {
+        root.remove_css_class(&class);
+        gtk::style_context_remove_provider_for_display(&display, &provider);
+    });
 }
 
 fn selector(scope: u64) -> String {
@@ -457,6 +583,42 @@ mod tests {
         assert!(stylesheet(7, PlaylistSelectionPalette::ThemeDefault).is_empty());
         assert!(stylesheet(7, PlaylistSelectionPalette::InvalidSaved).is_empty());
     }
+    #[test]
+    fn bars_require_a_readable_opaque_pair_in_either_direction() {
+        assert_eq!(PlaybackBarsPalette::parse_pair("", ""), Ok(PlaybackBarsPalette::ThemeDefault));
+        for (foreground, background, problem) in [
+            ("", "#ffff00", SelectionPaletteError::IncompleteBars),
+            ("#000000cc", "#ffffff", SelectionPaletteError::TransparentBars),
+            ("#ffffff", "#aaaaaa", SelectionPaletteError::LowContrastBars),
+            ("#aaaaaa", "#ffffff", SelectionPaletteError::LowContrastBars),
+            ("#000000} scale", "#ffffff", SelectionPaletteError::BadColor),
+        ] {
+            assert_eq!(PlaybackBarsPalette::parse_pair(foreground, background), Err(problem));
+        }
+        // This is a valid nontext pair in both directions, even though it
+        // would fail the more stringent selected-row 4.5:1 text requirement.
+        for (foreground, background) in [("#ffffff", "#888888"), ("#888888", "#ffffff")] {
+            assert!(matches!(PlaybackBarsPalette::parse_pair(foreground, background), Ok(PlaybackBarsPalette::Custom(_))));
+            assert_eq!(PlaylistSelectionPalette::parse_pair(foreground, background), Err(SelectionPaletteError::LowContrast));
+        }
+    }
+
+    #[test]
+    fn bars_styles_target_only_enabled_marked_scale_nodes() {
+        let pair = PlaybackBarsPalette::parse_pair("#20e980", "#2c0751").unwrap();
+        let transport = bars_stylesheet(7, pair, BarsSurface::Transport);
+        assert_eq!(transport.lines().count(), 4);
+        assert!(transport.lines().all(|line| line.starts_with(".ddb-bars-palette-7 .ddb-transport scale.ddb-transport-")));
+        assert!(transport.contains("scale.ddb-transport-seek:not(:disabled) > trough { background-color: #2c0751;"));
+        assert!(transport.contains("scale.ddb-transport-volume:not(:disabled) > trough > highlight { background-color: #20e980;"));
+        assert!(!transport.contains("slider"));
+        let eq = bars_stylesheet(8, pair, BarsSurface::GraphicEqualizer);
+        assert_eq!(eq.lines().count(), 2);
+        assert!(eq.lines().all(|line| line.starts_with(".ddb-bars-palette-8 scale.ddb-graphic-eq-gain:not(:disabled) > trough")));
+        assert!(bars_stylesheet(7, PlaybackBarsPalette::ThemeDefault, BarsSurface::Transport).is_empty());
+        assert!(bars_stylesheet(8, PlaybackBarsPalette::InvalidSaved, BarsSurface::GraphicEqualizer).is_empty());
+    }
+
     #[test]
     fn normal_rows_do_not_style_selected_or_other_groups() {
         assert_eq!(

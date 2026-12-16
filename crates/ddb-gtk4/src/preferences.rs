@@ -1634,7 +1634,7 @@ mod tests {
             },
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
             crate::window_title::Runtime::default(),
-            crate::equalizer::install(&parent, service.clone()),
+            crate::equalizer::install(&parent, service.clone(), Default::default()),
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())

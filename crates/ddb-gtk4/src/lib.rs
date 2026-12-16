@@ -146,7 +146,7 @@ pub fn run_with_desktop_settings(
         if let Some(files) = &files {
             window_titles.load(files.clone());
             files::install(&window, control.clone(), files.clone(), &notice);
-            let equalizer = equalizer::install(&window, files.clone());
+            let equalizer = equalizer::install(&window, files.clone(), appearance.bar_palette);
             preferences::install(
                 &window,
                 files.clone(),
