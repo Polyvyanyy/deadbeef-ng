@@ -1108,8 +1108,9 @@ mod tests {
             encodings: BTreeMap::from([(lower.clone(), "windows-1251".into())]),
             ..ImportOptions::default()
         };
-        let read =
-            |options| import_media_paths(std::slice::from_ref(&audio), options, &synthetic_probe);
+        let read = |options: &ImportOptions| {
+            import_media_paths(std::slice::from_ref(&audio), options, &synthetic_probe)
+        };
         let found = read(&options)?;
         assert_eq!(found.tracks.len(), 1);
         assert_eq!(found.cue_plans.len(), 1);
