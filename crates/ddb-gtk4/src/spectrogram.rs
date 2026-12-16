@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 const WIDTH: usize = 768;
@@ -440,7 +441,15 @@ fn dialog(
         "Spectrogram: source time in seconds, frequency in hertz, magnitude in dBFS",
     )]);
     root.append(&draw);
-    let details = display_label("Decoding the selected range…");
+    let progress = gtk::ProgressBar::builder()
+        .show_text(true)
+        .text("Building spectrogram…")
+        .pulse_step(0.08)
+        .build();
+    progress.pulse();
+    root.append(&progress);
+    let details = display_label("");
+    details.set_visible(false);
     root.append(&details);
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -450,9 +459,6 @@ fn dialog(
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     footer.append(&spacer);
-    let spinner = gtk::Spinner::new();
-    spinner.start();
-    footer.append(&spinner);
     let cancel_button = gtk::Button::with_label("Cancel Analysis");
     footer.append(&cancel_button);
     let close = gtk::Button::with_label("Close");
@@ -463,9 +469,33 @@ fn dialog(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let requested = cancel.clone();
+    let weak_progress = progress.downgrade();
     window.connect_close_request(move |_| {
         requested.store(true, Ordering::Relaxed);
+        if let Some(progress) = weak_progress.upgrade() {
+            progress.set_visible(false);
+        }
         glib::Propagation::Proceed
+    });
+    // The worker has no measured progress; pulse without owning the dialog.
+    let weak_window = window.downgrade();
+    let weak_progress = progress.downgrade();
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let Some(progress) = weak_progress.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if !progress.is_visible() {
+            return glib::ControlFlow::Break;
+        }
+        if !weak_window
+            .upgrade()
+            .is_some_and(|window| window.is_visible())
+        {
+            progress.set_visible(false);
+            return glib::ControlFlow::Break;
+        }
+        progress.pulse();
+        glib::ControlFlow::Continue
     });
     let weak = window.downgrade();
     close.connect_clicked(move |_| {
@@ -487,12 +517,12 @@ fn dialog(
     window.add_controller(escape);
 
     let requested = cancel.clone();
-    let weak = details.downgrade();
+    let weak = progress.downgrade();
     cancel_button.connect_clicked(move |button| {
         requested.store(true, Ordering::Relaxed);
         button.set_sensitive(false);
-        if let Some(details) = weak.upgrade() {
-            details.set_label("Cancelling the analysis…");
+        if let Some(progress) = weak.upgrade() {
+            progress.set_text(Some("Cancelling the analysis…"));
         }
     });
     let plot = Rc::new(RefCell::new(None::<Plot>));
@@ -520,7 +550,7 @@ fn dialog(
         draw.downgrade(),
         details.downgrade(),
         picker.downgrade(),
-        spinner.downgrade(),
+        progress.downgrade(),
         cancel_button.downgrade(),
     );
     glib::MainContext::default().spawn_local(async move {
@@ -540,7 +570,7 @@ fn dialog(
             Ok(_) => Err("The player did not return an analysis result.".into()),
             Err(reason) => Err(reason),
         };
-        let (Some(window), Some(draw), Some(details), Some(picker), Some(spinner), Some(button)) = (
+        let (Some(window), Some(draw), Some(details), Some(picker), Some(progress), Some(button)) = (
             refs.0.upgrade(),
             refs.1.upgrade(),
             refs.2.upgrade(),
@@ -550,12 +580,12 @@ fn dialog(
         ) else {
             return;
         };
+        progress.set_visible(false);
         if !window.is_visible() {
             return;
         }
-        spinner.stop();
-        spinner.set_visible(false);
         button.set_visible(false);
+        details.set_visible(true);
         if cancel.load(Ordering::Relaxed) {
             details.set_label("Analysis cancelled.");
         } else {
@@ -710,9 +740,15 @@ mod tests {
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         parent.present();
 
+        #[derive(Clone, Copy)]
+        enum Answer {
+            Success,
+            Failure,
+            WaitForCancel,
+        }
         struct Service {
             request: std::sync::mpsc::SyncSender<(EntryId, Arc<AtomicBool>)>,
-            block: bool,
+            answer: Answer,
         }
         impl FileControl for Service {
             fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
@@ -720,17 +756,20 @@ mod tests {
                     return Err("wrong request".into());
                 };
                 self.request.send((entry, cancel.clone())).unwrap();
-                if self.block {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-                    while !cancel.load(Ordering::Relaxed) {
-                        if std::time::Instant::now() >= deadline {
-                            return Err("test worker timed out".into());
+                match self.answer {
+                    Answer::Success => Ok(FileReply::Spectrogram(fixture())),
+                    Answer::Failure => Err("fixture decoder refused the source".into()),
+                    Answer::WaitForCancel => {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                        while !cancel.load(Ordering::Relaxed) {
+                            if std::time::Instant::now() >= deadline {
+                                return Err("test worker timed out".into());
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        Err("cancelled".into())
                     }
-                    return Err("cancelled".into());
                 }
-                Ok(FileReply::Spectrogram(fixture()))
             }
         }
 
@@ -752,17 +791,28 @@ mod tests {
             }
         };
         let (send, recv) = std::sync::mpsc::sync_channel(2);
-        let window = dialog(
-            &parent,
-            Arc::new(Service {
-                request: send.clone(),
-                block: false,
-            }),
-            EntryId(71),
-            "Synthetic tone",
-        );
-        window.present();
-        let footer = window.child().unwrap().last_child().unwrap();
+        let start = |id, answer| {
+            let window = dialog(
+                &parent,
+                Arc::new(Service {
+                    request: send.clone(),
+                    answer,
+                }),
+                EntryId(id),
+                "Synthetic tone",
+            );
+            window.present();
+            let footer = window.child().unwrap().last_child().unwrap();
+            let details = footer.prev_sibling().and_downcast::<gtk::Label>().unwrap();
+            let progress = details
+                .prev_sibling()
+                .and_downcast::<gtk::ProgressBar>()
+                .unwrap();
+            assert!(progress.is_visible());
+            assert_eq!(progress.text().as_deref(), Some("Building spectrogram…"));
+            (window, footer, details, progress)
+        };
+        let (window, footer, details, progress) = start(71, Answer::Success);
         let picker = footer
             .first_child()
             .and_downcast::<gtk::DropDown>()
@@ -770,32 +820,50 @@ mod tests {
         assert!(!picker.is_sensitive());
         await_event(Box::new(|| picker.is_sensitive()));
         assert_eq!(recv.try_recv().unwrap().0, EntryId(71));
-        let achieved = footer.prev_sibling().and_downcast::<gtk::Label>().unwrap();
-        assert!(achieved.label().contains("800 Hz analysis"));
+        assert!(details.label().contains("800 Hz analysis"));
+        assert!(!progress.is_visible());
         picker.set_selected(1);
         assert_eq!(picker.selected(), 1);
         window.close();
 
-        let window = dialog(
-            &parent,
-            Arc::new(Service {
-                request: send,
-                block: true,
-            }),
-            EntryId(99),
-            "Cancel this analysis",
-        );
-        window.present();
-        let mut pending = None;
-        await_event(Box::new(|| {
-            pending = recv.try_recv().ok();
-            pending.is_some()
-        }));
-        let (entry, cancel) = pending.unwrap();
-        assert_eq!(entry, EntryId(99));
-        assert!(!cancel.load(Ordering::Relaxed));
+        let (window, _, details, progress) = start(83, Answer::Failure);
+        await_event(Box::new(|| details.is_visible()));
+        assert_eq!(recv.try_recv().unwrap().0, EntryId(83));
+        assert!(details.label().contains("fixture decoder refused the source"));
+        assert!(!progress.is_visible());
+        window.close();
+
+        let pending = |id| {
+            let mut received = None;
+            await_event(Box::new(|| {
+                received = recv.try_recv().ok();
+                received.is_some()
+            }));
+            let (entry, cancel) = received.unwrap();
+            assert_eq!(entry, EntryId(id));
+            assert!(!cancel.load(Ordering::Relaxed));
+            cancel
+        };
+        let (window, footer, details, progress) = start(92, Answer::WaitForCancel);
+        let cancel = pending(92);
+        let button = footer
+            .last_child()
+            .and_then(|close| close.prev_sibling())
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        button.emit_clicked();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(progress.text().as_deref(), Some("Cancelling the analysis…"));
+        await_event(Box::new(|| details.is_visible()));
+        assert_eq!(details.label(), "Analysis cancelled.");
+        assert!(!progress.is_visible());
+        window.close();
+
+        let (window, _, _, progress) = start(99, Answer::WaitForCancel);
+        let cancel = pending(99);
         window.close();
         assert!(cancel.load(Ordering::Relaxed));
+        assert!(!progress.is_visible());
         parent.close();
     }
 }
