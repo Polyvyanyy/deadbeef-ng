@@ -2832,9 +2832,10 @@ mod tests {
         let cleared = control.snapshot().tabs[0].revision;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("replacement.json");
-        let entries = ["Z.flac", "A.flac"].map(ddb_playlist::uri_track);
-        let serialized = ddb_playlist::Format::Json.export(&entries, "", false)?;
-        std::fs::write(&path, serialized)?;
+        std::fs::write(
+            &path,
+            br#"{"version":1,"tracks":[{"uri":"Z.flac"},{"uri":"A.flac"}]}"#,
+        )?;
         assert_eq!(player.open_playlist(&path)?, tab);
         let reopened = control.snapshot();
         assert_eq!(reopened.tabs[0].revision, cleared + 1);
