@@ -1182,6 +1182,19 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub fn load_graphic_equalizer(&self) -> io::Result<ddb_core::track_eq::GlobalSuperEq> {
+            ddb_core::track_eq::GlobalSuperEq::from_preferences(&Preferences::load(&self.path)?)
+        }
+
+        pub fn save_graphic_equalizer(
+            &self,
+            settings: ddb_core::track_eq::GlobalSuperEq,
+        ) -> io::Result<()> {
+            let mut prefs = Preferences::load(&self.path)?;
+            settings.write_preferences(&mut prefs)?;
+            prefs.save(&self.path)
+        }
+
         pub fn load_device_profile(
             &self,
             backend: AudioBackend,

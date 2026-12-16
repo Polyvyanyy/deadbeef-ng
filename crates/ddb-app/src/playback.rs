@@ -49,6 +49,8 @@ pub(crate) struct Started {
     pub abx: Option<Arc<crate::abx::Bridge>>,
     #[cfg(feature = "gtk4")]
     pub bookmarks: Option<BookmarkRequester>,
+    #[cfg(feature = "gtk4")]
+    pub graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
 }
 
 pub(crate) struct Startup {
@@ -125,21 +127,16 @@ pub fn start(
         Ok(fir) => audio.set_convolver(fir).map_err(io::Error::other)?,
         Err(error) => dsp_errors.push(error.to_string()),
     }
-    let graphic_eq = match dsp.graphic_eq {
-        Ok(eq) => {
-            let preset = eq
-                .global
+    let (global_eq, graphic_eq) = match dsp.graphic_eq {
+        Ok(eq) => (
+            eq.global
                 .active_preset()
-                .map(crate::dsp_settings::eq_preset)
-                .unwrap_or_default();
-            audio
-                .set_equalizer(None, preset)
-                .map_err(io::Error::other)?;
-            eq.tracks
-        }
+                .map(crate::dsp_settings::eq_preset),
+            eq.tracks,
+        ),
         Err(error) => {
             dsp_errors.push(format!("Invalid SuperEQ settings: {error}"));
-            TrackEqOverrides::default()
+            (None, TrackEqOverrides::default())
         }
     };
     let dsp_error = (!dsp_errors.is_empty()).then(|| dsp_errors.join("; "));
@@ -160,6 +157,13 @@ pub fn start(
     } else {
         (None, None)
     };
+    #[cfg(feature = "gtk4")]
+    let (graphic_equalizer, eq_edits) = if headless {
+        (None, None)
+    } else {
+        let (sender, receiver) = crate::graphic_equalizer::channel();
+        (Some(sender), Some(receiver))
+    };
     let events = player.subscribe(128);
     let audio = thread::Builder::new()
         .name("playback-control".into())
@@ -175,6 +179,9 @@ pub fn start(
                     bookmarks,
                     dsp_error,
                     graphic_eq,
+                    global_eq,
+                    #[cfg(feature = "gtk4")]
+                    eq_edits,
                     #[cfg(feature = "gtk4")]
                     abx: abx_worker,
                     #[cfg(feature = "gtk4")]
@@ -193,6 +200,8 @@ pub fn start(
         abx,
         #[cfg(feature = "gtk4")]
         bookmarks: bookmark_control,
+        #[cfg(feature = "gtk4")]
+        graphic_equalizer,
     })
 }
 
@@ -496,6 +505,9 @@ struct LoopSettings {
     bookmarks: Option<crate::bookmarks::Coordinator>,
     dsp_error: Option<String>,
     graphic_eq: TrackEqOverrides,
+    global_eq: Option<ddb_audio::EqPreset>,
+    #[cfg(feature = "gtk4")]
+    eq_edits: Option<crate::graphic_equalizer::Receiver>,
     #[cfg(feature = "gtk4")]
     abx: Option<crate::abx::Worker>,
     #[cfg(feature = "gtk4")]
@@ -520,6 +532,9 @@ fn drive(
         mut bookmarks,
         dsp_error,
         graphic_eq,
+        global_eq,
+        #[cfg(feature = "gtk4")]
+        eq_edits,
         #[cfg(feature = "gtk4")]
         mut abx,
         #[cfg(feature = "gtk4")]
@@ -530,6 +545,8 @@ fn drive(
         #[cfg(feature = "gtk4")]
         mut visual,
     } = settings;
+    #[cfg(feature = "gtk4")]
+    let mut global_eq = global_eq;
     let replaygain = crate::preferences::ReplayPreferences::from(profile.profile().replaygain);
     let mut epoch = None;
     let mut paused = false;
@@ -564,6 +581,26 @@ fn drive(
         let snapshot = player.snapshot();
         let head = snapshot.playhead;
         #[cfg(feature = "gtk4")]
+        if let Some(edit) = eq_edits.as_ref().and_then(|edits| edits.latest()) {
+            use ddb_audio::GlobalEqualizerUpdate as Update;
+            use ddb_gtk4::files::EqualizerDelivery as Delivery;
+            global_eq = edit
+                .desired
+                .active_preset()
+                .map(crate::dsp_settings::eq_preset);
+            let delivery = if edit.epoch != head.epoch || epoch != Some(head.epoch) {
+                Delivery::NextStream
+            } else {
+                match audio.update_global_equalizer(audio.transport_epoch(), global_eq) {
+                    Ok(Update::Staged) => Delivery::Staged,
+                    Ok(Update::Bypassed) => Delivery::Bypassed,
+                    Ok(Update::NeedsNewPlan | Update::StaleEpoch) => Delivery::NextStream,
+                    Err(_) => Delivery::Pending,
+                }
+            };
+            let _ = edit.done.try_send(delivery);
+        }
+        #[cfg(feature = "gtk4")]
         if requested_resume
             .as_ref()
             .is_some_and(|resume| resume.epoch != head.epoch)
@@ -586,6 +623,7 @@ fn drive(
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             if epoch != Some(head.epoch) {
                 audio.stop()?;
+                audio.configure_global_equalizer(global_eq)?;
                 if !configured_overrides.is_empty() {
                     // No session after stop: clear only exact entries configured
                     // for the old plan. This bounded poll cannot decode frames.
@@ -1759,6 +1797,9 @@ mod playback_start_tests {
                     bookmarks: None,
                     dsp_error: None,
                     graphic_eq: TrackEqOverrides::default(),
+                    global_eq: None,
+                    #[cfg(feature = "gtk4")]
+                    eq_edits: None,
                     #[cfg(feature = "gtk4")]
                     abx: None,
                     #[cfg(feature = "gtk4")]

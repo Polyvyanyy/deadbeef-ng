@@ -113,6 +113,7 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 #[cfg(feature = "gtk4")]
 pub struct GtkFiles {
     abx: Option<std::sync::Arc<crate::abx::Bridge>>,
+    graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
@@ -140,6 +141,7 @@ impl GtkFiles {
     pub fn new(player: std::sync::Arc<Player>) -> Self {
         Self {
             abx: None,
+            graphic_equalizer: None,
             player,
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
@@ -161,6 +163,14 @@ impl GtkFiles {
             #[cfg(feature = "medialib")]
             library: None,
         }
+    }
+
+    pub fn with_graphic_equalizer(
+        mut self,
+        sender: Option<crate::graphic_equalizer::Sender>,
+    ) -> Self {
+        self.graphic_equalizer = sender;
+        self
     }
 
     pub fn with_abx(mut self, service: Option<std::sync::Arc<crate::abx::Bridge>>) -> Self {
@@ -582,6 +592,37 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     return prefs.load_window_titles().map(FileReply::WindowTitles);
+                }
+                FileRequest::GlobalEqualizerLoad => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return prefs
+                        .load_graphic_equalizer()
+                        .map(FileReply::GlobalEqualizer);
+                }
+                FileRequest::GlobalEqualizerSave(settings) => {
+                    let prefs = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    let epoch = p.snapshot().playhead.epoch;
+                    prefs.save_graphic_equalizer(settings)?;
+                    let delivery = self
+                        .graphic_equalizer
+                        .as_ref()
+                        .map_or(ddb_gtk4::files::EqualizerDelivery::NextStream, |sender| {
+                            sender.submit(epoch, settings)
+                        });
+                    return Ok(FileReply::GlobalEqualizerSaved(delivery));
+                }
+                FileRequest::GlobalEqualizerImport(path) => {
+                    return crate::graphic_equalizer::import(&path)
+                        .map(FileReply::GlobalEqualizerPreset);
+                }
+                FileRequest::GlobalEqualizerExport { path, preset } => {
+                    crate::graphic_equalizer::export(&path, preset)?;
                 }
                 FileRequest::PreferencesLoad => {
                     let prefs = self

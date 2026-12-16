@@ -1,4 +1,5 @@
 //! Bounded source facts, distinct from the current output or graph format.
+#[cfg(feature = "gtk4")]
 use ddb_plugin_api::Format;
 
 pub(crate) fn average_file_kbps(bytes: u64, frames: u64, rate: u32) -> Option<u32> {

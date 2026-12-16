@@ -18,6 +18,8 @@ mod dsp_settings;
 mod files;
 #[cfg(all(feature = "gtk4", target_os = "linux"))]
 mod front_cover;
+#[cfg(feature = "gtk4")]
+mod graphic_equalizer;
 #[cfg(feature = "medialib")]
 mod library;
 #[cfg(feature = "gtk4")]
@@ -358,7 +360,8 @@ fn run(
             let front = front
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
-                .with_bookmarks(playback.bookmarks);
+                .with_bookmarks(playback.bookmarks)
+                .with_graphic_equalizer(playback.graphic_equalizer);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
             let front = if let Some(paths) = &paths {
