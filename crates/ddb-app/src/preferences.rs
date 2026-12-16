@@ -2427,7 +2427,7 @@ mod gtk_settings {
             effects.incoming = prior_incoming != crate::incoming::Settings::load(&prefs).ok();
             effects.resume = before.resume_previous != after.resume_previous
                 || before.resume_paused != after.resume_paused;
-            if before_context != after_context {
+            if before_context != after_context && !compatible {
                 effects.restart.push("audio routing or processing");
             }
             if before.appearance != after.appearance {
@@ -3272,11 +3272,15 @@ mod gtk_settings {
 
             // Restore the exact startup route; the still-desired widening can
             // now be queued. Reverting the toggle cancels it without a restart.
-            assert!(settings
+            let reverted = settings
                 .save_report(draft.clone(), false)?
                 .effects
-                .footer(None)
-                .contains("next eligible new PCM stream"));
+                .footer(None);
+            assert!(
+                reverted.contains("next eligible new PCM stream"),
+                "{reverted}"
+            );
+            assert!(!reverted.contains("Restart"), "{reverted}");
             draft.pcm_precision.widen_16_to_24 = false;
             assert_eq!(
                 settings.save_report(draft, false)?.effects.footer(None),
