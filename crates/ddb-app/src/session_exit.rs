@@ -38,9 +38,18 @@ pub(crate) enum ExitAttempt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptedAction {
+    Begin,
+    Retry(FailureId),
+    Discard(FailureId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Ready,
-    Staying,
+    Staying {
+        failure: FailureId,
+    },
     Working,
     Failure {
         id: FailureId,
@@ -48,9 +57,23 @@ enum Phase {
     },
     Authorized {
         permit: ExitPermit,
+        action: AcceptedAction,
         acknowledged: bool,
     },
     FinishedUnattended,
+}
+
+impl Phase {
+    /// Recover only an already authorized receipt for the identical request.
+    /// No new ticket or mutation may follow a lost transport response.
+    fn replay(self, requested: AcceptedAction) -> Option<ExitAttempt> {
+        match self {
+            Self::Authorized { permit, action, .. } if action == requested => {
+                Some(ExitAttempt::ExitAuthorized { permit })
+            }
+            _ => None,
+        }
+    }
 }
 
 struct State {
@@ -103,11 +126,15 @@ impl SessionExit {
     }
 
     fn attempt(&self, player: &Player, retry: Option<FailureId>) -> ExitAttempt {
+        let action = retry.map_or(AcceptedAction::Begin, AcceptedAction::Retry);
         let (id, prior_review) = {
             let mut state = self.lock();
+            if let Some(reply) = state.phase.replay(action) {
+                return reply;
+            }
             match (state.phase, retry) {
                 (Phase::Working, _) => return ExitAttempt::InFlight,
-                (Phase::Ready | Phase::Staying, None) => {}
+                (Phase::Ready | Phase::Staying { .. }, None) => {}
                 (
                     Phase::Failure {
                         id,
@@ -152,19 +179,21 @@ impl SessionExit {
             Some(Err(error)) => (ExitAttempt::Failed { failure: id, error }, true),
         };
 
-        self.complete(player, id, reply, retryable)
+        self.complete(player, id, action, reply, retryable)
     }
 
     fn complete(
         &self,
         player: &Player,
         id: FailureId,
+        action: AcceptedAction,
         reply: ExitAttempt,
         retryable: bool,
     ) -> ExitAttempt {
         let phase = match &reply {
             ExitAttempt::ExitAuthorized { permit } => Phase::Authorized {
                 permit: *permit,
+                action,
                 acknowledged: false,
             },
             _ => Phase::Failure { id, retryable },
@@ -184,10 +213,13 @@ impl SessionExit {
 
     pub(crate) fn stay(&self, failure: FailureId) -> bool {
         let mut state = self.lock();
+        if state.phase == (Phase::Staying { failure }) {
+            return true;
+        }
         if !matches!(state.phase, Phase::Failure { id, .. } if id == failure) {
             return false;
         }
-        state.phase = Phase::Staying;
+        state.phase = Phase::Staying { failure };
         let review = state.review.take();
         drop(state);
         drop(review);
@@ -198,8 +230,12 @@ impl SessionExit {
     /// affirmative confirmation. Changes after the displayed failure make
     /// that confirmation stale; never implicitly discard a newer checkpoint.
     pub(crate) fn confirm_discard(&self, player: &Player, failure: FailureId) -> ExitAttempt {
+        let action = AcceptedAction::Discard(failure);
         let (review, retryable) = {
             let mut state = self.lock();
+            if let Some(reply) = state.phase.replay(action) {
+                return reply;
+            }
             if state.phase == Phase::Working {
                 return ExitAttempt::InFlight;
             }
@@ -222,6 +258,7 @@ impl SessionExit {
             return self.complete(
                 player,
                 failure,
+                action,
                 ExitAttempt::ExitAuthorized {
                     permit: ExitPermit(failure.0),
                 },
@@ -232,7 +269,10 @@ impl SessionExit {
         let new_failure = {
             let mut state = self.lock();
             let Some(next) = state.next_id.checked_add(1) else {
-                state.phase = Phase::Staying;
+                state.phase = Phase::Failure {
+                    id: failure,
+                    retryable: false,
+                };
                 drop(state);
                 self.finished.notify_all();
                 return ExitAttempt::Rejected;
@@ -243,6 +283,7 @@ impl SessionExit {
         self.complete(
             player,
             new_failure,
+            action,
             ExitAttempt::Stale {
                 failure: new_failure,
             },
@@ -254,22 +295,22 @@ impl SessionExit {
         matches!(self.lock().phase, Phase::Failure { id, retryable: true } if id == failure)
     }
 
-    /// A success and the actual request to close are separate. A permit from
-    /// a cancelled or already acknowledged window must not close it again.
+    /// A success and the actual request to close are separate. Repeating
+    /// exactly this Ack confirms a previous transition without a new permit.
     pub(crate) fn acknowledge(&self, permit: ExitPermit) -> bool {
         let mut state = self.lock();
-        if state.phase
-            != (Phase::Authorized {
-                permit,
-                acknowledged: false,
-            })
-        {
+        let Phase::Authorized {
+            permit: issued,
+            acknowledged,
+            ..
+        } = &mut state.phase
+        else {
+            return false;
+        };
+        if *issued != permit {
             return false;
         }
-        state.phase = Phase::Authorized {
-            permit,
-            acknowledged: true,
-        };
+        *acknowledged = true;
         true
     }
 
@@ -291,7 +332,7 @@ impl SessionExit {
             Phase::FinishedUnattended => {
                 return Err(io::Error::other("session exit was already finalized"));
             }
-            Phase::Failure { .. } | Phase::Staying => {
+            Phase::Failure { .. } | Phase::Staying { .. } => {
                 return Err(io::Error::other(
                     "playback session was not saved; the pre-close issue was not resolved",
                 ));
@@ -313,6 +354,24 @@ mod tests {
     use crate::session_startup::SessionStartup;
 
     #[test]
+    fn a_successful_retry_can_recover_only_its_original_receipt() {
+        let issued = ExitPermit(12);
+        let original = FailureId(10);
+        let phase = Phase::Authorized {
+            permit: issued,
+            action: AcceptedAction::Retry(original),
+            acknowledged: true,
+        };
+        assert!(matches!(
+            phase.replay(AcceptedAction::Retry(original)),
+            Some(ExitAttempt::ExitAuthorized { permit }) if permit == issued
+        ));
+        assert!(phase.replay(AcceptedAction::Retry(FailureId(11))).is_none());
+        assert!(phase.replay(AcceptedAction::Discard(original)).is_none());
+        assert!(phase.replay(AcceptedAction::Begin).is_none());
+    }
+
+    #[test]
     fn disabled_startup_never_authorizes_implicit_discard_or_retry() {
         let player = Player::new();
         let exit = SessionExit::new(None, Some(Notice::Unreadable));
@@ -325,6 +384,7 @@ mod tests {
         };
         assert!(matches!(exit.retry(&player, first), ExitAttempt::Rejected));
         assert!(exit.stay(first));
+        assert!(exit.stay(first));
         let ExitAttempt::NoWrite {
             failure: second, ..
         } = exit.try_save(&player)
@@ -332,6 +392,7 @@ mod tests {
             panic!("another explicit Quit must show the no-write decision again");
         };
         assert_ne!(first, second);
+        assert!(!exit.stay(first));
         assert!(matches!(
             exit.confirm_discard(&player, first),
             ExitAttempt::Rejected
@@ -341,11 +402,14 @@ mod tests {
         };
         assert!(matches!(
             exit.confirm_discard(&player, second),
-            ExitAttempt::Rejected
+            ExitAttempt::ExitAuthorized { permit: again } if again == permit
         ));
+        assert!(matches!(exit.retry(&player, second), ExitAttempt::Rejected));
+        assert!(matches!(exit.try_save(&player), ExitAttempt::Rejected));
         assert!(player.session_mutations_closed());
         assert!(exit.acknowledge(permit));
-        assert!(!exit.acknowledge(permit));
+        assert!(exit.acknowledge(permit));
+        assert!(!exit.acknowledge(ExitPermit(first.0)));
         assert!(exit.finish_unattended(&player).is_ok());
     }
 
@@ -394,6 +458,14 @@ mod tests {
         assert!(player.session_mutations_closed());
         assert!(exit.acknowledge(permit));
         std::fs::write(&path, b"updated after the first checkpoint")?;
+        assert!(matches!(
+            exit.try_save(&player),
+            ExitAttempt::ExitAuthorized { permit: again } if again == permit
+        ));
+        assert!(matches!(
+            exit.retry(&player, FailureId(permit.0)),
+            ExitAttempt::Rejected
+        ));
         exit.finish_unattended(&player)?;
         assert_eq!(std::fs::read(path)?, b"updated after the first checkpoint");
         Ok(())
