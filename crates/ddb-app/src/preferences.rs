@@ -762,6 +762,9 @@ pub(crate) fn runtime_audio_setup(
 #[cfg(feature = "gtk4")]
 mod gtk_settings {
     use super::*;
+    use crate::output_handoff::OutputHandoff;
+    use ddb_core::{PlaybackStatus, Player};
+    use ddb_gtk4::files::OutputApplyStatus;
     use ddb_gtk4::files::{
         AppearanceSettings, AudioBackend, Bs2bSetting, DeviceChoice, DitherSetting, DsdSetting,
         DspSettings, PcmRateSetting, PlaylistDensity, PreferencesSnapshot, PreferencesValues,
@@ -1375,6 +1378,8 @@ mod gtk_settings {
         #[cfg(feature = "dsd")]
         dsd_fir_unavailable: bool,
         forced_depth: bool,
+        output_offered: bool,
+        output_offer_unavailable: bool,
         restart: Vec<&'static str>,
     }
 
@@ -1414,6 +1419,12 @@ mod gtk_settings {
             }
             if self.forced_depth {
                 append("A forced PCM bit depth takes precedence over widening.");
+            }
+            if self.output_offered {
+                append("Stop playback if needed, then use Apply Saved Output in Sound. Saving does not switch the running output.");
+            }
+            if self.output_offer_unavailable {
+                append("The output settings were saved, but Apply Saved Output is unavailable. The running output was not switched.");
             }
             if self.resume {
                 append("Resume settings apply on the next launch.");
@@ -1629,6 +1640,63 @@ mod gtk_settings {
         })
     }
 
+    /// A literal ordinary endpoint from the durable document. Never resolve an
+    /// ALSA alias, look up a default sink, open a device, or mint DoP consent here.
+    pub(crate) struct SavedSoundTarget {
+        pub backend: Output,
+        pub device: String,
+        pub options: PlaybackOptions,
+        pub profile: ResolvedProfile,
+    }
+
+    pub(crate) fn saved_sound_target(prefs: &Preferences) -> io::Result<Option<SavedSoundTarget>> {
+        let saved = live_context(prefs)?;
+        let Some(backend) = saved.backend_choice else {
+            return Ok(None);
+        };
+        let binding = prefs
+            .components
+            .get("output")
+            .and_then(|values| values.get("device_backend"))
+            .and_then(|value| value.as_str())
+            .and_then(parse_backend);
+        if binding != Some(backend) || saved.dsd != DsdMode::Auto {
+            return Ok(None);
+        }
+        let Some(device) = (match (backend, saved.device) {
+            (Output::Null, None) => Some("null".to_owned()),
+            (Output::Null, Some(id)) if id == "null" => Some(id),
+            (Output::PipeWire, Some(id)) if named_pipewire_sink(&id) && !id.starts_with("hw:") => {
+                Some(id)
+            }
+            (Output::Alsa, Some(id))
+                if device_profiles::DeviceKey::new(OutputBackend::Alsa, id.as_str()).is_ok() =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let (_, options) = requested_audio(Some(backend), Some(&device), prefs)?;
+        let (options, profile) = profile_audio(backend, options, prefs)?;
+        if options.dsd_mode != DsdMode::Auto
+            || profile.profile().bit_perfect
+            || !matches!(
+                profile.profile().dsd_mode,
+                DsdOutputMode::Auto | DsdOutputMode::Pcm
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(SavedSoundTarget {
+            backend,
+            device,
+            options,
+            profile,
+        }))
+    }
+
     const PLAYBACK_FOLLOW: &str = "playback_follow_v1";
 
     fn playback_follow(prefs: &Preferences) -> ddb_gtk4::files::PlaybackFollowSettings {
@@ -1657,6 +1725,7 @@ mod gtk_settings {
         current: Output,
         bookmarks_available: bool,
         live_startup_context: Option<LiveContext>,
+        output_handoff: Option<OutputHandoff>,
         next_pcm_widening: Option<NextPcmWidening>,
         next_pcm_plan: Option<crate::playback::pending_pcm_plan::NextPcmPlan>,
         #[cfg(feature = "dsd")]
@@ -1751,6 +1820,7 @@ mod gtk_settings {
                 current,
                 bookmarks_available: false,
                 live_startup_context: None,
+                output_handoff: None,
                 next_pcm_widening: None,
                 next_pcm_plan: None,
                 #[cfg(feature = "dsd")]
@@ -1804,7 +1874,65 @@ mod gtk_settings {
             self
         }
 
+        pub(crate) fn with_output_handoff(mut self, handoff: Option<OutputHandoff>) -> Self {
+            self.output_handoff = handoff;
+            self
+        }
+
+        pub(crate) fn output_status(&self, player: &Player) -> io::Result<OutputApplyStatus> {
+            if let Some(handoff) = &self.output_handoff {
+                let head = player.snapshot().playhead;
+                handoff.status(head.status == PlaybackStatus::Stopped && head.entry.is_none())
+            } else {
+                Ok(OutputApplyStatus {
+                    current_backend: model(Some(self.current)),
+                    current_device: None,
+                    pending: None,
+                })
+            }
+        }
+
+        pub(crate) fn apply_saved_output(
+            &self,
+            player: &Player,
+            ticket: u64,
+        ) -> io::Result<OutputApplyStatus> {
+            self.output_handoff
+                .as_ref()
+                .ok_or_else(|| error("Applying the saved output is unavailable in this session."))?
+                .apply(player, &self.path, ticket)
+        }
+
+        // Other writers that affect a prepared output must call this before
+        // their durable write; it never operates on the current device.
+        pub(crate) fn invalidate_saved_output(&self) -> io::Result<()> {
+            self.output_handoff
+                .as_ref()
+                .map_or(Ok(()), OutputHandoff::invalidate)
+        }
+
         fn invalidate_pending_audio_preferences(&self) {
+            if let Some(handoff) = &self.output_handoff {
+                // In particular, a failed receipt is not authorization to use
+                // a cached startup sender for a potentially retired owner.
+                let Ok((owner, _)) = handoff.live_selection() else {
+                    return;
+                };
+                #[cfg(feature = "dsd")]
+                if let Some(mailbox) = &owner.dsd_fir {
+                    let _ = mailbox.cancel_pending();
+                }
+                if let Some(mailbox) = &owner.pcm {
+                    let _ = mailbox.publish(None);
+                } else if let Some(mailbox) = self
+                    .next_pcm_widening
+                    .as_ref()
+                    .filter(|_| handoff.is_initial())
+                {
+                    let _ = mailbox.publish(None);
+                }
+                return;
+            }
             #[cfg(feature = "dsd")]
             if let Some(mailbox) = &self.next_dsd_fir {
                 let _ = mailbox.cancel_pending();
@@ -1823,7 +1951,12 @@ mod gtk_settings {
 
         pub fn load(&self) -> io::Result<PreferencesSnapshot> {
             let prefs = Preferences::load(&self.path)?;
-            Ok(self.snapshot(&prefs, true))
+            let mut view = self.snapshot(&prefs, true);
+            if let Some(handoff) = &self.output_handoff {
+                let (owner, _) = handoff.live_selection()?;
+                view.current_backend = model(Some(owner.backend));
+            }
+            Ok(view)
         }
 
         // Classifying a successful Save does not need to re-resolve an alias.
@@ -2436,22 +2569,70 @@ mod gtk_settings {
                 );
             }
             let saved_context = live_context(&prefs).ok();
-            let matches_startup = saved_context.as_ref().is_some_and(|saved| {
-                self.live_startup_context.as_ref() == Some(saved)
-                    && prior_context.as_ref() == Some(saved)
+            let unchanged = prefs == original_document;
+            if !unchanged {
+                // Fence old Apply work immediately before writing. A checked
+                // Save never waits through backend release or opens a device.
+                self.invalidate_saved_output()?;
+                prefs.save(&self.path)?;
+            }
+            let live = self
+                .output_handoff
+                .as_ref()
+                .map(OutputHandoff::live_selection);
+            let owner = match &live {
+                Some(Ok((owner, _))) => Some(owner.as_ref()),
+                _ => None,
+            };
+            let startup_owner = live.is_none()
+                || (owner.is_some()
+                    && self
+                        .output_handoff
+                        .as_ref()
+                        .is_some_and(OutputHandoff::is_initial));
+            let running_context = if startup_owner {
+                self.live_startup_context.clone()
+            } else {
+                match &live {
+                    Some(Ok((_, Some(applied)))) => live_context(applied).ok(),
+                    _ => None,
+                }
+            };
+            // Pair the running fingerprint with the same actual owner. A
+            // half-published Apply receipt cannot authorize startup settings.
+            let next_pcm_plan = if let Some(owner) = owner {
+                owner.pcm.as_ref()
+            } else if startup_owner {
+                self.next_pcm_plan.as_ref()
+            } else {
+                None
+            };
+            let next_pcm_widening = startup_owner
+                .then_some(self.next_pcm_widening.as_ref())
+                .flatten();
+            #[cfg(feature = "dsd")]
+            let next_dsd_fir = if let Some(owner) = owner {
+                owner.dsd_fir.as_ref()
+            } else if startup_owner {
+                self.next_dsd_fir.as_ref()
+            } else {
+                None
+            };
+            let matches_running = saved_context.as_ref().is_some_and(|saved| {
+                running_context.as_ref() == Some(saved) && prior_context.as_ref() == Some(saved)
             });
             let live_attempt = if before_rack.rack == values.dsp.rack
                 && before_rack.bs2b == values.dsp.bs2b
                 && before_rack.fir_wav == values.dsp.fir_wav
             {
-                if matches_startup {
+                if matches_running || (unchanged && self.output_handoff.is_some()) {
                     SavedRack::NotChanged
                 } else {
                     // A new incompatible profile must cancel queued live work
                     // even if this particular Save did not edit the rack.
                     SavedRack::ClearPending
                 }
-            } else if !permit_live_attempt || !matches_startup {
+            } else if !permit_live_attempt || !matches_running {
                 SavedRack::RestartRequired
             } else {
                 use crate::dsp_settings::{Rack, RackStage};
@@ -2486,28 +2667,43 @@ mod gtk_settings {
             let after = self.snapshot(&prefs, false).values;
             let after_precision = pcm_precision_policy(&prefs).ok();
             let live_key = |context: &LiveContext| {
-                let key = if self.next_pcm_plan.is_some() {
+                let key = if next_pcm_plan.is_some() {
                     context.without_pcm_format()
                 } else {
                     context.without_widening()
                 };
                 #[cfg(feature = "dsd")]
-                if self.next_dsd_fir.is_some() {
+                if next_dsd_fir.is_some() {
                     return key.without_dsd_fir();
                 }
                 key
             };
             let before_context = prior_context.as_ref().map(&live_key);
             let after_context = saved_context.as_ref().map(&live_key);
-            let startup_context = self.live_startup_context.as_ref().map(&live_key);
-            let compatible = after_context.is_some() && after_context == startup_context;
-            if prefs == original_document {
-                if !compatible {
+            let running_key = running_context.as_ref().map(&live_key);
+            let compatible = after_context.is_some() && after_context == running_key;
+            if unchanged {
+                let mut effects = SaveEffects::default();
+                if let Some(handoff) = &self.output_handoff {
+                    // A prior profile/DSP edit or failed Save can have revoked
+                    // the offer while leaving this selection already durable.
+                    // An explicit Save may re-offer it, not remint a live ticket.
+                    match handoff.status(false) {
+                        Ok(status) if status.pending.is_none() => match handoff.offer_saved(&prefs)
+                        {
+                            Ok(available) => effects.output_offered = available,
+                            Err(_) if !compatible => effects.output_offer_unavailable = true,
+                            Err(_) => {}
+                        },
+                        Ok(_) => {}
+                        Err(_) => effects.output_offer_unavailable = true,
+                    }
+                } else if !compatible {
                     self.invalidate_pending_audio_preferences();
                 }
                 return Ok(SavedPreferences {
                     rack: live_attempt,
-                    effects: SaveEffects::default(),
+                    effects,
                 });
             }
             let flags = |p: PcmPrecisionPolicy| (p.widen_8_to_16, p.widen_16_to_24);
@@ -2567,10 +2763,11 @@ mod gtk_settings {
             {
                 effects.restart.push("notifications");
             }
-            // No inter-thread message on validation or disk-write failure.
+            // Publish only to the fenced running owner before making the new
+            // offer visible. The offer carries this whole snapshot but opens
+            // no device; a concurrent Apply cannot overtake these publications.
             #[cfg(feature = "dsd")]
             let saved_fir = dsd_pcm_fir(&prefs).ok();
-            prefs.save(&self.path)?;
             #[cfg(feature = "dsd")]
             {
                 use crate::playback::pending_dsd_fir::Publication;
@@ -2579,7 +2776,7 @@ mod gtk_settings {
                     .as_ref()
                     .filter(|context| compatible && context.dsd == DsdMode::Auto)
                     .map(|context| context.dsd_to_pcm);
-                let disposition = self.next_dsd_fir.as_ref().map(|mailbox| {
+                let disposition = next_dsd_fir.map(|mailbox| {
                     if let Some(options) = proposed {
                         mailbox.publish(options)
                     } else {
@@ -2598,7 +2795,7 @@ mod gtk_settings {
                     effects.dsd_fir_unavailable = true;
                 }
             }
-            if let Some(mailbox) = &self.next_pcm_plan {
+            if let Some(mailbox) = next_pcm_plan {
                 use crate::playback::pending_pcm_plan::{PcmFormatRequest, Publication};
                 let proposed = saved_context
                     .as_ref()
@@ -2626,10 +2823,7 @@ mod gtk_settings {
             } else {
                 let proposed = after_precision
                     .filter(|policy| compatible && policy.override_precision.is_none());
-                let published = self
-                    .next_pcm_widening
-                    .as_ref()
-                    .and_then(|mailbox| mailbox.publish(proposed));
+                let published = next_pcm_widening.and_then(|mailbox| mailbox.publish(proposed));
                 if changed_widening {
                     effects.next_widening = published == Some(true);
                     effects.forced_depth =
@@ -2641,8 +2835,32 @@ mod gtk_settings {
                     effects.next_widening = true;
                 }
             }
+            if let Some(handoff) = &self.output_handoff {
+                match handoff.offer_saved(&prefs) {
+                    Ok(true) => {
+                        effects.output_offered = true;
+                        // The explicit stopped route change will install these
+                        // saved audio settings together, not on the old route.
+                        effects.restart.retain(|reason| {
+                            !matches!(*reason, "audio routing or processing" | "PCM widening")
+                        });
+                        effects.pcm_format_unavailable = false;
+                        #[cfg(feature = "dsd")]
+                        {
+                            effects.dsd_fir_unavailable = false;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) if !compatible => effects.output_offer_unavailable = true,
+                    Err(_) => {}
+                }
+            }
             Ok(SavedPreferences {
-                rack: live_attempt,
+                rack: if effects.output_offered {
+                    SavedRack::ClearPending
+                } else {
+                    live_attempt
+                },
                 effects,
             })
         }
@@ -2924,6 +3142,60 @@ mod gtk_settings {
     #[cfg(test)]
     mod profile_tests {
         use super::*;
+
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn saved_output_requires_literal_backend_and_bound_device() -> io::Result<()> {
+            let mut prefs = Preferences::default();
+            assert!(saved_sound_target(&prefs)?.is_none());
+            prefs.set(Some("output"), "backend", "null".into());
+            assert!(saved_sound_target(&prefs)?.is_none());
+            prefs.set(Some("output"), "device_backend", "null".into());
+            let target = saved_sound_target(&prefs)?.expect("the software endpoint is explicit");
+            assert_eq!(target.backend, Output::Null);
+            assert_eq!(target.device, "null");
+            assert_eq!(target.options.device.as_deref(), Some("null"));
+            prefs.set(Some("output"), "device", "unrelated".into());
+            assert!(saved_sound_target(&prefs)?.is_none());
+            Ok(())
+        }
+
+        #[cfg(feature = "pipewire")]
+        #[test]
+        fn saved_output_never_reinterprets_a_raw_choice_as_ordinary_pcm() -> io::Result<()> {
+            let mut prefs = Preferences::default();
+            let endpoint = "qa.exact.synthetic";
+            prefs.set(Some("output"), "backend", "pipewire".into());
+            prefs.set(Some("output"), "device_backend", "pipewire".into());
+            prefs.set(Some("output"), "device", endpoint.into());
+            let key = device_profiles::DeviceKey::new(OutputBackend::PipeWire, endpoint)?;
+            let mut profiles = DeviceProfiles::default();
+            profiles.set_profile(key.clone(), device_profiles::DeviceProfile::default())?;
+            profiles.write_preferences(&mut prefs)?;
+            assert_eq!(
+                saved_sound_target(&prefs)?.expect("named PCM sink").device,
+                endpoint
+            );
+            for raw in ["native", "dop"] {
+                prefs.set(Some("output"), "dsd_mode", raw.into());
+                assert!(saved_sound_target(&prefs)?.is_none());
+            }
+            prefs.set(Some("output"), "dsd_mode", "auto".into());
+            profiles.set_profile(
+                key,
+                device_profiles::DeviceProfile {
+                    bit_perfect: true,
+                    ..device_profiles::DeviceProfile::default()
+                },
+            )?;
+            profiles.write_preferences(&mut prefs)?;
+            assert!(saved_sound_target(&prefs)?.is_none());
+            for alias in ["hw:CARD=Synthetic,DEV=0", "@DEFAULT_AUDIO_SINK@", "default"] {
+                prefs.set(Some("output"), "device", alias.into());
+                assert!(saved_sound_target(&prefs)?.is_none());
+            }
+            Ok(())
+        }
 
         #[test]
         fn local_shortcuts_apply_durably_and_invalid_changes_leave_old_settings() -> io::Result<()>
@@ -3845,9 +4117,9 @@ mod gtk_settings {
 }
 
 #[cfg(feature = "gtk4")]
-pub(crate) use gtk_settings::SavedRack;
-#[cfg(feature = "gtk4")]
 pub use gtk_settings::{appearance_settings, shortcut_settings, Settings};
+#[cfg(feature = "gtk4")]
+pub(crate) use gtk_settings::{saved_sound_target, SavedRack};
 #[cfg(feature = "gtk4")]
 pub(crate) use gtk_settings::{set_window_title, window_title_value, window_titles};
 
