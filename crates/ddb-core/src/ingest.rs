@@ -131,6 +131,12 @@ struct Importer<'a> {
     probes: BTreeMap<String, ProbedSource>,
 }
 
+enum DirectCue {
+    Missing,
+    Matched(Vec<CueTrack>),
+    Ambiguous(PathBuf, PathBuf),
+}
+
 impl<'a> Importer<'a> {
     fn new(options: &'a ImportOptions, probe: &'a ProbeSource<'a>) -> Self {
         Self {
@@ -249,7 +255,18 @@ impl<'a> Importer<'a> {
         let path = fs::canonicalize(path)?;
         let uri = display_path(&path)?;
         let sheet = self.sheet(&uri, self.options.encodings.get(&path).map(String::as_str))?;
-        let files = LocalCueFiles::read(&path, sheet.file_names(), fallback, per_file)?;
+        let mut tracks = self.resolve_local_sheet(&path, &sheet, fallback, per_file)?;
+        self.enrich_cue(&mut tracks);
+        Ok(tracks)
+    }
+    fn resolve_local_sheet(
+        &mut self,
+        path: &Path,
+        sheet: &CueSheet,
+        fallback: Option<&Path>,
+        per_file: bool,
+    ) -> io::Result<Vec<CueTrack>> {
+        let files = LocalCueFiles::read(path, sheet.file_names(), fallback, per_file)?;
         let sources: BTreeMap<_, _> = files
             .paths
             .iter()
@@ -258,10 +275,83 @@ impl<'a> Importer<'a> {
                 Ok((name.clone(), self.source(&audio)?))
             })
             .collect::<io::Result<_>>()?;
-        let mut tracks = sheet.resolve(&uri, &sources)?;
-        self.enrich_cue(&mut tracks);
-        Ok(tracks)
+        sheet.resolve(&display_path(path)?, &sources)
     }
+    fn direct_sheet(&self, path: &Path) -> io::Result<CueSheet> {
+        let encoding = self.options.encodings.get(path).map(String::as_str);
+        #[cfg(target_os = "linux")]
+        {
+            let file = ddb_vfs::GuardedLocalFile::read(path, CUE_LIMIT)?;
+            ddb_cue::parse(file.bytes(), encoding)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.sheet(&display_path(path)?, encoding)
+        }
+    }
+    fn direct_sibling(
+        &mut self,
+        path: &Path,
+        uri: &str,
+        covered: &BTreeSet<String>,
+        warnings: &mut Vec<String>,
+    ) -> io::Result<DirectCue> {
+        if !self.options.auto_pair {
+            return Ok(DirectCue::Missing);
+        }
+        let dir = path
+            .parent()
+            .ok_or_else(|| invalid("media path has no parent"))?;
+        let stem = path.file_stem();
+        let mut candidates = Vec::new();
+        for (index, entry) in fs::read_dir(dir)?.enumerate() {
+            if index >= IMPORT_LIMIT {
+                return Err(invalid("CUE sibling lookup exceeds file limit"));
+            }
+            let entry = entry?;
+            let candidate = entry.path();
+            if candidate.file_stem() == stem
+                && cue_file(&candidate)
+                && self.options.permits(&candidate)
+                && entry.file_type()?.is_file()
+            {
+                candidates.push(candidate);
+            }
+        }
+        candidates.sort_unstable();
+        let mut found = None;
+        for candidate in candidates {
+            let tracks = self
+                .direct_sheet(&candidate)
+                .and_then(|sheet| self.resolve_local_sheet(&candidate, &sheet, Some(path), false));
+            let tracks = match tracks {
+                Ok(tracks) if tracks.iter().any(|row| row.track.key.uri == uri) => tracks,
+                Ok(_) => continue,
+                Err(error) => {
+                    warnings.push(format!("{uri}: {}: {error}", candidate.display()));
+                    continue;
+                }
+            };
+            if cue_sources(&tracks).any(|source| covered.contains(source)) {
+                warnings.push(format!(
+                    "{uri}: skipped an inferred CUE with sources already claimed"
+                ));
+                continue;
+            }
+            if let Some((first, _)) = found {
+                return Ok(DirectCue::Ambiguous(first, candidate));
+            }
+            found = Some((candidate, tracks));
+        }
+        match found {
+            Some((_, mut tracks)) => {
+                self.enrich_cue(&mut tracks);
+                Ok(DirectCue::Matched(tracks))
+            }
+            None => Ok(DirectCue::Missing),
+        }
+    }
+    // Keep folder discovery's established sorted-first fallback.
     fn sibling(&self, path: &Path) -> Option<PathBuf> {
         if !self.options.auto_pair {
             return None;
@@ -280,6 +370,7 @@ impl<'a> Importer<'a> {
     fn audio(
         &mut self,
         path: &Path,
+        direct: bool,
         covered: &mut BTreeSet<String>,
         result: &mut ImportResult,
     ) -> io::Result<()> {
@@ -287,7 +378,6 @@ impl<'a> Importer<'a> {
         if covered.contains(&uri) {
             return Ok(());
         }
-        let sibling = self.sibling(path);
         let order: &[bool] = match self.options.cue {
             CuePreference::ExternalFirst => &[false, true],
             CuePreference::EmbeddedFirst => &[true, false],
@@ -298,8 +388,22 @@ impl<'a> Importer<'a> {
         for embedded in order {
             match if *embedded {
                 self.embedded(&uri)
-            } else if let Some(sheet) = &sibling {
-                self.external_local(sheet, Some(path), false).map(Some)
+            } else if direct {
+                match self.direct_sibling(path, &uri, covered, &mut result.warnings) {
+                    Ok(DirectCue::Missing) => Ok(None),
+                    Ok(DirectCue::Matched(tracks)) => Ok(Some(tracks)),
+                    Ok(DirectCue::Ambiguous(first, other)) => {
+                        result.warnings.push(format!(
+                            "{uri}: both {} and {} match as CUE sheets; keeping the whole audio file (open a CUE explicitly to choose)",
+                            first.display(),
+                            other.display()
+                        ));
+                        break;
+                    }
+                    Err(error) => Err(error),
+                }
+            } else if let Some(sheet) = self.sibling(path) {
+                self.external_local(&sheet, Some(path), false).map(Some)
             } else {
                 Ok(None)
             } {
@@ -607,7 +711,7 @@ pub fn import_media_paths(
                 Ok(())
             }
         } else {
-            importer.audio(&path, &mut covered, &mut result)
+            importer.audio(&path, explicit, &mut covered, &mut result)
         };
         if let Err(error) = incoming {
             if explicit {
@@ -713,6 +817,9 @@ pub fn write_cue_replaygain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::io::Write;
+
     fn synthetic_probe(_: &str) -> io::Result<ProbedSource> {
         Ok(ProbedSource {
             sample_rate: 48_000,
@@ -921,6 +1028,127 @@ mod tests {
         };
         let preview = preview_cue_reload(std::slice::from_ref(&row), CueCharset::AUTO, &probe)?;
         assert_eq!(preview.rows()[0].replacement().track.key, row.track.key);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_audio_keeps_the_whole_file_when_both_cue_spellings_resolve() -> io::Result<()> {
+        let disk = tempfile::tempdir()?;
+        let base = fs::canonicalize(disk.path())?;
+        let audio = base.join("album.flac");
+        let upper = base.join("album.CUE");
+        let lower = base.join("album.cue");
+        fs::write(&audio, b"synthetic source")?;
+        fs::write(
+            &upper,
+            b"FILE album.flac WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:01\n",
+        )?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lower)?
+            .write_all(b"FILE album.flac WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:03\n")?;
+
+        let options = ImportOptions::default();
+        let found = import_media_paths(std::slice::from_ref(&audio), &options, &synthetic_probe)?;
+        assert!(found.cue_plans.is_empty());
+        assert_eq!(found.tracks.len(), 1);
+        assert_eq!(found.tracks[0].key, uri_track(display_path(&audio)?).key);
+        assert!(found.tracks[0].cue.is_none());
+        assert_eq!(found.warnings.len(), 1);
+        assert!(found.warnings[0].contains("keeping the whole audio file"));
+        assert!(found.warnings[0].contains("album.CUE"));
+        assert!(found.warnings[0].contains("album.cue"));
+
+        for (sheet, start) in [(&upper, 640), (&lower, 1_920)] {
+            let manual =
+                import_media_paths(&[audio.clone(), sheet.clone()], &options, &synthetic_probe)?;
+            assert_eq!(manual.tracks.len(), 1);
+            assert_eq!(manual.cue_plans.len(), 1);
+            assert_eq!(manual.tracks[0].key.range.start, start);
+            assert_eq!(
+                manual.tracks[0].cue.as_ref().unwrap().sheet_uri,
+                display_path(sheet)?
+            );
+            assert!(manual.warnings.is_empty());
+        }
+
+        let folder = import_media_paths(&[base], &options, &synthetic_probe)?;
+        assert_eq!(folder.tracks.len(), 1);
+        assert_eq!(folder.cue_plans.len(), 1);
+        assert_eq!(folder.tracks[0].key.range.start, 640);
+        assert_eq!(
+            folder.tracks[0].cue.as_ref().unwrap().sheet_uri,
+            display_path(&upper)?
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_audio_keeps_the_only_matching_cue_and_its_cached_charset() -> io::Result<()> {
+        let disk = tempfile::tempdir()?;
+        let base = fs::canonicalize(disk.path())?;
+        let audio = base.join("album.flac");
+        let upper = base.join("album.CUE");
+        let lower = base.join("album.cue");
+        fs::write(&audio, b"synthetic source")?;
+        fs::write(base.join("other.flac"), b"other synthetic source")?;
+        fs::write(
+            &upper,
+            b"FILE other.flac WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:01\n",
+        )?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lower)?
+            .write_all(b"FILE album.flac WAVE\nTRACK 01 AUDIO\n TITLE \"\xc0\"\n INDEX 00 00:00:01\n INDEX 01 00:00:02\n")?;
+        let mut options = ImportOptions {
+            encodings: BTreeMap::from([(lower.clone(), "windows-1251".into())]),
+            ..ImportOptions::default()
+        };
+        let read =
+            |options| import_media_paths(std::slice::from_ref(&audio), options, &synthetic_probe);
+        let found = read(&options)?;
+        assert_eq!(found.tracks.len(), 1);
+        assert_eq!(found.cue_plans.len(), 1);
+        assert_eq!(found.tracks[0].key.range.start, 1_280);
+        assert_eq!(found.tracks[0].tags["title"], ["А"]);
+        let index00 = found.cue_plans[0].index00.as_ref().unwrap();
+        assert_eq!(index00.range.start, 640);
+        assert_eq!(index00.range.end, Some(1_280));
+        assert!(found.warnings.is_empty());
+
+        options.deny_cue.push("album.CUE".into());
+        let denied = read(&options)?;
+        assert_eq!(denied.tracks.len(), 1);
+        assert!(denied.cue_plans.is_empty());
+        assert!(denied.warnings.is_empty());
+
+        options.allow_cue.push("album.cue".into());
+        assert_eq!(read(&options)?.cue_plans.len(), 1);
+        options.auto_pair = false;
+        assert!(read(&options)?.cue_plans.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_audio_does_not_follow_a_cue_sibling_symlink() -> io::Result<()> {
+        let disk = tempfile::tempdir()?;
+        let base = fs::canonicalize(disk.path())?;
+        let audio = base.join("album.flac");
+        let link_target = base.join("different-name.cue");
+        fs::write(&audio, b"synthetic source")?;
+        fs::write(
+            &link_target,
+            b"FILE album.flac WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:01\n",
+        )?;
+        std::os::unix::fs::symlink(&link_target, base.join("album.cue"))?;
+        let found = import_media_paths(&[audio], &ImportOptions::default(), &synthetic_probe)?;
+        assert_eq!(found.tracks.len(), 1);
+        assert!(found.cue_plans.is_empty());
         Ok(())
     }
 
