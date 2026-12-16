@@ -1,12 +1,15 @@
 //! Built-in library tree modes with scoped, immutable branch pages.
 use super::{lock, MediaLibrary, PAGE};
-use ddb_core::config::Preferences;
+use ddb_core::{
+    config::Preferences,
+    tf::{Context, Program},
+};
 use ddb_gtk4::files::{LibraryPresetKey as UiKey, LibraryPresetNode, LibraryViewPreset as View};
 use ddb_medialib::{Library, PresetAlbumKey, PresetKey, PresetQuery, TreePreset};
 use ddb_plugin_api::Track;
 use std::{
     io,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 pub(super) struct PresetCache {
@@ -20,6 +23,7 @@ fn tree_preset(view: View) -> io::Result<TreePreset> {
     match view {
         View::Artists => Ok(TreePreset::Artists),
         View::Genres => Ok(TreePreset::Genres),
+        View::Albums => Ok(TreePreset::Albums),
         View::Folders => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Folder view does not have artist or genre nodes",
@@ -71,7 +75,7 @@ fn album_label(album: &PresetAlbumKey) -> String {
 }
 
 fn track_label(track: &Track) -> String {
-    track
+    let title = track
         .tags
         .get("title")
         .and_then(|values| values.first())
@@ -81,7 +85,46 @@ fn track_label(track: &Track) -> String {
             let path = ddb_vfs::local_path(&track.key.uri).ok()?;
             Some(path.file_name()?.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| "Untitled".into())
+        .unwrap_or_else(|| "Untitled".into());
+    static NUMBER: OnceLock<Option<Program>> = OnceLock::new();
+    let number = NUMBER
+        .get_or_init(|| Program::compile("%track number%").ok())
+        .as_ref()
+        .and_then(|program| {
+            program
+                .render(&Context {
+                    track: Some(track),
+                    ..Context::default()
+                })
+                .ok()
+        })
+        .map(|display| display.text)
+        .filter(|text| !text.is_empty());
+    match number {
+        Some(number) => format!("{number}. {title}"),
+        None => title,
+    }
+}
+
+fn album_nodes(
+    query: &PresetQuery,
+    category: Option<String>,
+    offset: usize,
+) -> Vec<LibraryPresetNode> {
+    query
+        .albums(&category, offset, PAGE)
+        .map(|(album, track_count)| LibraryPresetNode {
+            key: UiKey::Album {
+                category: category.clone(),
+                artist: album.artist.clone(),
+                title: album.title.clone(),
+                disc: album.disc.clone(),
+            },
+            title: album_label(album),
+            track_count,
+            expandable: true,
+        })
+        .collect()
 }
 
 pub(super) fn library_changed() -> io::Error {
@@ -100,6 +143,7 @@ impl MediaLibrary {
             {
                 Some("artists") => View::Artists,
                 Some("genres") => View::Genres,
+                Some("albums") => View::Albums,
                 _ => View::Folders,
             },
         )
@@ -111,6 +155,7 @@ impl MediaLibrary {
             View::Folders => "folders",
             View::Artists => "artists",
             View::Genres => "genres",
+            View::Albums => "albums",
         };
         prefs.set(Some("medialib"), "tree_preset", name.into());
         prefs.save(&self.paths.preferences)?;
@@ -174,6 +219,7 @@ impl MediaLibrary {
         }
         let query = self.tree_query(&index, view, filter)?;
         let nodes = match parent.map(preset_key) {
+            None if view == View::Albums => album_nodes(&query, None, offset),
             None => query
                 .categories(offset, PAGE)
                 .map(|(category, track_count)| LibraryPresetNode {
@@ -189,20 +235,7 @@ impl MediaLibrary {
                     expandable: true,
                 })
                 .collect(),
-            Some(PresetKey::Category(category)) => query
-                .albums(&category, offset, PAGE)
-                .map(|(album, track_count)| LibraryPresetNode {
-                    key: UiKey::Album {
-                        category: category.clone(),
-                        artist: album.artist.clone(),
-                        title: album.title.clone(),
-                        disc: album.disc.clone(),
-                    },
-                    title: album_label(album),
-                    track_count,
-                    expandable: true,
-                })
-                .collect(),
+            Some(PresetKey::Category(category)) => album_nodes(&query, category, offset),
             Some(PresetKey::Album { category, album }) => query
                 .tracks(&category, &album, offset, PAGE)
                 .map(|track| LibraryPresetNode {
