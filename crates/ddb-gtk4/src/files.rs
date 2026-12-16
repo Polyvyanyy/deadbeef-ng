@@ -206,6 +206,14 @@ pub enum FileRequest {
     LibraryPresetViewSave(LibraryViewPreset),
     LibraryCustomPresets,
     LibraryCustomEdit(LibraryCustomEdit),
+    LibraryCustomFolderTracks {
+        scope: LibraryCustomFolderScope,
+        root: PathBuf,
+        path: PathBuf,
+        filter: String,
+        revision: u64,
+        offset: usize,
+    },
     LibraryStockCatalog,
     LibraryStockEdit {
         expected_revision: u64,
@@ -945,12 +953,25 @@ pub enum LibraryViewPreset {
     Custom(u64),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryCustomTree {
+    TitleFormat,
+    FolderTree,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryCustomFolderScope {
+    pub id: u64,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LibraryCustomPreset {
     pub id: u64,
     pub generation: u64,
     pub name: String,
     pub expressions: Vec<String>,
+    pub tree: LibraryCustomTree,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1076,6 +1097,11 @@ pub struct LibraryFolderTrack {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LibraryGroupKey {
+    /// Bind a physical folder or leaf to the exact custom folder recipe.
+    CustomFolder {
+        scope: LibraryCustomFolderScope,
+        node: Box<LibraryGroupKey>,
+    },
     /// Bind a selection to the stock recipe from which it was displayed.
     Stock {
         scope: LibraryStockScope,
