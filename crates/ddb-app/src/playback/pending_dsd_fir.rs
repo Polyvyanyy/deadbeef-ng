@@ -22,6 +22,7 @@ struct Setting(Option<PcmPlaybackOptions>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Admission {
+    revision: u64,
     setting: Setting,
 }
 
@@ -35,7 +36,20 @@ struct State {
     startup: Option<Setting>,
     desired: Option<Setting>,
     accepted: Option<Setting>,
-    opening: Option<Setting>,
+    revision: u64,
+    opening: Option<Admission>,
+}
+
+impl State {
+    fn set_desired(&mut self, desired: Option<Setting>) -> io::Result<()> {
+        if self.desired != desired {
+            self.revision = self.revision.checked_add(1).ok_or_else(|| {
+                io::Error::other("the DSD-to-PCM FIR settings revision exhausted")
+            })?;
+            self.desired = desired;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn channel(initial: &io::Result<Option<PcmPlaybackOptions>>) -> (NextDsdFir, Control) {
@@ -44,6 +58,7 @@ pub(super) fn channel(initial: &io::Result<Option<PcmPlaybackOptions>>) -> (Next
         startup,
         desired: startup,
         accepted: startup,
+        revision: 0,
         opening: None,
     })));
     (publisher.clone(), Control(publisher))
@@ -61,10 +76,12 @@ impl NextDsdFir {
     pub(crate) fn publish(&self, options: Option<PcmPlaybackOptions>) -> io::Result<Publication> {
         let mut state = self.lock()?;
         let request = Setting(options);
-        state.desired = Some(request);
+        state.set_desired(Some(request))?;
         Ok(
             if state.accepted == Some(request)
-                && state.opening.is_none_or(|opening| opening == request)
+                && state
+                    .opening
+                    .is_none_or(|opening| opening.setting == request)
             {
                 Publication::Current
             } else {
@@ -77,8 +94,8 @@ impl NextDsdFir {
     /// output. It does not change the playback or revoke an accepted choice.
     pub(crate) fn cancel_pending(&self) -> io::Result<()> {
         let mut state = self.lock()?;
-        state.desired = state.accepted;
-        Ok(())
+        let accepted = state.accepted;
+        state.set_desired(accepted)
     }
 }
 
@@ -92,8 +109,12 @@ impl Control {
         if state.desired == state.startup && state.desired == state.accepted {
             return Ok(None);
         }
-        state.opening = Some(request);
-        Ok(Some(Admission { setting: request }))
+        let admission = Admission {
+            revision: state.revision,
+            setting: request,
+        };
+        state.opening = Some(admission);
+        Ok(Some(admission))
     }
 
     /// The callback must only commit ready state in Core, without I/O.
@@ -105,11 +126,11 @@ impl Control {
         ready: impl FnOnce() -> bool,
     ) -> io::Result<bool> {
         let mut state = self.0.lock()?;
-        if state.opening != Some(admission.setting) {
+        if state.opening != Some(admission) {
             return Ok(false);
         }
         state.opening = None;
-        let accepted = state.desired == Some(admission.setting) && ready();
+        let accepted = state.revision == admission.revision && ready();
         if accepted {
             state.accepted = Some(admission.setting);
         }
@@ -118,7 +139,7 @@ impl Control {
 
     pub(super) fn discard(&self, admission: Admission) {
         if let Ok(mut state) = self.0.lock() {
-            if state.opening == Some(admission.setting) {
+            if state.opening == Some(admission) {
                 state.opening = None;
             }
         }
@@ -128,6 +149,29 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawing_and_resaving_the_same_fir_does_not_reuse_an_old_open() -> io::Result<()> {
+        let (publisher, control) = channel(&Ok(None));
+        let setting = PcmPlaybackOptions {
+            divisor: 16,
+            cutoff_hz: 24_000,
+            gain_db: 2.0,
+        };
+        publisher.publish(Some(setting))?;
+        let stale = control.prepare()?.unwrap();
+        publisher.cancel_pending()?;
+        publisher.publish(Some(setting))?;
+        assert!(!control.accept(stale, || panic!("old revision reached Core"))?);
+
+        let fresh = control.prepare()?.unwrap();
+        assert_eq!(fresh.options(), stale.options());
+        assert_ne!(fresh.revision, stale.revision);
+        publisher.publish(Some(setting))?; // identical publication does not invalidate
+        assert!(control.accept(fresh, || true)?);
+        assert_eq!(publisher.publish(Some(setting))?, Publication::Current);
+        Ok(())
+    }
 
     #[test]
     fn saved_auto_is_distinct_from_cancel_and_old_open_cannot_commit() -> io::Result<()> {
