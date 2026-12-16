@@ -2438,8 +2438,17 @@ mod gtk_settings {
             if live_appearance != before.appearance {
                 effects.immediate.push("playlist row spacing and shading");
             }
-            if live_appearance != after.appearance {
-                effects.restart.push("appearance colors");
+            let playlist_appearance = AppearanceSettings {
+                selection_palette: after.appearance.selection_palette,
+                row_palette: after.appearance.row_palette,
+                playlist_detail_palette: after.appearance.playlist_detail_palette,
+                ..live_appearance
+            };
+            if playlist_appearance != live_appearance {
+                effects.immediate.push("playlist colors");
+            }
+            if playlist_appearance != after.appearance {
+                effects.restart.push("bar, tab or visualization colors");
             }
             if (
                 before.bookmark_autosave,
