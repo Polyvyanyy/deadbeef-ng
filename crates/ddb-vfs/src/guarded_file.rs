@@ -15,6 +15,12 @@ use std::{
 pub struct GuardedLocalDirectory(File);
 
 impl GuardedLocalDirectory {
+    /// Open an absolute local directory without following any component
+    /// symlink or ascending through a parent component.
+    pub fn open_absolute(path: &Path) -> io::Result<Self> {
+        open_directory(path).map(Self)
+    }
+
     /// Retain a separate descriptor for a previously authorized directory.
     pub fn retain(directory: &File) -> io::Result<Self> {
         if !directory.metadata()?.is_dir() {
@@ -41,6 +47,13 @@ impl GuardedLocalDirectory {
 
     pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
         open_directory_path(&self.child_path(name)?).map(Self)
+    }
+
+    /// Open one existing regular child read-only without following symlinks.
+    /// No contents are read or copied. Callers can compare descriptor metadata
+    /// with a fresh guarded open before applying a result based on the file.
+    pub fn open_regular(&self, name: &OsStr) -> io::Result<File> {
+        open_regular_child(&self.child_path(name)?).map(|(file, _)| file)
     }
 
     /// Create exactly one missing directory; an existing name is an error.
