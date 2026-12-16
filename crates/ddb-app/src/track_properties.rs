@@ -235,6 +235,7 @@ fn properties_snapshot(
         fields,
         technical: technical(rows, info),
         editable,
+        write_ticket: None,
         read_only_reason: (!editable).then(|| {
             "Save Tags requires an unchanged selection of direct, writable whole local files".into()
         }),

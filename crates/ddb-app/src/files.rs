@@ -107,6 +107,7 @@ pub struct GtkFiles {
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
     analysis_scan: std::sync::Mutex<()>,
+    tag_editor: crate::track_properties::TagEditor,
     replaygain_write: crate::replaygain_write::GainEditor,
     track_gain_batch: crate::track_gain_batch::Editor,
     #[cfg(target_os = "linux")]
@@ -145,6 +146,7 @@ impl GtkFiles {
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
             analysis_scan: std::sync::Mutex::new(()),
+            tag_editor: crate::track_properties::TagEditor::default(),
             replaygain_write: crate::replaygain_write::GainEditor::default(),
             track_gain_batch: crate::track_gain_batch::Editor::default(),
             #[cfg(target_os = "linux")]
@@ -557,13 +559,21 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 FileRequest::TrackPropertiesLoad { entries } => {
-                    return Ok(FileReply::TrackProperties(crate::track_properties::load(
-                        p, entries,
-                    )?));
+                    let (mut snapshot, ticket) = self.tag_editor.load(p, entries)?;
+                    snapshot.write_ticket = ticket;
+                    return Ok(FileReply::TrackProperties(snapshot));
                 }
-                FileRequest::TrackPropertiesSave { entries, changes } => {
-                    let (updated, failures) = crate::track_properties::save(p, &entries, changes)?;
-                    return Ok(FileReply::TrackPropertiesSaved { updated, failures });
+                FileRequest::TrackPropertiesSave { ticket, changes } => {
+                    let crate::track_properties::TagSaveReport {
+                        updated,
+                        files_written,
+                        failures,
+                    } = self.tag_editor.save(p, ticket, changes)?;
+                    return Ok(FileReply::TrackPropertiesSaved {
+                        updated,
+                        files_written,
+                        failures,
+                    });
                 }
                 FileRequest::AnalyzeTrack { target, cancel } => {
                     let _scan = self
