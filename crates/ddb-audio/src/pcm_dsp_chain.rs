@@ -157,27 +157,29 @@ impl PcmDspChain {
     }
 }
 
-/// Outcome of attempting to reorder already prepared, post-SuperEQ PCM
-/// effects without replacing the timeline or resetting any DSP state.
+/// Outcome of changing post-SuperEQ PCM effects without replacing the
+/// timeline or resetting a retained processor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LivePcmDspUpdate {
     StaleEpoch,
     FormatMismatch,
     /// Strict PCM, Native DSD, and DoP remain unchanged.
     Bypassed,
-    /// The current plan or requested change is outside the safe live subset.
+    /// The safe live guards failed, or the prepared request has a stale
+    /// rack revision. No part of the requested change was applied.
     NeedsNewPlan,
     Unchanged,
     Staged {
         /// Zero-based media frame boundary in the current transport FIFO:
-        /// this many prior frames retain the old order, including bytes
+        /// this many prior frames retain the old chain, including bytes
         /// already formatted but not published. Transport pre-roll and
         /// underrun padding are excluded. This is not a position on the DAC.
         first_output_frame: u64,
     },
 }
 
-/// Actual prepared and last submitted PCM order for an open transport epoch.
+/// Actual prepared and most recently submitted PCM order for an open
+/// transport epoch. These can differ in both order and membership.
 /// A reserved, flat GraphicEq can be present without altering amplitudes.
 /// Arrays are compact and followed by trailing `None`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,8 +197,9 @@ pub struct PcmPostEqSnapshot {
     pub epoch: u64,
     pub wire: WireFormat,
     pub prepared: [Option<PcmStageKind>; 3],
-    /// Same order, once media frames (not just transport silence) have reached
-    /// the output callback. This says nothing about downstream processing.
+    /// Order on the latest media frames observed at the output callback.
+    /// Transport silence alone does not qualify. This says nothing about
+    /// downstream processing.
     pub submitted: [Option<PcmStageKind>; 3],
 }
 
