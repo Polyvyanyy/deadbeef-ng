@@ -73,6 +73,34 @@ fn intersects(advertised: &Pod, fixed: &Pod, wire: WireFormat, route: Option<Pos
     ok && !result.is_null() && matches_format(wire, unsafe { Pod::from_raw(result) }, route)
 }
 
+fn has_explicit_carrier(pod: &Pod, wire: WireFormat, route: Option<Positions>) -> bool {
+    if pod.as_bytes().len() > 4096 || (route.is_none() && wire.channel_mask == 0) {
+        return false;
+    }
+    let Ok((_, Value::Object(object))) = PodDeserializer::deserialize_from::<Value>(pod.as_bytes())
+    else {
+        return false;
+    };
+    let unique = |key| object.properties.iter().filter(|p| p.key == key).count() == 1;
+    let common = [
+        sys::SPA_FORMAT_mediaType,
+        sys::SPA_FORMAT_mediaSubtype,
+        sys::SPA_FORMAT_AUDIO_rate,
+        sys::SPA_FORMAT_AUDIO_channels,
+        sys::SPA_FORMAT_AUDIO_position,
+    ];
+    common.into_iter().all(unique)
+        && match wire.encoding {
+            WireEncoding::NativeDsd { .. } => {
+                unique(sys::SPA_FORMAT_AUDIO_bitorder) && unique(sys::SPA_FORMAT_AUDIO_interleave)
+            }
+            WireEncoding::DopS32Le | WireEncoding::Dop24PackedLe => {
+                unique(sys::SPA_FORMAT_AUDIO_format)
+            }
+            _ => false,
+        }
+}
+
 fn exact_packed_offer(pod: &Pod, mut wire: WireFormat, route: Option<Positions>) -> bool {
     if !matches!(
         wire.encoding,
@@ -103,8 +131,12 @@ struct Advertised {
     exact_aux: Cell<bool>,
     exact_source: Cell<bool>,
     native_aux: Cell<bool>,
+    verified_source: Cell<bool>,
+    verified_aux: Cell<bool>,
     packed_source: Cell<bool>,
     packed_aux: Cell<bool>,
+    verified_packed_source: Cell<bool>,
+    verified_packed_aux: Cell<bool>,
     incomplete: Cell<bool>,
 }
 
@@ -126,8 +158,10 @@ impl PackedLayout {
 #[derive(Default)]
 pub(crate) struct AdvertisedRoute {
     pub positions: Option<Positions>,
+    pub verified: Option<PackedLayout>,
     pub packed_only: bool,
     pub exact_packed: Option<PackedLayout>,
+    pub verified_packed: Option<PackedLayout>,
 }
 
 impl Advertised {
@@ -136,18 +170,26 @@ impl Advertised {
         wire: WireFormat,
         positions: Positions,
     ) -> Result<AdvertisedRoute, OutputError> {
-        let exact_packed = if self.incomplete.get() {
-            None
-        } else if self.packed_source.get() {
-            Some(PackedLayout::Source)
-        } else if self.packed_aux.get() {
-            Some(PackedLayout::Aux)
-        } else {
-            None
+        let complete = !self.incomplete.get();
+        let layout = |source: &Cell<bool>, aux: &Cell<bool>| {
+            if !complete {
+                None
+            } else if source.get() {
+                Some(PackedLayout::Source)
+            } else if aux.get() {
+                Some(PackedLayout::Aux)
+            } else {
+                None
+            }
         };
+        let exact_packed = layout(&self.packed_source, &self.packed_aux);
+        let verified = layout(&self.verified_source, &self.verified_aux);
+        let verified_packed = layout(&self.verified_packed_source, &self.verified_packed_aux);
         if self.exact_source.get() {
             return Ok(AdvertisedRoute {
                 exact_packed,
+                verified,
+                verified_packed,
                 ..Default::default()
             });
         }
@@ -155,6 +197,8 @@ impl Advertised {
             return Ok(AdvertisedRoute {
                 positions: Some(positions),
                 exact_packed,
+                verified,
+                verified_packed,
                 packed_only: false,
             });
         }
@@ -166,12 +210,14 @@ impl Advertised {
         Ok(AdvertisedRoute {
             positions: None,
             exact_packed,
+            verified,
+            verified_packed,
             packed_only: exact_packed.is_some() && wire.encoding == WireEncoding::DopS32Le,
         })
     }
 }
 
-fn settled(loop_: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> bool {
+pub(crate) fn settled(loop_: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> bool {
     let Ok(seq) = core.sync(0) else {
         return false;
     };
@@ -262,29 +308,45 @@ pub(crate) fn advertised_route(
                 found.incomplete.set(true);
             }
             let (has_aux, native) = offered_layout(pod, &positions[..usize::from(wire.channels)]);
-            let packed = if has_aux {
-                &found.packed_aux
+            let (packed, verified_packed) = if has_aux {
+                (&found.packed_aux, &found.verified_packed_aux)
             } else {
-                &found.packed_source
+                (&found.packed_source, &found.verified_packed_source)
             };
-            if !packed.get() && exact_packed_offer(pod, wire, has_aux.then_some(positions)) {
+            let pack_route = has_aux.then_some(positions);
+            if (!packed.get() || !verified_packed.get())
+                && exact_packed_offer(pod, wire, pack_route)
+            {
                 packed.set(true);
+                if has_explicit_carrier(pod, wire, pack_route) {
+                    verified_packed.set(true);
+                }
             }
-            if has_aux {
+            let (matches, verified, fixed, route) = if has_aux {
                 if native {
                     found.native_aux.set(true);
                 }
-                if !found.exact_aux.get()
-                    && Pod::from_bytes(&aux)
-                        .is_some_and(|fixed| intersects(pod, fixed, wire, Some(positions)))
-                {
-                    found.exact_aux.set(true);
-                }
-            } else if !found.exact_source.get()
-                && Pod::from_bytes(&original)
-                    .is_some_and(|fixed| intersects(pod, fixed, wire, None))
+                (
+                    &found.exact_aux,
+                    &found.verified_aux,
+                    &*aux,
+                    Some(positions),
+                )
+            } else {
+                (
+                    &found.exact_source,
+                    &found.verified_source,
+                    &*original,
+                    None,
+                )
+            };
+            if (!matches.get() || !verified.get())
+                && Pod::from_bytes(fixed).is_some_and(|fixed| intersects(pod, fixed, wire, route))
             {
-                found.exact_source.set(true);
+                matches.set(true);
+                if has_explicit_carrier(pod, wire, route) {
+                    verified.set(true);
+                }
             }
         };
         if object.type_ == ObjectType::Node {
@@ -319,6 +381,49 @@ pub(crate) fn advertised_route(
 mod tests {
     use super::*;
     use ddb_plugin_api::{BitOrder, DsdWord, WireEncoding};
+
+    #[test]
+    fn alsa_alias_requires_an_explicit_native_carrier_geometry() {
+        use spa::pod::serialize::PodSerializer;
+        use std::io::Cursor;
+        let wire = WireFormat {
+            rate: 88_200,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::NativeDsd {
+                word: DsdWord::U32Be,
+                order: BitOrder::MsbFirst,
+            },
+        };
+        let layout = aux_lanes(2).unwrap();
+        let bytes = format_pod(wire, Some(layout)).unwrap();
+        let exact = Pod::from_bytes(&bytes).unwrap();
+        assert!(has_explicit_carrier(exact, wire, Some(layout)));
+        assert!(intersects(exact, exact, wire, Some(layout)));
+        let (_, Value::Object(object)) =
+            PodDeserializer::deserialize_from::<Value>(exact.as_bytes()).unwrap()
+        else {
+            panic!("expected exact native DSD POD");
+        };
+        for key in [
+            sys::SPA_FORMAT_AUDIO_rate,
+            sys::SPA_FORMAT_AUDIO_bitorder,
+            sys::SPA_FORMAT_AUDIO_interleave,
+            sys::SPA_FORMAT_AUDIO_position,
+        ] {
+            let mut incomplete = object.clone();
+            incomplete.properties.retain(|p| p.key != key);
+            let (cursor, _) =
+                PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(incomplete))
+                    .unwrap();
+            let bytes = cursor.into_inner();
+            assert!(!has_explicit_carrier(
+                Pod::from_bytes(&bytes).unwrap(),
+                wire,
+                Some(layout)
+            ));
+        }
+    }
 
     #[test]
     fn alternate_requires_explicit_discrete_packed_and_exact_geometry() {

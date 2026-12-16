@@ -4,6 +4,9 @@
 
 pub mod probe;
 
+mod alsa_sink;
+pub use alsa_sink::{resolve_alsa_sink, ResolvedAlsaSink};
+
 use ddb_plugin_api::{
     AudioOutput, BitOrder, DsdWord, OutputDevice, OutputDiagnostics, OutputError, Render,
     WireEncoding, WireFormat,
@@ -41,7 +44,7 @@ const ITERATION: Duration = Duration::from_millis(8);
 type Reply = Sender<Result<(), OutputError>>;
 type OpenReply = Sender<Result<(), OpenFailure>>;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct SinkIdentity {
     core_cookie: u32,
     global_id: u32,
@@ -107,6 +110,7 @@ pub struct PipeWireOutput {
     evidence: Arc<diagnostics::Evidence>,
     format: Option<WireFormat>,
     dop_retry: Option<DopRetry>,
+    alsa_sink: Option<ResolvedAlsaSink>,
     /// DoP is raw PCM to the graph. Only enable it for a known DoP-capable
     /// physical endpoint; it is never inferred from an integer sample width.
     pub allow_dop: bool,
@@ -502,6 +506,7 @@ fn device_delay(time: &pw::sys::pw_time, rate: u32) -> u64 {
 
 struct Task {
     device: Option<String>,
+    alsa_sink: Option<ResolvedAlsaSink>,
     format: WireFormat,
     strict_pcm: bool,
     dop_retry: Option<DopRetry>,
@@ -515,6 +520,7 @@ struct Task {
 fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     let Task {
         device,
+        alsa_sink,
         format,
         strict_pcm,
         dop_retry,
@@ -535,7 +541,16 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         "node.rate" => format!("1/{}", format.rate),
     };
     let named_sink = device.is_some();
-    let (sink, identity) = if let Some(device) = device.as_deref() {
+    let (sink, identity) = if let Some(bound) = &alsa_sink {
+        bound.recheck(&loop_, &core)?;
+        if let Some(retry) = &dop_retry {
+            retry.check_endpoint(Some(&bound.identity))?;
+        }
+        props.insert("target.object", bound.identity.serial.as_str());
+        props.insert("node.dont-fallback", "true");
+        props.insert("node.dont-move", "true");
+        (Some(bound.identity.global_id), Some(bound.identity.clone()))
+    } else if let Some(device) = device.as_deref() {
         let (sinks, cookie) = sinks(&loop_, &core)?;
         let selected = sinks
             .into_iter()
@@ -584,13 +599,22 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         }
         _ => routing_format::AdvertisedRoute::default(),
     };
-    let route = if let Some(retry) = dop_retry {
-        retry.check_offer(offered.exact_packed)?;
-        retry.layout.positions(format.channels)
+    let packed_offer = if alsa_sink.is_some() {
+        offered.verified_packed
     } else {
-        if offered.packed_only {
-            if let (Some(selector), Some(identity), Some(layout)) =
-                (device, identity, offered.exact_packed)
+        offered.exact_packed
+    };
+    let route = if let Some(retry) = dop_retry {
+        retry.check_offer(packed_offer)?;
+        retry.layout.positions(format.channels)
+    } else if alsa_sink.is_some() && format.is_passthrough() && offered.verified.is_some() {
+        offered
+            .verified
+            .and_then(|layout| layout.positions(format.channels))
+    } else {
+        let require_verified = alsa_sink.is_some() && format.is_passthrough();
+        if offered.packed_only || (require_verified && format.encoding == WireEncoding::DopS32Le) {
+            if let (Some(selector), Some(identity), Some(layout)) = (device, identity, packed_offer)
             {
                 let _ = ready.send(Err(OpenFailure {
                     error: OutputError::Unsupported(format),
@@ -607,6 +631,9 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                 // There was no client stream, no activation, and no media.
                 return Ok(());
             }
+        }
+        if require_verified {
+            return Err(OutputError::Unsupported(format));
         }
         offered.positions
     };
@@ -860,12 +887,39 @@ impl PipeWireOutput {
     }
 }
 
+impl PipeWireOutput {
+    /// Pin a read-only ALSA resolution to this unopened output. All opens
+    /// must explicitly select its node name. Raw DSD and DoP additionally
+    /// require that the exact carrier is advertised by the same sink; a DoP
+    /// confirmation is still required separately for that exact node.
+    pub fn bind_alsa_sink(&mut self, sink: ResolvedAlsaSink) -> Result<(), OutputError> {
+        if self.worker.is_some() {
+            return Err(OutputError::Busy(
+                "stop the current PipeWire stream before binding a sink".into(),
+            ));
+        }
+        self.alsa_sink = Some(sink);
+        self.dop_retry = None;
+        Ok(())
+    }
+}
+
 impl AudioOutput for PipeWireOutput {
     fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
         devices()
     }
 
     fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
+        if self
+            .alsa_sink
+            .as_ref()
+            .is_some_and(|bound| device != Some(bound.node_name()))
+        {
+            self.dop_retry = None;
+            return Err(OutputError::Unavailable(
+                "select the PipeWire sink pinned to this ALSA endpoint".into(),
+            ));
+        }
         // A positive alternate offer belongs to just the next matching
         // carrier attempt. A stop, unrelated open or a different endpoint
         // must not reuse it.
@@ -888,6 +942,7 @@ impl AudioOutput for PipeWireOutput {
         let (render_tx, render) = RingBuffer::new(1);
         let task = Task {
             device: device.map(str::to_owned),
+            alsa_sink: self.alsa_sink.clone(),
             format: requested,
             strict_pcm: self.strict_pcm && !requested.is_passthrough(),
             dop_retry,
