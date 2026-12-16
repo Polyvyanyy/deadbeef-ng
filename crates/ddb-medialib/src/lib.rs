@@ -864,9 +864,11 @@ mod tests {
             .is_empty());
 
         let filtered = library.query_preset(TreePreset::Artists, "other guest");
+        // The display spelling comes from the surviving track's actual tags.
+        // The key remains case-insensitive: selecting with "Aster" still works.
         assert_eq!(
             filtered.categories(0, 10).collect::<Vec<_>>(),
-            [(&aster, 1)]
+            [(&Some("ASTER".to_owned()), 1)]
         );
         assert!(filtered.selection(&selected).is_empty());
         assert_eq!(
