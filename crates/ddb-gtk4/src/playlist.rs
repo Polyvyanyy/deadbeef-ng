@@ -2,7 +2,9 @@
 #[path = "playlist_selection.rs"]
 mod playlist_selection;
 use crate::{
-    files::{AppearanceSettings, PlaylistRowsPalette, PlaylistSelectionPalette},
+    files::{
+        AppearanceSettings, PlaybackFollowSettings, PlaylistRowsPalette, PlaylistSelectionPalette,
+    },
     model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
 };
 use ddb_core::{
@@ -513,6 +515,7 @@ mod imp {
         pub(super) fresh: Cell<bool>,
         pub(super) startup: RefCell<Option<StartupMark>>,
         pub(super) startup_scrolled: Cell<bool>,
+        pub(super) viewport: RefCell<Option<std::rc::Weak<Viewport>>>,
         pub(super) writing_marks_muted: Cell<bool>,
         pub(super) notice: glib::WeakRef<gtk::Label>,
         pub(super) bound: RefCell<Option<std::rc::Weak<RefCell<BoundRows>>>>,
@@ -660,6 +663,10 @@ impl Projection {
                 glib::ControlFlow::Break
             }
         });
+    }
+
+    fn observed_viewport(&self) -> Option<Rc<Viewport>> {
+        self.imp().viewport.borrow().as_ref()?.upgrade()
     }
 
     fn bound_widget(&self, entry_id: EntryId) -> Option<gtk::Widget> {
@@ -1714,6 +1721,10 @@ impl Viewport {
                 }
             }
         });
+        live.model
+            .imp()
+            .viewport
+            .replace(Some(Rc::downgrade(&viewport)));
         live.viewport.replace(Some(viewport));
     }
 
@@ -2262,6 +2273,66 @@ impl PlaylistPane {
                 glib::ControlFlow::Break
             }
         });
+        CurrentRowReveal::Revealed
+    }
+
+    pub(crate) fn is_interacting(view: &gtk::ListView) -> bool {
+        view.model()
+            .and_downcast::<Projection>()
+            .and_then(|projection| projection.observed_viewport())
+            .is_some_and(|viewport| viewport.dragging.get())
+    }
+
+    /// Mirror an already committed, exact playback-follow receipt without
+    /// activating a track or moving GTK focus. Cursor and scroll are independent.
+    pub(crate) fn follow_playback(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+        entry: EntryId,
+        settings: PlaybackFollowSettings,
+    ) -> CurrentRowReveal {
+        let Some(projection) = Self::visible_selection(view, &tab.entries) else {
+            return CurrentRowReveal::WaitingForProjection;
+        };
+        let data = projection.results();
+        if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
+            return CurrentRowReveal::WaitingForProjection;
+        }
+        let viewport = projection.observed_viewport();
+        if !view.is_mapped() || viewport.as_ref().is_some_and(|state| state.dragging.get()) {
+            return CurrentRowReveal::Missing;
+        }
+        let position = data.positions.get(&entry).copied();
+        if position.is_none() && !data.filtered {
+            return CurrentRowReveal::Missing;
+        }
+        if settings.cursor {
+            let imp = projection.imp();
+            let muted = imp.writing_marks_muted.replace(true);
+            if let Some(position) = position {
+                projection.primary(entry, true);
+                projection.select_item(position, true);
+            } else {
+                // The Core-owned mark remains exact when not visible under search.
+                imp.primary.set(None);
+                imp.anchor.set(None);
+                projection.unselect_all();
+            }
+            imp.writing_marks_muted.set(muted);
+        }
+        let Some(position) = position else {
+            return CurrentRowReveal::HiddenBySearch;
+        };
+        if settings.scroll {
+            // An explicit user scroll wins via the input guard. Do not write
+            // this virtual scroll back as an older user viewport gesture.
+            if let Some(viewport) = viewport {
+                viewport.intent.take();
+                viewport.pending.take();
+            }
+            projection.imp().startup_scrolled.set(true);
+            let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
+        }
         CurrentRowReveal::Revealed
     }
 
@@ -3104,6 +3175,115 @@ mod tests {
         assert!(right.view.vadjustment().unwrap().value() > 1000.0);
         assert!(right.live.model.imp().materialized.get() < 1024);
         assert_eq!(activations.get(), 0);
+        window.close();
+    }
+
+    #[test]
+    fn playback_follow_can_mark_and_scroll_independently_without_taking_focus() {
+        use ddb_core::TabSnapshot;
+        use ddb_plugin_api::PlaylistId;
+
+        if std::env::var("DDB_TEST_PLAYBACK_FOLLOW_VIEW_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let source = PlaylistModel::default();
+        let activations = Rc::new(Cell::new(0));
+        let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), {
+            let activations = activations.clone();
+            move |_| activations.set(activations.get() + 1)
+        })
+        .unwrap();
+        let toolbar = gtk::Button::with_label("Outside playlist");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&toolbar);
+        body.append(&pane.widget);
+        let window = gtk::Window::builder()
+            .default_width(960)
+            .default_height(500)
+            .child(&body)
+            .build();
+        window.present();
+        let model = &pane.live.model;
+        let mut entries: Vec<_> = (1..=2_000)
+            .map(|id| row(id, "Studio", "2010", None))
+            .collect();
+        let exact = EntryId(1_999);
+        entries[1_998].track = entries[1].track.clone();
+        entries[3] = row(4, "Encore", "2021", None);
+        let tab = TabSnapshot {
+            id: PlaylistId(44),
+            revision: 5,
+            title: "Follow".into(),
+            entries: entries.into(),
+            selected: Arc::from([exact]),
+        };
+        source.replace_tab(&tab);
+        await_gtk(|| model.imp().fresh.get() && model.results().source.tab == Some(tab.id));
+        let top = model.results().positions[&EntryId(4)];
+        let far = model.results().positions[&exact];
+        let adjust = pane.view.vadjustment().unwrap();
+        for (cursor, scroll) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(toolbar.grab_focus());
+            adjust.set_value(0.0);
+            model.select_item(top, true);
+            assert_eq!(
+                PlaylistPane::follow_playback(
+                    &pane.view,
+                    &tab,
+                    exact,
+                    PlaybackFollowSettings { cursor, scroll },
+                ),
+                CurrentRowReveal::Revealed
+            );
+            if scroll {
+                await_gtk(|| adjust.value() > 1000.0);
+            } else {
+                let context = glib::MainContext::default();
+                while context.pending() {
+                    context.iteration(false);
+                }
+                assert!(adjust.value() < 1000.0);
+            }
+            assert_eq!(model.selection().size(), 1);
+            assert!(model.selection().contains(if cursor { far } else { top }));
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+                Some(toolbar.upcast_ref::<gtk::Widget>())
+            );
+        }
+        pane.search_bar.set_search_mode(true);
+        pane.search.set_text("album:Encore");
+        await_gtk(|| model.imp().fresh.get() && model.results().matched == 1);
+        let visible = model.results().positions[&EntryId(4)];
+        model.select_item(visible, true);
+        let before = adjust.value();
+        assert_eq!(
+            PlaylistPane::follow_playback(
+                &pane.view,
+                &tab,
+                exact,
+                PlaybackFollowSettings {
+                    cursor: false,
+                    scroll: true
+                },
+            ),
+            CurrentRowReveal::HiddenBySearch
+        );
+        assert!(model.is_selected(visible));
+        assert_eq!(adjust.value(), before);
+        assert_eq!(
+            PlaylistPane::follow_playback(
+                &pane.view,
+                &tab,
+                exact,
+                PlaybackFollowSettings::default()
+            ),
+            CurrentRowReveal::HiddenBySearch
+        );
+        assert!(model.selection().is_empty() && pane.search_bar.is_search_mode());
+        assert_eq!(activations.get(), 0);
+        assert!(model.imp().materialized.get() < 1024);
         window.close();
     }
 
