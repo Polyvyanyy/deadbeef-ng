@@ -1,9 +1,9 @@
 use crate::{
     bookmarks, chrome,
-    files::{ask, FileReply, FileRequest, LegacyReplayGainScope, VisualizationPalette},
+    files::{ask, FileReply, FileRequest, LegacyReplayGainScope},
     history::History,
     layout::{Editor, Kind, Layout, Node, Preset},
-    live_visual::{Hub, PanelKind},
+    live_visual::{Hub, LivePaint, PanelKind},
     model::PlaylistModel,
     playback_follow,
     playlist::{
@@ -855,7 +855,7 @@ pub(crate) fn surface(
     files: Option<Arc<dyn crate::files::FileControl>>,
     notice: &gtk::Label,
     text_palette: PlaybackTextPalette,
-    visualization_palette: VisualizationPalette,
+    visual_paint: LivePaint,
 ) -> (gtk::Box, impl Fn(&Snapshot)) {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
@@ -945,7 +945,7 @@ pub(crate) fn surface(
         live_visual: files
             .as_ref()
             .and_then(|service| service.live_visual())
-            .map(|service| Hub::new(service, visualization_palette)),
+            .map(|service| Hub::new(service, visual_paint)),
         files,
         text_palette,
         window: window.downgrade(),

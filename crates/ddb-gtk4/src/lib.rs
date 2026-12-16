@@ -186,7 +186,7 @@ pub fn run_with_desktop_settings(
             files.clone(),
             &notice,
             appearance_runtime.text_palette(),
-            appearance.visualization_palette,
+            appearance_runtime.visual(),
         );
         panel.append(&layout);
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);

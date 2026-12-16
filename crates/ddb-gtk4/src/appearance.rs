@@ -1,6 +1,7 @@
 //! Appearance settings that affect the player, not the desktop theme.
 use crate::{
     files::{AppearanceSettings, PlaylistDensity},
+    live_visual::LivePaint,
     playlist::PlaybackTextPalette,
     preferences::{heading, note, page},
 };
@@ -61,6 +62,7 @@ pub(crate) struct Runtime {
     text: PlaybackTextPalette,
     bars: LiveBars,
     tabs: TabPalette,
+    visual: LivePaint,
 }
 
 impl Runtime {
@@ -76,6 +78,10 @@ impl Runtime {
         self.tabs.playing_marker()
     }
 
+    pub(crate) fn visual(&self) -> LivePaint {
+        self.visual.clone()
+    }
+
     pub(crate) fn saved(&self, settings: AppearanceSettings) {
         let (Some(root), Some(colors)) = (self.root.upgrade(), self.colors.upgrade()) else {
             return;
@@ -83,6 +89,7 @@ impl Runtime {
         decorate_rows(&root, settings);
         self.bars.saved(settings.bar_palette);
         self.tabs.saved(settings.tab_palette);
+        self.visual.saved(settings.visualization_palette);
         if let Some(scope) = colors.borrow().as_ref() {
             scope.apply((
                 settings.selection_palette,
@@ -104,6 +111,7 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) -> Runtime
         text: PlaybackTextPalette::default(),
         bars: LiveBars::new(settings.bar_palette),
         tabs: TabPalette::mount(root),
+        visual: LivePaint::new(settings.visualization_palette),
     };
     root.connect_destroy(move |_| {
         // Release the root-scoped provider without keeping the widget alive.
@@ -595,7 +603,7 @@ impl VisualizationPaletteEditor {
             crate::live_visual::DEFAULT_CHART_BACKGROUND,
         );
         widget.append(&note(
-            "Save and restart to apply. The base colors the main traces. The background also applies to the rolling spectrogram; its heat colors and the level meters do not change. If needed, the automatic color adjusts to keep a single custom color legible.",
+            "Save to apply. The base colors the main traces. The background also applies to the rolling spectrogram; its heat colors and the level meters do not change. If needed, the automatic color adjusts to keep a single custom color legible.",
         ));
         Self {
             widget,

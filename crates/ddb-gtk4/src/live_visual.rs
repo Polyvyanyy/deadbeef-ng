@@ -28,7 +28,7 @@ const TRACE_COLORS: [PaletteColor; 4] = [
 const METER_COLORS: [(f64, f64, f64); 2] = [(0.28, 0.85, 0.90), (0.98, 0.68, 0.34)];
 const DEFAULT_BORDER: PaletteColor = PaletteColor::rgb(82, 89, 102);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct VisualPaint {
     background: PaletteColor,
     border: PaletteColor,
@@ -70,6 +70,56 @@ impl VisualPaint {
             rolling_background,
             rolling_border: border(rolling_background),
         }
+    }
+}
+
+/// Cairo paint preferences for this player only. Drawing areas subscribe
+/// weakly and every draw reads the latest palette; no audio state is owned or
+/// refreshed here.
+#[derive(Clone)]
+pub(crate) struct LivePaint(Rc<PaintState>);
+
+struct PaintState {
+    current: Cell<VisualPaint>,
+    canvases: RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>>,
+}
+
+impl LivePaint {
+    pub(crate) fn new(palette: VisualizationPalette) -> Self {
+        Self(Rc::new(PaintState {
+            current: Cell::new(VisualPaint::new(palette)),
+            canvases: RefCell::new(Vec::new()),
+        }))
+    }
+
+    pub(crate) fn saved(&self, palette: VisualizationPalette) {
+        let paint = VisualPaint::new(palette);
+        if self.0.current.replace(paint) == paint {
+            return;
+        }
+        let mut mapped = Vec::new();
+        self.0.canvases.borrow_mut().retain(|weak| {
+            let Some(canvas) = weak.upgrade() else {
+                return false;
+            };
+            if canvas.is_mapped() {
+                mapped.push(canvas);
+            }
+            true
+        });
+        for canvas in mapped {
+            canvas.queue_draw();
+        }
+    }
+
+    fn bind(&self, canvas: &gtk::DrawingArea) {
+        let mut canvases = self.0.canvases.borrow_mut();
+        canvases.retain(|weak| weak.upgrade().is_some());
+        canvases.push(canvas.downgrade());
+    }
+
+    fn current(&self) -> VisualPaint {
+        self.0.current.get()
     }
 }
 
@@ -258,7 +308,7 @@ impl History {
 
 struct Panel {
     kind: PanelKind,
-    paint: VisualPaint,
+    paint: LivePaint,
     canvas: glib::WeakRef<gtk::DrawingArea>,
     caption: glib::WeakRef<gtk::Label>,
     latest: RefCell<Option<Arc<LiveVisualState>>>,
@@ -326,7 +376,8 @@ impl Panel {
         if self.kind == PanelKind::Levels {
             return levels(cr, w, h, drawing.color(), data);
         }
-        let Some(mut chart) = Chart::new(w, h, drawing.color(), self.paint, self.kind) else {
+        let Some(mut chart) = Chart::new(w, h, drawing.color(), self.paint.current(), self.kind)
+        else {
             return Ok(());
         };
         if self.kind == PanelKind::Vectorscope {
@@ -351,20 +402,17 @@ impl Panel {
 
 pub(crate) struct Hub {
     control: Arc<dyn LiveVisualControl>,
-    paint: VisualPaint,
+    paint: LivePaint,
     interest: Cell<LiveVisualViews>,
     panels: RefCell<Vec<Weak<Panel>>>,
     tick: Cell<Option<glib::SourceId>>,
 }
 
 impl Hub {
-    pub(crate) fn new(
-        control: Arc<dyn LiveVisualControl>,
-        palette: VisualizationPalette,
-    ) -> Rc<Self> {
+    pub(crate) fn new(control: Arc<dyn LiveVisualControl>, paint: LivePaint) -> Rc<Self> {
         Rc::new(Self {
             control,
-            paint: VisualPaint::new(palette),
+            paint,
             interest: Cell::new(LiveVisualViews::default()),
             panels: RefCell::new(Vec::new()),
             tick: Cell::new(None),
@@ -413,9 +461,12 @@ impl Hub {
         drawing.update_property(&[gtk::accessible::Property::Label(kind.title())]);
         root.append(&caption);
         root.append(&drawing);
+        if kind != PanelKind::Levels {
+            self.paint.bind(&drawing);
+        }
         let panel = Rc::new(Panel {
             kind,
-            paint: self.paint,
+            paint: self.paint.clone(),
             canvas: drawing.downgrade(),
             caption: caption.downgrade(),
             latest: RefCell::new(None),
@@ -1054,16 +1105,20 @@ mod tests {
         if std::env::var_os("DDB_TEST_LIVE_VISUAL_GTK").is_none() {
             return;
         }
+        use crate::files::AppearanceSettings;
+        use gtk::gdk;
         use std::{sync::Mutex, time::Instant};
         gtk::init().expect("run in private Xvfb");
         #[derive(Default)]
         struct TestLens {
             views: Mutex<LiveVisualViews>,
+            subscriptions: Mutex<Vec<LiveVisualViews>>,
             state: Mutex<Option<Arc<LiveVisualState>>>,
         }
         impl LiveVisualControl for TestLens {
             fn set_views(&self, views: LiveVisualViews) {
                 *self.views.lock().unwrap() = views;
+                self.subscriptions.lock().unwrap().push(views);
             }
             fn latest(&self) -> Option<Arc<LiveVisualState>> {
                 self.state.lock().unwrap().clone()
@@ -1071,16 +1126,26 @@ mod tests {
         }
 
         let service = Arc::new(TestLens::default());
-        let hub = Hub::new(service.clone(), VisualizationPalette::default());
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let appearance = crate::appearance::decorate(&root, AppearanceSettings::default());
+        let hub = Hub::new(service.clone(), appearance.visual());
         let notebook = gtk::Notebook::new();
+        notebook.set_vexpand(true);
+        let charts = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let spectrum = hub.add(PanelKind::Spectrum);
+        let waterfall = hub.add(PanelKind::Spectrogram);
         let meters = hub.add(PanelKind::Levels);
-        notebook.append_page(&spectrum, Some(&gtk::Label::new(Some("Spectrum"))));
+        for chart in [&spectrum, &waterfall] {
+            chart.set_hexpand(true);
+            charts.append(chart);
+        }
+        notebook.append_page(&charts, Some(&gtk::Label::new(Some("Spectrum"))));
         notebook.append_page(&meters, Some(&gtk::Label::new(Some("Levels"))));
+        root.append(&notebook);
         let window = gtk::Window::builder()
-            .default_width(600)
-            .default_height(260)
-            .child(&notebook)
+            .default_width(790)
+            .default_height(280)
+            .child(&root)
             .build();
         assert!(!service.views.lock().unwrap().any());
         assert!(hub.tick.take().is_none());
@@ -1102,10 +1167,173 @@ mod tests {
         await_gtk(Box::new(|| service.views.lock().unwrap().spectrum));
         assert!(!service.views.lock().unwrap().levels);
 
-        let pcm = data(1, 0, 4800);
+        let sample = |through| {
+            let mut pcm = data(1, 0, through);
+            // A long non-clipped trace segment is unambiguously visible even
+            // with a native renderer's antialiasing; keep a narrow hot bin too.
+            let spectrum = pcm.spectrum.as_mut().unwrap();
+            let mut amplitudes = vec![0.1; spectrum.amplitudes.len()];
+            amplitudes[259] = 1.0;
+            spectrum.amplitudes = amplitudes.into();
+            pcm
+        };
         let label = spectrum.first_child().and_downcast::<gtk::Label>().unwrap();
-        *service.state.lock().unwrap() = Some(Arc::new(LiveVisualState::Data(pcm.clone())));
+        let waterfall_panel = hub
+            .panels
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|panel| panel.kind == PanelKind::Spectrogram)
+            .unwrap();
+        *service.state.lock().unwrap() = Some(Arc::new(LiveVisualState::Data(sample(4800))));
         await_gtk(Box::new(|| label.label().contains("48000 Hz")));
+        let pcm = sample(9600);
+        let newest = Arc::new(LiveVisualState::Data(pcm.clone()));
+        *service.state.lock().unwrap() = Some(newest.clone());
+        await_gtk(Box::new(|| {
+            waterfall_panel.history.borrow().slices.len() == 2
+        }));
+        let history = || {
+            let saved = waterfall_panel.history.borrow();
+            (
+                saved.continuity,
+                saved
+                    .slices
+                    .iter()
+                    .map(|slice| (slice.through, slice.amplitudes))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_history = history();
+        let before_subscriptions = service.subscriptions.lock().unwrap().clone();
+
+        let canvas = |panel: &gtk::Widget| {
+            panel
+                .last_child()
+                .and_downcast::<gtk::DrawingArea>()
+                .unwrap()
+        };
+        let spectrum_canvas = canvas(&spectrum);
+        let waterfall_canvas = canvas(&waterfall);
+        let meter_canvas = canvas(&meters);
+        let paint_counts = |drawing: &gtk::DrawingArea| -> Option<(usize, usize, usize, usize)> {
+            let renderer = window.renderer()?;
+            let size = (root.width(), root.height());
+            if !drawing.is_mapped() || size.0 <= 0 || size.1 <= 0 {
+                return None;
+            }
+            let viewport = gtk::graphene::Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+            let snapshot = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(&root)).snapshot(
+                &snapshot,
+                f64::from(size.0),
+                f64::from(size.1),
+            );
+            let bitmap = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
+            let mut download = gdk::TextureDownloader::new(&bitmap);
+            download.set_format(gdk::MemoryFormat::R8g8b8a8);
+            let (pixels, stride) = download.download_bytes();
+            let pixels: &[u8] = pixels.as_ref();
+            let box_ = drawing.compute_bounds(&root)?;
+            let x0 = box_.x().floor().max(0.0) as usize;
+            let y0 = box_.y().floor().max(0.0) as usize;
+            let x1 = ((box_.x() + box_.width()).ceil() as usize).min(bitmap.width() as usize);
+            let y1 = ((box_.y() + box_.height()).ceil() as usize).min(bitmap.height() as usize);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            let mut counts = (0, 0, 0, 0);
+            for y in y0..y1 {
+                for px in pixels
+                    .get(y * stride + x0 * 4..y * stride + x1 * 4)?
+                    .chunks_exact(4)
+                {
+                    counts.0 += usize::from(px == [0x0c, 0x0e, 0x17, 0xff]);
+                    counts.1 += usize::from(px == [0x1c, 0x08, 0x36, 0xff]);
+                    // Palette trace's amber hue, including partial coverage.
+                    // Match only exact saved trace RGB in the waterfall: heat
+                    // cells can otherwise antialias into a similar hue.
+                    counts.2 += usize::from(
+                        px[0] > 80
+                            && px[1] > 65
+                            && i16::from(px[0]) - i16::from(px[2]) > 30
+                            && px[2] < 94,
+                    );
+                    counts.3 += usize::from(px == [0xf5, 0xd6, 0x4a, 0xff]);
+                }
+            }
+            Some(counts)
+        };
+        let themed = |drawing| {
+            paint_counts(drawing)
+                .is_some_and(|(default, custom, _, _)| default > 500 && custom == 0)
+        };
+        let customized = |drawing| {
+            paint_counts(drawing)
+                .is_some_and(|(default, custom, _, _)| default == 0 && custom > 500)
+        };
+        await_gtk(Box::new(|| {
+            themed(&spectrum_canvas) && themed(&waterfall_canvas)
+        }));
+        let registered = hub
+            .paint
+            .0
+            .canvases
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            registered,
+            [spectrum_canvas.clone(), waterfall_canvas.clone()]
+        );
+        assert!(!registered.contains(&meter_canvas));
+
+        appearance.saved(AppearanceSettings {
+            visualization_palette: VisualizationPalette::parse_saved("#f5d64a", "#1c0836"),
+            ..Default::default()
+        });
+        await_gtk(Box::new(|| {
+            customized(&spectrum_canvas)
+                && customized(&waterfall_canvas)
+                && paint_counts(&spectrum_canvas).is_some_and(|(_, _, amber, _)| amber > 30)
+        }));
+        assert!(paint_counts(&waterfall_canvas).is_some_and(|(_, _, _, exact)| exact == 0));
+        assert_eq!(before_history, history());
+        assert_eq!(*service.subscriptions.lock().unwrap(), before_subscriptions);
+        assert!(waterfall_panel
+            .latest
+            .borrow()
+            .as_ref()
+            .is_some_and(|state| Arc::ptr_eq(state, &newest)));
+
+        // Add a later panel without replacing the others or publishing new PCM:
+        // its draw starts with the already-saved paint and the same measured lens.
+        let late = hub.add(PanelKind::Spectrum);
+        late.set_hexpand(true);
+        charts.append(&late);
+        let late_canvas = canvas(&late);
+        await_gtk(Box::new(|| customized(&late_canvas)));
+        assert_eq!(*service.subscriptions.lock().unwrap(), before_subscriptions);
+
+        appearance.saved(AppearanceSettings {
+            // Malformed base must not discard a healthy saved background.
+            visualization_palette: VisualizationPalette::parse_saved("invalid", "#1c0836"),
+            ..Default::default()
+        });
+        await_gtk(Box::new(|| {
+            customized(&spectrum_canvas)
+                && paint_counts(&spectrum_canvas).is_some_and(|(_, _, amber, _)| amber == 0)
+        }));
+        appearance.saved(AppearanceSettings::default());
+        await_gtk(Box::new(|| {
+            themed(&spectrum_canvas) && themed(&waterfall_canvas) && themed(&late_canvas)
+        }));
+        assert_eq!(notebook.current_page(), Some(0));
+        assert_eq!(canvas(&spectrum), spectrum_canvas);
+        assert_eq!(canvas(&waterfall), waterfall_canvas);
+        assert_eq!(before_history, history());
+        assert_eq!(*service.subscriptions.lock().unwrap(), before_subscriptions);
         *service.state.lock().unwrap() = Some(Arc::new(LiveVisualState::RawUnsupported {
             epoch: 2,
             format: WireFormat {
