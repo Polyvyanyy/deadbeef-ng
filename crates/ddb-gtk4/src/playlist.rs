@@ -50,6 +50,8 @@ pub struct Column {
     pub playback_marker: bool,
     #[serde(default)]
     pub right_aligned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub center_aligned: bool,
     #[serde(default)]
     pub expand: bool,
     /// Optional font-relative width; absent fields retain the legacy layout.
@@ -73,6 +75,7 @@ impl Default for PlaylistSettings {
             format: format.into(),
             playback_marker: false,
             right_aligned,
+            center_aligned: false,
             expand,
             width_chars: None,
         };
@@ -101,8 +104,11 @@ impl Default for PlaylistSettings {
     }
 }
 
+pub(crate) const COLUMN_TITLE_LIMIT: usize = 160;
+pub(crate) const COLUMN_FORMAT_LIMIT: usize = 2048;
+
 fn compile(source: &str) -> Result<Program, &'static str> {
-    if source.len() > 2048 {
+    if source.len() > COLUMN_FORMAT_LIMIT {
         return Err("playlist format is too long");
     }
     Program::compile(source).map_err(|_| "invalid playlist title formatting")
@@ -147,15 +153,7 @@ impl PlaylistSettings {
             {
                 return Err("playlist column width must be between 1 and 64 characters");
             }
-            if column.title.trim().is_empty()
-                || column.title.len() > 160
-                || column.title.chars().any(char::is_control)
-            {
-                return Err("invalid playlist column title");
-            }
-            if !column.is_playback_marker() {
-                compile(&column.format)?;
-            }
+            column.validate_content()?;
         }
         if let Some(grouping) = &self.grouping {
             compile(&grouping.key)?;
@@ -165,8 +163,62 @@ impl PlaylistSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alignment {
+    Left,
+    Right,
+    Center,
+}
+
 impl Column {
-    fn is_playback_marker(&self) -> bool {
+    pub(crate) fn alignment(&self) -> Alignment {
+        if self.center_aligned {
+            Alignment::Center
+        } else if self.right_aligned {
+            Alignment::Right
+        } else {
+            Alignment::Left
+        }
+    }
+
+    pub(crate) fn edited(
+        &self,
+        title: &str,
+        format: &str,
+        align: Alignment,
+    ) -> Result<Self, &'static str> {
+        if self.is_playback_marker() {
+            return Err("The playback indicator is not a text column.");
+        }
+        let mut changed = self.clone();
+        changed.title = title.into();
+        changed.format = format.into();
+        changed.right_aligned = align == Alignment::Right;
+        changed.center_aligned = align == Alignment::Center;
+        if changed.is_playback_marker() {
+            return Err("This title and format are reserved for the playback indicator.");
+        }
+        changed.validate_content()?;
+        Ok(changed)
+    }
+
+    fn validate_content(&self) -> Result<(), &'static str> {
+        if self.title.trim().is_empty() {
+            return Err("Enter a column title.");
+        }
+        if self.title.len() > COLUMN_TITLE_LIMIT || self.title.chars().any(char::is_control) {
+            return Err("Use at most 160 bytes of single-line text for the column title.");
+        }
+        if self.center_aligned && self.right_aligned {
+            return Err("Choose one alignment for the playlist column.");
+        }
+        if !self.is_playback_marker() {
+            compile(&self.format)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_playback_marker(&self) -> bool {
         // Existing Classic layouts may have the old built-in index placeholder.
         self.playback_marker || (self.title == "♪" && self.format == "%list_index%")
     }
@@ -742,7 +794,11 @@ fn column_label(column: &Column, sizes: &gtk::SizeGroup) -> gtk::Label {
         }
     };
     let label = gtk::Label::builder()
-        .xalign(if column.right_aligned { 1.0 } else { 0.0 })
+        .xalign(match column.alignment() {
+            Alignment::Left => 0.0,
+            Alignment::Right => 1.0,
+            Alignment::Center => 0.5,
+        })
         .ellipsize(pango::EllipsizeMode::End)
         .width_chars(chars)
         .max_width_chars(chars)
@@ -1288,6 +1344,7 @@ pub struct PlaylistPane {
     pub search_bar: gtk::SearchBar,
     pub search: gtk::SearchEntry,
     pub(crate) grouping: gtk::CheckButton,
+    pub(crate) header: gtk::Box,
 }
 
 impl PlaylistPane {
@@ -1517,6 +1574,7 @@ impl PlaylistPane {
             search_bar,
             search,
             grouping: group,
+            header,
         })
     }
 
@@ -1838,6 +1896,24 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn column_edit_validates_title_and_format_without_altering_special_columns() {
+        let settings = PlaylistSettings::classic();
+        let title = &settings.columns[3];
+        let edit = |heading: &str, format: &str| title.edited(heading, format, Alignment::Center);
+        assert!(edit(" ", "%album%").is_err());
+        assert!(edit("line\nbreak", "%album%").is_err());
+        assert!(edit(&"é".repeat(81), "%album%").is_err());
+        assert!(edit("Title", &"é".repeat(COLUMN_FORMAT_LIMIT / 2 + 1)).is_err());
+        assert!(edit("Title", "%album").is_err());
+        assert!(edit("♪", "%list_index%").is_err());
+        assert!(settings.columns[0]
+            .edited("Title", "%title%", Alignment::Left)
+            .is_err());
+        assert_eq!(edit("Spacer", "").unwrap().format, "");
+        assert!(edit("Title", &"x".repeat(COLUMN_FORMAT_LIMIT)).is_ok());
     }
 
     #[test]

@@ -252,6 +252,37 @@ impl Editor {
         Ok(true)
     }
 
+    pub(crate) fn replace_column(
+        &mut self,
+        id: u32,
+        index: usize,
+        expected: &crate::playlist::Column,
+        replacement: crate::playlist::Column,
+    ) -> Result<bool, &'static str> {
+        let mut next = self.layout.clone();
+        let node = next.root.find_mut(id).ok_or("unknown playlist panel")?;
+        let mut settings = match &node.kind {
+            Kind::Playlist => crate::playlist::PlaylistSettings::default(),
+            Kind::PlaylistColumns { settings } => settings.clone(),
+            _ => return Err("not a playlist panel"),
+        };
+        let selected = settings
+            .columns
+            .get_mut(index)
+            .filter(|selected| **selected == *expected)
+            .ok_or("The column has changed. Open the editor again.")?;
+        if selected.is_playback_marker() || replacement.is_playback_marker() {
+            return Err("The playback indicator is not a text column.");
+        }
+        if *selected == replacement {
+            return Ok(false);
+        }
+        *selected = replacement;
+        node.kind = Kind::PlaylistColumns { settings };
+        self.apply(next)?;
+        Ok(true)
+    }
+
     pub fn split(&mut self, id: u32, vertical: bool, panel: Kind) -> Result<(), &'static str> {
         let mut next = self.layout.clone();
         let [container, child] = fresh_ids(&next.root)?;
@@ -510,6 +541,45 @@ mod tests {
         assert_eq!(settings.grouping.as_ref().unwrap().key, "%genre%");
         let json = String::from_utf8(legacy.to_json().unwrap()).unwrap();
         assert!(!json.contains("width_chars") && !json.contains("grouped"));
+    }
+
+    #[test]
+    fn column_edit_preserves_settings_and_rejects_stale_selection() {
+        use crate::playlist::Alignment;
+
+        let classic = Layout::preset(Preset::Classic);
+        let Kind::PlaylistColumns { settings: before } = &classic.root.kind else {
+            panic!()
+        };
+        let mut editor = Editor::new(classic.clone()).unwrap();
+        let column = &before.columns[3];
+        let replacement = column
+            .edited("Credits", "%artist%", Alignment::Center)
+            .unwrap();
+        assert!(editor
+            .replace_column(1, 3, column, replacement.clone())
+            .unwrap());
+        assert!(editor
+            .replace_column(1, 3, column, replacement.clone())
+            .is_err());
+        assert!(!editor
+            .replace_column(1, 3, &replacement, replacement.clone())
+            .unwrap());
+        let edited = Layout::from_json(&editor.layout().to_json().unwrap()).unwrap();
+        let Kind::PlaylistColumns { settings: after } = &edited.root.kind else {
+            panic!()
+        };
+        let mut expected = before.clone();
+        expected.columns[3] = replacement;
+        assert_eq!(after, &expected);
+        assert_eq!(after.columns[3].width_chars, column.width_chars);
+        assert_eq!(after.columns[3].expand, column.expand);
+        assert_eq!(after.columns[3].alignment(), Alignment::Center);
+        assert_eq!(after.columns[4].alignment(), Alignment::Right);
+        assert!(editor.undo());
+        assert_eq!(editor.layout(), &classic);
+        assert!(editor.redo());
+        assert_eq!(editor.layout(), &edited);
     }
 
     #[test]

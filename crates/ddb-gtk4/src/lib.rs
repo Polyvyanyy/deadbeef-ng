@@ -7,6 +7,7 @@ mod appearance;
 mod artwork;
 mod bookmarks;
 mod chrome;
+mod column_editor;
 mod converter;
 mod cue_reload;
 mod cue_settings;

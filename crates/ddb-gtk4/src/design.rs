@@ -480,6 +480,25 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                             owner.group_toggled(panel, group.is_active());
                         }
                     });
+                    let owner = Rc::downgrade(view);
+                    crate::column_editor::install(
+                        &pane.header,
+                        &settings.columns,
+                        move |index, expected, replacement| {
+                            let owner = owner.upgrade().ok_or("The playlist has closed.")?;
+                            let changed = owner.editor.borrow_mut().replace_column(
+                                panel,
+                                index,
+                                expected,
+                                replacement,
+                            )?;
+                            if changed {
+                                owner.rebuild();
+                                owner.persist_layout();
+                            }
+                            Ok(())
+                        },
+                    );
                     if let Some(clipboard) = &view.clipboard {
                         let weak = Rc::downgrade(view);
                         let list = pane.view.downgrade();
