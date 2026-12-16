@@ -1,4 +1,4 @@
-//! Refresh exact playlist rows from whole local FLAC or DSF files, without writing media.
+//! Read whole local FLAC and DSF metadata for exact rows or fresh playlist imports.
 use ddb_core::{Control, CueSourceStamp, Player, MAX_EXPLICIT_PLAYLIST_MARKS};
 use ddb_gtk4::files::TrackMetadataReloadTarget;
 use ddb_plugin_api::{EntryId, TagMap, Track};
@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -14,6 +15,9 @@ use std::{
 const MAX_READ_BYTES_PER_SOURCE: usize = 16 * 1024 * 1024;
 const MAX_BATCH_TAG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FLAC_HEADER_BLOCKS: usize = 4096;
+const MAX_IMPORT_ROWS: usize = 65_536;
+const MAX_IMPORT_SOURCES: usize = 4_096;
+const MAX_IMPORT_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum NativeFormat {
@@ -59,15 +63,24 @@ struct Row {
     format: NativeFormat,
 }
 
-fn source_path(track: &Track) -> io::Result<(PathBuf, NativeFormat)> {
+fn source_candidate(track: &Track) -> io::Result<(PathBuf, NativeFormat)> {
     if track.cue.is_some() || track.key.stream.is_some() || track.key.range != Default::default() {
         return Err(unsupported());
     }
     let path = ddb_vfs::local_path(&track.key.uri).map_err(|_| unsupported())?;
-    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+    let route = path.as_os_str().as_bytes();
+    if !path.is_absolute() || route.ends_with(b"/") || route.ends_with(b"/.") {
         return Err(unsupported());
     }
     let format = NativeFormat::from_path(&path).ok_or_else(unsupported)?;
+    Ok((path, format))
+}
+
+fn source_path(track: &Track) -> io::Result<(PathBuf, NativeFormat)> {
+    let (path, format) = source_candidate(track)?;
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(unsupported());
+    }
     Ok((path, format))
 }
 
@@ -130,8 +143,13 @@ struct Source {
     parent_id: (u64, u64),
     handle: File,
     stamp: CueSourceStamp,
+    facts: SourceFacts,
+}
+
+struct SourceFacts {
     tags: TagMap,
     source_rate: u32,
+    duration_millis: u64,
 }
 
 fn parent(path: &Path) -> io::Result<GuardedLocalDirectory> {
@@ -140,27 +158,42 @@ fn parent(path: &Path) -> io::Result<GuardedLocalDirectory> {
 
 impl Source {
     fn read(path: &Path, format: NativeFormat) -> io::Result<Self> {
+        let mut remaining = MAX_READ_BYTES_PER_SOURCE;
+        Self::read_with_budget(path, format, &mut remaining)
+    }
+
+    fn read_with_budget(
+        path: &Path,
+        format: NativeFormat,
+        total_bytes: &mut usize,
+    ) -> io::Result<Self> {
         let directory = parent(path)?;
         let mut handle = directory.open_regular(path.file_name().ok_or_else(unsupported)?)?;
         let file = handle.metadata()?;
         let stamp = CueSourceStamp::from_open_metadata(&file)?;
-        let mut magic = [0; 4];
-        handle.read_exact(&mut magic)?;
-        if &magic != format.magic() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The file is not native FLAC or DSF as named",
-            ));
-        }
+        let allowance = (*total_bytes).min(MAX_READ_BYTES_PER_SOURCE);
         let mut reader = ReadBudget {
             handle: &mut handle,
-            remaining: MAX_READ_BYTES_PER_SOURCE,
+            remaining: allowance,
         };
-        if matches!(format, NativeFormat::Flac) {
-            confirm_flac_comments(&mut reader, file.len())?;
-        }
-        reader.rewind()?;
-        let disk = ddb_tags::read(reader, &ddb_tags::Options::default())?;
+        let disk = (|| -> io::Result<ddb_tags::Metadata> {
+            let mut magic = [0; 4];
+            reader.read_exact(&mut magic)?;
+            if &magic != format.magic() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The file is not native FLAC or DSF as named",
+                ));
+            }
+            if matches!(format, NativeFormat::Flac) {
+                confirm_flac_comments(&mut reader, file.len())?;
+            }
+            reader.rewind()?;
+            ddb_tags::read(&mut reader, &ddb_tags::Options::default())
+        })();
+        // Count failed reads too, not only metadata that was successfully used.
+        *total_bytes -= allowance - reader.remaining;
+        let disk = disk?;
         let source_rate = disk
             .sample_rate
             .filter(|rate| *rate > 0 && disk.channels.is_some_and(|channels| channels > 0))
@@ -169,8 +202,11 @@ impl Source {
             parent_id: directory.identity()?,
             handle,
             stamp,
-            tags: disk.tags,
-            source_rate,
+            facts: SourceFacts {
+                tags: disk.tags,
+                source_rate,
+                duration_millis: disk.duration_millis,
+            },
         };
         source.recheck(path)?;
         Ok(source)
@@ -303,11 +339,11 @@ fn confirm_flac_comments(reader: &mut ReadBudget<'_>, file_len: u64) -> io::Resu
 fn track_tags(track: &Track, source: &Source) -> io::Result<TagMap> {
     if track
         .sample_rate
-        .is_some_and(|rate| rate != source.source_rate)
+        .is_some_and(|rate| rate != source.facts.source_rate)
     {
         return Err(changed());
     }
-    let mut tags = source.tags.clone();
+    let mut tags = source.facts.tags.clone();
     // Importers also store source duration as display facts on playlist rows.
     // Reserve those slots: arbitrary on-disk comments must not erase or
     // substitute the previously observed technical values.
@@ -320,13 +356,120 @@ fn track_tags(track: &Track, source: &Source) -> io::Result<TagMap> {
     Ok(tags)
 }
 
+fn field_size(key: &str, values: &[String]) -> usize {
+    values
+        .iter()
+        .fold(64usize.saturating_add(key.len()), |bytes, value| {
+            bytes.saturating_add(32).saturating_add(value.len())
+        })
+}
+
 fn tag_size(tags: &TagMap) -> usize {
     tags.iter().fold(0usize, |bytes, (key, values)| {
-        values.iter().fold(
-            bytes.saturating_add(64).saturating_add(key.len()),
-            |bytes, value| bytes.saturating_add(32).saturating_add(value.len()),
-        )
+        bytes.saturating_add(field_size(key, values))
     })
+}
+
+/// Fold relative-parent components only after verifying the directories they
+/// would traverse. Lexically removing an unverified alias/.. can choose a
+/// different file than the URI. The caller keeps the original playlist URI.
+fn playlist_source_path(track: &Track) -> io::Result<(PathBuf, NativeFormat)> {
+    let (path, format) = source_candidate(track)?;
+    let directory = path.parent().ok_or_else(unsupported)?;
+    let mut normalized = PathBuf::from("/");
+    for (depth, part) in directory.components().enumerate() {
+        if depth > 128 {
+            return Err(unsupported());
+        }
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => normalized.push(name),
+            Component::ParentDir => {
+                GuardedLocalDirectory::open_absolute(&normalized)?;
+                normalized.pop();
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    normalized.push(path.file_name().ok_or_else(unsupported)?);
+    Ok((normalized, format))
+}
+
+fn import_tags(track: &mut Track, source: &SourceFacts, remaining: &mut usize) {
+    if track
+        .sample_rate
+        .is_some_and(|rate| rate != source.source_rate)
+    {
+        return;
+    }
+    let missing_fields = || {
+        source.tags.iter().filter(|(key, _)| {
+            !matches!(key.as_str(), "duration" | "duration_ms") && !track.tags.contains_key(*key)
+        })
+    };
+    let add_duration = source.duration_millis > 0
+        && !track.tags.contains_key("duration")
+        && !track.tags.contains_key("duration_ms");
+    let duration_fields = if add_duration {
+        TagMap::from([
+            (
+                "duration".into(),
+                vec![(source.duration_millis / 1000).to_string()],
+            ),
+            (
+                "duration_ms".into(),
+                vec![source.duration_millis.to_string()],
+            ),
+        ])
+    } else {
+        TagMap::new()
+    };
+    let needed = missing_fields().fold(tag_size(&duration_fields), |n, (key, values)| {
+        n.saturating_add(field_size(key, values))
+    });
+    let Some(budget) = remaining.checked_sub(needed) else {
+        return;
+    };
+    let loaded: TagMap = missing_fields()
+        .map(|(key, values)| (key.clone(), values.clone()))
+        .collect();
+    track.tags.extend(loaded);
+    track.tags.extend(duration_fields);
+    track.sample_rate.get_or_insert(source.source_rate);
+    *remaining = budget;
+}
+
+/// Best-effort hydration of already resolved M3U/M3U8 rows. Metadata is
+/// optional: unavailable or out-of-scope sources remain the original rows.
+/// Existing explicit fields, including EXTINF title and length, take priority.
+pub(crate) fn hydrate_playlist_metadata(tracks: &mut [Track]) -> io::Result<()> {
+    let mut cache: BTreeMap<PathBuf, Option<SourceFacts>> = BTreeMap::new();
+    let mut read_budget = MAX_IMPORT_READ_BYTES;
+    let mut cached_tags = MAX_BATCH_TAG_BYTES;
+    let mut added_tags = MAX_BATCH_TAG_BYTES;
+    for track in tracks.iter_mut().take(MAX_IMPORT_ROWS) {
+        let Ok((path, format)) = playlist_source_path(track) else {
+            continue;
+        };
+        if !cache.contains_key(&path) && cache.len() < MAX_IMPORT_SOURCES && read_budget > 0 {
+            // Keep only detached metadata, never one live descriptor per URI.
+            let facts = Source::read_with_budget(&path, format, &mut read_budget)
+                .ok()
+                .map(|source| source.facts)
+                .filter(|facts| {
+                    let Some(left) = cached_tags.checked_sub(tag_size(&facts.tags)) else {
+                        return false;
+                    };
+                    cached_tags = left;
+                    true
+                });
+            cache.insert(path.clone(), facts);
+        }
+        if let Some(Some(facts)) = cache.get(&path) {
+            import_tags(track, facts, &mut added_tags);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn reload(player: &Player, target: &TrackMetadataReloadTarget) -> io::Result<usize> {
@@ -510,6 +653,73 @@ mod tests {
         }
         assert!(reload(&player, &target).is_err());
         assert_eq!(player.snapshot(), after);
+        Ok(())
+    }
+
+    #[test]
+    fn m3u_hydrates_local_occurrences_without_overwriting_extinf_or_touching_media(
+    ) -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let exports = root.join("exports");
+        let music = root.join("music");
+        fs::create_dir(&exports)?;
+        fs::create_dir(&music)?;
+        let flac_path = music.join("native audio.FLAC");
+        let dsf_path = music.join("native.dsf");
+        let mut flac = flac();
+        let streaminfo = (44_100_u64 << 44) | (15 << 36) | 154_350;
+        flac[18..26].copy_from_slice(&streaminfo.to_be_bytes());
+        let dsf = untagged_dsf();
+        fs::write(&flac_path, &flac)?;
+        fs::write(&dsf_path, &dsf)?;
+        fs::write(music.join("invalid.flac"), b"non-audio")?;
+        // Ordinary lexical parent navigation works, but an actual directory
+        // alias must not become a different source when that prefix is folded.
+        std::os::unix::fs::symlink(&flac_path, music.join("alias.flac"))?;
+        std::os::unix::fs::symlink(&exports, root.join("alias-dir"))?;
+        let playlist = concat!(
+            "#EXTM3U\n",
+            "../music/native audio.FLAC\n",
+            "#EXTINF:17,Explicit Artist - Explicit title\n",
+            "../music/native audio.FLAC\n",
+            "../music/native.dsf\n",
+            "../music/missing.flac\n",
+            "#EXTINF:9,Leave a missing file title\n",
+            "../music/invalid.flac\n",
+            "../music/alias.flac\n",
+            "../alias-dir/../music/native audio.FLAC\n",
+            "https://example.invalid/remote.flac\n",
+        );
+        for suffix in ["m3u", "m3u8"] {
+            let path = exports.join(format!("list.{suffix}"));
+            fs::write(&path, playlist.as_bytes())?;
+            let before = ddb_playlist::load(&path)?;
+            let mut after = before.clone();
+            hydrate_playlist_metadata(&mut after)?;
+            assert_eq!(after.len(), 8);
+            for (old, new) in before.iter().zip(&after) {
+                assert_eq!(old.key, new.key);
+                assert_eq!(old.cue, new.cue);
+            }
+            assert_eq!(after[0].key, after[1].key);
+            assert_eq!(after[0].tags["title"], ["Updated"]);
+            assert_eq!(after[0].tags["artist"], ["First", "Second"]);
+            assert_eq!(after[0].sample_rate, Some(44_100));
+            assert_eq!(after[0].tags["duration"], ["3"]);
+            assert_eq!(after[0].tags["duration_ms"], ["3500"]);
+            assert_eq!(after[1].sample_rate, Some(44_100));
+            assert_eq!(after[1].tags["title"], ["Explicit title"]);
+            assert_eq!(after[1].tags["artist"], ["Explicit Artist"]);
+            assert_eq!(after[1].tags["duration"], ["17"]);
+            assert!(!after[1].tags.contains_key("duration_ms"));
+            assert_eq!(after[2].sample_rate, Some(2_822_400));
+            assert_eq!(after[2].tags["duration_ms"], ["11"]);
+            assert_eq!(after[3..], before[3..]);
+            assert_eq!(fs::read(&path)?, playlist.as_bytes());
+        }
+        assert_eq!(fs::read(&flac_path)?, flac);
+        assert_eq!(fs::read(&dsf_path)?, dsf);
         Ok(())
     }
 
