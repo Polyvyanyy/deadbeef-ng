@@ -192,6 +192,26 @@ pub enum FileRequest {
     LibraryPresetViewSave(LibraryViewPreset),
     LibraryCustomPresets,
     LibraryCustomEdit(LibraryCustomEdit),
+    LibraryStockCatalog,
+    LibraryStockEdit {
+        expected_revision: u64,
+        edit: LibraryStockEdit,
+    },
+    LibraryStockChildren {
+        scope: LibraryStockScope,
+        filter: String,
+        parent: Option<LibraryPresetKey>,
+        revision: Option<u64>,
+        offset: usize,
+    },
+    LibraryStockFolderTracks {
+        scope: LibraryStockScope,
+        root: PathBuf,
+        path: PathBuf,
+        filter: String,
+        revision: u64,
+        offset: usize,
+    },
     LibraryPresetChildren {
         view: LibraryViewPreset,
         filter: String,
@@ -336,6 +356,7 @@ pub enum FileReply {
     LibraryGroups(LibraryPage),
     LibraryPresetView(LibraryViewPreset),
     LibraryCustomPresets(Vec<LibraryCustomPreset>),
+    LibraryStockCatalog(LibraryStockCatalog),
     LibraryPresetChildren {
         revision: u64,
         nodes: Vec<LibraryPresetNode>,
@@ -931,6 +952,64 @@ pub enum LibraryCustomEdit {
     },
 }
 
+/// Stock slot identity is stable across renames and recipe edits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryStockScope {
+    pub view: LibraryViewPreset,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryStockTree {
+    Native(LibraryViewPreset),
+    TitleFormat,
+    FolderTree,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryStockPreset {
+    pub view: LibraryViewPreset,
+    pub generation: u64,
+    pub name: String,
+    pub expressions: Vec<String>,
+    pub visible: bool,
+    pub tree: LibraryStockTree,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryStockCatalog {
+    pub revision: u64,
+    pub rows: Vec<LibraryStockPreset>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LibraryStockEdit {
+    Replace {
+        view: LibraryViewPreset,
+        generation: u64,
+        name: String,
+        expressions: Vec<String>,
+    },
+    Remove {
+        view: LibraryViewPreset,
+        generation: u64,
+    },
+    RestoreDefault {
+        view: LibraryViewPreset,
+        generation: u64,
+    },
+    /// Complete ordered permutation, including any currently removed slots.
+    Reorder {
+        rows: Vec<(LibraryViewPreset, u64)>,
+    },
+    Duplicate {
+        view: LibraryViewPreset,
+        generation: u64,
+        name: String,
+    },
+    ResetAll,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LibraryPresetKey {
     Category(Option<String>),
@@ -970,6 +1049,11 @@ pub struct LibraryFolderTrack {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LibraryGroupKey {
+    /// Bind a selection to the stock recipe from which it was displayed.
+    Stock {
+        scope: LibraryStockScope,
+        node: Box<LibraryGroupKey>,
+    },
     Preset {
         view: LibraryViewPreset,
         node: LibraryPresetKey,
