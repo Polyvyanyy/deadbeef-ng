@@ -136,8 +136,8 @@ pub struct ConfigEqualizer {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EqualizerPreset {
-    pub preamp_db: f32,
-    pub bands_db: [f32; 18],
+    pub preamp_db: f64,
+    pub bands_db: [f64; 18],
 }
 
 /// The explicitly chosen legacy graphic equalizer file format. This is
@@ -465,13 +465,17 @@ pub fn parse_equalizer_preset(
     let text =
         std::str::from_utf8(data).map_err(|_| invalid("legacy equalizer preset is not UTF-8"))?;
     let mut values = text.trim().lines().map(|line| match format {
-        EqualizerPresetFormat::DeaDBeeF => gain(line),
+        EqualizerPresetFormat::DeaDBeeF => line
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|gain| gain.is_finite() && gain.abs() <= 120.0),
         EqualizerPresetFormat::Foobar2000 => line
             .trim()
             .parse::<i16>()
             .ok()
             .filter(|value| (-120..=120).contains(value))
-            .map(f32::from),
+            .map(f64::from),
     });
     let mut bands_db = [0.0; 18];
     for gain_db in &mut bands_db {
@@ -513,15 +517,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\r\n");
         let source = parse_equalizer_preset(data.as_bytes(), EqualizerPresetFormat::Foobar2000)?;
-        assert_eq!(source.bands_db, gains.map(f32::from));
+        assert_eq!(source.bands_db, gains.map(f64::from));
         assert_eq!(source.preamp_db, 0.0);
         assert!(parse_equalizer_preset(data.as_bytes(), EqualizerPresetFormat::DeaDBeeF).is_err());
         let current = GlobalSuperEq::default();
         let prospective = GlobalSuperEq {
-            preset: SuperEqPreset::new(
-                source.bands_db.map(f64::from),
-                f64::from(source.preamp_db),
-            )?,
+            preset: SuperEqPreset::new(source.bands_db, source.preamp_db)?,
             ..current
         };
         assert_eq!(prospective.preset.bands_db(), &gains.map(f64::from));
@@ -568,7 +569,7 @@ mod tests {
         }
         let too_high = format!("{}25\n", "0\n".repeat(17));
         let staged = parse_equalizer_preset(too_high.as_bytes(), Foobar2000)?;
-        assert!(crate::track_eq::SuperEqPreset::new(staged.bands_db.map(f64::from), 0.0).is_err());
+        assert!(crate::track_eq::SuperEqPreset::new(staged.bands_db, 0.0).is_err());
         Ok(())
     }
 

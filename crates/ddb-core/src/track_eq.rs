@@ -1,5 +1,8 @@
 //! Durable global settings and exact-track overrides for the 18-band graphic SuperEQ.
-use crate::config::Preferences;
+use crate::{
+    config::Preferences,
+    migration::{parse_equalizer_preset, EqualizerPresetFormat},
+};
 use ddb_plugin_api::{TrackKey, TrackRange};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io};
@@ -54,6 +57,43 @@ impl SuperEqPreset {
             bands_db,
             preamp_db,
         })
+    }
+
+    /// Decode the exact legacy band order and dB units. This does not
+    /// import raw legacy config, enable any effect or edit preferences.
+    pub fn from_legacy_bytes(data: &[u8], format: EqualizerPresetFormat) -> io::Result<Self> {
+        let file = parse_equalizer_preset(data, format)?;
+        Self::new(file.bands_db, file.preamp_db)
+    }
+
+    /// Encode the legacy text without hidden clipping, precision loss or a
+    /// fabricated preamp. File selection and writing belong to the caller.
+    pub fn to_legacy_bytes(&self, format: EqualizerPresetFormat) -> io::Result<Vec<u8>> {
+        let mut text = String::with_capacity(256);
+        match format {
+            EqualizerPresetFormat::DeaDBeeF => {
+                // The old preset writer used one six-decimal dB value per
+                // line: bands low to high, then the preamp.
+                for gain in self.bands_db.into_iter().chain([self.preamp_db]) {
+                    let encoded = format!("{gain:.6}");
+                    if encoded.parse::<f64>().ok() != Some(gain) {
+                        return Err(invalid("a gain exceeds the six-decimal .ddbeq precision"));
+                    }
+                    text.push_str(&encoded);
+                    text.push('\n');
+                }
+            }
+            EqualizerPresetFormat::Foobar2000 => {
+                if self.preamp_db != 0.0 || self.bands_db.iter().any(|gain| gain.fract() != 0.0) {
+                    return Err(invalid(".feq requires integer bands and zero preamp"));
+                }
+                for gain in self.bands_db {
+                    text.push_str(&(gain as i16).to_string());
+                    text.push('\n');
+                }
+            }
+        }
+        Ok(text.into_bytes())
     }
 
     pub fn bands_db(&self) -> &[f64; SUPER_EQ_BANDS] {
@@ -133,8 +173,7 @@ pub fn plan_legacy_super_eq(
             let chosen = preview.eq_preset.as_ref().ok_or_else(|| {
                 invalid("no valid .ddbeq preset was selected in this migration preview")
             })?;
-            let preset =
-                SuperEqPreset::new(chosen.bands_db.map(f64::from), f64::from(chosen.preamp_db))?;
+            let preset = SuperEqPreset::new(chosen.bands_db, chosen.preamp_db)?;
             Ok(GlobalSuperEq { preset, ..current })
         }
     }
@@ -323,6 +362,53 @@ mod tests {
         bands[0] = SUPER_EQ_GAIN_MIN_DB;
         bands[17] = SUPER_EQ_GAIN_MAX_DB;
         SuperEqPreset::new(bands, preamp).unwrap()
+    }
+
+    #[test]
+    fn legacy_supereq_preset_files_roundtrip_without_gain_conversion() -> io::Result<()> {
+        use EqualizerPresetFormat::{DeaDBeeF, Foobar2000};
+
+        let native = b"-60.000000\n-18.500000\n-12.250000\n-9.000000\n-8.125000\n-7.000000\n-6.000000\n-5.000000\n-4.000000\n0.000000\n0.100001\n2.000000\n4.000000\n6.000000\n8.000000\n10.000000\n12.000000\n24.000000\n-3.125000\n";
+        let preset = SuperEqPreset::from_legacy_bytes(native, DeaDBeeF)?;
+        assert_eq!(preset.bands_db()[0], -60.0);
+        assert_eq!(preset.bands_db()[1], -18.5);
+        assert_eq!(preset.bands_db()[10], 0.100001);
+        assert_eq!(preset.bands_db()[17], 24.0);
+        assert_eq!(preset.preamp_db(), -3.125);
+        let encoded = preset.to_legacy_bytes(DeaDBeeF)?;
+        assert_eq!(encoded.as_slice(), native);
+        assert_eq!(
+            SuperEqPreset::from_legacy_bytes(&encoded, DeaDBeeF)?,
+            preset
+        );
+
+        let feq = "0\r\n".repeat(17) + "+24\r\n";
+        let preset = SuperEqPreset::from_legacy_bytes(feq.as_bytes(), Foobar2000)?;
+        assert_eq!(preset.preamp_db(), 0.0);
+        assert_eq!(preset.bands_db()[17], 24.0);
+        let encoded = preset.to_legacy_bytes(Foobar2000)?;
+        assert_eq!(encoded, ("0\n".repeat(17) + "24\n").into_bytes());
+        assert_eq!(
+            SuperEqPreset::from_legacy_bytes(&encoded, Foobar2000)?,
+            preset
+        );
+        assert!(SuperEqPreset::from_legacy_bytes(&encoded, DeaDBeeF).is_err());
+        assert!(SuperEqPreset::from_legacy_bytes(native, Foobar2000).is_err());
+        assert!(SuperEqPreset::new([1.5; SUPER_EQ_BANDS], 0.0)?
+            .to_legacy_bytes(Foobar2000)
+            .is_err());
+        assert!(SuperEqPreset::new([1.0; SUPER_EQ_BANDS], -1.0)?
+            .to_legacy_bytes(Foobar2000)
+            .is_err());
+        assert!(SuperEqPreset::new([0.0000001; SUPER_EQ_BANDS], 0.0)?
+            .to_legacy_bytes(DeaDBeeF)
+            .is_err());
+
+        // A decimal just beyond the DSP bound must not be rounded into range.
+        let out_of_range = "0\n".repeat(18) + "24.0000001\n";
+        assert!(parse_equalizer_preset(out_of_range.as_bytes(), DeaDBeeF).is_ok());
+        assert!(SuperEqPreset::from_legacy_bytes(out_of_range.as_bytes(), DeaDBeeF).is_err());
+        Ok(())
     }
 
     #[test]
