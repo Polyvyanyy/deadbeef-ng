@@ -90,7 +90,8 @@ impl Runtime {
         self.bars.saved(settings.bar_palette);
         self.tabs.saved(settings.tab_palette);
         self.visual.saved(settings.visualization_palette);
-        if let Some(scope) = colors.borrow().as_ref() {
+        let colors = colors.borrow();
+        if let Some(scope) = colors.as_ref() {
             scope.apply((
                 settings.selection_palette,
                 settings.row_palette,
