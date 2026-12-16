@@ -102,6 +102,7 @@ fn picture_caption(ordinal: u32, picture_type: u32) -> String {
 
 struct Gallery {
     status: gtk::Label,
+    reload: gtk::Button,
     rows: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     generation: Cell<u64>,
@@ -109,9 +110,17 @@ struct Gallery {
 
 impl Gallery {
     fn install(parent: &gtk::Box) -> Self {
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let heading = label("Embedded pictures");
         heading.add_css_class("heading");
-        parent.append(&heading);
+        heading.set_hexpand(true);
+        let reload = gtk::Button::with_label("Reload Artwork");
+        reload.set_tooltip_text(Some(
+            "Read the embedded pictures again without changing the file",
+        ));
+        header.append(&heading);
+        header.append(&reload);
+        parent.append(&header);
         let status = label("");
         parent.append(&status);
         let rows = gtk::ListBox::builder()
@@ -129,6 +138,7 @@ impl Gallery {
         parent.append(&scroller);
         Self {
             status,
+            reload,
             rows,
             scroller,
             generation: Cell::new(0),
@@ -143,6 +153,7 @@ impl Gallery {
     }
 
     fn begin_read(&self) -> u64 {
+        self.reload.set_sensitive(false);
         self.clear();
         self.status.set_label("Reading embedded pictures…");
         let generation = self.generation.get().wrapping_add(1);
@@ -284,6 +295,12 @@ impl CoverPane {
             }
         });
         let weak = Rc::downgrade(&pane);
+        pane.gallery.reload.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade().filter(|pane| !pane.closed.get()) {
+                pane.reload_gallery();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
         pane.inspect.connect_clicked(move |_| {
             if let Some(pane) = weak.upgrade() {
                 pane.reload(None);
@@ -384,6 +401,7 @@ impl CoverPane {
             else {
                 return;
             };
+            pane.gallery.reload.set_sensitive(true);
             match response {
                 Ok(FileReply::EmbeddedArtwork(view)) => pane.gallery.display(&view),
                 Err(error) => pane
@@ -543,6 +561,7 @@ mod tests {
     struct Fixture {
         target: TrackActionTarget,
         reads: AtomicUsize,
+        busy_once: AtomicBool,
         removed: AtomicBool,
         front: FrontCoverThumbnail,
         back: FrontCoverThumbnail,
@@ -554,6 +573,9 @@ mod tests {
                 FileRequest::ListEmbeddedArtwork { target } => {
                     assert_eq!(target, self.target);
                     self.reads.fetch_add(1, Ordering::SeqCst);
+                    if self.busy_once.swap(false, Ordering::SeqCst) {
+                        return Err("Another embedded artwork read is still in progress.".into());
+                    }
                     let removed = self.removed.load(Ordering::SeqCst);
                     let mut pictures = Vec::new();
                     if !removed {
@@ -665,6 +687,7 @@ mod tests {
         let service = Arc::new(Fixture {
             target: target.clone(),
             reads: AtomicUsize::new(0),
+            busy_once: AtomicBool::new(true),
             removed: AtomicBool::new(false),
             front: thumbnail(0xff0000ff),
             back: thumbnail(0x0000ffff),
@@ -683,8 +706,14 @@ mod tests {
 
         tabs.set_current_page(Some(1));
         let rows = &pane.gallery.rows;
-        drive_until(|| rows.row_at_index(2).is_some());
+        drive_until(|| pane.gallery.status.label().contains("still in progress"));
+        assert!(pane.gallery.reload.is_sensitive());
         assert_eq!(service.reads.load(Ordering::SeqCst), 1);
+        assert!(rows.row_at_index(0).is_none());
+        assert!(!service.removed.load(Ordering::SeqCst));
+        pane.gallery.reload.emit_clicked();
+        drive_until(|| rows.row_at_index(2).is_some());
+        assert_eq!(service.reads.load(Ordering::SeqCst), 2);
         assert_eq!(
             contents(rows, 0),
             ("Picture 1 · Front cover".into(), true, "PNG · 2×2".into())
@@ -709,7 +738,7 @@ mod tests {
         assert!(!service.removed.load(Ordering::SeqCst));
         tabs.set_current_page(Some(0));
         tabs.set_current_page(Some(1));
-        assert_eq!(pane.gallery.generation.get(), 1);
+        assert_eq!(pane.gallery.generation.get(), 2);
 
         // A previously confirmed front-only removal ticket; this mock writes no file.
         pane.ticket.set(Some(19));
@@ -717,10 +746,10 @@ mod tests {
         pane.apply.emit_clicked();
         drive_until(|| {
             pane.loaded.get()
-                && pane.gallery.generation.get() == 2
+                && pane.gallery.generation.get() == 3
                 && rows.row_at_index(1).is_some()
         });
-        assert_eq!(service.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(service.reads.load(Ordering::SeqCst), 3);
         assert_eq!(
             contents(rows, 0),
             ("Picture 1 · Back cover".into(), true, "PNG · 2×2".into())
