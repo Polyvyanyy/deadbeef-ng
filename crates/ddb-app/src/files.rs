@@ -300,6 +300,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::AnalyzeTrackGainBatch { .. }
                 | FileRequest::PreviewLegacyReplayGain { .. }
                 | FileRequest::LibraryRevision
+                | FileRequest::LibraryRuntimeStatus
                 | FileRequest::LibraryRescan
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
@@ -335,7 +336,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 }
                 FileRequest::PluginInventory => {
                     #[cfg(feature = "medialib")]
-                    let library_running = self.library.is_some();
+                    let library_running = self.library.as_ref().is_some_and(|library| {
+                        matches!(
+                            library.status().mode,
+                            crate::library::LibraryMode::NeedsScan
+                                | crate::library::LibraryMode::Scanning
+                                | crate::library::LibraryMode::Ready
+                        )
+                    });
                     #[cfg(not(feature = "medialib"))]
                     let library_running = false;
                     return Ok(FileReply::PluginInventory(
@@ -1198,6 +1206,37 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
                     .scan()?,
+                FileRequest::LibraryRuntimeStatus => {
+                    use ddb_gtk4::files::{LibraryRuntimeMode, LibraryRuntimeStatus};
+                    let status = LibraryRuntimeStatus {
+                        generation: 0,
+                        mode: LibraryRuntimeMode::Unavailable,
+                        revision: None,
+                    };
+                    #[cfg(feature = "medialib")]
+                    let status = self.library.as_ref().map_or(status, |library| {
+                        use crate::library::{LibraryMode, LibraryStatus};
+                        let LibraryStatus {
+                            generation,
+                            mode,
+                            revision,
+                        } = library.status();
+                        let mode = match mode {
+                            LibraryMode::Disabled => LibraryRuntimeMode::Disabled,
+                            LibraryMode::Stopping => LibraryRuntimeMode::Stopping,
+                            LibraryMode::NeedsScan => LibraryRuntimeMode::NeedsScan,
+                            LibraryMode::Scanning => LibraryRuntimeMode::Scanning,
+                            LibraryMode::Ready => LibraryRuntimeMode::Ready,
+                            LibraryMode::Unavailable => LibraryRuntimeMode::Unavailable,
+                        };
+                        LibraryRuntimeStatus {
+                            generation,
+                            mode,
+                            revision,
+                        }
+                    });
+                    return Ok(FileReply::LibraryRuntimeStatus(status));
+                }
                 #[cfg(feature = "medialib")]
                 FileRequest::LibraryRevision => {
                     let library = self
