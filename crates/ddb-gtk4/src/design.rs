@@ -5,7 +5,7 @@ use crate::{
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
     model::PlaylistModel,
-    playlist::{PlaylistPane, PlaylistSettings},
+    playlist::{PlaylistPane, PlaylistSettings, StartupSelection},
     playlist_clipboard,
 };
 use ddb_core::{Command, Control};
@@ -46,6 +46,8 @@ struct View {
     layout_revision: Cell<u64>,
     pending_layout: RefCell<Option<String>>,
     saving_layout: Cell<bool>,
+    layout_ready: Cell<bool>,
+    startup_selection: RefCell<Option<Rc<StartupSelection>>>,
 }
 
 impl View {
@@ -236,8 +238,40 @@ impl View {
         }
     }
 
+    fn offer_startup_selection(self: &Rc<Self>) {
+        if !self.layout_ready.get() || self.startup_selection.borrow().is_none() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let Some(list) = view.playlist_with_focus() else {
+                return;
+            };
+            let Some(startup) = view.startup_selection.take() else {
+                return;
+            };
+            if startup.is_cancelled() {
+                return;
+            }
+            let state = view.player.snapshot();
+            if state.active != Some(startup.target.tab)
+                || state.playhead.status != ddb_core::PlaybackStatus::Stopped
+            {
+                return;
+            }
+            if let Some(tab) = state.tabs.iter().find(|tab| tab.id == startup.target.tab) {
+                PlaylistPane::restore_startup_selection(&list, startup, tab.selected.clone());
+            }
+        });
+    }
+
     fn restore_layout(self: &Rc<Self>) {
         let Some(files) = self.files.clone() else {
+            self.layout_ready.set(true);
+            self.offer_startup_selection();
             return;
         };
         let weak = Rc::downgrade(self);
@@ -247,7 +281,11 @@ impl View {
             let Some(view) = weak.upgrade() else {
                 return;
             };
+            view.layout_ready.set(true);
             if view.layout_revision.get() != revision {
+                if let Some(startup) = view.startup_selection.take() {
+                    startup.cancel();
+                }
                 return;
             }
             match result {
@@ -265,6 +303,7 @@ impl View {
                 Err(reason) => view.notice(&format!("Active layout was not restored: {reason}")),
                 _ => {}
             }
+            view.offer_startup_selection();
         });
     }
 
@@ -425,6 +464,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     pane.view.connect_map(move |_| {
                         if let Some(owner) = owner.upgrade() {
                             owner.reflect_group_after_map();
+                            owner.offer_startup_selection();
                         }
                     });
                     let owner = Rc::downgrade(view);
@@ -626,6 +666,28 @@ pub fn surface(
     let history = History::new(player.clone());
     crate::history::install(window, history.clone());
     let player_for_bookmarks = player.clone();
+    let startup_selection = player
+        .startup_focus()
+        .map(StartupSelection::new)
+        .map(Rc::new);
+    if let Some(startup) = startup_selection.clone() {
+        let input = gtk::EventControllerLegacy::new();
+        input.set_propagation_phase(gtk::PropagationPhase::Capture);
+        input.connect_event(move |_, event| {
+            use gtk::gdk::EventType;
+            if matches!(
+                event.event_type(),
+                EventType::ButtonPress
+                    | EventType::KeyPress
+                    | EventType::TouchBegin
+                    | EventType::Scroll
+            ) {
+                startup.cancel();
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(input);
+    }
     let view = Rc::new(View {
         editor: Rc::new(RefCell::new(
             Editor::new(Layout::preset(Preset::Classic)).expect("built-in layout"),
@@ -659,6 +721,8 @@ pub fn surface(
         layout_revision: Cell::new(0),
         pending_layout: RefCell::new(None),
         saving_layout: Cell::new(false),
+        layout_ready: Cell::new(false),
+        startup_selection: RefCell::new(startup_selection),
     });
     let find = gio::SimpleAction::new("find-playlist", None);
     let weak = Rc::downgrade(&view);

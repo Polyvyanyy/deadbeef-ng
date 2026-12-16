@@ -3,6 +3,7 @@ use crate::model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot};
 use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
+    SessionFocus,
 };
 use ddb_plugin_api::{Entry, EntryId, Track};
 use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
@@ -387,6 +388,33 @@ struct CellRow {
     source: PlaylistSnapshot,
 }
 
+pub(crate) struct StartupSelection {
+    pub(crate) target: SessionFocus,
+    cancelled: Cell<bool>,
+}
+
+impl StartupSelection {
+    pub(crate) fn new(target: SessionFocus) -> Self {
+        Self {
+            target,
+            cancelled: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.set(true);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+struct StartupMark {
+    selection: Rc<StartupSelection>,
+    marks: Arc<[EntryId]>,
+}
+
 mod imp {
     use super::*;
 
@@ -396,6 +424,7 @@ mod imp {
         pub(super) primary: Cell<Option<EntryId>>,
         pub(super) anchor: Cell<Option<EntryId>>,
         pub(super) fresh: Cell<bool>,
+        pub(super) startup: RefCell<Option<StartupMark>>,
         pub(super) notice: glib::WeakRef<gtk::Label>,
         pub(super) bound: RefCell<Option<std::rc::Weak<RefCell<BoundRows>>>>,
         pub(super) materialized: Cell<u64>,
@@ -462,6 +491,81 @@ impl Projection {
         if anchor {
             self.imp().anchor.set(Some(id));
         }
+    }
+
+    fn apply_startup_mark(&self, view: &gtk::ListView, selection: &gtk::MultiSelection) {
+        let data = self.results();
+        if !self.imp().fresh.get() || data.source.tab.is_none() {
+            return;
+        }
+        let Some(startup) = self.imp().startup.take() else {
+            return;
+        };
+        let target = startup.selection.target;
+        if startup.selection.is_cancelled()
+            || data.source.tab != Some(target.tab)
+            || !selection.selection().is_empty()
+            || self.imp().primary.get().is_some()
+        {
+            return;
+        }
+        let Some(&position) = data.positions.get(&target.entry) else {
+            return;
+        };
+        let selected = gtk::Bitset::new_empty();
+        if startup.marks.len() <= MAX_PROPERTIES_SELECTION {
+            for id in startup
+                .marks
+                .iter()
+                .filter(|&&id| id != target.entry)
+                .take(MAX_PROPERTIES_SELECTION - 1)
+            {
+                if let Some(&position) = data.positions.get(id) {
+                    selected.add(position);
+                }
+            }
+        }
+        selected.add(position);
+        self.primary(target.entry, true);
+        selection.set_selection(&selected, &gtk::Bitset::new_range(0, self.n_items()));
+        // GTK 4.10 exposes the virtual list scroll action without materializing
+        // all rows. Wait for the exact projected occurrence to be bound.
+        let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
+        let projection = self.downgrade();
+        let mut frames = 0;
+        view.add_tick_callback(move |view, _| {
+            let Some(projection) = projection.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if startup.selection.is_cancelled()
+                || !projection.imp().fresh.get()
+                || projection.imp().primary.get() != Some(target.entry)
+                || !Rc::ptr_eq(&projection.results(), &data)
+            {
+                return glib::ControlFlow::Break;
+            }
+            if let Some(row) = projection.bound_widget(target.entry) {
+                row.grab_focus();
+                return glib::ControlFlow::Break;
+            }
+            frames += 1;
+            if frames < 20 && view.is_mapped() {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    fn bound_widget(&self, entry_id: EntryId) -> Option<gtk::Widget> {
+        let bound = self.imp().bound.borrow().as_ref()?.upgrade()?;
+        let row = bound
+            .borrow()
+            .0
+            .values()
+            .find(|(id, _)| *id == entry_id)
+            .and_then(|(_, weak)| weak.upgrade());
+        row?.parent()?.parent()
     }
 
     fn explain(&self, text: &str) {
@@ -565,24 +669,8 @@ impl Projection {
         if let Some(&position) = data.tracks.get(target) {
             if self.range(selection, position, additive) {
                 if let Some(entry) = data.entry(position) {
-                    if let Some(bound) = self
-                        .imp()
-                        .bound
-                        .borrow()
-                        .as_ref()
-                        .and_then(std::rc::Weak::upgrade)
-                    {
-                        if let Some(cells) = bound
-                            .borrow()
-                            .0
-                            .values()
-                            .find(|(id, _)| *id == entry.id)
-                            .and_then(|(_, cells)| cells.upgrade())
-                        {
-                            if let Some(row) = cells.parent().and_then(|stack| stack.parent()) {
-                                row.grab_focus();
-                            }
-                        }
+                    if let Some(row) = self.bound_widget(entry.id) {
+                        row.grab_focus();
                     }
                 }
             }
@@ -1123,6 +1211,7 @@ impl Live {
         selection.set_selection(&restored, &gtk::Bitset::new_range(0, self.model.n_items()));
         view.set_model(Some(&selection));
         imp.fresh.set(true);
+        self.model.apply_startup_mark(&view, &selection);
     }
 
     fn launch(self: &Rc<Self>) {
@@ -1431,6 +1520,24 @@ impl PlaylistPane {
         })
     }
 
+    pub(crate) fn restore_startup_selection(
+        view: &gtk::ListView,
+        startup: Rc<StartupSelection>,
+        marks: Arc<[EntryId]>,
+    ) {
+        let Some(selection) = view.model().and_downcast::<gtk::MultiSelection>() else {
+            return;
+        };
+        let Some(projection) = selection.model().and_downcast::<Projection>() else {
+            return;
+        };
+        projection.imp().startup.replace(Some(StartupMark {
+            selection: startup,
+            marks,
+        }));
+        projection.apply_startup_mark(view, &selection);
+    }
+
     fn visible_selection(
         view: &gtk::ListView,
         active_entries: &Arc<[Entry]>,
@@ -1731,6 +1838,134 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn startup_selection_finds_the_exact_duplicate_without_activating_or_materializing_the_list() {
+        use ddb_core::TabSnapshot;
+        use ddb_plugin_api::PlaylistId;
+
+        if std::env::var("DDB_TEST_STARTUP_SELECTION_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let source = PlaylistModel::default();
+        let activations = Rc::new(Cell::new(0));
+        let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), {
+            let activations = activations.clone();
+            move |_| activations.set(activations.get() + 1)
+        })
+        .unwrap();
+        let window = gtk::Window::builder()
+            .default_width(950)
+            .default_height(450)
+            .child(&pane.widget)
+            .build();
+        window.present();
+        let selection = pane
+            .view
+            .model()
+            .and_downcast::<gtk::MultiSelection>()
+            .unwrap();
+        let projection = selection.model().and_downcast::<Projection>().unwrap();
+        let mut entries: Vec<_> = (1..=10_000)
+            .map(|id| row(id, "Studio", "2010", None))
+            .collect();
+        entries[9_998].track = entries[1].track.clone();
+        entries[3] = row(4, "Encore", "2021", None);
+        let mut tab = TabSnapshot {
+            id: PlaylistId(77),
+            revision: 1,
+            title: "Restored duplicate".into(),
+            entries: entries.into(),
+            selected: Arc::from([EntryId(2), EntryId(9_999)]),
+        };
+        let is_current = |tab: &TabSnapshot| {
+            projection.imp().fresh.get()
+                && projection.results().source.tab == Some(tab.id)
+                && Arc::ptr_eq(&projection.results().source.entries, &tab.entries)
+        };
+        let startup = |tab: PlaylistId, id| {
+            Rc::new(StartupSelection::new(SessionFocus {
+                tab,
+                entry: EntryId(id),
+            }))
+        };
+        PlaylistPane::restore_startup_selection(
+            &pane.view,
+            startup(tab.id, 9_999),
+            tab.selected.clone(),
+        );
+        assert!(selection.selection().is_empty());
+        source.replace_tab(&tab);
+        await_gtk(|| is_current(&tab));
+        assert_eq!(
+            PlaylistPane::selected_entry(&pane.view, &tab.entries)
+                .unwrap()
+                .id,
+            EntryId(9_999)
+        );
+        await_gtk(|| projection.focused_row(&pane.view) == Some(EntryId(9_999)));
+        assert_eq!(
+            PlaylistPane::property_selection(&pane.view, &tab.entries),
+            Ok(vec![EntryId(2), EntryId(9_999)])
+        );
+        assert!(
+            pane.view.vadjustment().unwrap().value() > 1000.0,
+            "the far occurrence should be visible"
+        );
+        assert!(projection.imp().materialized.get() < 1024);
+        assert_eq!(activations.get(), 0);
+
+        pane.search_bar.set_search_mode(true);
+        pane.search.set_text("album:Encore");
+        await_gtk(|| projection.imp().fresh.get() && projection.results().matched == 1);
+        assert!(selection.selection().is_empty());
+        pane.search_bar.set_search_mode(false);
+        await_gtk(|| projection.imp().fresh.get() && projection.results().matched == 10_000);
+        assert!(
+            selection.selection().is_empty(),
+            "the one-shot mark cannot reappear when a filter closes"
+        );
+
+        let cancelled = startup(tab.id, 9_999);
+        cancelled.cancel();
+        PlaylistPane::restore_startup_selection(&pane.view, cancelled, tab.selected.clone());
+        assert!(selection.selection().is_empty());
+        PlaylistPane::restore_startup_selection(
+            &pane.view,
+            startup(PlaylistId(78), 9999),
+            tab.selected.clone(),
+        );
+        assert!(
+            selection.selection().is_empty(),
+            "the same row ID in a different tab cannot be focused"
+        );
+        PlaylistPane::restore_startup_selection(
+            &pane.view,
+            startup(tab.id, 10_001),
+            tab.selected.clone(),
+        );
+        assert!(
+            selection.selection().is_empty(),
+            "a missing occurrence must not fall back to a neighbor"
+        );
+
+        let records = projection.results();
+        let user_pick = records.positions[&EntryId(4)];
+        selection.select_item(user_pick, true);
+        PlaylistPane::restore_startup_selection(
+            &pane.view,
+            startup(tab.id, 9999),
+            tab.selected.clone(),
+        );
+        assert!(selection.is_selected(user_pick) && selection.selection().size() == 1);
+        assert_eq!(activations.get(), 0);
+        tab.id = PlaylistId(79);
+        source.replace_tab(&tab);
+        await_gtk(|| is_current(&tab));
+        assert!(selection.selection().is_empty());
+        window.close();
     }
 
     #[test]
