@@ -194,7 +194,7 @@ impl MediaLibrary {
         revision: Option<u64>,
         offset: usize,
     ) -> io::Result<(u64, Vec<LibraryPresetNode>)> {
-        let index = self.index();
+        let index = self.ready_index()?;
         if revision.is_some_and(|revision| revision != index.revision()) {
             return Err(library_changed());
         }

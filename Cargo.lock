@@ -728,6 +728,7 @@ dependencies = [
  "libc",
  "lofty",
  "regex",
+ "rustix 1.1.6",
  "tempfile",
 ]
 

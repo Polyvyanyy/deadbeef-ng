@@ -79,31 +79,33 @@ pub fn preview(
         ));
     }
     let definition = Definition::new(name, expression)?;
-    let index = library.index();
+    let index = library.ready_index()?;
     let result = evaluate(&index, &definition)?;
-    drafts.next = drafts
-        .next
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("Smart Playlist preview IDs are exhausted"))?;
-    let reply = SmartPlaylistPreview {
-        ticket: drafts.next,
-        matches: result.tracks.len(),
-        title_sample: result
-            .tracks
-            .iter()
-            .take(PREVIEW_TITLES)
-            .map(|track| title(track))
-            .collect(),
-        offline_roots: index.offline.len(),
-    };
-    drafts.pending = Some(Draft {
-        ticket: reply.ticket,
-        target,
-        index,
-        definition,
-        result,
-    });
-    Ok(reply)
+    library.with_current_index(&index, || {
+        drafts.next = drafts
+            .next
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Smart Playlist preview IDs are exhausted"))?;
+        let reply = SmartPlaylistPreview {
+            ticket: drafts.next,
+            matches: result.tracks.len(),
+            title_sample: result
+                .tracks
+                .iter()
+                .take(PREVIEW_TITLES)
+                .map(|track| title(track))
+                .collect(),
+            offline_roots: index.offline.len(),
+        };
+        drafts.pending = Some(Draft {
+            ticket: reply.ticket,
+            target,
+            index: index.clone(),
+            definition,
+            result,
+        });
+        Ok(reply)
+    })
 }
 
 pub fn apply(

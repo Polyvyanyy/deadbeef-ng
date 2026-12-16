@@ -1,4 +1,4 @@
-use crate::{write_path, Edit};
+use crate::{write_path_with_alias_scope, Edit};
 use ddb_plugin_api::{TagMap, Track, TrackRange};
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -52,6 +52,16 @@ pub fn common_values<'a>(
 /// streams and other URIs are read-only here; shared-source edits need a
 /// separate explicit operation. Changes are atomic per file, not per selection.
 pub fn write_local_track(track: &Track, edit: &Edit) -> io::Result<()> {
+    write_local_track_with_alias_scope(track, edit, false)
+}
+
+/// As above, while retaining alias provenance for a selection grouped by
+/// canonical filename. DSF has no writer through a resolved alias.
+pub fn write_local_track_with_alias_scope(
+    track: &Track,
+    edit: &Edit,
+    includes_alias: bool,
+) -> io::Result<()> {
     let path = Path::new(&track.key.uri);
     if track.cue.is_some()
         || track.key.stream.is_some()
@@ -66,5 +76,5 @@ pub fn write_local_track(track: &Track, edit: &Edit) -> io::Result<()> {
     if edit.tags.is_empty() && edit.artwork.is_none() {
         return Ok(());
     }
-    write_path(path, edit)
+    write_path_with_alias_scope(path, edit, includes_alias)
 }

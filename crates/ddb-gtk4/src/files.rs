@@ -137,8 +137,9 @@ pub enum FileRequest {
     TrackPropertiesLoad {
         entries: Vec<EntryId>,
     },
+    /// Consume the exact local-file review returned by TrackPropertiesLoad.
     TrackPropertiesSave {
-        entries: Vec<EntryId>,
+        ticket: u64,
         changes: TagMap,
     },
     TrackVerifyFlac {
@@ -255,6 +256,7 @@ pub enum FileRequest {
     },
     LibraryAdd(PathBuf),
     LibraryRescan,
+    LibraryRuntimeStatus,
     LibraryRevision,
     LibraryPresetViewLoad,
     LibraryPresetViewSave(LibraryViewPreset),
@@ -416,7 +418,10 @@ pub enum FileReply {
         updated: usize,
     },
     TrackPropertiesSaved {
+        /// Selected playlist occurrences confirmed updated or already matching.
         updated: usize,
+        /// Physical files written, including writes whose readback failed.
+        files_written: usize,
         failures: Vec<String>,
     },
     FlacVerification(FlacVerification),
@@ -498,7 +503,26 @@ pub enum FileReply {
         tracks: Vec<LibraryFolderTrack>,
     },
     LibraryArtwork(Option<LibraryArtwork>),
+    LibraryRuntimeStatus(LibraryRuntimeStatus),
     LibraryRevision(u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryRuntimeMode {
+    Disabled,
+    Stopping,
+    NeedsScan,
+    Scanning,
+    Ready,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryRuntimeStatus {
+    pub generation: u64,
+    pub mode: LibraryRuntimeMode,
+    /// Ready, or the still-usable committed index during a same-scope scan.
+    pub revision: Option<u64>,
 }
 
 /// One exact playlist row, including stream/range identity for local CUE tracks.
@@ -942,6 +966,7 @@ pub struct TrackPropertiesSnapshot {
     pub fields: Vec<(String, TrackPropertyValues)>,
     pub technical: Vec<(String, String)>,
     pub editable: bool,
+    pub write_ticket: Option<u64>,
     pub read_only_reason: Option<String>,
     /// A single whole local source was identified as FLAC by the file service.
     pub can_verify_flac: bool,

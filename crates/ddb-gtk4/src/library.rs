@@ -1,8 +1,9 @@
 use crate::files::{
     ask, FileControl, FileReply, FileRequest, LibraryCustomFolderScope, LibraryCustomPreset,
     LibraryCustomTree, LibraryFolderTrack, LibraryGroup, LibraryGroupKey, LibraryPresetKey,
-    LibraryPresetNode, LibrarySelection, LibraryStockCatalog, LibraryStockPreset,
-    LibraryStockScope, LibraryStockTree, LibraryViewPreset,
+    LibraryPresetNode, LibraryRuntimeMode, LibraryRuntimeStatus, LibrarySelection,
+    LibraryStockCatalog, LibraryStockPreset, LibraryStockScope, LibraryStockTree,
+    LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -17,6 +18,9 @@ mod custom;
 mod expansion;
 #[cfg(test)]
 mod expansion_test;
+mod runtime;
+#[cfg(test)]
+mod runtime_test;
 mod stock;
 
 const PAGE: usize = 512;
@@ -276,7 +280,7 @@ impl FolderQuery {
             !panel.albums
                 && panel.uses_folders()
                 && panel.folder_binding() == self.scope
-                && panel.generation.get() == self.generation
+                && panel.view_current(self.generation, self.revision)
                 && panel.rendered_revision.get() == Some(self.revision)
                 && panel
                     .search
@@ -328,6 +332,9 @@ impl FolderQuery {
         let service = panel.service.clone();
         let query = self.clone();
         glib::MainContext::default().spawn_local(async move {
+            if query.current().is_none() {
+                return;
+            }
             let reply = ask(service, request).await;
             let Some(panel) = query.current() else {
                 return;
@@ -337,7 +344,8 @@ impl FolderQuery {
                 Ok(FileReply::LibraryFolderTracks { revision, .. })
                     if revision != query.revision =>
                 {
-                    panel.refresh();
+                    branch.retry(&folder);
+                    panel.poll_runtime();
                     return;
                 }
                 Ok(FileReply::LibraryFolderTracks { tracks, .. }) => {
@@ -557,12 +565,27 @@ fn folder_view(
     view.upcast()
 }
 
+#[derive(Clone)]
+struct CoverScope {
+    panel: Weak<Panel>,
+    generation: u64,
+    revision: u64,
+}
+
+impl CoverScope {
+    fn current(&self) -> bool {
+        self.panel
+            .upgrade()
+            .is_some_and(|panel| panel.view_current(self.generation, self.revision))
+    }
+}
+
 fn cover_grid(
     groups: Vec<LibraryGroup>,
     selection: &gtk::SingleSelection,
     service: Arc<dyn FileControl>,
-    revision: u64,
     filter: String,
+    scope: CoverScope,
 ) -> gtk::Widget {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for group in groups {
@@ -606,15 +629,19 @@ fn cover_grid(
         picture.set_paintable(None::<&gtk::gdk::Paintable>);
         let path = group.artwork.clone();
         let target = LibrarySelection {
-            revision,
+            revision: scope.revision,
             filter: filter.clone(),
             key: group.key.clone(),
         };
         let weak_item = item.downgrade();
         let weak_row = row.downgrade();
         let service = service.clone();
+        let scope = scope.clone();
         glib::MainContext::default().spawn_local(async move {
             use crate::files::LibraryArtwork;
+            if !scope.current() {
+                return;
+            }
             let artwork = match path {
                 Some(path) => LibraryArtwork::LocalFile(path),
                 None => match ask(service, FileRequest::LibraryArtwork(target)).await {
@@ -622,6 +649,9 @@ fn cover_grid(
                     _ => return,
                 },
             };
+            if !scope.current() {
+                return;
+            }
             let loaded = gio::spawn_blocking(move || {
                 let pixbuf = match artwork {
                     LibraryArtwork::LocalFile(path) => {
@@ -645,7 +675,7 @@ fn cover_grid(
             let (Some(row), Some(item)) = (weak_row.upgrade(), weak_item.upgrade()) else {
                 return;
             };
-            if row.item().as_ref() == Some(item.upcast_ref()) {
+            if scope.current() && row.item().as_ref() == Some(item.upcast_ref()) {
                 if let Ok(Ok(texture)) = loaded {
                     picture.set_paintable(Some(&texture));
                 }
@@ -819,7 +849,9 @@ impl PresetTree {
 
     fn current(&self) -> Option<Rc<Panel>> {
         self.panel.upgrade().filter(|panel| {
-            panel.generation.get() == self.generation
+            self.revision
+                .get()
+                .is_some_and(|revision| panel.view_current(self.generation, revision))
                 && panel.preset.get() == self.view
                 && panel.stock_scope(self.view) == self.scope
                 && panel
@@ -860,6 +892,10 @@ impl PresetTree {
             }
         };
         glib::MainContext::default().spawn_local(async move {
+            if weak.upgrade().and_then(|tree| tree.current()).is_none() {
+                branch.busy.set(false);
+                return;
+            }
             let result = ask(service, request).await;
             branch.busy.set(false);
             let Some(tree) = weak.upgrade() else {
@@ -881,7 +917,8 @@ impl PresetTree {
                             .get()
                             .is_some_and(|current| current != revision)
                     {
-                        panel.refresh();
+                        branch.fail();
+                        panel.poll_runtime();
                         return;
                     }
                     tree.revision.set(Some(revision));
@@ -999,6 +1036,7 @@ impl PresetTree {
     fn view(
         panel: &Rc<Panel>,
         generation: u64,
+        revision: u64,
         filter: String,
         expansion: Rc<expansion::Memory>,
     ) -> (gtk::ListView, Rc<Self>) {
@@ -1015,7 +1053,7 @@ impl PresetTree {
             scope: panel.stock_scope(panel.preset.get()),
             custom_shape: panel.query_shape(panel.preset.get()),
             filter,
-            revision: Cell::new(None),
+            revision: Cell::new(Some(revision)),
         });
         let model = gtk::TreeListModel::new(tree.root.store.clone(), false, false, |item| {
             let item = item.downcast_ref::<glib::BoxedAnyObject>()?;
@@ -1165,6 +1203,14 @@ impl PresetTree {
     }
 }
 
+struct RuntimeControls {
+    add: glib::WeakRef<gtk::Button>,
+    refresh: glib::WeakRef<gtk::Button>,
+    previous: glib::WeakRef<gtk::Button>,
+    next: glib::WeakRef<gtk::Button>,
+    scanning: glib::WeakRef<gtk::Label>,
+}
+
 struct PresetControls {
     picker: glib::WeakRef<gtk::DropDown>,
     edit: glib::WeakRef<gtk::Button>,
@@ -1186,7 +1232,8 @@ struct Panel {
     offset: Cell<usize>,
     generation: Cell<u64>,
     rendered_revision: Cell<Option<u64>>,
-    checking_revision: Cell<bool>,
+    runtime: runtime::Runtime,
+    runtime_controls: Option<RuntimeControls>,
     expansion: RefCell<expansion::Session>,
     restoring_branches: Cell<bool>,
     content: glib::WeakRef<gtk::ScrolledWindow>,
@@ -1196,6 +1243,154 @@ struct Panel {
 }
 
 impl Panel {
+    fn mapped(&self) -> bool {
+        self.content.upgrade().is_some_and(|view| view.is_mapped())
+    }
+
+    fn can_browse(&self) -> bool {
+        self.mapped() && self.runtime.revision().is_some()
+    }
+
+    fn view_current(&self, generation: u64, revision: u64) -> bool {
+        self.mapped()
+            && self.generation.get() == generation
+            && self.runtime.revision() == Some(revision)
+    }
+
+    fn sync_runtime_controls(&self) {
+        let browse = self.can_browse();
+        if let Some(search) = self.search.upgrade() {
+            search.set_sensitive(browse);
+        }
+        if let Some(controls) = &self.runtime_controls {
+            let can_scan =
+                self.mapped() && self.runtime.can_scan() && !self.runtime.action_busy.get();
+            for button in [controls.add.upgrade(), controls.refresh.upgrade()]
+                .into_iter()
+                .flatten()
+            {
+                button.set_sensitive(can_scan);
+            }
+            for button in [controls.previous.upgrade(), controls.next.upgrade()]
+                .into_iter()
+                .flatten()
+            {
+                button.set_sensitive(browse);
+            }
+            if let Some(label) = controls.scanning.upgrade() {
+                label.set_visible(
+                    browse
+                        && self
+                            .runtime
+                            .current()
+                            .is_some_and(|status| status.mode == LibraryRuntimeMode::Scanning),
+                );
+            }
+        }
+        if let Some(controls) = &self.preset_controls {
+            let presets = browse && self.runtime.loaded_presets.get();
+            if let Some(picker) = controls.picker.upgrade() {
+                picker.set_sensitive(presets);
+            }
+            if let Some(edit) = controls.edit.upgrade() {
+                edit.set_sensitive(presets);
+            }
+        }
+    }
+
+    fn invalidate_view(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.rendered_revision.set(None);
+    }
+
+    fn status_placeholder(&self) {
+        self.invalidate_view();
+        self.notice("");
+        if let Some(content) = self.content.upgrade() {
+            let label = gtk::Label::new(Some(self.runtime.message()));
+            label.set_wrap(true);
+            label.add_css_class("dim-label");
+            content.set_child(Some(&label));
+        }
+    }
+
+    fn apply_runtime(self: &Rc<Self>, status: LibraryRuntimeStatus) {
+        use runtime::Change;
+        match self.runtime.accept(status) {
+            Change::Ignore => return,
+            Change::Controls => {
+                self.sync_runtime_controls();
+                return;
+            }
+            Change::Reset => {
+                self.expansion.borrow_mut().clear();
+                self.offset.set(0);
+            }
+            Change::Refresh => {}
+        }
+        self.sync_runtime_controls();
+        let browse = self.can_browse();
+        let needs_presets = !self.albums && !self.runtime.loaded_presets.get();
+        if browse && !needs_presets {
+            self.refresh();
+        } else {
+            self.status_placeholder();
+            if browse && !self.runtime.started_presets.replace(true) {
+                self.load_preset();
+            }
+        }
+    }
+
+    fn operation_scope(&self) -> Option<runtime::OperationScope> {
+        if self.mapped() {
+            self.runtime.operation_scope()
+        } else {
+            None
+        }
+    }
+
+    fn begin_folder_action(&self) -> Option<runtime::OperationScope> {
+        let scope = self.operation_scope()?;
+        if !self.runtime.can_scan() || self.runtime.action_busy.replace(true) {
+            return None;
+        }
+        self.sync_runtime_controls();
+        Some(scope)
+    }
+
+    fn end_folder_action(&self) {
+        self.runtime.action_busy.set(false);
+        self.sync_runtime_controls();
+    }
+
+    fn finish_folder_action(
+        self: &Rc<Self>,
+        scope: runtime::OperationScope,
+        result: Result<FileReply, String>,
+        adding: bool,
+    ) {
+        self.end_folder_action();
+        if self.operation_scope() != Some(scope) {
+            return;
+        }
+        match result {
+            Ok(FileReply::Done) => {
+                let reset_page = adding && self.offset.replace(0) != 0;
+                if adding {
+                    self.expansion.borrow_mut().clear();
+                }
+                self.poll_runtime();
+                if reset_page {
+                    // Add can acknowledge an already configured folder without
+                    // changing the revision. Keep the visible page coherent.
+                    self.refresh();
+                }
+            }
+            Ok(_) => self.notice("The Media Library operation was not confirmed."),
+            Err(error) => self.notice(&error),
+        }
+    }
+
     fn restore_branch(&self, row: &gtk::TreeListRow) {
         // Inserting visible children can move a selected index even when
         // the item itself did not change. A model restore is not an action.
@@ -1219,7 +1414,7 @@ impl Panel {
         position: u32,
         play: bool,
     ) {
-        if self.generation.get() != generation {
+        if !self.view_current(generation, revision) {
             return;
         }
         let Some(key) = model.model().and_then(|model| group_at(&model, position)) else {
@@ -1237,7 +1432,7 @@ impl Panel {
         play: bool,
     ) {
         if self.restoring_branches.get()
-            || self.generation.get() != generation
+            || !self.view_current(generation, revision)
             || self.rendered_revision.get() != Some(revision)
             || self
                 .search
@@ -1270,10 +1465,16 @@ impl Panel {
         let this = Rc::downgrade(self);
         let service = self.service.clone();
         glib::MainContext::default().spawn_local(async move {
+            if !this
+                .upgrade()
+                .is_some_and(|this| this.view_current(generation, revision))
+            {
+                return;
+            }
             if let Err(error) = ask(service, FileRequest::LibrarySelect { selection, play }).await {
                 if let Some(this) = this
                     .upgrade()
-                    .filter(|this| this.generation.get() == generation)
+                    .filter(|this| this.view_current(generation, revision))
                 {
                     this.notice(&error);
                 }
@@ -1629,42 +1830,44 @@ impl Panel {
             }
             this.sync_picker(false);
             this.update_preset_pager();
-            if let Some(controls) = &this.preset_controls {
-                if let Some(picker) = controls.picker.upgrade() {
-                    picker.set_sensitive(true);
-                }
-                if let Some(edit) = controls.edit.upgrade() {
-                    edit.set_sensitive(true);
-                }
-            }
+            this.runtime.loaded_presets.set(true);
+            this.sync_runtime_controls();
+            this.refresh();
         });
     }
 
-    fn update_when_index_changes(self: &Rc<Self>) {
-        if self
-            .content
-            .upgrade()
-            .is_none_or(|content| !content.is_mapped())
-            || self.rendered_revision.get().is_none()
-            || self.checking_revision.replace(true)
-        {
+    fn poll_runtime(self: &Rc<Self>) {
+        if !self.mapped() || self.runtime.checking.replace(true) {
             return;
         }
         let weak = Rc::downgrade(self);
         let service = self.service.clone();
-        let generation = self.generation.get();
+        let mount = self.runtime.mount();
         glib::MainContext::default().spawn_local(async move {
-            let reply = ask(service, FileRequest::LibraryRevision).await;
+            let Some(visible) = weak.upgrade() else {
+                return;
+            };
+            if !visible.mapped() || visible.runtime.mount() != mount {
+                visible.runtime.checking.set(false);
+                visible.poll_runtime();
+                return;
+            }
+            drop(visible);
+            let reply = ask(service, FileRequest::LibraryRuntimeStatus).await;
             let Some(this) = weak.upgrade() else {
                 return;
             };
-            this.checking_revision.set(false);
-            if let Ok(FileReply::LibraryRevision(revision)) = reply {
-                if this.generation.get() == generation
-                    && this.rendered_revision.get() != Some(revision)
-                {
-                    this.refresh();
-                }
+            this.runtime.checking.set(false);
+            if !this.mapped() {
+                return;
+            }
+            if this.runtime.mount() != mount {
+                this.poll_runtime();
+                return;
+            }
+            match reply {
+                Ok(FileReply::LibraryRuntimeStatus(status)) => this.apply_runtime(status),
+                Ok(_) | Err(_) => this.apply_runtime(this.runtime.unavailable()),
             }
         });
     }
@@ -1692,9 +1895,15 @@ impl Panel {
     }
 
     fn refresh(self: &Rc<Self>) {
+        let Some(expected) = self.runtime.revision().filter(|_| self.mapped()) else {
+            return;
+        };
+        if !self.albums && !self.runtime.loaded_presets.get() {
+            return;
+        }
         let this = self.clone();
-        let generation = self.generation.get().wrapping_add(1);
-        self.generation.set(generation);
+        self.invalidate_view();
+        let generation = self.generation.get();
         let filter: String = self
             .search
             .upgrade()
@@ -1716,7 +1925,8 @@ impl Panel {
         if !self.albums && !self.uses_folders() {
             self.rendered_revision.set(None);
             if let Some(content) = self.content.upgrade() {
-                let (widget, tree) = PresetTree::view(self, generation, filter, expansion);
+                let (widget, tree) =
+                    PresetTree::view(self, generation, expected, filter, expansion);
                 content.set_child(Some(&widget));
                 tree.request(&tree.root);
             }
@@ -1724,6 +1934,9 @@ impl Panel {
         }
         let offset = self.offset.get();
         glib::MainContext::default().spawn_local(async move {
+            if !this.view_current(generation, expected) {
+                return;
+            }
             let result = ask(
                 this.service.clone(),
                 FileRequest::LibraryGroups {
@@ -1733,13 +1946,16 @@ impl Panel {
                 },
             )
             .await;
-            if this.generation.get() != generation {
+            if !this.view_current(generation, expected) {
                 return;
             }
             let Some(content) = this.content.upgrade() else {
                 return;
             };
             match result {
+                Ok(FileReply::LibraryGroups(page)) if page.revision != expected => {
+                    this.poll_runtime();
+                }
                 Ok(FileReply::LibraryGroups(page)) => {
                     let selection = gtk::SingleSelection::builder()
                         .autoselect(false)
@@ -1751,8 +1967,12 @@ impl Panel {
                             page.groups,
                             &selection,
                             this.service.clone(),
-                            page.revision,
                             filter.clone(),
+                            CoverScope {
+                                panel: Rc::downgrade(&this),
+                                generation,
+                                revision: page.revision,
+                            },
                         )
                     } else {
                         folder_view(
@@ -1850,6 +2070,13 @@ pub fn panel(
         edit
     });
     panel.append(&tools);
+    let scanning = gtk::Label::builder()
+        .label("Refreshing Media Library…")
+        .xalign(0.0)
+        .visible(false)
+        .build();
+    scanning.add_css_class("dim-label");
+    panel.append(&scanning);
     let notice = gtk::Label::builder().xalign(0.0).wrap(true).build();
     panel.append(&notice);
     let preset_notice = gtk::Label::builder()
@@ -1888,7 +2115,14 @@ pub fn panel(
         offset: Cell::new(0),
         generation: Cell::new(0),
         rendered_revision: Cell::new(None),
-        checking_revision: Cell::new(false),
+        runtime: runtime::Runtime::default(),
+        runtime_controls: Some(RuntimeControls {
+            add: add.downgrade(),
+            refresh: refresh.downgrade(),
+            previous: prev.downgrade(),
+            next: next.downgrade(),
+            scanning: scanning.downgrade(),
+        }),
         expansion: RefCell::default(),
         restoring_branches: Cell::new(false),
         content: view.downgrade(),
@@ -1896,23 +2130,41 @@ pub fn panel(
         preset_notice: preset_notice.downgrade(),
         search: search.downgrade(),
     });
-    state.refresh();
+    state.status_placeholder();
+    state.sync_runtime_controls();
+    let visible = Rc::downgrade(&state);
+    view.connect_map(move |_| {
+        if let Some(state) = visible.upgrade() {
+            state.status_placeholder();
+            state.poll_runtime();
+        }
+    });
+    let visible = Rc::downgrade(&state);
+    view.connect_unmap(move |_| {
+        if let Some(state) = visible.upgrade() {
+            state.runtime.unmap();
+            state.invalidate_view();
+            state.sync_runtime_controls();
+        }
+    });
     if let Some(picker) = picker {
         let update = state.clone();
         picker.connect_selected_notify(move |picker| {
-            if update.restoring_preset.get() {
+            if update.restoring_preset.get() || !update.can_browse() {
                 return;
             }
             if let Some(selected) = update.displayed_mode(picker.selected()) {
                 update.use_preset(selected, true);
             }
         });
-        state.load_preset();
     }
     if let Some(edit) = edit_presets {
         let update = state.clone();
         let window = window.downgrade();
         edit.connect_clicked(move |_| {
+            if !update.can_browse() {
+                return;
+            }
             let Some(window) = window.upgrade() else {
                 return;
             };
@@ -1934,7 +2186,7 @@ pub fn panel(
         let Some(state) = visible.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        state.update_when_index_changes();
+        state.poll_runtime();
         glib::ControlFlow::Continue
     });
     let update = state.clone();
@@ -1944,21 +2196,32 @@ pub fn panel(
     });
     let update = state.clone();
     refresh.connect_clicked(move |_| {
+        let Some(scope) = update.begin_folder_action() else {
+            return;
+        };
         let update = update.clone();
         glib::MainContext::default().spawn_local(async move {
-            match ask(update.service.clone(), FileRequest::LibraryRescan).await {
-                Ok(_) => update.refresh(),
-                Err(err) => update.notice(&err),
+            if update.operation_scope() != Some(scope) || !update.runtime.can_scan() {
+                update.end_folder_action();
+                return;
             }
+            let result = ask(update.service.clone(), FileRequest::LibraryRescan).await;
+            update.finish_folder_action(scope, result, false);
         });
     });
     let update = state.clone();
     prev.connect_clicked(move |_| {
+        if !update.can_browse() {
+            return;
+        }
         update.offset.set(update.offset.get().saturating_sub(PAGE));
         update.refresh();
     });
     let update = state.clone();
     next.connect_clicked(move |_| {
+        if !update.can_browse() {
+            return;
+        }
         update.offset.set(update.offset.get().saturating_add(PAGE));
         update.refresh();
     });
@@ -1967,27 +2230,34 @@ pub fn panel(
         let Some(window) = window.upgrade() else {
             return;
         };
+        let Some(scope) = state.begin_folder_action() else {
+            return;
+        };
         let state = state.clone();
         glib::MainContext::default().spawn_local(async move {
+            if state.operation_scope() != Some(scope) || !state.runtime.can_scan() {
+                state.end_folder_action();
+                return;
+            }
             let dialog = gtk::FileDialog::builder()
                 .title("Add library folder")
                 .modal(true)
                 .build();
-            let Ok(dir) = dialog.select_folder_future(Some(&window)).await else {
+            let chosen = dialog.select_folder_future(Some(&window)).await;
+            if state.operation_scope() != Some(scope) || !state.runtime.can_scan() {
+                state.end_folder_action();
+                return;
+            }
+            let Ok(dir) = chosen else {
+                state.end_folder_action();
                 return;
             };
             let Some(path): Option<PathBuf> = dir.path() else {
-                state.notice("Choose a local folder");
+                state.finish_folder_action(scope, Err("Choose a local folder".into()), true);
                 return;
             };
-            match ask(state.service.clone(), FileRequest::LibraryAdd(path)).await {
-                Ok(_) => {
-                    state.expansion.borrow_mut().clear();
-                    state.offset.set(0);
-                    state.refresh();
-                }
-                Err(err) => state.notice(&err),
-            }
+            let result = ask(state.service.clone(), FileRequest::LibraryAdd(path)).await;
+            state.finish_folder_action(scope, result, true);
         });
     });
     panel
@@ -2219,17 +2489,21 @@ mod tests {
                     }
                     FileRequest::LibraryGroups { .. } => {
                         Ok(FileReply::LibraryGroups(crate::files::LibraryPage {
-                            revision: 70,
+                            revision: 71,
                             groups: Vec::new(),
                         }))
                     }
-                    FileRequest::LibraryRevision => Ok(FileReply::LibraryRevision(
-                        if self.saved.lock().unwrap().is_empty() {
-                            71
-                        } else {
-                            72
-                        },
-                    )),
+                    FileRequest::LibraryRuntimeStatus => {
+                        Ok(FileReply::LibraryRuntimeStatus(LibraryRuntimeStatus {
+                            generation: 1,
+                            mode: LibraryRuntimeMode::Ready,
+                            revision: Some(if self.saved.lock().unwrap().is_empty() {
+                                71
+                            } else {
+                                72
+                            }),
+                        }))
+                    }
                     FileRequest::LibraryPresetChildren {
                         view,
                         filter,
@@ -2245,7 +2519,11 @@ mod tests {
                         let artists = view == LibraryViewPreset::Artists;
                         let category: Option<String> =
                             Some(if artists { "Aster" } else { "Jazz" }.into());
-                        let revision = if artists { 71 } else { 72 };
+                        let revision = if self.saved.lock().unwrap().is_empty() {
+                            71
+                        } else {
+                            72
+                        };
                         let key = match parent {
                             None => LibraryPresetKey::Category(category.clone()),
                             Some(LibraryPresetKey::Category(_)) if artists => {
@@ -2377,7 +2655,11 @@ mod tests {
         // again before choosing a fresh row, not the superseded model.
         let after_search = Instant::now() + Duration::from_millis(350);
         settle(|| {
-            Instant::now() >= after_search && results().is_some_and(|(_, tree)| {
+            Instant::now() >= after_search
+                && probe.queries.lock().unwrap().iter().any(|(view, filter, parent, revision)| {
+                    *view == LibraryViewPreset::Genres && filter == "live" && parent.is_none() && *revision == Some(72)
+                })
+                && results().is_some_and(|(_, tree)| {
             tree.row(0).and_then(|row| row.item().and_downcast::<glib::BoxedAnyObject>())
                 .is_some_and(|item| matches!(&*item.borrow::<PresetRow>(), PresetRow::Node(node, _) if node.title == "Jazz"))
         })
@@ -2396,6 +2678,8 @@ mod tests {
                 node: LibraryPresetKey::Category(Some("Jazz".into())),
             }
         );
+        drop(selections);
         window.close();
+        super::runtime_test::check_gtk_lifecycle();
     }
 }

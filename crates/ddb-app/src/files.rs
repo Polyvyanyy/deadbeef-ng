@@ -107,6 +107,7 @@ pub struct GtkFiles {
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
     analysis_scan: std::sync::Mutex<()>,
+    tag_editor: crate::track_properties::TagEditor,
     replaygain_write: crate::replaygain_write::GainEditor,
     track_gain_batch: crate::track_gain_batch::Editor,
     #[cfg(target_os = "linux")]
@@ -145,6 +146,7 @@ impl GtkFiles {
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
             analysis_scan: std::sync::Mutex::new(()),
+            tag_editor: crate::track_properties::TagEditor::default(),
             replaygain_write: crate::replaygain_write::GainEditor::default(),
             track_gain_batch: crate::track_gain_batch::Editor::default(),
             #[cfg(target_os = "linux")]
@@ -302,6 +304,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::AnalyzeTrackGainBatch { .. }
                 | FileRequest::PreviewLegacyReplayGain { .. }
                 | FileRequest::LibraryRevision
+                | FileRequest::LibraryRuntimeStatus
+                | FileRequest::LibraryRescan
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
                 | FileRequest::SmartPlaylistApply { .. }
@@ -336,7 +340,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 }
                 FileRequest::PluginInventory => {
                     #[cfg(feature = "medialib")]
-                    let library_running = self.library.is_some();
+                    let library_running = self.library.as_ref().is_some_and(|library| {
+                        matches!(
+                            library.status().mode,
+                            crate::library::LibraryMode::NeedsScan
+                                | crate::library::LibraryMode::Scanning
+                                | crate::library::LibraryMode::Ready
+                        )
+                    });
                     #[cfg(not(feature = "medialib"))]
                     let library_running = false;
                     return Ok(FileReply::PluginInventory(
@@ -550,13 +561,21 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 FileRequest::TrackPropertiesLoad { entries } => {
-                    return Ok(FileReply::TrackProperties(crate::track_properties::load(
-                        p, entries,
-                    )?));
+                    let (mut snapshot, ticket) = self.tag_editor.load(p, entries)?;
+                    snapshot.write_ticket = ticket;
+                    return Ok(FileReply::TrackProperties(snapshot));
                 }
-                FileRequest::TrackPropertiesSave { entries, changes } => {
-                    let (updated, failures) = crate::track_properties::save(p, &entries, changes)?;
-                    return Ok(FileReply::TrackPropertiesSaved { updated, failures });
+                FileRequest::TrackPropertiesSave { ticket, changes } => {
+                    let crate::track_properties::TagSaveReport {
+                        updated,
+                        files_written,
+                        failures,
+                    } = self.tag_editor.save(p, ticket, changes)?;
+                    return Ok(FileReply::TrackPropertiesSaved {
+                        updated,
+                        files_written,
+                        failures,
+                    });
                 }
                 FileRequest::AnalyzeTrack { target, cancel } => {
                     let _scan = self
@@ -996,6 +1015,58 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         self.live_dsp.is_some()
                             && target.status == ddb_core::PlaybackStatus::Playing,
                     )?;
+                    #[cfg(feature = "medialib")]
+                    let saved = {
+                        let mut saved = saved;
+                        if let Some(config) = saved.effects.library_configuration.take() {
+                            use crate::library::LibraryMode;
+                            saved.effects.library_refresh_notice = match &self.library {
+                                Some(library) => match library.apply_saved_lifecycle(
+                                    config.enabled,
+                                    config.roots,
+                                    config.follow_links,
+                                ) {
+                                    Ok(status) => match status.mode {
+                                        LibraryMode::Disabled if config.activation_changed => {
+                                            Some("Media Library disabled.".into())
+                                        }
+                                        LibraryMode::Disabled => None,
+                                        LibraryMode::Stopping => Some(
+                                            "Media Library is stopping; new queries are disabled."
+                                                .into(),
+                                        ),
+                                        LibraryMode::NeedsScan if config.activation_changed => Some(
+                                            "Media Library enabled. Refresh to scan its folders."
+                                                .into(),
+                                        ),
+                                        LibraryMode::NeedsScan => Some(
+                                            "Media Library folder changes saved; a rescan is pending."
+                                                .into(),
+                                        ),
+                                        LibraryMode::Scanning => Some(
+                                            "Media Library settings applied; a rescan is in progress."
+                                                .into(),
+                                        ),
+                                        LibraryMode::Ready => {
+                                            Some("Media Library settings applied.".into())
+                                        }
+                                        LibraryMode::Unavailable => Some(
+                                            "Media Library settings were saved, but its worker is unavailable."
+                                                .into(),
+                                        ),
+                                    },
+                                    Err(error) => Some(format!(
+                                        "Media Library settings were saved, but could not be applied: {error}"
+                                    )),
+                                },
+                                None => Some(
+                                    "Media Library settings were saved, but the runtime service is unavailable."
+                                        .into(),
+                                ),
+                            };
+                        }
+                        saved
+                    };
                     p.set_stop_after_policy(stop_after);
                     #[cfg(feature = "sleep-inhibition")]
                     if let Some(enabled) = &self.sleep_enabled {
@@ -1183,6 +1254,37 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
                     .scan()?,
+                FileRequest::LibraryRuntimeStatus => {
+                    use ddb_gtk4::files::{LibraryRuntimeMode, LibraryRuntimeStatus};
+                    let status = LibraryRuntimeStatus {
+                        generation: 0,
+                        mode: LibraryRuntimeMode::Unavailable,
+                        revision: None,
+                    };
+                    #[cfg(feature = "medialib")]
+                    let status = self.library.as_ref().map_or(status, |library| {
+                        use crate::library::{LibraryMode, LibraryStatus};
+                        let LibraryStatus {
+                            generation,
+                            mode,
+                            revision,
+                        } = library.status();
+                        let mode = match mode {
+                            LibraryMode::Disabled => LibraryRuntimeMode::Disabled,
+                            LibraryMode::Stopping => LibraryRuntimeMode::Stopping,
+                            LibraryMode::NeedsScan => LibraryRuntimeMode::NeedsScan,
+                            LibraryMode::Scanning => LibraryRuntimeMode::Scanning,
+                            LibraryMode::Ready => LibraryRuntimeMode::Ready,
+                            LibraryMode::Unavailable => LibraryRuntimeMode::Unavailable,
+                        };
+                        LibraryRuntimeStatus {
+                            generation,
+                            mode,
+                            revision,
+                        }
+                    });
+                    return Ok(FileReply::LibraryRuntimeStatus(status));
+                }
                 #[cfg(feature = "medialib")]
                 FileRequest::LibraryRevision => {
                     let library = self
@@ -1202,7 +1304,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("media library is unavailable"))?;
                     return Ok(FileReply::LibraryGroups(
-                        library.groups(albums, &filter, offset),
+                        library.groups(albums, &filter, offset)?,
                     ));
                 }
                 #[cfg(feature = "medialib")]

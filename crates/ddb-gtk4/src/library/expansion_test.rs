@@ -85,7 +85,13 @@ impl FileControl for Probe {
                 FileReply::LibraryPresetView(LibraryViewPreset::Folders)
             }
             FileRequest::LibraryPresetViewSave(view) => FileReply::LibraryPresetView(view),
-            FileRequest::LibraryRevision => FileReply::LibraryRevision(current),
+            FileRequest::LibraryRuntimeStatus => {
+                FileReply::LibraryRuntimeStatus(LibraryRuntimeStatus {
+                    generation: 1,
+                    mode: LibraryRuntimeMode::Ready,
+                    revision: Some(current),
+                })
+            }
             FileRequest::LibraryGroups {
                 albums: false,
                 offset: 0,

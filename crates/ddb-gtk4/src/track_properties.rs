@@ -407,6 +407,72 @@ fn technical(
         .build()
 }
 
+const REOPEN_TAGS: &str =
+    "Close and reopen Track Properties to read the current tags before trying again.";
+
+fn reviewed_ticket(snapshot: &TrackPropertiesSnapshot) -> Option<u64> {
+    if snapshot.editable && !snapshot.entries.is_empty() {
+        snapshot.write_ticket
+    } else {
+        None
+    }
+}
+
+fn take_tag_write(ticket: &Cell<Option<u64>>, changes: TagMap) -> Option<FileRequest> {
+    if changes.is_empty() {
+        return None;
+    }
+    Some(FileRequest::TrackPropertiesSave {
+        ticket: ticket.take()?,
+        changes,
+    })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum WriteFeedback {
+    Complete(&'static str),
+    Reopen(String),
+}
+
+fn write_feedback(result: Result<FileReply, String>, selected: usize) -> WriteFeedback {
+    match result {
+        Ok(FileReply::TrackPropertiesSaved {
+            updated,
+            files_written,
+            failures,
+        }) if selected > 0 && updated <= selected && files_written <= selected => {
+            if updated == selected && failures.is_empty() {
+                WriteFeedback::Complete(if files_written == 0 {
+                    "No tag changes were needed."
+                } else {
+                    "Saved track properties."
+                })
+            } else {
+                let written = match files_written {
+                    0 => "No files were written.".to_owned(),
+                    1 => "Tags were written to 1 file.".to_owned(),
+                    count => format!("Tags were written to {count} files."),
+                };
+                let details = failures.join(" · ");
+                let summary = format!(
+                    "{written} Confirmed {updated} of {selected} selected tracks. {REOPEN_TAGS}"
+                );
+                WriteFeedback::Reopen(if details.is_empty() {
+                    summary
+                } else {
+                    format!("{summary} {details}")
+                })
+            }
+        }
+        Err(reason) => WriteFeedback::Reopen(format!(
+            "The player could not confirm the save result. {REOPEN_TAGS} {reason}"
+        )),
+        Ok(_) => WriteFeedback::Reopen(format!(
+            "The player did not confirm the save. {REOPEN_TAGS}"
+        )),
+    }
+}
+
 fn dialog(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
@@ -420,8 +486,21 @@ fn dialog(
         .default_width(710)
         .default_height(545)
         .build();
+    let write_in_flight = Rc::new(Cell::new(false));
+    // Check before the close handlers that release the other panes.
+    let close_guard = write_in_flight.clone();
+    window.connect_close_request(move |_| {
+        if close_guard.get() {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let heading = note(if snapshot.entries.len() == 1 {
+    let selected = snapshot.entries.len();
+    let write_ticket = reviewed_ticket(&snapshot);
+    let editable = write_ticket.is_some();
+    let heading = note(if selected == 1 {
         "1 track"
     } else {
         "Selected tracks"
@@ -466,7 +545,7 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
-    let (metadata, fields) = metadata(snapshot.editable, snapshot.fields);
+    let (metadata, fields) = metadata(editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
         &technical(snapshot.technical, flac.as_deref()),
@@ -496,13 +575,17 @@ fn dialog(
     root.append(&tabs);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
-    let feedback = note(if snapshot.editable {
+    let feedback = note(if editable {
         ""
     } else {
         snapshot
             .read_only_reason
             .as_deref()
-            .unwrap_or("These tags are read-only.")
+            .unwrap_or(if snapshot.editable {
+                "A verified tag review was not available. Close and reopen Track Properties."
+            } else {
+                "These tags are read-only."
+            })
     });
     feedback.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
@@ -515,7 +598,8 @@ fn dialog(
         }
     });
 
-    if snapshot.editable {
+    if let Some(ticket) = write_ticket {
+        let write_ticket = Cell::new(Some(ticket));
         let save = gtk::Button::with_label("Save Tags");
         save.add_css_class("suggested-action");
         footer.append(&save);
@@ -525,17 +609,22 @@ fn dialog(
                 save.set_visible(index == 0);
             }
         });
-        let ids = snapshot.entries;
         let owner = window.downgrade();
         save.connect_clicked(move |button| {
+            if write_ticket.get().is_none() {
+                return;
+            }
             if flac.as_ref().is_some_and(|check| check.busy()) {
-                feedback.set_label("Wait for or cancel the FLAC checksum check before writing tags.");
+                feedback
+                    .set_label("Wait for or cancel the FLAC checksum check before writing tags.");
                 return;
             }
             let mut changes = TagMap::new();
             for field in fields.borrow().iter() {
                 match field.change() {
-                    Ok(Some(values)) => { changes.insert(field.name.clone(), values); }
+                    Ok(Some(values)) => {
+                        changes.insert(field.name.clone(), values);
+                    }
                     Ok(None) => {}
                     Err(reason) => {
                         feedback.set_label(&format!("{}: {reason}.", field.name));
@@ -543,47 +632,42 @@ fn dialog(
                     }
                 }
             }
-            if changes.is_empty() {
+            let Some(request) = take_tag_write(&write_ticket, changes) else {
                 feedback.set_label("No changes to save.");
                 return;
-            }
+            };
+            write_in_flight.set(true);
+            close.set_sensitive(false);
             button.set_sensitive(false);
             tabs.set_sensitive(false);
             feedback.set_label("Saving tags…");
-            let entries = ids.clone();
             let service = service.clone();
-            let button = button.clone();
             let feedback = feedback.clone();
             let tabs = tabs.clone();
             let window = owner.clone();
             let notice = notice.clone();
+            let close = close.clone();
+            let write_in_flight = write_in_flight.clone();
             glib::MainContext::default().spawn_local(async move {
-                let count = entries.len();
-                let mut retry = true;
-                match ask(service, FileRequest::TrackPropertiesSave { entries, changes }).await {
-                    Ok(FileReply::TrackPropertiesSaved { updated, failures })
-                        if updated == count && failures.is_empty() => {
+                let result = write_feedback(ask(service, request).await, selected);
+                write_in_flight.set(false);
+                close.set_sensitive(true);
+                match result {
+                    WriteFeedback::Complete(message) => {
                         if let Some(notice) = notice.upgrade() {
-                            notice.set_label("Saved track properties.");
+                            notice.set_label(message);
                         }
                         if let Some(window) = window.upgrade() {
                             window.close();
                         }
                     }
-                    Ok(FileReply::TrackPropertiesSaved { updated, failures }) => {
-                        retry = updated == 0;
-                        let reasons = failures.join(" · ");
-                        feedback.set_label(&if retry {
-                            format!("No tags saved. {reasons}")
-                        } else {
-                            format!("{updated} of {count} tracks updated. Reopen before retrying. {reasons}")
-                        });
+                    WriteFeedback::Reopen(message) => {
+                        feedback.set_label(&message);
+                        // The draft remains readable, but this reviewed ticket
+                        // is spent even if no file was written or the reply was lost.
+                        tabs.set_sensitive(true);
                     }
-                    Err(message) => feedback.set_label(&message),
-                    _ => feedback.set_label("The player did not confirm the save."),
                 }
-                button.set_sensitive(retry);
-                tabs.set_sensitive(true);
             });
         });
     }
@@ -662,6 +746,97 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reviewed_edit_can_dispatch_a_single_ticket_without_ids() {
+        let mut snapshot = TrackPropertiesSnapshot {
+            entries: vec![EntryId(17), EntryId(25)],
+            fields: Vec::new(),
+            technical: Vec::new(),
+            editable: true,
+            write_ticket: None,
+            read_only_reason: None,
+            can_verify_flac: false,
+            analysis_track: None,
+            cue_reload_track: None,
+            artwork_track: None,
+        };
+        assert_eq!(reviewed_ticket(&snapshot), None);
+        snapshot.write_ticket = Some(9102);
+        snapshot.editable = false;
+        assert_eq!(reviewed_ticket(&snapshot), None);
+        snapshot.editable = true;
+        let ticket = Cell::new(reviewed_ticket(&snapshot));
+        assert!(take_tag_write(&ticket, TagMap::new()).is_none());
+        assert_eq!(
+            ticket.get(),
+            Some(9102),
+            "validation/no changes do not spend a review"
+        );
+
+        let changed = TagMap::from([("title".into(), vec!["Synthetic".into()])]);
+        let Some(FileRequest::TrackPropertiesSave {
+            ticket: submitted,
+            changes,
+        }) = take_tag_write(&ticket, changed.clone())
+        else {
+            panic!("expected exactly one checked write request");
+        };
+        assert_eq!(submitted, 9102);
+        assert_eq!(changes, changed);
+        assert!(take_tag_write(&ticket, changed.clone()).is_none());
+        assert!(take_tag_write(&Cell::new(None), changed).is_none());
+        snapshot.entries.clear();
+        assert_eq!(reviewed_ticket(&snapshot), None);
+    }
+
+    #[test]
+    fn tag_receipts_distinguish_writes_readback_and_unknown_outcomes() {
+        let saved = |updated, files_written, failures: Vec<String>| {
+            Ok(FileReply::TrackPropertiesSaved {
+                updated,
+                files_written,
+                failures,
+            })
+        };
+        assert_eq!(
+            write_feedback(saved(2, 1, vec![]), 2),
+            WriteFeedback::Complete("Saved track properties.")
+        );
+        assert_eq!(
+            write_feedback(saved(2, 0, vec![]), 2),
+            WriteFeedback::Complete("No tag changes were needed.")
+        );
+
+        let reread = |receipt| {
+            let WriteFeedback::Reopen(message) = write_feedback(receipt, 2) else {
+                panic!("a new review is required");
+            };
+            assert!(message.contains(REOPEN_TAGS));
+            message
+        };
+        let untouched = reread(saved(0, 0, vec!["Original file changed".into()]));
+        assert!(untouched.contains("No files were written."));
+        assert!(untouched.contains("Original file changed"));
+        let partial = reread(saved(1, 1, vec!["Second file rejected".into()]));
+        assert!(partial.contains("Tags were written to 1 file."));
+        assert!(partial.contains("Confirmed 1 of 2 selected tracks."));
+        let readback = reread(saved(2, 1, vec!["Could not refresh tag display".into()]));
+        assert!(readback.contains("Tags were written to 1 file."));
+        assert!(readback.contains("Could not refresh tag display"));
+        let unconfirmed = reread(saved(0, 1, vec!["Could not confirm the edit".into()]));
+        assert!(unconfirmed.contains("Tags were written to 1 file."));
+        assert!(!unconfirmed.contains("No files were written"));
+        for reply in [
+            Err("The review expired".into()),
+            Ok(FileReply::Done),
+            saved(3, 0, vec![]),
+        ] {
+            let unknown = reread(reply);
+            assert!(!unknown.contains("No files were written"));
+            assert!(unknown.contains("not confirm"));
+        }
+    }
 
     #[test]
     fn unchanged_and_mixed_tags_are_distinct_from_explicit_removal() {

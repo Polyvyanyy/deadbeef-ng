@@ -226,7 +226,7 @@ impl MediaLibrary {
         revision: u64,
         offset: usize,
     ) -> io::Result<(u64, Vec<LibraryFolderTrack>)> {
-        let index = self.index();
+        let index = self.ready_index()?;
         if index.revision() != revision {
             return Ok((index.revision(), Vec::new()));
         }
@@ -382,13 +382,13 @@ impl MediaLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Scope;
     use ddb_core::{config::Paths, Control, Player};
     use ddb_gtk4::files::{
         LibraryCustomEdit, LibraryCustomFolderScope, LibraryCustomTree, LibraryGroupKey,
         LibrarySelection, LibraryStockEdit, LibraryStockScope, LibraryStockTree, LibraryViewPreset,
     };
     use ddb_plugin_api::TrackRange;
-    use std::sync::{atomic::AtomicU64, Mutex};
 
     #[test]
     fn folder_leaves_page_and_select_exact_filtered_ranges() -> io::Result<()> {
@@ -432,22 +432,15 @@ mod tests {
                 .collect())
         });
         let revision = index.revision();
-        let library = MediaLibrary {
-            paths: Paths {
+        let library = MediaLibrary::from_snapshot(
+            Paths {
                 preferences: scratch.path().join("preferences.json"),
                 session: scratch.path().join("session.json"),
             },
-            roots: Mutex::new(roots),
-            index: Mutex::new(Arc::new(index)),
-            scanning: Mutex::new(()),
-            roots_revision: AtomicU64::new(0),
-            selection: Mutex::new(None),
-            drafts: Mutex::default(),
-            preset_query: Mutex::default(),
-            folder_query: Mutex::default(),
-            custom_access: Mutex::default(),
-            custom_query: Mutex::default(),
-        };
+            Scope::new([root.clone()], false),
+            index,
+            None,
+        );
         let filter = "shared caption";
         let (_, tracks) = library.folder_tracks(&root, &folder, "", revision, 0)?;
         assert_eq!(tracks.len(), 2, "direct tracks only");
