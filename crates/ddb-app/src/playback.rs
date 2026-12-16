@@ -1111,9 +1111,11 @@ fn drive(
                         None => (
                             open_observed(
                                 track,
-                                bookmarks.is_some()
-                                    || cross_candidate.is_some()
-                                    || resume_from_tail.is_some(),
+                                requires_local_start_source(
+                                    track,
+                                    bookmarks.is_some(),
+                                    cross_candidate.is_some() || resume_from_tail.is_some(),
+                                ),
                                 true,
                             )?,
                             None,
@@ -2337,10 +2339,37 @@ impl ObservedDecoder {
     }
 }
 
+fn requires_local_start_source(track: &Track, bookmarks: bool, pinned_transition: bool) -> bool {
+    // The coordinator also handles optional local bookmarks in a regular GTK
+    // session. It must not make a whole HTTP(S) source ineligible for play.
+    // Explicit bookmark/inspection operations and pinned transitions stay local.
+    let whole_web_media = track.cue.is_none()
+        && track.key.stream.is_none()
+        && track.key.range == ddb_plugin_api::TrackRange::default()
+        && track.key.uri.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        });
+    pinned_transition || (bookmarks && !whole_web_media)
+}
+
 fn open_observed(
     track: &Track,
     local_identity: bool,
     measure_file_rate: bool,
+) -> io::Result<ObservedDecoder> {
+    open_observed_with(
+        track,
+        local_identity,
+        measure_file_rate,
+        crate::network::open,
+    )
+}
+
+fn open_observed_with(
+    track: &Track,
+    local_identity: bool,
+    measure_file_rate: bool,
+    open_ordinary: impl FnOnce(&str) -> io::Result<Box<dyn Media>>,
 ) -> io::Result<ObservedDecoder> {
     let path = &track.key.uri;
     let may_read_local_rate = measure_file_rate
@@ -2351,10 +2380,10 @@ fn open_observed(
             match ddb_vfs::open_local_with_metadata(path) {
                 Ok((media, descriptor)) => (media, Some(descriptor)),
                 Err(error) if local_identity => return Err(error),
-                Err(_) => (crate::network::open(path)?, None),
+                Err(_) => (open_ordinary(path)?, None),
             }
         } else {
-            (crate::network::open(path)?, None)
+            (open_ordinary(path)?, None)
         };
     let file_kbps = may_read_local_rate
         .then(|| {
@@ -2828,6 +2857,91 @@ mod playback_start_tests {
             std::fs::copy(file, &vorbis)?;
             assert_eq!(open(&vorbis)?.codec, Some(SourceCodec::Vorbis));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_http_start_reaches_the_media_opener_with_bookmarks_but_strict_operations_do_not(
+    ) -> io::Result<()> {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+
+        struct FixtureMedia(Cursor<&'static [u8]>);
+
+        impl Read for FixtureMedia {
+            fn read(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+                self.0.read(dest)
+            }
+        }
+
+        impl Seek for FixtureMedia {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.0.seek(position)
+            }
+        }
+
+        impl Media for FixtureMedia {
+            fn is_seekable(&self) -> bool {
+                true
+            }
+
+            fn byte_len(&self) -> Option<u64> {
+                Some(self.0.get_ref().len() as u64)
+            }
+        }
+
+        fn forbidden(_: &str) -> io::Result<Box<dyn Media>> {
+            panic!("a strictly local operation tried the ordinary VFS");
+        }
+
+        for scheme in ["http", "HTTPS"] {
+            let uri = format!("{scheme}://fixture.invalid/song.flac");
+            let track = ddb_playlist::uri_track(uri.as_str());
+            let mut opened_uris = Vec::new();
+            let observed = open_observed_with(
+                &track,
+                requires_local_start_source(&track, true, false),
+                true,
+                |uri| {
+                    opened_uris.push(uri.to_owned());
+                    Ok(Box::new(FixtureMedia(Cursor::new(include_bytes!(
+                        "../../../tests/fixtures/fixed.flac"
+                    )))))
+                },
+            )?;
+            assert_eq!(opened_uris, [uri]);
+            assert_eq!(observed.codec, Some(SourceCodec::Flac));
+            assert!(observed.metadata.is_none() && observed.file_kbps.is_none());
+
+            let pinned = requires_local_start_source(&track, false, true);
+            assert!(open_observed_with(&track, pinned, true, forbidden).is_err());
+            let mut ranged = track.clone();
+            ranged.key.range.start = 4;
+            let mut stream = track.clone();
+            stream.key.stream = Some(0);
+            let mut cue = track.clone();
+            cue.cue = Some(ddb_plugin_api::CueRef {
+                sheet_uri: "/synthetic/set.cue".into(),
+                number: 1,
+                embedded: false,
+            });
+            for nonwhole in [ranged, stream, cue] {
+                let strict = requires_local_start_source(&nonwhole, true, false);
+                assert!(open_observed_with(&nonwhole, strict, true, forbidden).is_err());
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let local = temp.path().join("local.flac");
+        std::fs::write(&local, include_bytes!("../../../tests/fixtures/fixed.flac"))?;
+        let track = ddb_playlist::uri_track(local.to_string_lossy());
+        let observed = open_observed_with(
+            &track,
+            requires_local_start_source(&track, true, false),
+            true,
+            |_| panic!("a regular local source bypassed its verified descriptor"),
+        )?;
+        assert!(observed.metadata.is_some());
+        assert_eq!(observed.codec, Some(SourceCodec::Flac));
         Ok(())
     }
 

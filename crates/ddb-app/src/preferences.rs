@@ -1391,6 +1391,7 @@ mod gtk_settings {
         pub(crate) library_refresh_notice: Option<String>,
         #[cfg(feature = "medialib")]
         library_startup_scan_changed: bool,
+        next_network_open: bool,
         resume: bool,
         next_widening: bool,
         next_pcm_format: bool,
@@ -1431,6 +1432,9 @@ mod gtk_settings {
                 if self.library_startup_scan_changed {
                     append("The automatic startup scan preference is saved for a future launch.");
                 }
+            }
+            if self.next_network_open {
+                append("Network settings apply to the next newly opened media source. Existing streams are unchanged.");
             }
             if self.next_widening {
                 append("PCM widening will apply to the next eligible new PCM stream. The current stream is unchanged.");
@@ -2438,8 +2442,14 @@ mod gtk_settings {
                 .network_proxy_endpoint
                 .as_deref()
                 .filter(|v| !v.is_empty());
-            // Validation constructs only VFS options; opening a connection is a separate operation.
-            crate::network::validate(user_agent, values.network_proxy_enabled, proxy_endpoint)?;
+            // Prepare an owned client policy, not a connection. Publication
+            // stays after the serialized settings transaction saves to disk.
+            let network = crate::network::prepare_update(
+                &prefs,
+                user_agent,
+                values.network_proxy_enabled,
+                proxy_endpoint,
+            )?;
             #[cfg(feature = "dsd")]
             if values.dsd == DsdSetting::Auto {
                 save_dsd_pcm_fir(&mut prefs, values.dsd_pcm_fir)?;
@@ -2586,11 +2596,9 @@ mod gtk_settings {
                 "proxy_enabled",
                 values.network_proxy_enabled.into(),
             );
-            prefs.set(
-                Some("network"),
-                "proxy_endpoint",
-                proxy_endpoint.unwrap_or_default().into(),
-            );
+            if let Some(endpoint) = network.proxy_endpoint_update() {
+                prefs.set(Some("network"), "proxy_endpoint", endpoint.into());
+            }
             let source = match values.rg_source {
                 ReplayGainSourceSetting::PlaybackOrder => "playback_order",
                 ReplayGainSourceSetting::Track => "track",
@@ -2876,17 +2884,6 @@ mod gtk_settings {
             {
                 effects.restart.push("automatic bookmarks");
             }
-            if (
-                before.network_user_agent,
-                before.network_proxy_enabled,
-                before.network_proxy_endpoint,
-            ) != (
-                after.network_user_agent,
-                after.network_proxy_enabled,
-                after.network_proxy_endpoint,
-            ) {
-                effects.restart.push("network");
-            }
             #[cfg(feature = "medialib")]
             {
                 let activation_changed = before.library_enabled != after.library_enabled;
@@ -2909,6 +2906,7 @@ mod gtk_settings {
             {
                 effects.restart.push("notifications");
             }
+            effects.next_network_open = network.publish();
             // Publish only to the fenced running owner before making the new
             // offer visible. The offer carries this whole snapshot but opens
             // no device; a concurrent Apply cannot overtake these publications.
@@ -3963,7 +3961,8 @@ mod gtk_settings {
             let footer = result.effects.footer(None);
             assert!(footer.contains("Applied now: window titles."));
             assert!(footer.contains("Incoming files settings apply to future opens."));
-            assert!(footer.contains("Restart the player to apply: network, PCM widening."));
+            assert!(footer.contains("Network settings apply to the next newly opened media source. Existing streams are unchanged."));
+            assert!(footer.contains("Restart the player to apply: PCM widening."));
             assert!(!footer.contains("next eligible"));
             assert_eq!(
                 settings.save_report(edit, false)?.effects.footer(None),
