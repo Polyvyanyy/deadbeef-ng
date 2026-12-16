@@ -1380,6 +1380,21 @@ mod gtk_settings {
         })
     }
 
+    const PLAYBACK_FOLLOW: &str = "playback_follow_v1";
+
+    fn playback_follow(prefs: &Preferences) -> ddb_gtk4::files::PlaybackFollowSettings {
+        let config = prefs.components.get(PLAYBACK_FOLLOW);
+        let read = |key| {
+            config
+                .and_then(|map| map.get(key))
+                .and_then(|value| value.as_bool())
+        };
+        ddb_gtk4::files::PlaybackFollowSettings {
+            cursor: read("cursor").unwrap_or(true),
+            scroll: read("scroll").unwrap_or(true),
+        }
+    }
+
     pub struct Settings {
         path: PathBuf,
         current: Output,
@@ -2118,6 +2133,21 @@ mod gtk_settings {
             Ok(dsp_preset_rows(&catalog))
         }
 
+        pub fn load_playback_follow(&self) -> io::Result<ddb_gtk4::files::PlaybackFollowSettings> {
+            Ok(playback_follow(&Preferences::load(&self.path)?))
+        }
+
+        pub fn save_playback_follow(
+            &self,
+            value: ddb_gtk4::files::PlaybackFollowSettings,
+        ) -> io::Result<ddb_gtk4::files::PlaybackFollowSettings> {
+            let mut prefs = Preferences::load(&self.path)?;
+            prefs.set(Some(PLAYBACK_FOLLOW), "cursor", value.cursor.into());
+            prefs.set(Some(PLAYBACK_FOLLOW), "scroll", value.scroll.into());
+            prefs.save(&self.path)?;
+            Ok(value)
+        }
+
         pub fn load_graphic_equalizer(&self) -> io::Result<ddb_core::track_eq::GlobalSuperEq> {
             ddb_core::track_eq::GlobalSuperEq::from_preferences(&Preferences::load(&self.path)?)
         }
@@ -2385,6 +2415,37 @@ mod gtk_settings {
                 "not-a-boolean".into(),
             );
             assert_eq!(appearance_settings(&unknown), AppearanceSettings::default());
+            Ok(())
+        }
+
+        #[test]
+        fn playback_follow_flags_are_independent_with_legacy_defaults() -> io::Result<()> {
+            use ddb_gtk4::files::PlaybackFollowSettings;
+            let scratch = tempfile::tempdir()?;
+            let path = scratch.path().join("preferences.json");
+            let service = Settings::new(path.clone(), Output::Null);
+            assert_eq!(
+                service.load_playback_follow()?,
+                PlaybackFollowSettings {
+                    cursor: true,
+                    scroll: true
+                }
+            );
+            let mut original = Preferences::default();
+            original.set(Some("output"), "backend", "unrelated".into());
+            original.save(&path)?;
+            for (cursor, scroll) in [(false, false), (true, false), (false, true), (true, true)] {
+                let value = PlaybackFollowSettings { cursor, scroll };
+                assert_eq!(service.save_playback_follow(value)?, value);
+                assert_eq!(
+                    Settings::new(path.clone(), Output::Null).load_playback_follow()?,
+                    value
+                );
+                assert_eq!(
+                    Preferences::load(&path)?.components["output"]["backend"].as_str(),
+                    Some("unrelated")
+                );
+            }
             Ok(())
         }
 
