@@ -64,6 +64,9 @@ pub struct Playhead {
     pub source_format: Option<Format>,
     /// Codec evidence for this playback epoch, if reported by the decoder.
     pub source_codec: Option<SourceCodec>,
+    /// Average local FLAC file bitrate for this exact source epoch, in kb/s.
+    /// This is independent of output carrier or physical link bitrate.
+    pub source_file_kbps: Option<u32>,
     /// Transport format accepted by the output; it does not describe the graph or DAC.
     pub wire_format: Option<WireFormat>,
     pub seekable: bool,

@@ -549,6 +549,9 @@ pub fn playback_status(head: &Playhead) -> String {
         if let Some(codec) = head.source_codec {
             _ = write!(text, " | {}", codec.label());
         }
+        if let Some(kbps) = head.source_file_kbps {
+            _ = write!(text, " | {kbps} kb/s file avg");
+        }
         match format.encoding {
             Encoding::S32 { valid_bits } => _ = write!(text, " | {valid_bits}-bit PCM"),
             Encoding::F32 => text.push_str(" | Float PCM (decoded)"),

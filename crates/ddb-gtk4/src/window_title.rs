@@ -64,6 +64,7 @@ impl WindowTitleMode {
             position_frames: active.then_some(576_000),
             rate: if active { 48_000 } else { 0 },
             channels: active.then_some(2),
+            playback_bitrate: active.then_some(986),
             ..Context::default()
         };
         let result = render(&program, &context)
@@ -113,11 +114,14 @@ fn compile(text: &str, mode: WindowTitleMode) -> Result<Option<Program>, String>
     let mut unavailable = vec![
         ContextInput::RowIndex,
         ContextInput::Queue,
-        ContextInput::PlaybackBitrate,
         ContextInput::SelectionDuration,
     ];
     if matches!(mode, WindowTitleMode::Stopped) {
-        unavailable.extend([ContextInput::Track, ContextInput::PlaybackClock]);
+        unavailable.extend([
+            ContextInput::Track,
+            ContextInput::PlaybackClock,
+            ContextInput::PlaybackBitrate,
+        ]);
     }
     let report = program.diagnostics(&unavailable);
     if let Some(finding) = report.findings.first() {
@@ -202,6 +206,7 @@ impl Titles {
                 .flatten()
                 .map(|format| format.channels),
             random_seed: if active { head.epoch } else { 0 },
+            playback_bitrate: active.then_some(head.source_file_kbps).flatten(),
             ..Context::default()
         };
         render(program, &context).unwrap_or_else(|_| DEFAULT.to_owned())
@@ -303,7 +308,10 @@ mod tests {
             .unwrap_err()
             .contains("invalid expression"));
         titles.playing = "%playback_bitrate%".into();
+        assert!(titles.validate().is_ok());
+        titles.stopped = "%playback_bitrate%".into();
         assert!(titles.validate().unwrap_err().contains("bitrate"));
+        titles.stopped.clear();
         titles.playing = "é".repeat(MAX_EXPRESSION_BYTES);
         assert!(titles.validate().unwrap_err().contains("UTF-8 bytes"));
     }

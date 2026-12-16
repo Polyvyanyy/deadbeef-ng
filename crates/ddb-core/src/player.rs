@@ -924,6 +924,7 @@ impl State {
         self.playhead.entry = Some(entry.id);
         self.playhead.source_format = None;
         self.playhead.source_codec = None;
+        self.playhead.source_file_kbps = None;
         self.playhead.wire_format = None;
         self.signal_path = None;
         self.signal_path_failure = None;
@@ -982,6 +983,7 @@ impl State {
         self.playhead.entry = None;
         self.playhead.source_format = None;
         self.playhead.source_codec = None;
+        self.playhead.source_file_kbps = None;
         self.playhead.wire_format = None;
         self.signal_path = None;
         self.signal_path_failure = None;
@@ -1368,6 +1370,7 @@ impl State {
                 // Do not carry codec evidence through a seek until the
                 // playback owner confirms the decoder handling it.
                 self.playhead.source_codec = None;
+                self.playhead.source_file_kbps = None;
                 if self.history_from.is_some() {
                     self.history_from = Some(target);
                 }
@@ -2299,12 +2302,14 @@ impl Player {
         let entry = state.playhead.entry;
         let source_format = state.playhead.source_format;
         let source_codec = state.playhead.source_codec;
+        let source_file_kbps = state.playhead.source_file_kbps;
         let wire_format = state.playhead.wire_format;
         update(&mut state.playhead);
         state.playhead.epoch = epoch;
         state.playhead.entry = entry;
         state.playhead.source_format = source_format;
         state.playhead.source_codec = source_codec;
+        state.playhead.source_file_kbps = source_file_kbps;
         state.playhead.wire_format = wire_format;
         state.changed();
         true
@@ -2529,6 +2534,23 @@ impl Player {
         format: Format,
         codec: Option<SourceCodec>,
     ) -> bool {
+        self.report_decoded_source_with_bitrate(epoch, format, codec, None)
+    }
+
+    /// Include the whole-file average only for confirmed native FLAC from
+    /// one regular descriptor. Other codecs and zero are unknown.
+    pub fn report_decoded_source_with_bitrate(
+        &self,
+        epoch: u64,
+        format: Format,
+        codec: Option<SourceCodec>,
+        source_file_kbps: Option<u32>,
+    ) -> bool {
+        let source_file_kbps = source_file_kbps.filter(|&rate| {
+            rate > 0
+                && codec == Some(SourceCodec::Flac)
+                && matches!(format.encoding, Encoding::S32 { .. })
+        });
         let encoding_matches = match codec {
             None => true,
             Some(SourceCodec::Tta) => matches!(format.encoding, Encoding::S32 { .. }),
@@ -2544,10 +2566,12 @@ impl Player {
         {
             return false;
         }
-        let mut changed =
-            state.playhead.source_format != Some(format) || state.playhead.source_codec != codec;
+        let mut changed = state.playhead.source_format != Some(format)
+            || state.playhead.source_codec != codec
+            || state.playhead.source_file_kbps != source_file_kbps;
         state.playhead.source_format = Some(format);
         state.playhead.source_codec = codec;
+        state.playhead.source_file_kbps = source_file_kbps;
         if let Some(path) = &mut state.signal_path {
             if path.source != Some(format) {
                 Arc::make_mut(path).source = Some(format);
@@ -4129,6 +4153,45 @@ mod tests {
         assert_eq!(stopped.source_format, None);
         assert!(!player.report_source_format(recovery.epoch, pcm));
         assert!(!player.report_source_format(stopped.epoch, pcm));
+    }
+
+    #[test]
+    fn native_file_average_rate_is_cleared_for_an_unconfirmed_source() -> io::Result<()> {
+        let (player, _, ids) = loaded();
+        player.apply(Command::PlayEntry(ids[0]))?;
+        let epoch = player.snapshot().playhead.epoch;
+        let pcm = Format {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::S32 { valid_bits: 24 },
+        };
+        assert!(player.report_decoded_source_with_bitrate(
+            epoch,
+            pcm,
+            Some(SourceCodec::Flac),
+            Some(921)
+        ));
+        assert_eq!(player.snapshot().playhead.source_file_kbps, Some(921));
+        assert!(player.update_playhead(epoch, |head| head.source_file_kbps = Some(99_999)));
+        assert_eq!(player.snapshot().playhead.source_file_kbps, Some(921));
+        player.apply(Command::PlayEntry(ids[1]))?;
+        let next = player.snapshot().playhead;
+        assert_eq!(next.source_file_kbps, None);
+        assert!(!player.report_decoded_source_with_bitrate(
+            epoch,
+            pcm,
+            Some(SourceCodec::Flac),
+            Some(921)
+        ));
+        assert!(player.report_decoded_source_with_bitrate(
+            next.epoch,
+            pcm,
+            Some(SourceCodec::Vorbis),
+            Some(921)
+        ));
+        assert_eq!(player.snapshot().playhead.source_file_kbps, None);
+        Ok(())
     }
 
     #[test]

@@ -554,6 +554,7 @@ fn handle(
                 )),
                 rate: source_rate,
                 channels: head.source_format.map(|format| format.channels),
+                playback_bitrate: head.source_file_kbps,
                 ..Context::default()
             };
             return Ok(Program::compile(&format)?

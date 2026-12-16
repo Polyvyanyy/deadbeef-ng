@@ -544,6 +544,7 @@ fn drive(
     let mut divisor = 1u64;
     let mut source_format = None;
     let mut source_codec = None;
+    let mut source_file_kbps = None;
     let mut bookmark_input = None;
     let mut configured_overrides = Vec::new();
     #[cfg(feature = "gtk4")]
@@ -604,6 +605,7 @@ fn drive(
                 position = None;
                 source_format = None;
                 source_codec = None;
+                source_file_kbps = None;
                 cross_tail = None;
                 deferred_cross_end = false;
                 let drained_tail = consumed_cross_tail.take();
@@ -630,18 +632,20 @@ fn drive(
                             resume.source.decoder,
                             Some(resume.source.metadata),
                             resume.source.codec,
+                            resume.source.file_kbps,
                             resume.native_position,
                         )
                     });
                     #[cfg(not(feature = "gtk4"))]
                     let prepared = None;
                     let (opened, bookmark_target) = match prepared {
-                        Some((decoder, metadata, codec, native)) => (
+                        Some((decoder, metadata, codec, file_kbps, native)) => (
                             ObservedDecoder {
                                 decoder,
                                 seekable: true,
                                 metadata,
                                 codec,
+                                file_kbps,
                             },
                             Some(native),
                         ),
@@ -651,6 +655,7 @@ fn drive(
                                 bookmarks.is_some()
                                     || cross_candidate.is_some()
                                     || resume_from_tail.is_some(),
+                                true,
                             )?,
                             None,
                         ),
@@ -660,8 +665,10 @@ fn drive(
                         seekable,
                         metadata,
                         codec,
+                        file_kbps,
                     } = opened;
                     source_codec = codec;
+                    source_file_kbps = file_kbps;
                     let format = decoder.format();
                     source_format = Some(format);
                     if !profile.profile().bit_perfect
@@ -844,7 +851,12 @@ fn drive(
                         return Ok(());
                     }
                     if let Some(format) = source_format {
-                        player.report_decoded_source(head.epoch, format, source_codec);
+                        player.report_decoded_source_with_bitrate(
+                            head.epoch,
+                            format,
+                            source_codec,
+                            source_file_kbps,
+                        );
                         if let (Some(bookmark), Some((metadata, total))) =
                             (&mut bookmarks, &bookmark_input)
                         {
@@ -902,7 +914,12 @@ fn drive(
                     )?;
                     applied_seek = Some((head.epoch, sequence));
                     if let Some(format) = source_format {
-                        player.report_decoded_source(head.epoch, format, source_codec);
+                        player.report_decoded_source_with_bitrate(
+                            head.epoch,
+                            format,
+                            source_codec,
+                            source_file_kbps,
+                        );
                     }
                     if let Some(bookmark) = &mut bookmarks {
                         bookmark.position(head.epoch, relative, divisor, true);
@@ -953,7 +970,12 @@ fn drive(
                                     head.seekable,
                                 );
                                 if let Some(format) = source_format {
-                                    player.report_decoded_source(expected, format, source_codec);
+                                    player.report_decoded_source_with_bitrate(
+                                        expected,
+                                        format,
+                                        source_codec,
+                                        source_file_kbps,
+                                    );
                                     if let (Some(bookmark), Some((metadata, total))) =
                                         (&mut bookmarks, &bookmark_input)
                                     {
@@ -1230,7 +1252,8 @@ pub(crate) fn open_bookmark_source(track: &Track) -> io::Result<BookmarkSource> 
         seekable,
         metadata,
         codec,
-    } = open_observed(track, true)?;
+        file_kbps,
+    } = open_observed(track, true, true)?;
     let metadata = metadata.filter(|_| seekable).ok_or_else(|| {
         io::Error::other("This decoder cannot verify an exact local bookmark source")
     })?;
@@ -1238,6 +1261,7 @@ pub(crate) fn open_bookmark_source(track: &Track) -> io::Result<BookmarkSource> 
         decoder,
         metadata,
         codec,
+        file_kbps,
     })
 }
 
@@ -1274,7 +1298,7 @@ pub(crate) fn open(track: &Track) -> io::Result<(Box<dyn Decoder>, bool)> {
 type OpenedDecoder = (Box<dyn Decoder>, bool, Option<Metadata>);
 
 pub(crate) fn open_with_metadata(track: &Track, local_identity: bool) -> io::Result<OpenedDecoder> {
-    open_observed(track, local_identity)
+    open_observed(track, local_identity, false)
         .map(|opened| (opened.decoder, opened.seekable, opened.metadata))
 }
 
@@ -1283,6 +1307,7 @@ struct ObservedDecoder {
     seekable: bool,
     metadata: Option<Metadata>,
     codec: Option<SourceCodec>,
+    file_kbps: Option<u32>,
 }
 
 #[cfg(any(feature = "dsd", feature = "ffmpeg-extra"))]
@@ -1293,17 +1318,43 @@ impl ObservedDecoder {
             seekable,
             metadata,
             codec: None,
+            file_kbps: None,
         }
     }
 }
 
-fn open_observed(track: &Track, local_identity: bool) -> io::Result<ObservedDecoder> {
-    let (source, metadata): (Box<dyn Media>, Option<Metadata>) = if local_identity {
-        let (source, metadata) = ddb_vfs::open_local_with_metadata(&track.key.uri)?;
-        (source, Some(metadata))
-    } else {
-        (crate::network::open(&track.key.uri)?, None)
-    };
+fn open_observed(
+    track: &Track,
+    local_identity: bool,
+    measure_file_rate: bool,
+) -> io::Result<ObservedDecoder> {
+    let path = &track.key.uri;
+    let may_read_local_rate = measure_file_rate
+        && track.key.stream.is_none_or(|stream| stream == 0)
+        && ddb_vfs::local_path(path).is_ok_and(|path| path.is_absolute());
+    let (mut source, metadata): (Box<dyn Media>, Option<Metadata>) =
+        if local_identity || may_read_local_rate {
+            match ddb_vfs::open_local_with_metadata(path) {
+                Ok((media, descriptor)) => (media, Some(descriptor)),
+                Err(error) if local_identity => return Err(error),
+                Err(_) => (crate::network::open(path)?, None),
+            }
+        } else {
+            (crate::network::open(path)?, None)
+        };
+    let file_kbps = may_read_local_rate
+        .then(|| {
+            let descriptor = metadata.as_ref()?;
+            let info = ddb_decoders::inspect_native_flac_source(source.as_mut())
+                .ok()
+                .flatten()?;
+            crate::source_info::average_file_kbps(
+                descriptor.len(),
+                info.total_frames?,
+                info.format.rate,
+            )
+        })
+        .flatten();
     let seekable = source.is_seekable();
     #[cfg(feature = "dsd")]
     if seekable
@@ -1339,6 +1390,8 @@ fn open_observed(track: &Track, local_identity: bool) -> io::Result<ObservedDeco
             decoder: opened.decoder,
             seekable,
             metadata,
+            file_kbps: file_kbps
+                .filter(|_| opened.source_codec == Some(ddb_decoders::PcmSourceCodec::Flac)),
             codec: opened.source_codec.and_then(|codec| match codec {
                 ddb_decoders::PcmSourceCodec::Tta => Some(SourceCodec::Tta),
                 ddb_decoders::PcmSourceCodec::Flac => Some(SourceCodec::Flac),
@@ -1484,7 +1537,7 @@ mod playback_start_tests {
         std::fs::write(&flac, include_bytes!("../../../tests/fixtures/fixed.flac"))?;
         write_pcm(&wav, 48_000, 1)?;
         let open = |path: &std::path::Path| -> io::Result<ObservedDecoder> {
-            open_observed(&ddb_playlist::uri_track(path.to_string_lossy()), true)
+            open_observed(&ddb_playlist::uri_track(path.to_string_lossy()), true, true)
         };
         let observed = open(&flac)?;
         assert_eq!(observed.codec, Some(SourceCodec::Flac));
