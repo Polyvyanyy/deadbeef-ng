@@ -1,6 +1,6 @@
 pub use crate::appearance::palette::{
-    PaletteColor, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette, SelectionColors,
-    SelectionPaletteError,
+    PaletteColor, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
+    SelectionColors, SelectionPaletteError,
 };
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::{
@@ -272,7 +272,7 @@ pub enum FileReply {
         dirty: bool,
     },
     Loss(usize),
-    Preferences(PreferencesSnapshot),
+    Preferences(Box<PreferencesSnapshot>),
     WindowTitles(crate::window_title::TitleFormats),
     CueDiscovery(CueDiscoverySettings),
     Hotkeys(HotkeysSnapshot),

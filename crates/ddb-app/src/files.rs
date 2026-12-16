@@ -655,7 +655,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
-                    return Ok(FileReply::Preferences(prefs.load()?));
+                    return Ok(FileReply::Preferences(Box::new(prefs.load()?)));
                 }
                 FileRequest::HotkeysLoad => {
                     let prefs = self
@@ -899,8 +899,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .library
                         .as_ref()
                         .ok_or_else(|| io::Error::other("media library is unavailable"))?;
-                    let (revision, tracks) =
-                        library.stock_folder_tracks(scope, &root, &path, &filter, revision, offset)?;
+                    let (revision, tracks) = library
+                        .stock_folder_tracks(scope, &root, &path, &filter, revision, offset)?;
                     return Ok(FileReply::LibraryFolderTracks { revision, tracks });
                 }
                 #[cfg(feature = "medialib")]

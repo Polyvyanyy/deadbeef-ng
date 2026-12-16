@@ -1445,7 +1445,7 @@ pub(crate) fn install(
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(&owner, files, snapshot, hotkeys, title_runtime, equalizer);
+                    let dialog = build(&owner, files, *snapshot, hotkeys, title_runtime, equalizer);
                     current.replace(dialog.downgrade());
                     dialog.present();
                 }
