@@ -5,6 +5,7 @@ mod abx;
 mod abx_playback;
 mod abx_prepare;
 mod live_visual;
+mod pcm_post_eq;
 mod pcm_precision;
 mod pcm_rate;
 mod timeline;
@@ -27,6 +28,7 @@ pub use live_visual::{
     LiveOscilloscope, LiveSpectrum, LiveViews, LiveVisualSnapshot, LiveVisualizer, LiveWaveform,
     WaveformColumn,
 };
+pub use pcm_post_eq::{PcmPostEqChain, PcmPostEqSnapshot, PcmStageKind, PcmStageSpec};
 pub use pcm_precision::{PcmPrecision, PcmPrecisionPolicy};
 pub use pcm_rate::PcmRatePolicy;
 pub use timeline::{timeline, AudioProducer, AudioRender, RenderStats};

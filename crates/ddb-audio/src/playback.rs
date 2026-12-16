@@ -1,5 +1,6 @@
 use crate::{
-    timeline, AudioProducer, AudioRender, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy,
+    pcm_post_eq::PostEqOrder, timeline, AudioProducer, AudioRender, PcmPostEqChain,
+    PcmPostEqSnapshot, PcmPrecision, PcmPrecisionPolicy, PcmRatePolicy, PcmStageKind, PcmStageSpec,
     VisualRead,
 };
 use ddb_dsp::{
@@ -455,6 +456,7 @@ struct Session {
     peq: Option<ParametricEq>,
     bs2b: Option<Bs2bCrossfeed>,
     convolver: Option<FirConvolver>,
+    post_eq_order: PostEqOrder,
     eq_preset: EqPreset,
     eq_delay: usize,
     resampler: Option<SincResampler>,
@@ -604,6 +606,7 @@ impl Session {
             peq,
             bs2b,
             convolver,
+            post_eq_order: effects.post_eq_order,
             eq_preset: EqPreset::default(),
             eq_delay,
             resampler,
@@ -631,6 +634,28 @@ impl Session {
             || self.convolver.is_some()
             || self.resampler.is_some()
             || self.tempo.is_some()
+    }
+
+    fn pcm_post_eq_snapshot(&self, epoch: u64) -> PcmPostEqSnapshot {
+        let mut prepared = [None; 3];
+        let actual = self.post_eq_order.0.into_iter().filter(|kind| match kind {
+            PcmStageKind::ParametricEq => self.peq.is_some(),
+            PcmStageKind::Fir => self.convolver.is_some(),
+            PcmStageKind::Bs2b => self.bs2b.is_some(),
+        });
+        for (slot, kind) in prepared.iter_mut().zip(actual) {
+            *slot = Some(kind);
+        }
+        PcmPostEqSnapshot {
+            epoch,
+            wire: self.wire,
+            prepared,
+            submitted: if self.submitted_frames == 0 {
+                [None; 3]
+            } else {
+                prepared
+            },
+        }
     }
 
     fn pcm_processing(&self, epoch: u64) -> PcmProcessingSnapshot {
@@ -1053,14 +1078,24 @@ impl Session {
         let skip = self.eq_delay.min(self.pcm.len() / channels);
         self.eq_delay -= skip;
         let valid = &mut self.pcm[skip * channels..];
-        if let Some(peq) = &mut self.peq {
-            peq.process(valid);
-        }
-        if let Some(convolver) = &mut self.convolver {
-            convolver.process(valid);
-        }
-        if let Some(bs2b) = &mut self.bs2b {
-            bs2b.process(valid);
+        for stage in self.post_eq_order.0 {
+            match stage {
+                PcmStageKind::ParametricEq => {
+                    if let Some(peq) = &mut self.peq {
+                        peq.process(valid);
+                    }
+                }
+                PcmStageKind::Fir => {
+                    if let Some(convolver) = &mut self.convolver {
+                        convolver.process(valid);
+                    }
+                }
+                PcmStageKind::Bs2b => {
+                    if let Some(bs2b) = &mut self.bs2b {
+                        bs2b.process(valid);
+                    }
+                }
+            }
         }
         let samples = if let Some(tempo) = &mut self.tempo {
             tempo.push(valid, &mut self.tempo_samples)?;
@@ -1174,6 +1209,7 @@ struct Effects {
     peq: Option<PeqPreset>,
     bs2b: Option<Bs2bPreset>,
     convolver: Option<FirImpulse>,
+    post_eq_order: PostEqOrder,
     dither: DitherMode,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
     tempo: Option<(f64, f64)>,
@@ -1295,6 +1331,16 @@ impl Playback {
         self.session
             .as_ref()
             .map(|session| session.pcm_processing(self.current.epoch))
+    }
+
+    /// Prepared and submitted post-EQ stages in actual order. Raw transports
+    /// and released sessions have no snapshot. Strict PCM stages are empty.
+    pub fn pcm_post_eq_snapshot(&self) -> Option<PcmPostEqSnapshot> {
+        if self.released {
+            return None;
+        }
+        let session = self.session.as_ref().filter(|s| !s.wire.is_passthrough())?;
+        Some(session.pcm_post_eq_snapshot(self.current.epoch))
     }
 
     /// Latest optional output observations for this open playback session.
@@ -2021,6 +2067,36 @@ impl Playback {
         } else {
             EqOverrideRemoval::AlreadyInherited
         }
+    }
+
+    /// Replace the next plan's post-EQ chain while stopped. This does not
+    /// open, probe, or stop an output, change epoch, or alter SuperEQ.
+    /// PCM format-specific incompatibilities are handled during preparation,
+    /// just as with the individual stage setters.
+    pub fn configure_pcm_post_eq_chain(
+        &mut self,
+        chain: PcmPostEqChain,
+    ) -> Result<(), PlaybackError> {
+        if self.session.is_some() || self.current.status != PlaybackStatus::Stopped {
+            return Err(invalid(
+                "stop playback before configuring the next post-EQ chain",
+            ));
+        }
+        let order = chain.order();
+        let (mut peq, mut convolver, mut bs2b) = (None, None, None);
+        for stage in chain.into_stages() {
+            match stage {
+                PcmStageSpec::ParametricEq(preset) if !preset.is_bypass() => peq = Some(preset),
+                PcmStageSpec::ParametricEq(_) => {}
+                PcmStageSpec::Fir(impulse) => convolver = Some(impulse),
+                PcmStageSpec::Bs2b(preset) => bs2b = Some(preset),
+            }
+        }
+        self.effects.peq = peq;
+        self.effects.convolver = convolver;
+        self.effects.bs2b = bs2b;
+        self.effects.post_eq_order = order;
+        Ok(())
     }
 
     /// Configure parametric EQ for ordinary PCM; `None` disables the stage.
@@ -3574,12 +3650,13 @@ mod tests {
                 .unwrap();
             playback.set_dither_mode(DitherMode::NoiseShaped).unwrap();
             playback
-                .set_convolver(Some(
-                    FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap(),
-                ))
-                .unwrap();
-            playback
-                .set_parametric_eq(Some(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()))
+                .configure_pcm_post_eq_chain(
+                    PcmPostEqChain::new(vec![
+                        PcmStageSpec::Fir(FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap()),
+                        PcmStageSpec::ParametricEq(PeqPreset::parse_apo("Preamp: -21 dB").unwrap()),
+                    ])
+                    .unwrap(),
+                )
                 .unwrap();
             playback
                 .play(
@@ -3595,6 +3672,7 @@ mod tests {
                 encoding,
             };
             assert_eq!(playback.negotiated_format(), Some(wire));
+            assert!(playback.pcm_post_eq_snapshot().is_none());
             assert_eq!(
                 playback.pcm_processing().unwrap().prepared,
                 PcmStages::default()
@@ -4242,6 +4320,176 @@ mod tests {
         for i in 18_000..32_768 {
             check(i, 0.0);
         }
+    }
+
+    #[test]
+    fn post_eq_chain_changes_the_real_fir_crossfeed_order_without_reopening() {
+        use PcmStageKind::{Bs2b, Fir};
+        const FRAMES: usize = 256;
+        let mut source = vec![0.0f32; FRAMES * 2];
+        source[0] = 0.5; // Left only, so crossfeed order is externally observable.
+        let impulse = FirImpulse::from_samples(48_000, 2, vec![1.0, 0.25]).unwrap();
+        let stage = |kind| match kind {
+            Fir => PcmStageSpec::Fir(impulse.clone()),
+            Bs2b => PcmStageSpec::Bs2b(Bs2bPreset::Default),
+            PcmStageKind::ParametricEq => unreachable!(),
+        };
+        let format = Format {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: Encoding::F32,
+        };
+        let reference = |order: [PcmStageKind; 2]| {
+            let mut samples = source.clone();
+            for kind in order {
+                match kind {
+                    Fir => {
+                        let mut fir = FirConvolver::new(impulse.clone());
+                        fir.prepare(format).unwrap();
+                        fir.process(&mut samples);
+                    }
+                    Bs2b => {
+                        let mut bs2b = Bs2bCrossfeed::new(Bs2bPreset::Default);
+                        bs2b.prepare(format).unwrap();
+                        bs2b.process(&mut samples);
+                    }
+                    PcmStageKind::ParametricEq => unreachable!(),
+                }
+            }
+            samples
+        };
+        let playback_order = |order: [PcmStageKind; 2], legacy: bool| {
+            let sink = Harness::default();
+            let trace = sink.trace.clone();
+            let mut audio = Playback::new(Box::new(sink), PlaybackOptions::default());
+            let prior_epoch = audio.transport_epoch();
+            if legacy {
+                // Setter call order did not determine the original chain.
+                audio.set_bs2b(Some(Bs2bPreset::Default)).unwrap();
+                audio.set_convolver(Some(impulse.clone())).unwrap();
+            } else {
+                let chain = PcmPostEqChain::new(order.into_iter().map(stage).collect()).unwrap();
+                audio.configure_pcm_post_eq_chain(chain).unwrap();
+            }
+            assert!(trace.lock().unwrap().requests.is_empty());
+            assert_eq!(audio.transport_epoch(), prior_epoch);
+            audio
+                .play(
+                    EntryId(1),
+                    Box::new(FloatPcm {
+                        rate: format.rate,
+                        channels: format.channels,
+                        samples: source.clone(),
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+            let planned = [Some(order[0]), Some(order[1]), None];
+            let initial = audio.pcm_post_eq_snapshot().unwrap();
+            assert_eq!(initial.prepared, planned);
+            assert_eq!(initial.submitted, [None; 3]);
+            assert!(audio
+                .configure_pcm_post_eq_chain(PcmPostEqChain::default())
+                .is_err());
+            for _ in 0..4 {
+                audio.poll().unwrap();
+            }
+            let active = audio.pcm_post_eq_snapshot().unwrap();
+            assert_eq!(active.epoch, initial.epoch);
+            assert_eq!(active.submitted, planned);
+            wait_eof(&mut audio);
+            assert!(audio.pcm_post_eq_snapshot().is_none());
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.wire.len(), FRAMES * 2 * 4);
+            trace
+                .wire
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        let legacy = playback_order([Fir, Bs2b], true);
+        let original = playback_order([Fir, Bs2b], false);
+        let reversed = playback_order([Bs2b, Fir], false);
+        assert_eq!(legacy, original);
+        for (observed, expected) in [
+            (&original, reference([Fir, Bs2b])),
+            (&reversed, reference([Bs2b, Fir])),
+        ] {
+            assert!(observed
+                .iter()
+                .zip(expected)
+                .all(|(&a, b)| (a - b).abs() < 1e-6));
+        }
+        assert!(original
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .zip(reversed.iter().skip(1).step_by(2))
+            .any(|(&a, &b)| (a - b).abs() > 0.001));
+    }
+
+    #[test]
+    fn chain_replacement_preserves_track_eq_and_strict_pcm_bypasses_configured_stages() {
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut audio = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let eq = EqPreset {
+            preamp_db: -2.0,
+            ..Default::default()
+        };
+        audio.set_equalizer(Some(EntryId(1)), eq).unwrap();
+        // An omitted stage is removed, even when previously configured by a
+        // compatibility setter.
+        let impulse = FirImpulse::from_samples(48_000, 1, vec![0.5]).unwrap();
+        audio.set_convolver(Some(impulse)).unwrap();
+        let peq = PeqPreset::parse_apo("Preamp: -6 dB").unwrap();
+        audio
+            .configure_pcm_post_eq_chain(
+                PcmPostEqChain::new(vec![PcmStageSpec::ParametricEq(peq)]).unwrap(),
+            )
+            .unwrap();
+        let load = |audio: &mut Playback| {
+            audio
+                .play(
+                    EntryId(1),
+                    Box::new(FloatPcm {
+                        rate: 48_000,
+                        channels: 1,
+                        samples: vec![0.25; 256],
+                        at: 0,
+                    }),
+                    TrackRange::default(),
+                )
+                .unwrap();
+        };
+        audio.set_bit_perfect(true).unwrap();
+        load(&mut audio);
+        assert_eq!(audio.pcm_post_eq_snapshot().unwrap().prepared, [None; 3]);
+        wait_eof(&mut audio);
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens, 1);
+            assert_eq!(trace.wire, [0.25f32.to_le_bytes(); 256].concat());
+        }
+
+        audio.set_bit_perfect(false).unwrap();
+        load(&mut audio);
+        assert_eq!(
+            audio.pcm_post_eq_snapshot().unwrap().prepared,
+            [Some(PcmStageKind::ParametricEq), None, None]
+        );
+        assert_eq!(audio.effects.eq_per_track.get(&EntryId(1)), Some(&eq));
+        audio.stop().unwrap();
+        audio
+            .configure_pcm_post_eq_chain(PcmPostEqChain::default())
+            .unwrap();
+        load(&mut audio);
+        assert_eq!(audio.pcm_post_eq_snapshot().unwrap().prepared, [None; 3]);
+        assert_eq!(audio.effects.eq_per_track.get(&EntryId(1)), Some(&eq));
     }
 
     #[test]
