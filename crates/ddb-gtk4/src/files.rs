@@ -133,8 +133,9 @@ pub enum FileRequest {
     TrackPropertiesLoad {
         entries: Vec<EntryId>,
     },
+    /// Consume the exact local-file review returned by TrackPropertiesLoad.
     TrackPropertiesSave {
-        entries: Vec<EntryId>,
+        ticket: u64,
         changes: TagMap,
     },
     TrackVerifyFlac {
@@ -408,7 +409,10 @@ pub enum FileReply {
         updated: usize,
     },
     TrackPropertiesSaved {
+        /// Selected playlist occurrences confirmed updated or already matching.
         updated: usize,
+        /// Physical files written, including writes whose readback failed.
+        files_written: usize,
         failures: Vec<String>,
     },
     FlacVerification(FlacVerification),
@@ -920,6 +924,7 @@ pub struct TrackPropertiesSnapshot {
     pub fields: Vec<(String, TrackPropertyValues)>,
     pub technical: Vec<(String, String)>,
     pub editable: bool,
+    pub write_ticket: Option<u64>,
     pub read_only_reason: Option<String>,
     /// A single whole local source was identified as FLAC by the file service.
     pub can_verify_flac: bool,
