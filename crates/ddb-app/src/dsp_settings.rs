@@ -81,6 +81,73 @@ impl Settings {
     }
 }
 
+#[cfg(feature = "gtk4")]
+pub(crate) struct PreparedRouteDsp {
+    pub(crate) chain: ddb_audio::PcmDspChain,
+    pub(crate) global_eq: Option<ddb_audio::EqPreset>,
+    pub(crate) track_eq: TrackEqOverrides,
+}
+
+/// Prepare the saved DSP recipe for a new, already resolved output route.
+/// This does not configure a playback engine or open an audio output.
+#[cfg(feature = "gtk4")]
+pub(crate) fn prepare_output_route(
+    prefs: &Preferences,
+    profile: &ddb_core::device_profiles::ResolvedProfile,
+) -> io::Result<PreparedRouteDsp> {
+    let rack = Rack::load(prefs)?;
+    let listed = |stage| {
+        rack.as_ref()
+            .is_none_or(|rack| rack.stages().contains(&stage))
+    };
+    let mut settings = Settings::load(prefs);
+    if !listed(RackStage::Fir) {
+        // An explicit rack that excludes FIR must not even open the last
+        // remembered impulse. Keep the preference intact for later edits.
+        settings.fir_wav = None;
+    } else if prefs
+        .components
+        .get("dsp")
+        .and_then(|dsp| dsp.get("fir_wav"))
+        .is_some_and(|value| !value.is_string())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid saved FIR impulse path",
+        ));
+    }
+
+    let effects = settings.prepare().with_graphic_eq(prefs);
+    let graphic_eq = match effects.graphic_eq {
+        Ok(eq) => eq,
+        Err(error) if listed(RackStage::GraphicEq) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("Invalid SuperEQ settings: {error}"),
+            ));
+        }
+        // As at startup, an omitted stage has no effect. Preserve valid
+        // dormant settings above; an invalid dormant preset is not active.
+        Err(_) => GraphicEq::default(),
+    };
+    let peq = profile
+        .profile()
+        .peq
+        .as_ref()
+        .map(crate::playback::peq_preset);
+    let chain = crate::dsp_live::Replacement {
+        rack,
+        fir: effects.fir?,
+        bs2b: effects.bs2b,
+    }
+    .chain(peq.as_ref())?;
+    Ok(PreparedRouteDsp {
+        chain,
+        global_eq: graphic_eq.global.active_preset().map(eq_preset),
+        track_eq: graphic_eq.tracks,
+    })
+}
+
 pub(crate) fn parse_impulse(path: &Path) -> io::Result<FirImpulse> {
     let local = path
         .to_str()
@@ -155,6 +222,134 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("supported size"));
+        Ok(())
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn cold_route_keeps_the_exact_profile_assets_and_saved_order() -> io::Result<()> {
+        use ddb_audio::{PcmStageKind, PcmStageSpec};
+        use ddb_core::{
+            device_profiles::{
+                DeviceKey, DeviceProfile, DeviceProfiles, OutputBackend, PeqOrigin, PeqProfile,
+            },
+            track_eq::TrackEqOverride,
+        };
+
+        let mut prefs = Preferences::default();
+        let temp = tempfile::tempdir()?;
+        let wav = temp.path().join("impulse.wav");
+        std::fs::write(&wav, impression())?;
+        prefs.set(Some("dsp"), "fir_wav", wav.to_str().unwrap().into());
+        prefs.set(Some("dsp"), "bs2b", "janmeier".into());
+        let global = GlobalSuperEq {
+            enabled: true,
+            preset: SuperEqPreset::new([0.0; 18], 1.5)?,
+        };
+        global.write_preferences(&mut prefs)?;
+        let key = ddb_playlist::uri_track("/synthetic/track.flac").key;
+        let mut track_eq = TrackEqOverrides::default();
+        track_eq.set(key.clone(), TrackEqOverride::Off)?;
+        track_eq.write_preferences(&mut prefs)?;
+
+        let output = OutputBackend::PipeWire;
+        let endpoint = "sandbox.exact";
+        let mut profiles = DeviceProfiles::default();
+        for (name, preamp_db) in [(endpoint, 2.0), ("sandbox.other", -3.0)] {
+            profiles.set_profile(
+                DeviceKey::new(output, name)?,
+                DeviceProfile {
+                    peq: Some(PeqProfile {
+                        origin: PeqOrigin::Manual,
+                        preamp_db,
+                        bands: Vec::new(),
+                    }),
+                    ..DeviceProfile::default()
+                },
+            )?;
+        }
+        let profile = profiles
+            .resolve(output, Some(endpoint), &prefs)
+            .map_err(io::Error::other)?;
+        let automatic = prepare_output_route(&prefs, &profile)?;
+        let kinds = |chain: &ddb_audio::PcmDspChain| {
+            chain
+                .stages()
+                .iter()
+                .map(PcmStageSpec::kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&automatic.chain),
+            [
+                PcmStageKind::GraphicEq,
+                PcmStageKind::ParametricEq,
+                PcmStageKind::Fir,
+                PcmStageKind::Bs2b
+            ]
+        );
+        assert!(matches!(
+            &automatic.chain.stages()[1],
+            PcmStageSpec::ParametricEq(preset) if preset.preamp_db == 2.0
+        ));
+        assert_eq!(automatic.global_eq, Some(eq_preset(global.preset)));
+        assert_eq!(automatic.track_eq.get(&key), Some(TrackEqOverride::Off));
+
+        let rack = Rack::new(vec![
+            RackStage::Bs2b,
+            RackStage::Fir,
+            RackStage::ParametricEq,
+        ])?;
+        Rack::store(&mut prefs, Some(&rack));
+        let custom = prepare_output_route(&prefs, &profile)?;
+        assert_eq!(
+            kinds(&custom.chain),
+            [
+                PcmStageKind::Bs2b,
+                PcmStageKind::Fir,
+                PcmStageKind::ParametricEq
+            ]
+        );
+        assert_eq!(custom.global_eq, automatic.global_eq); // remembered, not a chain stage
+        assert_eq!(custom.track_eq.get(&key), Some(TrackEqOverride::Off));
+        assert_eq!(std::fs::read(wav)?, impression());
+        Ok(())
+    }
+
+    #[cfg(feature = "gtk4")]
+    #[test]
+    fn cold_route_ignores_dormant_fir_but_rejects_unavailable_active_assets() -> io::Result<()> {
+        use ddb_core::device_profiles::{DeviceProfiles, OutputBackend};
+
+        let mut prefs = Preferences::default();
+        let profile = DeviceProfiles::default()
+            .resolve(OutputBackend::Null, None, &prefs)
+            .map_err(io::Error::other)?;
+        let empty = Rack::new(Vec::new())?;
+        Rack::store(&mut prefs, Some(&empty));
+        prefs.set(
+            Some("dsp"),
+            "fir_wav",
+            "ignored-relative-impulse.wav".into(),
+        );
+        prefs.set(Some("dsp"), "global_supereq_v1", true.into());
+        let prepared = prepare_output_route(&prefs, &profile)?;
+        assert!(prepared.chain.stages().is_empty());
+        assert!(prepared.global_eq.is_none());
+        assert!(prepared.track_eq.is_empty());
+
+        let fir = Rack::new(vec![RackStage::Fir])?;
+        Rack::store(&mut prefs, Some(&fir));
+        assert!(prepare_output_route(&prefs, &profile).is_err());
+        prefs.set(Some("dsp"), "fir_wav", "".into());
+        assert!(prepare_output_route(&prefs, &profile).is_err());
+        Rack::store(&mut prefs, None);
+        prefs.set(Some("dsp"), "fir_wav", 25.into());
+        assert!(prepare_output_route(&prefs, &profile).is_err());
+        prefs.set(Some("dsp"), "fir_wav", "".into());
+        assert!(prepare_output_route(&prefs, &profile).is_err()); // active Graphic data is invalid
+        prefs.set(Some("dsp"), "rack", vec!["fir", "unknown"].into());
+        assert!(prepare_output_route(&prefs, &profile).is_err());
         Ok(())
     }
 
