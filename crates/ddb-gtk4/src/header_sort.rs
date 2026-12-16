@@ -4,7 +4,7 @@ use crate::{
 };
 use ddb_core::{Control, PlaylistSort, SortDirection};
 use ddb_plugin_api::PlaylistId;
-use gtk::{gdk, glib, pango, prelude::*};
+use gtk::{gdk, gio, glib, pango, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,

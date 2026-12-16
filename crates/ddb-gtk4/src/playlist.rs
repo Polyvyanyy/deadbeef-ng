@@ -613,7 +613,7 @@ impl Projection {
         // all rows. Wait for the exact projected occurrence to be bound.
         let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
         let projection = self.downgrade();
-        let mut frames = 0;
+        let frames = Cell::new(0_u8);
         view.add_tick_callback(move |view, _| {
             let Some(projection) = projection.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -629,8 +629,8 @@ impl Projection {
                 row.grab_focus();
                 return glib::ControlFlow::Break;
             }
-            frames += 1;
-            if frames < 20 && view.is_mapped() {
+            frames.set(frames.get() + 1);
+            if frames.get() < 20 && view.is_mapped() {
                 glib::ControlFlow::Continue
             } else {
                 glib::ControlFlow::Break
@@ -1487,7 +1487,7 @@ impl Viewport {
         };
         self.pending.replace(Some(data.clone()));
         let (owner, viewport) = (Rc::downgrade(live), Rc::downgrade(self));
-        let mut wait_for_layout = true;
+        let wait_for_layout = Cell::new(true);
         view.add_tick_callback(move |_, _| {
             let (Some(live), Some(viewport)) = (owner.upgrade(), viewport.upgrade()) else {
                 return glib::ControlFlow::Break;
@@ -1500,8 +1500,7 @@ impl Viewport {
             {
                 return glib::ControlFlow::Break;
             }
-            if wait_for_layout {
-                wait_for_layout = false;
+            if wait_for_layout.replace(false) {
                 return glib::ControlFlow::Continue;
             }
             viewport.flush(&live);
@@ -1553,7 +1552,7 @@ impl Viewport {
         };
         let user_input = self.input.get();
         let (owner, viewport) = (Rc::downgrade(live), Rc::downgrade(self));
-        let mut frames = 0;
+        let frames = Cell::new(0_u8);
         view.add_tick_callback(move |view, _| {
             let (Some(live), Some(viewport)) = (owner.upgrade(), viewport.upgrade()) else {
                 return glib::ControlFlow::Break;
@@ -1565,8 +1564,8 @@ impl Viewport {
             {
                 return glib::ControlFlow::Break;
             }
-            if frames == 0 {
-                frames = 1;
+            if frames.get() == 0 {
+                frames.set(1);
                 let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
                 return glib::ControlFlow::Continue;
             }
@@ -1586,8 +1585,8 @@ impl Viewport {
                 adjustment.set_value(offset.clamp(adjustment.lower(), upper));
                 return glib::ControlFlow::Break;
             }
-            frames += 1;
-            if frames < 20 {
+            frames.set(frames.get() + 1);
+            if frames.get() < 20 {
                 glib::ControlFlow::Continue
             } else {
                 glib::ControlFlow::Break
