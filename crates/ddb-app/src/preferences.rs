@@ -934,18 +934,22 @@ mod gtk_settings {
             let effective_device = device
                 .map(|id| crate::output_binding::preference_endpoint(output, id))
                 .transpose()?;
+            let mut prefs = Preferences::load(&self.path)?;
             let alias_dop = output == Output::PipeWire
                 && dsd_mode == DsdMode::Dop
                 && device.is_some_and(|id| id.starts_with("hw:"));
+            let retained_legacy_grant = alias_dop
+                && confirmed_dop_sink(&prefs)
+                    .zip(effective_device.as_deref())
+                    .is_some_and(|(granted, selected)| granted == selected);
             if alias_dop {
                 let effective = effective_device
                     .as_deref()
                     .ok_or_else(|| error("No exact sink for DoP"))?;
-                let existing = Preferences::load(&self.path)?;
-                let exact_grant = confirmed_dop_sink(&existing) == Some(effective)
+                let exact_grant = retained_legacy_grant
                     || device_profiles::DeviceKey::new(OutputBackend::PipeWire, effective)
                         .is_ok_and(|key| {
-                            DeviceProfiles::from_preferences(&existing)
+                            DeviceProfiles::from_preferences(&prefs)
                                 .is_ok_and(|profiles| profiles.dop_confirmed(&key))
                         });
                 if !exact_grant {
@@ -976,7 +980,6 @@ mod gtk_settings {
                 .filter(|v| !v.is_empty());
             // Validation constructs only VFS options; opening a connection is a separate operation.
             crate::network::validate(user_agent, values.network_proxy_enabled, proxy_endpoint)?;
-            let mut prefs = Preferences::load(&self.path)?;
             #[cfg(feature = "dsd")]
             if values.dsd == DsdSetting::Auto {
                 save_dsd_pcm_fir(&mut prefs, values.dsd_pcm_fir)?;
@@ -1058,6 +1061,7 @@ mod gtk_settings {
             let confirmed = if output == Output::PipeWire
                 && dsd_mode == DsdMode::Dop
                 && values.pipewire_dop_confirmed
+                && (!alias_dop || retained_legacy_grant)
             {
                 effective_device.as_deref().unwrap_or_default()
             } else {
