@@ -10,8 +10,8 @@ use crate::{
 use ddb_core::{
     search::{Mode, Query},
     tf::{Context, Program, Rendered},
-    Control, PlaylistViewport, SessionFocus, MAX_EXPLICIT_PLAYLIST_MARKS,
-    MAX_PLAYLIST_SELECTION_MARKS,
+    Control, PlaybackQueueEdit, PlaylistViewport, SessionFocus, MAX_EXPLICIT_PLAYLIST_MARKS,
+    MAX_INTERACTIVE_PLAYBACK_QUEUE, MAX_PLAYLIST_SELECTION_MARKS,
 };
 use ddb_plugin_api::{Entry, EntryId, PlaylistId, Track};
 use gtk::{gio, glib, pango, prelude::*, subclass::prelude::*};
@@ -510,6 +510,7 @@ mod imp {
         pub(super) results: RefCell<Rc<Results>>,
         pub(super) live_objects: RefCell<HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>>,
         pub(super) marks: playlist_selection::Marks,
+        pub(super) player: RefCell<Option<Arc<dyn Control>>>,
         pub(super) primary: Cell<Option<EntryId>>,
         pub(super) anchor: Cell<Option<EntryId>>,
         pub(super) fresh: Cell<bool>,
@@ -586,6 +587,10 @@ impl Projection {
 
     fn results(&self) -> Rc<Results> {
         self.imp().results.borrow().clone()
+    }
+
+    fn player(&self) -> Option<Arc<dyn Control>> {
+        self.imp().player.borrow().clone()
     }
 
     fn entry(&self, position: u32) -> Option<Entry> {
@@ -984,6 +989,166 @@ impl BoundRows {
     }
 }
 
+const STALE_QUEUE_NOTICE: &str = "The playlist or marked rows changed. Open the queue menu again.";
+
+struct QueueMenu {
+    projection: glib::WeakRef<Projection>,
+    shown: std::rc::Weak<Results>,
+    marks: gtk::Bitset,
+    can_add: bool,
+    can_remove: bool,
+}
+
+impl QueueMenu {
+    fn eligible(projection: &Projection) -> Option<(Rc<Results>, Arc<ddb_core::Snapshot>)> {
+        if !projection.imp().fresh.get() {
+            return None;
+        }
+        let shown = projection.results();
+        let (tab, revision) = shown.source.tab.zip(shown.source.revision)?;
+        let player = projection.player()?;
+        let snapshot = player.snapshot();
+        checked_tab(&snapshot, tab, revision, &shown.source.entries)?;
+        player
+            .can_edit_playback_queue(tab, revision)
+            .then_some((shown, snapshot))
+    }
+
+    fn capture(projection: &Projection, position: u32, entry: EntryId) -> Option<Self> {
+        if !projection.is_selected(position) {
+            return None;
+        }
+        let (shown, snapshot) = Self::eligible(projection)?;
+        if shown.entry(position).is_none_or(|row| row.id != entry) {
+            return None;
+        }
+        let marks = projection.selection();
+        let remaining = MAX_INTERACTIVE_PLAYBACK_QUEUE.saturating_sub(snapshot.queue.len());
+        let can_add = marks.size() <= remaining as u64;
+        let can_remove = snapshot.queue.iter().any(|id| {
+            shown
+                .positions
+                .get(id)
+                .is_some_and(|&position| marks.contains(position))
+        });
+        Some(Self {
+            projection: projection.downgrade(),
+            shown: Rc::downgrade(&shown),
+            marks,
+            can_add,
+            can_remove,
+        })
+    }
+
+    fn append(self, menu: &gtk::Box, popup: &gtk::Popover) {
+        if !self.can_add {
+            menu.append(&crate::preferences::note(&format!(
+                "Playback queue holds at most {MAX_INTERACTIVE_PLAYBACK_QUEUE} entries.",
+            )));
+        }
+        let actions = [
+            ("Play Next", PlaybackQueueEdit::PlayNext, self.can_add),
+            ("Play Later", PlaybackQueueEdit::PlayLater, self.can_add),
+            (
+                "Remove from Playback Queue",
+                PlaybackQueueEdit::Remove,
+                self.can_remove,
+            ),
+        ];
+        let target = Rc::new(self);
+        for (label, edit, allowed) in actions {
+            let button = gtk::Button::with_label(label);
+            button.set_has_frame(false);
+            button.set_sensitive(allowed);
+            let target = target.clone();
+            let popup = popup.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(projection) = target.projection.upgrade() {
+                    let feedback = target
+                        .invoke(&projection, edit)
+                        .unwrap_or_else(|message| message);
+                    projection.explain(&feedback);
+                }
+                if let Some(popup) = popup.upgrade() {
+                    popup.popdown();
+                }
+            });
+            menu.append(&button);
+        }
+    }
+
+    fn invoke(&self, projection: &Projection, edit: PlaybackQueueEdit) -> Result<String, String> {
+        let shown = self.shown.upgrade().ok_or(STALE_QUEUE_NOTICE)?;
+        if !projection.imp().fresh.get()
+            || !Rc::ptr_eq(&shown, &projection.results())
+            || !self.marks.equals(&projection.selection())
+        {
+            return Err(STALE_QUEUE_NOTICE.into());
+        }
+        let (tab, revision) = shown
+            .source
+            .tab
+            .zip(shown.source.revision)
+            .ok_or(STALE_QUEUE_NOTICE)?;
+        let player = projection
+            .player()
+            .ok_or("Playback queue controls are unavailable.")?;
+        let snapshot = player.snapshot();
+        checked_tab(&snapshot, tab, revision, &shown.source.entries).ok_or(STALE_QUEUE_NOTICE)?;
+        if !player.can_edit_playback_queue(tab, revision) {
+            return Err("Playback queue actions are unavailable for this playlist.".into());
+        }
+        let ids = match edit {
+            PlaybackQueueEdit::PlayNext | PlaybackQueueEdit::PlayLater => {
+                let remaining = MAX_INTERACTIVE_PLAYBACK_QUEUE.saturating_sub(snapshot.queue.len());
+                playlist_selection::ids(&shown, &self.marks, remaining).map_err(|()| {
+                    format!(
+                        "Playback queue holds at most {MAX_INTERACTIVE_PLAYBACK_QUEUE} entries.",
+                    )
+                })?
+            }
+            PlaybackQueueEdit::Remove => {
+                visible_queue_removals(&shown, &snapshot.queue, |position| {
+                    self.marks.contains(position)
+                })
+            }
+        };
+        if ids.is_empty() {
+            return Ok("No marked tracks are in the playback queue.".into());
+        }
+        let changed = player
+            .edit_playback_queue(tab, revision, &ids, edit)
+            .map_err(|error| format!("Playback queue: {error}"))?;
+        Ok(match edit {
+            PlaybackQueueEdit::PlayNext => format!("Added {changed} to play next."),
+            PlaybackQueueEdit::PlayLater => format!("Added {changed} to play later."),
+            PlaybackQueueEdit::Remove if changed == 0 => {
+                "No marked tracks are in the playback queue.".into()
+            }
+            PlaybackQueueEdit::Remove => format!("Removed {changed} from the playback queue."),
+        })
+    }
+}
+
+fn visible_queue_removals(
+    shown: &Results,
+    queue: &[EntryId],
+    is_marked: impl Fn(u32) -> bool,
+) -> Vec<EntryId> {
+    // Remove only the intersection of exact marked visible occurrences and
+    // the queue. A position map deduplicates repeated queue entries and
+    // restores projection order; no TrackKey or URI participates.
+    queue
+        .iter()
+        .filter_map(|&id| {
+            let &position = shown.positions.get(&id)?;
+            is_marked(position).then_some((position, id))
+        })
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .collect()
+}
+
 fn row_context(
     cells: &gtk::Box,
     item: &gtk::ListItem,
@@ -1063,11 +1228,16 @@ fn row_context(
             let target = PlaylistPane::projected_gain_batch(&selection, &projection.results());
             Some((actions.clone(), target))
         });
-        if actions.is_empty()
-            && !can_convert
-            && bookmarks.is_none()
-            && compare.is_none()
-            && gain_batch.is_none()
+        let has_legacy_actions = !actions.is_empty()
+            || can_convert
+            || bookmarks.is_some()
+            || compare.is_some()
+            || gain_batch.is_some();
+        if !has_legacy_actions
+            && selection
+                .upgrade()
+                .and_then(|model| QueueMenu::eligible(&model))
+                .is_none()
         {
             return;
         }
@@ -1080,6 +1250,15 @@ fn row_context(
             if !selection.is_selected(item.position()) {
                 selection.select_item(item.position(), true);
             }
+        }
+        // Like the original row context, right-click first applies the
+        // ordinary selection. Queue buttons then use those exact visible
+        // marks and never edit the marks or start playback themselves.
+        let queue = selection
+            .upgrade()
+            .and_then(|selection| QueueMenu::capture(&selection, item.position(), entry.id));
+        if !has_legacy_actions && queue.is_none() {
+            return;
         }
         let conversion = can_convert
             .then(|| {
@@ -1100,10 +1279,17 @@ fn row_context(
         popup.set_has_arrow(false);
         popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        let has_track_actions = !actions.is_empty()
+        let has_other_actions = !actions.is_empty()
             || conversion.is_some()
             || compare.is_some()
             || gain_batch.is_some();
+        let has_track_actions = queue.is_some() || has_other_actions;
+        if let Some(queue) = queue {
+            queue.append(&menu, &popup);
+            if has_other_actions {
+                menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+        }
         for (title, _, action) in actions {
             let item = gtk::Button::with_label(title);
             item.set_has_frame(false);
@@ -1450,7 +1636,6 @@ struct Live {
     grouped: Cell<bool>,
     status: glib::WeakRef<gtk::Label>,
     viewport: RefCell<Option<Rc<Viewport>>>,
-    marks_player: RefCell<Option<Arc<dyn Control>>>,
 }
 
 impl Drop for Live {
@@ -1476,15 +1661,14 @@ fn checked_tab<'a>(
 
 impl Live {
     fn saved_marks(&self, data: &Results) -> Option<Arc<[EntryId]>> {
-        let player = self.marks_player.borrow().as_ref().cloned()?;
+        let player = self.model.player()?;
         let state = player.snapshot();
         let (tab, revision) = data.source.tab.zip(data.source.revision)?;
         checked_tab(&state, tab, revision, &data.source.entries).map(|saved| saved.selected.clone())
     }
 
     fn accept_marks(&self, proposed: &gtk::Bitset) -> bool {
-        let player = self.marks_player.borrow().clone();
-        let Some(player) = player else {
+        let Some(player) = self.model.player() else {
             // Unconnected previews and isolated tests use the same native model.
             return true;
         };
@@ -2034,7 +2218,6 @@ impl PlaylistPane {
                 .map(GroupFormats::new)
                 .transpose()?,
             viewport: RefCell::new(None),
-            marks_player: RefCell::new(None),
         });
         let weak = Rc::downgrade(&live);
         model.install_mark_commit(move |proposed| {
@@ -2178,7 +2361,7 @@ impl PlaylistPane {
     }
 
     pub(crate) fn remember_marks(&self, player: Arc<dyn Control>) {
-        self.live.marks_player.replace(Some(player));
+        self.live.model.imp().player.replace(Some(player));
     }
 
     pub(crate) fn remember_viewport(&self, player: Arc<dyn Control>) -> impl Fn() + 'static {
@@ -2697,6 +2880,58 @@ mod tests {
         assert_eq!(projection.item(0).as_ref(), Some(&new_first));
         assert_eq!(new_row.source.entries[0].id, EntryId(2));
         assert_eq!(old_row.source.entries[0].id, EntryId(1));
+    }
+
+    #[test]
+    fn queue_removal_intersects_marked_visible_ids_in_view_order_not_uri_or_queue_order() {
+        let first = row(41, "Shown", "2010", None);
+        let last = Entry {
+            id: EntryId(19),
+            track: first.track.clone(),
+        };
+        let hidden = Entry {
+            id: EntryId(63),
+            track: {
+                let mut track = (*first.track).clone();
+                track.tags.insert("album".into(), vec!["Hidden".into()]);
+                Arc::new(track)
+            },
+        };
+        let unmarked = row(27, "Shown", "2010", None);
+        let source = PlaylistSnapshot {
+            tab: Some(PlaylistId(1)),
+            revision: Some(2),
+            entries: Arc::from([first, hidden, unmarked, last]),
+            name: "Queue fixture".into(),
+        };
+        let query = Query::compile("album:Shown", Mode::Text).unwrap();
+        let grouping =
+            GroupFormats::new(PlaylistSettings::default().grouping.as_ref().unwrap()).unwrap();
+        let shown = project(source, Some(query), Some(grouping), || false).unwrap();
+        assert!(matches!(shown.row(0), Some(Row::Group(_))));
+        assert_eq!(shown.entry(1).unwrap().id, EntryId(41));
+        assert_eq!(shown.entry(3).unwrap().id, EntryId(19));
+        assert_eq!(
+            shown.entry(1).unwrap().track.key,
+            shown.entry(3).unwrap().track.key
+        );
+        let queue = [
+            EntryId(19),
+            EntryId(27),
+            EntryId(63),
+            EntryId(41),
+            EntryId(19),
+            EntryId(999),
+        ];
+        assert_eq!(
+            visible_queue_removals(&shown, &queue, |position| matches!(position, 1 | 3)),
+            [EntryId(41), EntryId(19)],
+        );
+        assert_eq!(
+            visible_queue_removals(&shown, &queue, |position| position == 3),
+            [EntryId(19)],
+        );
+        assert!(visible_queue_removals(&shown, &queue, |position| position == 0).is_empty());
     }
 
     #[test]
