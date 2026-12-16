@@ -197,9 +197,16 @@ pub fn run_with_session_notice(
             .build();
         let hotkeys = hotkeys::Runtime::new(shortcuts.clone());
         let window_titles = window_title::Runtime::default();
+        let file_work = std::rc::Rc::new(files::WindowFileWork::default());
         if let Some(files) = &files {
             window_titles.load(files.clone());
-            files::install(&window, control.clone(), files.clone(), &notice);
+            files::install(
+                &window,
+                control.clone(),
+                files.clone(),
+                &notice,
+                file_work.clone(),
+            );
             if files.can_relocate_local() {
                 relocate::install(&window, files.clone());
             }
@@ -236,7 +243,7 @@ pub fn run_with_session_notice(
             files.clone(),
             &notice,
             appearance.into(),
-            appearance.visualization_palette,
+            (appearance.visualization_palette, file_work),
         );
         panel.append(&layout);
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
