@@ -1,6 +1,8 @@
 use crate::{
     layout::ColumnChange,
-    playlist::{Alignment, Column, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT, MAX_COLUMNS},
+    playlist::{
+        Alignment, Column, ARTIST_ALBUM_FORMAT, COLUMN_FORMAT_LIMIT, COLUMN_TITLE_LIMIT, MAX_COLUMNS,
+    },
 };
 use gtk::{gdk, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
@@ -11,10 +13,7 @@ type SaveColumn = dyn Fn(&[Column], ColumnChange) -> Result<(), &'static str>;
 // Artwork and the playback icon cannot be represented by a text preset.
 const TEXT_TYPES: [(&str, &str); 11] = [
     ("Item Index", "%list_index%"),
-    (
-        "Artist / Album",
-        "$if2(%artist%,'Unknown Artist')[ ' / '%album%]",
-    ),
+    ("Artist / Album", ARTIST_ALBUM_FORMAT),
     ("Artist", "$if2(%artist%,'Unknown Artist')"),
     ("Album", "%album%"),
     ("Title", "%title%"),
@@ -492,6 +491,17 @@ mod tests {
                 .unwrap();
             assert_eq!(output.text, value, "{name}");
         }
+
+        let mut without_album = track;
+        without_album.tags.remove("album");
+        let output = Program::compile(ARTIST_ALBUM_FORMAT)
+            .unwrap()
+            .render(&Context {
+                track: Some(&without_album),
+                ..Context::default()
+            })
+            .unwrap();
+        assert_eq!(output.text, "Aster Trio");
 
         let mut draft = FormatDraft::new("%artist% / %title%");
         assert_eq!(draft.selected, CUSTOM_TYPE);
