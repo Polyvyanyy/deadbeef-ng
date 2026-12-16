@@ -1151,6 +1151,83 @@ mod gtk_settings {
         Ok(())
     }
 
+    const PLAYLIST_DETAIL_PALETTE: &str = "playlist_detail_palette";
+
+    fn playlist_detail_palette(prefs: &Preferences) -> ddb_gtk4::files::PlaylistDetailPalette {
+        use ddb_gtk4::files::{PlaylistDetailColor as Color, PlaylistDetailPalette as Palette};
+        let Some(raw) = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(PLAYLIST_DETAIL_PALETTE))
+        else {
+            return Palette::default();
+        };
+        let read = |index: usize| {
+            raw.as_array()
+                .filter(|values| values.len() == 3)
+                .and_then(|values| values[index].as_str())
+                .map_or(Color::InvalidSaved, Color::parse_saved)
+        };
+        Palette {
+            group_text: read(0),
+            column_text: read(1),
+            cursor: read(2),
+        }
+    }
+
+    fn store_playlist_detail_palette(
+        prefs: &mut Preferences,
+        palette: ddb_gtk4::files::PlaylistDetailPalette,
+    ) -> io::Result<()> {
+        use ddb_gtk4::files::{PlaylistDetailColor as Color, PlaylistDetailPalette as Palette};
+        let previous = playlist_detail_palette(prefs);
+        if previous == palette {
+            return Ok(());
+        }
+        if palette == Palette::default() {
+            if let Some(appearance) = prefs.components.get_mut("appearance") {
+                appearance.remove(PLAYLIST_DETAIL_PALETTE);
+            }
+            return Ok(());
+        }
+        let raw = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(PLAYLIST_DETAIL_PALETTE));
+        let fields = raw
+            .and_then(serde_json::Value::as_array)
+            .filter(|values| values.len() == 3);
+        let encode = |index: usize, prior, wanted| -> io::Result<serde_json::Value> {
+            match wanted {
+                Color::ThemeDefault => Ok("".into()),
+                Color::Custom(value) => {
+                    let text = value.canonical_hex();
+                    if Color::parse_saved(&text) != wanted {
+                        return Err(error("Use opaque playlist text and cursor colors"));
+                    }
+                    Ok(text.into())
+                }
+                Color::InvalidSaved if prior == Color::InvalidSaved => {
+                    if let Some(fields) = fields {
+                        Ok(fields[index].clone())
+                    } else if let Some(raw) = raw {
+                        Ok(serde_json::json!({ "ignored_previous_color": raw }))
+                    } else {
+                        Err(error("Reload changed playlist detail colors"))
+                    }
+                }
+                Color::InvalidSaved => Err(error("Reload changed playlist detail colors")),
+            }
+        };
+        let settings = vec![
+            encode(0, previous.group_text, palette.group_text)?,
+            encode(1, previous.column_text, palette.column_text)?,
+            encode(2, previous.cursor, palette.cursor)?,
+        ];
+        prefs.set(Some("appearance"), PLAYLIST_DETAIL_PALETTE, settings.into());
+        Ok(())
+    }
+
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
         let playlist_density = settings
@@ -1172,6 +1249,7 @@ mod gtk_settings {
             bar_palette: bar_palette(prefs),
             visualization_palette: visualization_palette(prefs),
             tab_palette: tab_palette(prefs),
+            playlist_detail_palette: playlist_detail_palette(prefs),
         }
     }
 
@@ -1903,6 +1981,7 @@ mod gtk_settings {
             store_bar_palette(&mut prefs, values.appearance.bar_palette)?;
             store_visualization_palette(&mut prefs, values.appearance.visualization_palette)?;
             store_tab_palette(&mut prefs, values.appearance.tab_palette)?;
+            store_playlist_detail_palette(&mut prefs, values.appearance.playlist_detail_palette)?;
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),
