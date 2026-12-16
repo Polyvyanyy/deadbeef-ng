@@ -1198,6 +1198,7 @@ pub(crate) fn surface(
             }
         });
     });
+    let weak = Rc::downgrade(&view);
     let window_ref = window.downgrade();
     chrome::action(window, "export-layout", move || {
         let Some(window) = window_ref.upgrade() else {
@@ -1227,7 +1228,6 @@ pub(crate) fn surface(
             }
         });
     });
-    let weak = Rc::downgrade(&view);
     (surface, move |snapshot: &Snapshot| {
         if let Some(view) = weak.upgrade().filter(|view| view.layout_ready.get()) {
             view.playback_follow.reflect(snapshot, || {
