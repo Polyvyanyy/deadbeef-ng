@@ -116,16 +116,46 @@ impl MediaLibrary {
     }
 
     pub fn add(&self, path: &Path) -> io::Result<()> {
+        let mut prefs = Preferences::load(&self.paths.preferences)?;
+        let saved = prefs.components.get("medialib");
+        let flag = |key, default| {
+            saved
+                .and_then(|settings| settings.get(key))
+                .map_or(Ok(default), |value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| io::Error::other("Media Library settings are invalid"))
+                })
+        };
+        if !flag("enabled", true)? {
+            return Err(io::Error::other(
+                "Media Library is disabled in Preferences.",
+            ));
+        }
+        let follow_links = flag("follow_links", false)?;
+        let scope = lock(&self.roots).clone();
+        let current: Vec<_> = scope.iter().map(|root| root.path.clone()).collect();
+        let saved_roots: Vec<PathBuf> = saved
+            .and_then(|settings| settings.get("roots"))
+            .map_or_else(
+                || Ok(Vec::new()),
+                |value| serde_json::from_value(value.clone()).map_err(io::Error::other),
+            )?;
+        // A failed/pending reconfiguration or a disabled running facade
+        // must not let this old scope overwrite newer saved preferences.
+        if saved_roots != current || follow_links != scope.follow_links {
+            return Err(io::Error::other(
+                "Saved media folders or link settings changed. Apply them before adding a folder.",
+            ));
+        }
         let path = path.canonicalize()?;
         if !path.is_dir() {
             return Err(io::Error::other("select a music folder"));
         }
-        let scope = lock(&self.roots).clone();
-        if scope.iter().any(|root| root.path == path) {
+        if current.contains(&path) {
             return Ok(());
         }
-        let mut prefs = Preferences::load(&self.paths.preferences)?;
-        let mut roots: Vec<_> = scope.iter().map(|root| root.path.clone()).collect();
+        let mut roots = current;
         roots.push(path);
         prefs.set(Some("medialib"), "roots", serde_json::to_value(&roots)?);
         // The App serializes this Preferences write and the subsequent scope
@@ -533,6 +563,38 @@ fn probe_file(path: &Path, options: &ddb_core::ImportOptions) -> io::Result<Vec<
 mod tests {
     use super::*;
     use ddb_medialib::Root;
+
+    #[test]
+    fn adding_a_folder_cannot_overwrite_a_newer_or_disabled_saved_scope() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("active");
+        let saved = scratch.path().join("newer");
+        let extra = scratch.path().join("extra");
+        for path in [&root, &saved, &extra] {
+            std::fs::create_dir(path)?;
+        }
+        let paths = Paths {
+            preferences: scratch.path().join("preferences.json"),
+            session: scratch.path().join("session.json"),
+        };
+        let library = MediaLibrary::from_snapshot(
+            paths.clone(),
+            Scope::new([root], false),
+            Library::default(),
+            None,
+        );
+        let mut prefs = Preferences::default();
+        prefs.set(Some("medialib"), "roots", serde_json::to_value([saved])?);
+        for enabled in [false, true] {
+            prefs.set(Some("medialib"), "enabled", enabled.into());
+            prefs.save(&paths.preferences)?;
+            let before = std::fs::read(&paths.preferences)?;
+            assert!(library.add(&extra).is_err());
+            assert_eq!(std::fs::read(&paths.preferences)?, before);
+            assert!(!paths.session.with_file_name("library.json").exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn selection_preserves_the_visible_album_filter_and_rejects_stale_results() -> io::Result<()> {
