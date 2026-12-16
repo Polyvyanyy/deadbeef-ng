@@ -181,6 +181,15 @@ pub enum FileRequest {
     LibraryAdd(PathBuf),
     LibraryRescan,
     LibraryRevision,
+    LibraryPresetViewLoad,
+    LibraryPresetViewSave(LibraryViewPreset),
+    LibraryPresetChildren {
+        view: LibraryViewPreset,
+        filter: String,
+        parent: Option<LibraryPresetKey>,
+        revision: Option<u64>,
+        offset: usize,
+    },
     LibraryGroups {
         albums: bool,
         filter: String,
@@ -309,6 +318,11 @@ pub enum FileReply {
         matches: usize,
     },
     LibraryGroups(LibraryPage),
+    LibraryPresetView(LibraryViewPreset),
+    LibraryPresetChildren {
+        revision: u64,
+        nodes: Vec<LibraryPresetNode>,
+    },
     LibraryArtwork(Option<LibraryArtwork>),
     LibraryRevision(u64),
 }
@@ -780,8 +794,46 @@ pub enum FlacVerification {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LibraryViewPreset {
+    #[default]
+    Folders,
+    Artists,
+    Genres,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LibraryPresetKey {
+    Category(Option<String>),
+    Album {
+        category: Option<String>,
+        artist: Option<String>,
+        title: Option<String>,
+        disc: Option<String>,
+    },
+    Track {
+        category: Option<String>,
+        artist: Option<String>,
+        title: Option<String>,
+        disc: Option<String>,
+        track: TrackKey,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryPresetNode {
+    pub key: LibraryPresetKey,
+    pub title: String,
+    pub track_count: usize,
+    pub expandable: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LibraryGroupKey {
+    Preset {
+        view: LibraryViewPreset,
+        node: LibraryPresetKey,
+    },
     Folder {
         root: PathBuf,
         path: PathBuf,

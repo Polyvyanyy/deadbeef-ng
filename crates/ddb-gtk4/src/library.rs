@@ -1,8 +1,15 @@
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, LibraryGroup, LibraryGroupKey, LibrarySelection,
+    ask, FileControl, FileReply, FileRequest, LibraryGroup, LibraryGroupKey, LibraryPresetKey,
+    LibraryPresetNode, LibrarySelection, LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
-use std::{cell::Cell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 const PAGE: usize = 512;
 
@@ -77,6 +84,16 @@ fn group_label(group: &LibraryGroup) -> String {
         LibraryGroupKey::Folder { path, .. } => {
             format!("{} ({})", path.display(), group.track_count)
         }
+        LibraryGroupKey::Preset { node, .. } => match node {
+            LibraryPresetKey::Category(Some(value)) => value.clone(),
+            LibraryPresetKey::Album {
+                title: Some(value), ..
+            }
+            | LibraryPresetKey::Track {
+                title: Some(value), ..
+            } => value.clone(),
+            _ => "Unknown".into(),
+        },
     }
 }
 
@@ -241,15 +258,380 @@ fn cover_grid(
         .upcast()
 }
 
+const PRESETS: [(&str, LibraryViewPreset); 3] = [
+    ("Folders", LibraryViewPreset::Folders),
+    ("Artists", LibraryViewPreset::Artists),
+    ("Genres", LibraryViewPreset::Genres),
+];
+
+enum PresetRow {
+    Node(LibraryPresetNode, Option<Rc<PresetBranch>>),
+    More(Weak<PresetBranch>, &'static str),
+    Message(&'static str),
+}
+
+struct PresetBranch {
+    parent: Option<LibraryPresetKey>,
+    store: gio::ListStore,
+    loaded: Cell<u32>,
+    started: Cell<bool>,
+    busy: Cell<bool>,
+    finished: Cell<bool>,
+}
+
+impl PresetBranch {
+    fn new(parent: Option<LibraryPresetKey>) -> Rc<Self> {
+        let branch = Rc::new(Self {
+            parent,
+            store: gio::ListStore::new::<glib::BoxedAnyObject>(),
+            loaded: Cell::new(0),
+            started: Cell::new(false),
+            busy: Cell::new(false),
+            finished: Cell::new(false),
+        });
+        if branch.parent.is_some() {
+            branch.tail(Some(PresetRow::Message("Expand to load this branch")));
+        }
+        branch
+    }
+
+    fn tail(&self, row: Option<PresetRow>) {
+        if self.store.n_items() > self.loaded.get() {
+            self.store.remove(self.loaded.get());
+        }
+        if let Some(row) = row {
+            self.store.append(&glib::BoxedAnyObject::new(row));
+        }
+    }
+
+    fn add_page(self: &Rc<Self>, nodes: Vec<LibraryPresetNode>) {
+        self.tail(None);
+        let count = nodes.len();
+        let rows: Vec<_> = nodes
+            .into_iter()
+            .map(|node| {
+                let branch = node.expandable.then(|| Self::new(Some(node.key.clone())));
+                glib::BoxedAnyObject::new(PresetRow::Node(node, branch))
+            })
+            .collect();
+        let offset = self.loaded.get();
+        if count > 0 {
+            self.store.splice(offset, 0, &rows);
+            self.loaded.set(offset.saturating_add(count as u32));
+        }
+        self.finished.set(count < PAGE);
+        if count == PAGE {
+            self.tail(Some(PresetRow::More(Rc::downgrade(self), "Load more…")));
+        } else if self.loaded.get() == 0 {
+            self.tail(Some(PresetRow::Message("No matching music")));
+        }
+    }
+
+    fn fail(self: &Rc<Self>) {
+        self.tail(Some(PresetRow::More(Rc::downgrade(self), "Retry loading…")));
+    }
+}
+
+fn child_of(parent: Option<&LibraryPresetKey>, node: &LibraryPresetNode) -> bool {
+    use LibraryPresetKey::{Album, Category, Track};
+    match (parent, &node.key) {
+        (None, Category(_)) => true,
+        (Some(Category(expected)), Album { category, .. }) => expected == category,
+        (
+            Some(Album {
+                category,
+                artist,
+                title,
+                disc,
+            }),
+            Track {
+                category: target_category,
+                artist: target_artist,
+                title: target_title,
+                disc: target_disc,
+                ..
+            },
+        ) => {
+            category == target_category
+                && artist == target_artist
+                && title == target_title
+                && disc == target_disc
+                && !node.expandable
+        }
+        _ => false,
+    }
+}
+
+struct PresetTree {
+    root: Rc<PresetBranch>,
+    panel: Weak<Panel>,
+    service: Arc<dyn FileControl>,
+    generation: u64,
+    view: LibraryViewPreset,
+    filter: String,
+    revision: Cell<Option<u64>>,
+}
+
+fn row_item(row: Option<glib::Object>) -> Option<glib::BoxedAnyObject> {
+    row.and_downcast::<gtk::TreeListRow>()?
+        .item()
+        .and_downcast::<glib::BoxedAnyObject>()
+}
+
+impl PresetTree {
+    fn current(&self) -> Option<Rc<Panel>> {
+        self.panel.upgrade().filter(|panel| {
+            panel.generation.get() == self.generation
+                && panel.preset.get() == self.view
+                && panel
+                    .search
+                    .upgrade()
+                    .is_some_and(|entry| entry.text() == self.filter)
+        })
+    }
+
+    fn request(self: &Rc<Self>, branch: &Rc<PresetBranch>) {
+        if self.current().is_none() || branch.finished.get() || branch.busy.replace(true) {
+            return;
+        }
+        branch.started.set(true);
+        branch.tail(Some(PresetRow::Message("Loading…")));
+        let weak = Rc::downgrade(self);
+        let service = self.service.clone();
+        let branch = branch.clone();
+        let expected = self.revision.get();
+        let request = FileRequest::LibraryPresetChildren {
+            view: self.view,
+            filter: self.filter.clone(),
+            parent: branch.parent.clone(),
+            revision: expected,
+            offset: branch.loaded.get() as usize,
+        };
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(service, request).await;
+            branch.busy.set(false);
+            let Some(tree) = weak.upgrade() else {
+                return;
+            };
+            let Some(panel) = tree.current() else {
+                return;
+            };
+            match result {
+                Ok(FileReply::LibraryPresetChildren { revision, nodes })
+                    if nodes.len() <= PAGE
+                        && nodes
+                            .iter()
+                            .all(|node| child_of(branch.parent.as_ref(), node)) =>
+                {
+                    if expected.is_some_and(|expected| expected != revision)
+                        || tree
+                            .revision
+                            .get()
+                            .is_some_and(|current| current != revision)
+                    {
+                        panel.refresh();
+                        return;
+                    }
+                    tree.revision.set(Some(revision));
+                    panel.rendered_revision.set(Some(revision));
+                    branch.add_page(nodes);
+                    panel.notice("");
+                }
+                Ok(_) => {
+                    branch.fail();
+                    panel.notice("The library did not return a valid page.");
+                }
+                Err(error) => {
+                    branch.fail();
+                    panel.notice(&error);
+                }
+            }
+        });
+    }
+
+    fn select(self: &Rc<Self>, item: glib::BoxedAnyObject, activate: bool) {
+        let row = item.borrow::<PresetRow>();
+        match &*row {
+            PresetRow::Node(node, _) => {
+                if let (Some(panel), Some(revision)) = (self.current(), self.revision.get()) {
+                    panel.select_key(
+                        self.generation,
+                        revision,
+                        &self.filter,
+                        LibraryGroupKey::Preset {
+                            view: self.view,
+                            node: node.key.clone(),
+                        },
+                        activate,
+                    );
+                }
+            }
+            PresetRow::More(branch, _) if activate => {
+                if let Some(branch) = branch.upgrade() {
+                    self.request(&branch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn view(panel: &Rc<Panel>, generation: u64, filter: String) -> (gtk::ListView, Rc<Self>) {
+        let tree = Rc::new(Self {
+            root: PresetBranch::new(None),
+            panel: Rc::downgrade(panel),
+            service: panel.service.clone(),
+            generation,
+            view: panel.preset.get(),
+            filter,
+            revision: Cell::new(None),
+        });
+        let model = gtk::TreeListModel::new(tree.root.store.clone(), false, false, |item| {
+            let item = item.downcast_ref::<glib::BoxedAnyObject>()?;
+            let row = item.borrow::<PresetRow>();
+            match &*row {
+                PresetRow::Node(_, Some(branch)) => Some(branch.store.clone().upcast()),
+                _ => None,
+            }
+        });
+        let selection = gtk::SingleSelection::builder()
+            .autoselect(false)
+            .can_unselect(true)
+            .model(&model)
+            .build();
+        let factory = gtk::SignalListItemFactory::new();
+        let owner = Rc::downgrade(&tree);
+        factory.connect_setup(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let expander = gtk::TreeExpander::new();
+            let stack = gtk::Stack::new();
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            let more = gtk::Button::with_label("Load more…");
+            more.set_halign(gtk::Align::Start);
+            stack.add_named(&label, Some("label"));
+            stack.add_named(&more, Some("more"));
+            expander.set_child(Some(&stack));
+            item.set_child(Some(&expander));
+            let owner = owner.clone();
+            let weak = item.downgrade();
+            more.connect_clicked(move |_| {
+                if let (Some(tree), Some(item)) = (owner.upgrade(), weak.upgrade()) {
+                    if let Some(boxed) = row_item(item.item()) {
+                        tree.select(boxed, true);
+                    }
+                }
+            });
+        });
+        type Handlers = HashMap<usize, (glib::WeakRef<gtk::TreeListRow>, glib::SignalHandlerId)>;
+        let handlers = Rc::new(RefCell::new(Handlers::new()));
+        let bound = handlers.clone();
+        let owner = Rc::downgrade(&tree);
+        factory.connect_bind(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let (Some(row), Some(expander)) = (
+                item.item().and_downcast::<gtk::TreeListRow>(),
+                item.child().and_downcast::<gtk::TreeExpander>(),
+            ) else {
+                return;
+            };
+            let (Some(boxed), Some(stack)) = (
+                row.item().and_downcast::<glib::BoxedAnyObject>(),
+                expander.child().and_downcast::<gtk::Stack>(),
+            ) else {
+                return;
+            };
+            expander.set_list_row(Some(&row));
+            let value = boxed.borrow::<PresetRow>();
+            item.set_selectable(matches!(&*value, PresetRow::Node(..)));
+            item.set_activatable(!matches!(&*value, PresetRow::Message(_)));
+            match &*value {
+                PresetRow::More(_, title) => {
+                    if let Some(button) = stack.child_by_name("more").and_downcast::<gtk::Button>()
+                    {
+                        button.set_label(title);
+                    }
+                    stack.set_visible_child_name("more");
+                }
+                PresetRow::Node(node, branch) => {
+                    if let Some(label) = stack.child_by_name("label").and_downcast::<gtk::Label>() {
+                        label.set_label(&format!("{} ({})", node.title, node.track_count));
+                    }
+                    stack.set_visible_child_name("label");
+                    if let Some(branch) = branch {
+                        let owner = owner.clone();
+                        let branch = branch.clone();
+                        let expanded = move |row: &gtk::TreeListRow| {
+                            if row.is_expanded() && !branch.started.get() {
+                                if let Some(tree) = owner.upgrade() {
+                                    tree.request(&branch);
+                                }
+                            }
+                        };
+                        expanded(&row);
+                        let handler = row.connect_expanded_notify(expanded);
+                        bound
+                            .borrow_mut()
+                            .insert(item.as_ptr() as usize, (row.downgrade(), handler));
+                    }
+                }
+                PresetRow::Message(text) => {
+                    if let Some(label) = stack.child_by_name("label").and_downcast::<gtk::Label>() {
+                        label.set_label(text);
+                    }
+                    stack.set_visible_child_name("label");
+                }
+            }
+        });
+        factory.connect_unbind(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            if let Some((row, handler)) = handlers.borrow_mut().remove(&(item.as_ptr() as usize)) {
+                if let Some(row) = row.upgrade() {
+                    row.disconnect(handler);
+                }
+            }
+            if let Some(expander) = item.child().and_downcast::<gtk::TreeExpander>() {
+                expander.set_list_row(None::<&gtk::TreeListRow>);
+            }
+        });
+        let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
+        let this = tree.clone();
+        selection.connect_selected_notify(move |selection| {
+            if let Some(row) = row_item(selection.selected_item()) {
+                this.select(row, false);
+            }
+        });
+        let this = tree.clone();
+        view.connect_activate(move |_, position| {
+            if let Some(row) = row_item(model.item(position)) {
+                this.select(row, true);
+            }
+        });
+        (view, tree)
+    }
+}
+
 struct Panel {
     service: Arc<dyn FileControl>,
     albums: bool,
+    preset: Cell<LibraryViewPreset>,
+    saving_preset: Cell<bool>,
+    pending_preset: Cell<Option<LibraryViewPreset>>,
+    restoring_preset: Cell<bool>,
     offset: Cell<usize>,
     generation: Cell<u64>,
     rendered_revision: Cell<Option<u64>>,
     checking_revision: Cell<bool>,
     content: glib::WeakRef<gtk::ScrolledWindow>,
     notice: glib::WeakRef<gtk::Label>,
+    preset_notice: glib::WeakRef<gtk::Label>,
     search: glib::WeakRef<gtk::SearchEntry>,
 }
 
@@ -275,6 +657,26 @@ impl Panel {
         let Some(key) = model.model().and_then(|model| group_at(&model, position)) else {
             return;
         };
+        self.select_key(generation, revision, filter, key, play);
+    }
+
+    fn select_key(
+        self: &Rc<Self>,
+        generation: u64,
+        revision: u64,
+        filter: &str,
+        key: LibraryGroupKey,
+        play: bool,
+    ) {
+        if self.generation.get() != generation
+            || self.rendered_revision.get() != Some(revision)
+            || self
+                .search
+                .upgrade()
+                .is_none_or(|entry| entry.text() != filter)
+        {
+            return;
+        }
         let selection = LibrarySelection {
             revision,
             filter: filter.to_owned(),
@@ -291,6 +693,94 @@ impl Panel {
                     this.notice(&error);
                 }
             }
+        });
+    }
+
+    fn preset_notice(&self, message: &str) {
+        if let Some(label) = self.preset_notice.upgrade() {
+            label.set_visible(!message.is_empty());
+            label.set_label(message);
+        }
+    }
+
+    fn save_preset(self: &Rc<Self>) {
+        if self.saving_preset.get() {
+            return;
+        }
+        let Some(view) = self.pending_preset.take() else {
+            return;
+        };
+        self.saving_preset.set(true);
+        let weak = Rc::downgrade(self);
+        let service = self.service.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(service, FileRequest::LibraryPresetViewSave(view)).await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.saving_preset.set(false);
+            if this.preset.get() == view {
+                match result {
+                    Ok(FileReply::LibraryPresetView(current)) if current == view => {
+                        this.preset_notice("")
+                    }
+                    Ok(FileReply::Done) => this.preset_notice(""),
+                    Ok(_) => {
+                        this.preset_notice("The library view preference was not confirmed saved.")
+                    }
+                    Err(error) => {
+                        this.preset_notice(&format!("Could not save library view: {error}"))
+                    }
+                }
+            }
+            this.save_preset();
+        });
+    }
+
+    fn load_preset(
+        self: &Rc<Self>,
+        picker: &gtk::DropDown,
+        prev: &gtk::Button,
+        next: &gtk::Button,
+    ) {
+        let weak = Rc::downgrade(self);
+        let picker = picker.downgrade();
+        let prev = prev.downgrade();
+        let next = next.downgrade();
+        let service = self.service.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(service, FileRequest::LibraryPresetViewLoad).await;
+            let (Some(this), Some(picker)) = (weak.upgrade(), picker.upgrade()) else {
+                return;
+            };
+            this.restoring_preset.set(true);
+            match result {
+                Ok(FileReply::LibraryPresetView(view)) => {
+                    picker.set_selected(
+                        PRESETS
+                            .iter()
+                            .position(|&(_, mode)| mode == view)
+                            .unwrap_or(0) as u32,
+                    );
+                    if this.preset.replace(view) != view {
+                        this.offset.set(0);
+                        this.refresh();
+                    }
+                }
+                Ok(_) => this.preset_notice("The saved library view was not available."),
+                Err(error) => {
+                    this.preset_notice(&format!("Could not restore library view: {error}"))
+                }
+            }
+            this.restoring_preset.set(false);
+            let pages = this.preset.get() == LibraryViewPreset::Folders;
+            if let Some(prev) = prev.upgrade() {
+                prev.set_visible(pages);
+            }
+            if let Some(next) = next.upgrade() {
+                next.set_visible(pages);
+            }
+            picker.set_sensitive(true);
         });
     }
 
@@ -332,6 +822,15 @@ impl Panel {
             .upgrade()
             .map(|entry| entry.text().into())
             .unwrap_or_default();
+        if !self.albums && self.preset.get() != LibraryViewPreset::Folders {
+            self.rendered_revision.set(None);
+            if let Some(content) = self.content.upgrade() {
+                let (widget, tree) = PresetTree::view(self, generation, filter);
+                content.set_child(Some(&widget));
+                tree.request(&tree.root);
+            }
+            return;
+        }
         let offset = self.offset.get();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(
@@ -418,6 +917,13 @@ pub fn panel(
     search.set_width_chars(12);
     search.set_hexpand(true);
     panel.append(&search);
+    let picker = (!albums).then(|| {
+        let picker = gtk::DropDown::from_strings(&PRESETS.map(|(name, _)| name));
+        picker.update_property(&[gtk::accessible::Property::Label("Media library tree view")]);
+        picker.set_sensitive(false);
+        panel.append(&picker);
+        picker
+    });
     let add = gtk::Button::with_label("Add folder…");
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.set_tooltip_text(Some("Refresh"));
@@ -434,6 +940,15 @@ pub fn panel(
     panel.append(&tools);
     let notice = gtk::Label::builder().xalign(0.0).wrap(true).build();
     panel.append(&notice);
+    let preset_notice = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    preset_notice.add_css_class("error");
+    if !albums {
+        panel.append(&preset_notice);
+    }
     let view = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .hexpand(true)
@@ -442,15 +957,48 @@ pub fn panel(
     let state = Rc::new(Panel {
         service,
         albums,
+        preset: Cell::new(LibraryViewPreset::Folders),
+        saving_preset: Cell::new(false),
+        pending_preset: Cell::new(None),
+        restoring_preset: Cell::new(false),
         offset: Cell::new(0),
         generation: Cell::new(0),
         rendered_revision: Cell::new(None),
         checking_revision: Cell::new(false),
         content: view.downgrade(),
         notice: notice.downgrade(),
+        preset_notice: preset_notice.downgrade(),
         search: search.downgrade(),
     });
     state.refresh();
+    if let Some(picker) = picker {
+        let update = state.clone();
+        let previous = prev.downgrade();
+        let following = next.downgrade();
+        picker.connect_selected_notify(move |picker| {
+            if update.restoring_preset.get() {
+                return;
+            }
+            let Some(&(_, selected)) = PRESETS.get(picker.selected() as usize) else {
+                return;
+            };
+            if update.preset.replace(selected) == selected {
+                return;
+            }
+            let folders = selected == LibraryViewPreset::Folders;
+            if let Some(previous) = previous.upgrade() {
+                previous.set_visible(folders);
+            }
+            if let Some(following) = following.upgrade() {
+                following.set_visible(folders);
+            }
+            update.offset.set(0);
+            update.refresh();
+            update.pending_preset.set(Some(selected));
+            update.save_preset();
+        });
+        state.load_preset(&picker, &prev, &next);
+    }
     let visible = Rc::downgrade(&state);
     glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
         let Some(state) = visible.upgrade() else {
@@ -536,5 +1084,239 @@ mod tests {
         assert_eq!(music.name, "albums");
         assert_eq!(music.scope, root_path);
         assert_eq!(music.children[&root_path.join("artist")].children.len(), 2);
+    }
+
+    #[test]
+    fn library_preset_keys_preserve_the_exact_parent_album_and_disc() {
+        let album = |disc: &str| LibraryPresetKey::Album {
+            category: Some("Jazz".into()),
+            title: Some("Live".into()),
+            artist: Some("Aster".into()),
+            disc: Some(disc.into()),
+        };
+        let row = LibraryPresetNode {
+            key: LibraryPresetKey::Track {
+                category: Some("Jazz".into()),
+                title: Some("Live".into()),
+                artist: Some("Aster".into()),
+                disc: Some("2".into()),
+                track: ddb_plugin_api::TrackKey {
+                    uri: "/synthetic/exact.flac".into(),
+                    stream: None,
+                    range: Default::default(),
+                },
+            },
+            title: "Track".into(),
+            track_count: 1,
+            expandable: false,
+        };
+        assert!(child_of(Some(&album("2")), &row));
+        assert!(!child_of(Some(&album("1")), &row));
+        assert!(!child_of(None, &row));
+    }
+
+    #[test]
+    fn library_preset_gtk_queries_only_expanded_branches_and_selects_a_fresh_revision() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Mutex,
+            },
+            time::{Duration, Instant},
+        };
+
+        if std::env::var("DDB_TEST_LIBRARY_PRESET_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        type Query = (
+            LibraryViewPreset,
+            String,
+            Option<LibraryPresetKey>,
+            Option<u64>,
+        );
+        #[derive(Default)]
+        struct Probe {
+            artists_child_started: AtomicBool,
+            release_artists: AtomicBool,
+            queries: Mutex<Vec<Query>>,
+            selected: Mutex<Vec<LibrarySelection>>,
+            saved: Mutex<Vec<LibraryViewPreset>>,
+        }
+        impl FileControl for Probe {
+            fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
+                match request {
+                    FileRequest::LibraryPresetViewLoad => {
+                        Ok(FileReply::LibraryPresetView(LibraryViewPreset::Artists))
+                    }
+                    FileRequest::LibraryPresetViewSave(mode) => {
+                        self.saved.lock().unwrap().push(mode);
+                        Ok(FileReply::LibraryPresetView(mode))
+                    }
+                    FileRequest::LibraryGroups { .. } => {
+                        Ok(FileReply::LibraryGroups(crate::files::LibraryPage {
+                            revision: 70,
+                            groups: Vec::new(),
+                        }))
+                    }
+                    FileRequest::LibraryRevision => Ok(FileReply::LibraryRevision(
+                        if self.saved.lock().unwrap().is_empty() {
+                            71
+                        } else {
+                            72
+                        },
+                    )),
+                    FileRequest::LibraryPresetChildren {
+                        view,
+                        filter,
+                        parent,
+                        revision,
+                        offset,
+                    } => {
+                        assert_eq!(offset, 0);
+                        self.queries
+                            .lock()
+                            .unwrap()
+                            .push((view, filter, parent.clone(), revision));
+                        let artists = view == LibraryViewPreset::Artists;
+                        let category: Option<String> =
+                            Some(if artists { "Aster" } else { "Jazz" }.into());
+                        let revision = if artists { 71 } else { 72 };
+                        let key = match parent {
+                            None => LibraryPresetKey::Category(category.clone()),
+                            Some(LibraryPresetKey::Category(_)) if artists => {
+                                self.artists_child_started.store(true, Ordering::Release);
+                                let end = Instant::now() + Duration::from_secs(6);
+                                while !self.release_artists.load(Ordering::Acquire) {
+                                    if Instant::now() > end {
+                                        return Err("fixture timed out".into());
+                                    }
+                                    std::thread::sleep(Duration::from_millis(3));
+                                }
+                                LibraryPresetKey::Album {
+                                    category,
+                                    artist: Some("Aster".into()),
+                                    title: Some("Before switch".into()),
+                                    disc: Some("2".into()),
+                                }
+                            }
+                            _ => return Err("unexpected branch".into()),
+                        };
+                        let title = if artists { "Aster" } else { "Jazz" };
+                        Ok(FileReply::LibraryPresetChildren {
+                            revision,
+                            nodes: vec![LibraryPresetNode {
+                                key,
+                                title: title.into(),
+                                track_count: 2,
+                                expandable: true,
+                            }],
+                        })
+                    }
+                    FileRequest::LibrarySelect {
+                        selection,
+                        play: false,
+                    } => {
+                        self.selected.lock().unwrap().push(selection);
+                        Ok(FileReply::Done)
+                    }
+                    _ => Err("unexpected request".into()),
+                }
+            }
+        }
+        let probe = Arc::new(Probe::default());
+        let window = gtk::ApplicationWindow::builder()
+            .default_width(460)
+            .default_height(460)
+            .build();
+        let surface = panel(&window, probe.clone(), false);
+        window.set_child(Some(&surface));
+        window.present();
+        let search = surface
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::SearchEntry>()
+            .unwrap();
+        let picker = search
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::DropDown>()
+            .unwrap();
+        let scrolled = surface
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let results = || {
+            let view = scrolled.child().and_downcast::<gtk::ListView>()?;
+            let selection = view.model().and_downcast::<gtk::SingleSelection>()?;
+            let tree = selection.model().and_downcast::<gtk::TreeListModel>()?;
+            Some((selection, tree))
+        };
+        fn settle(mut ready: impl FnMut() -> bool) {
+            let context = glib::MainContext::default();
+            let end = Instant::now() + Duration::from_secs(8);
+            while !ready() {
+                for _ in 0..32 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
+                }
+                assert!(Instant::now() < end, "library view did not settle");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        settle(|| picker.selected() == 1 && results().is_some_and(|(_, tree)| tree.n_items() == 1));
+        assert!(!probe.artists_child_started.load(Ordering::Acquire));
+        let (_, artists) = results().unwrap();
+        artists.row(0).unwrap().set_expanded(true);
+        settle(|| probe.artists_child_started.load(Ordering::Acquire));
+        assert!(probe
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(
+                |(view, _, parent, revision)| *view == LibraryViewPreset::Artists
+                    && parent.is_some()
+                    && *revision == Some(71)
+            ));
+
+        search.set_text("live");
+        picker.set_selected(2);
+        probe.release_artists.store(true, Ordering::Release);
+        settle(|| {
+            probe.saved.lock().unwrap().contains(&LibraryViewPreset::Genres)
+                && results().is_some_and(|(_, tree)| {
+                    tree.row(0).and_then(|row| row.item().and_downcast::<glib::BoxedAnyObject>())
+                        .is_some_and(|item| matches!(&*item.borrow::<PresetRow>(), PresetRow::Node(node, _) if node.title == "Jazz"))
+                })
+        });
+        assert_eq!(search.text(), "live");
+        // Let SearchEntry's delayed search-changed publish the current filter
+        // again before choosing a fresh row, not the superseded model.
+        let after_search = Instant::now() + Duration::from_millis(350);
+        settle(|| {
+            Instant::now() >= after_search && results().is_some_and(|(_, tree)| {
+            tree.row(0).and_then(|row| row.item().and_downcast::<glib::BoxedAnyObject>())
+                .is_some_and(|item| matches!(&*item.borrow::<PresetRow>(), PresetRow::Node(node, _) if node.title == "Jazz"))
+        })
+        });
+        let (selection, genres) = results().unwrap();
+        assert_eq!(genres.n_items(), 1);
+        selection.set_selected(0);
+        settle(|| !probe.selected.lock().unwrap().is_empty());
+        let selections = probe.selected.lock().unwrap();
+        assert_eq!(selections[0].revision, 72);
+        assert_eq!(selections[0].filter, "live");
+        assert_eq!(
+            selections[0].key,
+            LibraryGroupKey::Preset {
+                view: LibraryViewPreset::Genres,
+                node: LibraryPresetKey::Category(Some("Jazz".into())),
+            }
+        );
+        window.close();
     }
 }
