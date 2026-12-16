@@ -602,7 +602,7 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
         return Err(error("no input files"));
     }
     if !enqueue && paths.len() == 1 && playlist(Path::new(&paths[0])) {
-        player.open_playlist(Path::new(&paths[0]))?;
+        files::open_playlist(player, Path::new(&paths[0]))?;
         player.apply(Command::Play)?;
         return Ok(());
     }

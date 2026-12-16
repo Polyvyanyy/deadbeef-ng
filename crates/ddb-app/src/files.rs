@@ -3,7 +3,11 @@ use ddb_core::{
     config::Preferences, cue_preferences::CueImportPreferences, Control, ImportOptions, Player,
 };
 use ddb_plugin_api::Track;
-use std::{io, path::PathBuf, sync::OnceLock};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 static CUE_PREFERENCES: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -31,6 +35,14 @@ pub(crate) fn incoming_policy() -> io::Result<crate::incoming::Settings> {
     } else {
         Ok(crate::incoming::Settings::default())
     }
+}
+
+pub(crate) fn open_playlist(player: &Player, path: &Path) -> io::Result<()> {
+    #[cfg(all(feature = "gtk4", target_os = "linux"))]
+    player.open_playlist_with_metadata(path, crate::metadata_reload::hydrate_playlist_metadata)?;
+    #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
+    player.open_playlist(path)?;
+    Ok(())
 }
 
 pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
@@ -875,7 +887,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     });
                 }
                 FileRequest::OpenPlaylist(path) => {
-                    p.open_playlist(&path)?;
+                    open_playlist(p, &path)?;
                 }
                 FileRequest::PlaylistPickerFolder => {
                     return Ok(FileReply::PlaylistPickerFolder(
