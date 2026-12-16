@@ -986,7 +986,12 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         if let (Some(control), Some(prepared)) =
                             (&self.notification_control, notification)
                         {
-                            control.publish_after_save(prepared);
+                            control.publish_after_save(prepared, || {
+                                let head = p.snapshot().playhead;
+                                (head.entry.is_some()
+                                    && head.status != ddb_core::PlaybackStatus::Stopped)
+                                    .then_some(head.epoch)
+                            });
                         }
                     }
                     p.set_stop_after_policy(stop_after);
