@@ -477,7 +477,7 @@ mod tests {
 
         let state = player.snapshot();
         assert!(checked_selection(&state, &target).is_ok());
-        let mut state = player.snapshot();
+        let mut state = (*player.snapshot()).clone();
         state.active = None;
         assert!(checked_selection(&state, &target).is_err());
         let mut stale = target.clone();
