@@ -829,7 +829,9 @@ mod tests {
         let (window, _, details, progress) = start(83, Answer::Failure);
         await_event(Box::new(|| details.is_visible()));
         assert_eq!(recv.try_recv().unwrap().0, EntryId(83));
-        assert!(details.label().contains("fixture decoder refused the source"));
+        assert!(details
+            .label()
+            .contains("fixture decoder refused the source"));
         assert!(!progress.is_visible());
         window.close();
 

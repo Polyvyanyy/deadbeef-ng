@@ -213,7 +213,9 @@ pub fn run_with_desktop_settings(
         let events = player.subscribe(64);
         let mut version = None;
         let mut previous_tabs = Vec::new();
-        let mut playing_tab = appearance.tab_palette.has_playing_color()
+        let mut playing_tab = appearance
+            .tab_palette
+            .has_playing_color()
             .then(appearance::tabs_palette::PlayingTab::default);
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let Some(window) = weak_window.upgrade() else {

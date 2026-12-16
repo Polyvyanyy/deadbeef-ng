@@ -85,7 +85,8 @@ impl Default for WavPresetBook {
 impl WavPresetBook {
     /// The built-in default first, followed by custom entries in saved order.
     pub fn entries(&self) -> impl Iterator<Item = WavPresetEntry<'_>> + '_ {
-        std::iter::once::<WavPresetEntry<'_>>(STOCK).chain(self.custom.iter().map(UserPreset::entry))
+        std::iter::once::<WavPresetEntry<'_>>(STOCK)
+            .chain(self.custom.iter().map(UserPreset::entry))
     }
 
     /// Unknown identities are not interchangeable with the built-in default.

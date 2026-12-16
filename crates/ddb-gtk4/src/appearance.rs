@@ -11,14 +11,17 @@ pub(crate) mod palette;
 pub(crate) mod playlist_detail;
 #[path = "appearance_tabs.rs"]
 pub(crate) mod tabs_palette;
-use playlist_detail::{attach_playlist_detail, PlaylistDetailEditor};
-use tabs_palette::{attach_tab_palette, TabPaletteEditor};
 use palette::{
     attach_bars, BarsSurface, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
     PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette,
     SelectionColors, SelectionPaletteError, VisualizationColor, VisualizationPalette,
 };
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use playlist_detail::{attach_playlist_detail, PlaylistDetailEditor};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use tabs_palette::{attach_tab_palette, TabPaletteEditor};
 
 const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Compact,
@@ -41,8 +44,10 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
     attach_bars(root, settings.bar_palette, BarsSurface::Transport);
     attach_tab_palette(root, settings.tab_palette);
     attach_playlist_detail(root, settings.playlist_detail_palette);
-    if matches!(settings.selection_palette, PlaylistSelectionPalette::Custom(_))
-        || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
+    if matches!(
+        settings.selection_palette,
+        PlaylistSelectionPalette::Custom(_)
+    ) || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
     {
         let scope = PlaylistPaletteScope::new(root);
         scope.apply(settings.selection_palette, settings.row_palette);
@@ -152,12 +157,12 @@ impl AppearancePage {
             self.bars_palette.invalid_saved.set(false);
             self.bars_palette.warning.set_visible(false);
         }
-        self.playlist_detail.acknowledge(saved.playlist_detail_palette);
+        self.playlist_detail
+            .acknowledge(saved.playlist_detail_palette);
         self.visualization.acknowledge(saved.visualization_palette);
         self.tab_palette.acknowledge(saved.tab_palette);
     }
 }
-
 
 fn color_picker(title: &str, initial: PaletteColor) -> gtk::ColorDialogButton {
     let dialog = gtk::ColorDialog::new();
@@ -268,7 +273,6 @@ impl SelectionPaletteEditor {
     }
 }
 
-
 struct RowsPaletteEditor {
     widget: gtk::Box,
     custom: gtk::CheckButton,
@@ -324,7 +328,10 @@ impl RowsPaletteEditor {
         let use_playing = gtk::CheckButton::with_label("Use a different current-track text color");
         use_playing.set_active(playing.is_some());
         playing_color.set_sensitive(playing.is_some());
-        let grid = gtk::Grid::builder().column_spacing(16).row_spacing(8).build();
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
         for (row, text, button) in [
             (0, "Even track row background", &even),
             (1, "Odd track row background", &odd),
@@ -390,9 +397,18 @@ impl RowsPaletteEditor {
             });
         }
         let read = |picker: &gtk::ColorDialogButton| PaletteColor::from_gdk(&picker.rgba());
-        let playing = self.use_playing.is_active().then(|| read(&self.playing)).transpose()?;
-        PlaylistRowColors::new(read(&self.even)?, read(&self.odd)?, read(&self.foreground)?, playing)
-            .map(PlaylistRowsPalette::Custom)
+        let playing = self
+            .use_playing
+            .is_active()
+            .then(|| read(&self.playing))
+            .transpose()?;
+        PlaylistRowColors::new(
+            read(&self.even)?,
+            read(&self.odd)?,
+            read(&self.foreground)?,
+            playing,
+        )
+        .map(PlaylistRowsPalette::Custom)
     }
 }
 
@@ -417,7 +433,9 @@ impl BarsPaletteEditor {
         widget.append(&controls);
 
         let invalid_saved = Rc::new(Cell::new(saved == PlaybackBarsPalette::InvalidSaved));
-        let warning = note("Saved bar colors are invalid. Use GTK theme to clear them, or choose a new pair.");
+        let warning = note(
+            "Saved bar colors are invalid. Use GTK theme to clear them, or choose a new pair.",
+        );
         warning.remove_css_class("dim-label");
         warning.add_css_class("warning");
         warning.set_visible(invalid_saved.get());
@@ -428,13 +446,14 @@ impl BarsPaletteEditor {
                 PaletteColor::rgb(95, 217, 172),
                 PaletteColor::rgb(28, 42, 52),
             ),
-            PlaybackBarsPalette::Custom(colors) => {
-                (true, colors.foreground(), colors.background())
-            }
+            PlaybackBarsPalette::Custom(colors) => (true, colors.foreground(), colors.background()),
         };
         let foreground = color_picker("Bar fill color", foreground);
         let background = color_picker("Unfilled bar track color", background);
-        let choices = gtk::Grid::builder().column_spacing(16).row_spacing(8).build();
+        let choices = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
         for (row, text, button) in [
             (0, "Bar fill color", &foreground),
             (1, "Unfilled bar track color", &background),
@@ -468,7 +487,14 @@ impl BarsPaletteEditor {
         widget.append(&note(
             "Save and restart to apply. These colors affect the seekbar, volume track, and graphic equalizer gain tracks. Knobs and focus outlines still follow the GTK theme.",
         ));
-        Self { widget, custom, foreground, background, invalid_saved, warning }
+        Self {
+            widget,
+            custom,
+            foreground,
+            background,
+            invalid_saved,
+            warning,
+        }
     }
 
     fn value(&self) -> Result<PlaybackBarsPalette, SelectionPaletteError> {
@@ -498,26 +524,37 @@ impl VisualizationPaletteEditor {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
         widget.append(&heading("Visualization colors"));
         let base = VisualizationChoice::new(
-            &widget, "Visualization base color", "Use a custom base color",
+            &widget,
+            "Visualization base color",
+            "Use a custom base color",
             "Saved base color is invalid. Use the default base or choose a new color.",
-            saved.base, crate::live_visual::DEFAULT_TRACE_COLOR,
+            saved.base,
+            crate::live_visual::DEFAULT_TRACE_COLOR,
         );
         let background = VisualizationChoice::new(
-            &widget, "Visualization background", "Use a custom background",
+            &widget,
+            "Visualization background",
+            "Use a custom background",
             "Saved background is invalid. Use the default background or choose a new color.",
-            saved.background, crate::live_visual::DEFAULT_CHART_BACKGROUND,
+            saved.background,
+            crate::live_visual::DEFAULT_CHART_BACKGROUND,
         );
         widget.append(&note(
             "Save and restart to apply. The base colors the main traces. The background also applies to the rolling spectrogram; its heat colors and the level meters do not change. If needed, the automatic color adjusts to keep a single custom color legible.",
         ));
-        Self { widget, base, background }
+        Self {
+            widget,
+            base,
+            background,
+        }
     }
 
     fn value(&self) -> Result<VisualizationPalette, SelectionPaletteError> {
         VisualizationPalette {
             base: self.base.value()?,
             background: self.background.value()?,
-        }.validate()
+        }
+        .validate()
     }
 
     fn acknowledge(&self, saved: VisualizationPalette) {
@@ -581,7 +618,12 @@ impl VisualizationChoice {
                 warning.set_visible(false);
             }
         });
-        Self { custom, picker, invalid_saved, warning }
+        Self {
+            custom,
+            picker,
+            invalid_saved,
+            warning,
+        }
     }
 
     fn value(&self) -> Result<VisualizationColor, SelectionPaletteError> {
@@ -642,13 +684,25 @@ mod tests {
         assert_eq!(invalid.value(), Ok(PlaybackBarsPalette::InvalidSaved));
         assert!(invalid.warning.is_visible());
         invalid.custom.set_active(true);
-        assert!(matches!(invalid.value(), Ok(PlaybackBarsPalette::Custom(_))));
+        assert!(matches!(
+            invalid.value(),
+            Ok(PlaybackBarsPalette::Custom(_))
+        ));
         invalid.background.set_rgba(&invalid.foreground.rgba());
         assert_eq!(invalid.value(), Err(SelectionPaletteError::LowContrastBars));
         invalid.custom.set_active(false);
         assert_eq!(invalid.value(), Ok(PlaybackBarsPalette::InvalidSaved));
-        let controls = invalid.widget.first_child().unwrap().next_sibling().unwrap();
-        let reset = controls.last_child().unwrap().downcast::<gtk::Button>().unwrap();
+        let controls = invalid
+            .widget
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap();
+        let reset = controls
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
         assert_eq!(reset.label().as_deref(), Some("Use GTK theme"));
         reset.emit_clicked();
         assert_eq!(invalid.value(), Ok(PlaybackBarsPalette::ThemeDefault));
@@ -662,9 +716,7 @@ mod tests {
                     controls.add_css_class("ddb-transport");
                     [Some(SEEK_BAR_CLASS), Some(VOLUME_BAR_CLASS), None]
                 }
-                BarsSurface::GraphicEqualizer => {
-                    [Some(EQ_BAR_CLASS), None, Some(VOLUME_BAR_CLASS)]
-                }
+                BarsSurface::GraphicEqualizer => [Some(EQ_BAR_CLASS), None, Some(VOLUME_BAR_CLASS)],
             };
             let scales = labels.map(|class| {
                 let orientation = if class == Some(EQ_BAR_CLASS) {
@@ -684,10 +736,13 @@ mod tests {
             });
             root.append(&controls);
             match surface {
-                BarsSurface::Transport => decorate(&root, AppearanceSettings {
-                    bar_palette: palette,
-                    ..Default::default()
-                }),
+                BarsSurface::Transport => decorate(
+                    &root,
+                    AppearanceSettings {
+                        bar_palette: palette,
+                        ..Default::default()
+                    },
+                ),
                 BarsSurface::GraphicEqualizer => attach_bars(&root, palette, surface),
             }
             let window = gtk::Window::builder().child(&root).build();
@@ -697,9 +752,12 @@ mod tests {
 
         let (player, transport) = window_for(BarsSurface::Transport, saved);
         let (eq, eq_scales) = window_for(BarsSurface::GraphicEqualizer, saved);
-        let (theme, theme_scales) = window_for(BarsSurface::Transport, PlaybackBarsPalette::ThemeDefault);
-        let (invalid_theme, invalid_scales) =
-            window_for(BarsSurface::GraphicEqualizer, PlaybackBarsPalette::InvalidSaved);
+        let (theme, theme_scales) =
+            window_for(BarsSurface::Transport, PlaybackBarsPalette::ThemeDefault);
+        let (invalid_theme, invalid_scales) = window_for(
+            BarsSurface::GraphicEqualizer,
+            PlaybackBarsPalette::InvalidSaved,
+        );
 
         let rendered = |window: &gtk::Window, scale: &gtk::Scale| -> Option<[bool; 2]> {
             let renderer = window.renderer()?;
@@ -718,7 +776,10 @@ mod tests {
             let (bytes, stride) = downloader.download_bytes();
             let width = usize::try_from(image.width()).ok()?.checked_mul(4)?;
             let mut colors = [false; 2];
-            for pixel in bytes.chunks_exact(stride).flat_map(|row| row[..width].chunks_exact(4)) {
+            for pixel in bytes
+                .chunks_exact(stride)
+                .flat_map(|row| row[..width].chunks_exact(4))
+            {
                 colors[0] |= pixel == [0x20, 0xe9, 0x80, 0xff];
                 colors[1] |= pixel == [0x2c, 0x07, 0x51, 0xff];
             }
@@ -730,12 +791,14 @@ mod tests {
         let inspect = |window, scales: &[gtk::Scale; 3]| {
             [0, 1, 2].map(|index| rendered(window, &scales[index]))
         };
-        let all = || [
-            inspect(&player, &transport),
-            inspect(&eq, &eq_scales),
-            inspect(&theme, &theme_scales),
-            inspect(&invalid_theme, &invalid_scales),
-        ];
+        let all = || {
+            [
+                inspect(&player, &transport),
+                inspect(&eq, &eq_scales),
+                inspect(&theme, &theme_scales),
+                inspect(&invalid_theme, &invalid_scales),
+            ]
+        };
         let pass = Some([true, true]);
         let theme_only = Some([false, false]);
         let expected = [
@@ -750,7 +813,10 @@ mod tests {
             if actual == expected {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "bar bitmap colors: {actual:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bar bitmap colors: {actual:?}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         for window in [player, eq, theme, invalid_theme] {
@@ -852,13 +918,25 @@ mod tests {
         assert_eq!(invalid.value(), Ok(PlaylistSelectionPalette::InvalidSaved));
         assert!(invalid.warning.is_visible());
         invalid.custom.set_active(true);
-        assert!(matches!(invalid.value(), Ok(PlaylistSelectionPalette::Custom(_))));
+        assert!(matches!(
+            invalid.value(),
+            Ok(PlaylistSelectionPalette::Custom(_))
+        ));
         invalid.custom.set_active(false);
         assert_eq!(invalid.value(), Ok(PlaylistSelectionPalette::InvalidSaved));
         // Click the real explicit reset route, which is distinct from
         // merely opening Preferences and saving other settings.
-        let controls = invalid.widget.first_child().unwrap().next_sibling().unwrap();
-        let reset = controls.last_child().unwrap().downcast::<gtk::Button>().unwrap();
+        let controls = invalid
+            .widget
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap();
+        let reset = controls
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
         assert_eq!(reset.label().as_deref(), Some("Use GTK theme"));
         reset.emit_clicked();
         assert_eq!(invalid.value(), Ok(PlaylistSelectionPalette::ThemeDefault));
@@ -873,8 +951,7 @@ mod tests {
         window.set_child(Some(&outer));
         crate::chrome::style(&window);
 
-        let styled_pair =
-            PlaylistSelectionPalette::parse_pair("#ffe040", "#182a4d").unwrap();
+        let styled_pair = PlaylistSelectionPalette::parse_pair("#ffe040", "#182a4d").unwrap();
         let make_panel = |selection_palette, row_palette| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             root.set_hexpand(true);
@@ -919,9 +996,15 @@ mod tests {
                 None,
                 None,
                 None,
-                AppearanceSettings { selection_palette, row_palette, ..Default::default() }.into(),
+                AppearanceSettings {
+                    selection_palette,
+                    row_palette,
+                    ..Default::default()
+                }
+                .into(),
                 |_| {},
-            ).unwrap();
+            )
+            .unwrap();
             root.append(&pane.widget);
             outer.append(&root);
             (root, pane, source)
@@ -933,8 +1016,7 @@ mod tests {
         );
         let (rows, rows_pane, rows_source) = make_panel(
             PlaylistSelectionPalette::ThemeDefault,
-            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35")
-                .unwrap(),
+            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35").unwrap(),
         );
         window.present();
 
@@ -957,7 +1039,13 @@ mod tests {
         let ctx = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
         let (selected, unselected, themed_selected, normal, current) = loop {
-            if let (Some(selected), Some(unselected), Some(themed_selected), Some(normal), Some(current)) = (
+            if let (
+                Some(selected),
+                Some(unselected),
+                Some(themed_selected),
+                Some(normal),
+                Some(current),
+            ) = (
                 title(custom.upcast_ref(), "Alpha"),
                 title(custom.upcast_ref(), "Beta"),
                 title(themed.upcast_ref(), "Alpha"),
@@ -967,7 +1055,10 @@ mod tests {
                 break (selected, unselected, themed_selected, normal, current);
             }
             ctx.iteration(false);
-            assert!(std::time::Instant::now() < deadline, "test titles did not map");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test titles did not map"
+            );
             std::thread::sleep(std::time::Duration::from_millis(4));
         };
 

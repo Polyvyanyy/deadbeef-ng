@@ -41,8 +41,12 @@ impl PaletteColor {
         }
         let mut rgba = [u8::MAX; 4];
         for (output, pair) in rgba.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-            let high = (pair[0] as char).to_digit(16).ok_or(SelectionPaletteError::BadColor)?;
-            let low = (pair[1] as char).to_digit(16).ok_or(SelectionPaletteError::BadColor)?;
+            let high = (pair[0] as char)
+                .to_digit(16)
+                .ok_or(SelectionPaletteError::BadColor)?;
+            let low = (pair[1] as char)
+                .to_digit(16)
+                .ok_or(SelectionPaletteError::BadColor)?;
             *output = (high * 16 + low) as u8;
         }
         Ok(Some(Self(rgba)))
@@ -60,7 +64,9 @@ impl PaletteColor {
             if !part.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(SelectionPaletteError::BadColor);
             }
-            let raw = part.parse::<u16>().map_err(|_| SelectionPaletteError::BadColor)?;
+            let raw = part
+                .parse::<u16>()
+                .map_err(|_| SelectionPaletteError::BadColor)?;
             *output = ((u32::from(raw) + 128) / 257) as u8;
         }
         if parts.next().is_some() {
@@ -86,8 +92,13 @@ impl PaletteColor {
     pub(crate) fn blend_eighths(self, toward: Self, step: u8) -> Self {
         let step = u16::from(step.min(8));
         let [r, g, b, _] = self.0;
-        let shade = |from, to| ((u16::from(from) * (8 - step) + u16::from(to) * step + 4) / 8) as u8;
-        Self::rgb(shade(r, toward.0[0]), shade(g, toward.0[1]), shade(b, toward.0[2]))
+        let shade =
+            |from, to| ((u16::from(from) * (8 - step) + u16::from(to) * step + 4) / 8) as u8;
+        Self::rgb(
+            shade(r, toward.0[0]),
+            shade(g, toward.0[1]),
+            shade(b, toward.0[2]),
+        )
     }
 
     pub(crate) fn gdk(self) -> gdk::RGBA {
@@ -97,10 +108,15 @@ impl PaletteColor {
 
     pub(crate) fn from_gdk(color: &gdk::RGBA) -> Result<Self, SelectionPaletteError> {
         let channels = [color.red(), color.green(), color.blue(), color.alpha()];
-        if channels.iter().any(|channel| !(0.0..=1.0).contains(channel)) {
+        if channels
+            .iter()
+            .any(|channel| !(0.0..=1.0).contains(channel))
+        {
             return Err(SelectionPaletteError::BadColor);
         }
-        Ok(Self(channels.map(|channel| (channel * 255.0).round() as u8)))
+        Ok(Self(
+            channels.map(|channel| (channel * 255.0).round() as u8),
+        ))
     }
 
     fn luminance(self) -> f64 {
@@ -328,7 +344,10 @@ impl PlaybackBarColors {
         if contrast_ratio(foreground, background) < 3.0 {
             return Err(SelectionPaletteError::LowContrastBars);
         }
-        Ok(Self { foreground, background })
+        Ok(Self {
+            foreground,
+            background,
+        })
     }
 
     pub const fn foreground(self) -> PaletteColor {
@@ -415,7 +434,11 @@ impl VisualizationPalette {
 
     pub fn validate(self) -> Result<Self, SelectionPaletteError> {
         let (base, background) = (self.base.custom(), self.background.custom());
-        if base.into_iter().chain(background).any(|color| color.0[3] != u8::MAX) {
+        if base
+            .into_iter()
+            .chain(background)
+            .any(|color| color.0[3] != u8::MAX)
+        {
             return Err(SelectionPaletteError::TransparentVisualization);
         }
         if let (Some(base), Some(background)) = (base, background) {
@@ -447,10 +470,18 @@ fn bars_stylesheet(scope: u64, palette: PlaybackBarsPalette, surface: BarsSurfac
     let mut rules = String::new();
     if let BarsSurface::Transport = surface {
         for class in [SEEK_BAR_CLASS, VOLUME_BAR_CLASS] {
-            rules.push_str(&bar_rule(&format!(".{root} .ddb-transport scale.{class}"), &foreground, &background));
+            rules.push_str(&bar_rule(
+                &format!(".{root} .ddb-transport scale.{class}"),
+                &foreground,
+                &background,
+            ));
         }
     } else {
-        rules.push_str(&bar_rule(&format!(".{root} scale.{EQ_BAR_CLASS}"), &foreground, &background));
+        rules.push_str(&bar_rule(
+            &format!(".{root} scale.{EQ_BAR_CLASS}"),
+            &foreground,
+            &background,
+        ));
     }
     rules
 }
@@ -559,11 +590,7 @@ impl PlaylistPaletteScope {
         }
     }
 
-    pub(crate) fn apply(
-        &self,
-        selection: PlaylistSelectionPalette,
-        rows: PlaylistRowsPalette,
-    ) {
+    pub(crate) fn apply(&self, selection: PlaylistSelectionPalette, rows: PlaylistRowsPalette) {
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -595,7 +622,9 @@ mod tests {
     #[test]
     fn selected_colors_decode_only_bounded_literal_channels() {
         assert_eq!(PaletteColor::parse_optional("  "), Ok(None));
-        let parsed = PaletteColor::parse_optional(" #0a20FF80 ").unwrap().unwrap();
+        let parsed = PaletteColor::parse_optional(" #0a20FF80 ")
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed.canonical_hex(), "#0a20ff80");
         for invalid in [
             "red",
@@ -630,10 +659,17 @@ mod tests {
         );
         for (text, background, why) in [
             ("", "#ffffff", SelectionPaletteError::IncompletePair),
-            ("#00000088", "#ffffff", SelectionPaletteError::TransparentPair),
+            (
+                "#00000088",
+                "#ffffff",
+                SelectionPaletteError::TransparentPair,
+            ),
             ("#aaaaaa", "#ffffff", SelectionPaletteError::LowContrast),
         ] {
-            assert_eq!(PlaylistSelectionPalette::parse_pair(text, background), Err(why));
+            assert_eq!(
+                PlaylistSelectionPalette::parse_pair(text, background),
+                Err(why)
+            );
         }
     }
 
@@ -643,7 +679,9 @@ mod tests {
         let css = stylesheet(7, palette);
         let scoped = ".ddb-playlist-palette-7 .ddb-playlist row:selected:not(:disabled)";
         assert!(css.lines().all(|line| line.starts_with(scoped)));
-        assert!(css.contains(&format!("{scoped} .ddb-track-cells label {{ color: #ffffff; }}")));
+        assert!(css.contains(&format!(
+            "{scoped} .ddb-track-cells label {{ color: #ffffff; }}"
+        )));
         assert!(css.contains("background-color: #182a4d"));
         assert_ne!(css, stylesheet(8, palette));
         assert!(stylesheet(7, PlaylistSelectionPalette::ThemeDefault).is_empty());
@@ -656,47 +694,82 @@ mod tests {
         let background = PaletteColor::rgb(28, 8, 54);
         assert_eq!(
             VisualizationPalette::parse_saved("#f5d64a", ""),
-            VisualizationPalette { base: Custom(base), background: ThemeDefault }
+            VisualizationPalette {
+                base: Custom(base),
+                background: ThemeDefault
+            }
         );
         assert_eq!(
             VisualizationPalette::parse_saved("", "#1c0836"),
-            VisualizationPalette { base: ThemeDefault, background: Custom(background) }
+            VisualizationPalette {
+                base: ThemeDefault,
+                background: Custom(background)
+            }
         );
         assert_eq!(
             VisualizationPalette::parse_saved("#f5d64a", "#1c083699"),
-            VisualizationPalette { base: Custom(base), background: InvalidSaved }
+            VisualizationPalette {
+                base: Custom(base),
+                background: InvalidSaved
+            }
         );
         assert_eq!(
             VisualizationPalette::parse_saved("darkorange", "#1c0836"),
-            VisualizationPalette { base: InvalidSaved, background: Custom(background) }
+            VisualizationPalette {
+                base: InvalidSaved,
+                background: Custom(background)
+            }
         );
         assert_eq!(
             VisualizationPalette::parse_saved("#1c0836", "#1b0836"),
-            VisualizationPalette { base: InvalidSaved, background: InvalidSaved }
+            VisualizationPalette {
+                base: InvalidSaved,
+                background: InvalidSaved
+            }
         );
         assert_eq!(
-            VisualizationPalette { base: Custom(background), background: Custom(background) }.validate(),
+            VisualizationPalette {
+                base: Custom(background),
+                background: Custom(background)
+            }
+            .validate(),
             Err(SelectionPaletteError::LowContrastVisualization)
         );
     }
 
     #[test]
     fn bars_require_a_readable_opaque_pair_in_either_direction() {
-        assert_eq!(PlaybackBarsPalette::parse_pair("", ""), Ok(PlaybackBarsPalette::ThemeDefault));
+        assert_eq!(
+            PlaybackBarsPalette::parse_pair("", ""),
+            Ok(PlaybackBarsPalette::ThemeDefault)
+        );
         for (foreground, background, problem) in [
             ("", "#ffff00", SelectionPaletteError::IncompleteBars),
-            ("#000000cc", "#ffffff", SelectionPaletteError::TransparentBars),
+            (
+                "#000000cc",
+                "#ffffff",
+                SelectionPaletteError::TransparentBars,
+            ),
             ("#ffffff", "#aaaaaa", SelectionPaletteError::LowContrastBars),
             ("#aaaaaa", "#ffffff", SelectionPaletteError::LowContrastBars),
             ("#000000} scale", "#ffffff", SelectionPaletteError::BadColor),
         ] {
-            assert_eq!(PlaybackBarsPalette::parse_pair(foreground, background), Err(problem));
+            assert_eq!(
+                PlaybackBarsPalette::parse_pair(foreground, background),
+                Err(problem)
+            );
         }
         // This is a valid nontext pair in both directions, even though it
         // would fail the more stringent selected-row 4.5:1 text requirement.
         for (foreground, background) in [("#ffffff", "#888888"), ("#888888", "#ffffff")] {
-            assert!(matches!(PlaybackBarsPalette::parse_pair(foreground, background), Ok(PlaybackBarsPalette::Custom(_))));
-            assert_eq!(PlaylistSelectionPalette::parse_pair(foreground, background), Err(SelectionPaletteError::LowContrast));
+            assert!(matches!(
+                PlaybackBarsPalette::parse_pair(foreground, background),
+                Ok(PlaybackBarsPalette::Custom(_))
+            ));
+            assert_eq!(
+                PlaylistSelectionPalette::parse_pair(foreground, background),
+                Err(SelectionPaletteError::LowContrast)
+            );
         }
     }
 
@@ -705,15 +778,28 @@ mod tests {
         let pair = PlaybackBarsPalette::parse_pair("#20e980", "#2c0751").unwrap();
         let transport = bars_stylesheet(7, pair, BarsSurface::Transport);
         assert_eq!(transport.lines().count(), 4);
-        assert!(transport.lines().all(|line| line.starts_with(".ddb-bars-palette-7 .ddb-transport scale.ddb-transport-")));
-        assert!(transport.contains("scale.ddb-transport-seek:not(:disabled) > trough { background-color: #2c0751;"));
+        assert!(transport.lines().all(
+            |line| line.starts_with(".ddb-bars-palette-7 .ddb-transport scale.ddb-transport-")
+        ));
+        assert!(transport.contains(
+            "scale.ddb-transport-seek:not(:disabled) > trough { background-color: #2c0751;"
+        ));
         assert!(transport.contains("scale.ddb-transport-volume:not(:disabled) > trough > highlight { background-color: #20e980;"));
         assert!(!transport.contains("slider"));
         let eq = bars_stylesheet(8, pair, BarsSurface::GraphicEqualizer);
         assert_eq!(eq.lines().count(), 2);
-        assert!(eq.lines().all(|line| line.starts_with(".ddb-bars-palette-8 scale.ddb-graphic-eq-gain:not(:disabled) > trough")));
-        assert!(bars_stylesheet(7, PlaybackBarsPalette::ThemeDefault, BarsSurface::Transport).is_empty());
-        assert!(bars_stylesheet(8, PlaybackBarsPalette::InvalidSaved, BarsSurface::GraphicEqualizer).is_empty());
+        assert!(eq.lines().all(|line| line
+            .starts_with(".ddb-bars-palette-8 scale.ddb-graphic-eq-gain:not(:disabled) > trough")));
+        assert!(
+            bars_stylesheet(7, PlaybackBarsPalette::ThemeDefault, BarsSurface::Transport)
+                .is_empty()
+        );
+        assert!(bars_stylesheet(
+            8,
+            PlaybackBarsPalette::InvalidSaved,
+            BarsSurface::GraphicEqualizer
+        )
+        .is_empty());
     }
 
     #[test]
@@ -723,10 +809,34 @@ mod tests {
             Ok(PlaylistRowsPalette::ThemeDefault)
         );
         for (even, odd, text, playing, error) in [
-            ("#161616", "", "#ffffff", "", SelectionPaletteError::IncompleteRows),
-            ("#16161688", "#343434", "#ffffff", "", SelectionPaletteError::TransparentRows),
-            ("#161616", "#ffffff", "#ffffff", "", SelectionPaletteError::LowContrastRows),
-            ("#161616", "#343434", "#ffffff", "#444444", SelectionPaletteError::LowContrastRows),
+            (
+                "#161616",
+                "",
+                "#ffffff",
+                "",
+                SelectionPaletteError::IncompleteRows,
+            ),
+            (
+                "#16161688",
+                "#343434",
+                "#ffffff",
+                "",
+                SelectionPaletteError::TransparentRows,
+            ),
+            (
+                "#161616",
+                "#ffffff",
+                "#ffffff",
+                "",
+                SelectionPaletteError::LowContrastRows,
+            ),
+            (
+                "#161616",
+                "#343434",
+                "#ffffff",
+                "#444444",
+                SelectionPaletteError::LowContrastRows,
+            ),
         ] {
             assert_eq!(
                 PlaylistRowsPalette::parse_group(even, odd, text, playing),
@@ -734,17 +844,19 @@ mod tests {
             );
         }
         let colors =
-            PlaylistRowsPalette::parse_group("#161616", "#343434", "#ffffff", "#ffeb35")
-                .unwrap();
+            PlaylistRowsPalette::parse_group("#161616", "#343434", "#ffffff", "#ffeb35").unwrap();
         let prefix = ".ddb-playlist-palette-12 .ddb-playlist row:not(:selected):not(:disabled) .ddb-track-cells";
         let css = normal_rows_stylesheet(12, colors);
         assert!(css.lines().all(|line| line.starts_with(prefix)));
-        assert!(css.contains(&format!("{prefix}.ddb-odd {{ background-color: #343434; }}")));
-        assert!(css.contains(&format!("{prefix}.ddb-current-track label {{ color: #ffeb35; }}")));
+        assert!(css.contains(&format!(
+            "{prefix}.ddb-odd {{ background-color: #343434; }}"
+        )));
+        assert!(css.contains(&format!(
+            "{prefix}.ddb-current-track label {{ color: #ffeb35; }}"
+        )));
         assert!(!css.contains("row:selected"));
         assert!(!css.contains("ddb-playlist-group"));
         assert!(!css.contains("ddb-playlist-header"));
         assert!(normal_rows_stylesheet(12, PlaylistRowsPalette::InvalidSaved).is_empty());
     }
-
 }

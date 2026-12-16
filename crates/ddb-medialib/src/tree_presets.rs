@@ -343,7 +343,10 @@ mod tests {
             .is_empty());
 
         let filtered = library.query_preset(TreePreset::Albums, "BIRCH shared");
-        assert_eq!(filtered.albums(&None, 0, 10).collect::<Vec<_>>(), [albums[2]]);
+        assert_eq!(
+            filtered.albums(&None, 0, 10).collect::<Vec<_>>(),
+            [albums[2]]
+        );
         assert!(filtered.selection(&track_selection).is_empty());
     }
 }

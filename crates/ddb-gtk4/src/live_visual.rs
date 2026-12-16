@@ -358,7 +358,10 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    pub(crate) fn new(control: Arc<dyn LiveVisualControl>, palette: VisualizationPalette) -> Rc<Self> {
+    pub(crate) fn new(
+        control: Arc<dyn LiveVisualControl>,
+        palette: VisualizationPalette,
+    ) -> Rc<Self> {
         Rc::new(Self {
             control,
             paint: VisualPaint::new(palette),
@@ -497,7 +500,13 @@ struct Chart {
 }
 
 impl Chart {
-    fn new(w: i32, h: i32, foreground: gtk::gdk::RGBA, paint: VisualPaint, kind: PanelKind) -> Option<Self> {
+    fn new(
+        w: i32,
+        h: i32,
+        foreground: gtk::gdk::RGBA,
+        paint: VisualPaint,
+        kind: PanelKind,
+    ) -> Option<Self> {
         let chart = Self {
             left: 44.0,
             top: 6.0,
@@ -928,7 +937,11 @@ mod tests {
         pcm.waveform = Some(LiveWaveform {
             first_output_frame: 0,
             frames_per_column: 1,
-            columns: [LiveWaveformColumn { min: -0.8, max: 0.7 }; 6].into(),
+            columns: [LiveWaveformColumn {
+                min: -0.8,
+                max: 0.7,
+            }; 6]
+                .into(),
         });
         let colors = VisualizationPalette::parse_saved("#f5d64a", "#1c0836");
         let theme = gtk::gdk::RGBA::new(0.2, 0.2, 0.2, 1.0);
@@ -956,12 +969,24 @@ mod tests {
             }
             let packed = rgba.to_ne_bytes();
             let pixels = bitmap.data().unwrap();
-            pixels.chunks_exact(4).filter(|pixel| *pixel == packed).count()
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| *pixel == packed)
+                .count()
         };
-        for kind in [PanelKind::Spectrum, PanelKind::Oscilloscope, PanelKind::Vectorscope, PanelKind::Waveform] {
+        for kind in [
+            PanelKind::Spectrum,
+            PanelKind::Oscilloscope,
+            PanelKind::Vectorscope,
+            PanelKind::Waveform,
+        ] {
             assert!(count_rgb(kind, colors, exact_base) > 4, "{kind:?}");
             assert!(count_rgb(kind, colors, exact_background) > 500, "{kind:?}");
-            assert_eq!(count_rgb(kind, VisualizationPalette::default(), exact_base), 0, "{kind:?}");
+            assert_eq!(
+                count_rgb(kind, VisualizationPalette::default(), exact_base),
+                0,
+                "{kind:?}"
+            );
         }
         assert_eq!(count_rgb(PanelKind::Spectrogram, colors, exact_base), 0);
         assert!(count_rgb(PanelKind::Spectrogram, colors, exact_background) > 500);
@@ -978,7 +1003,10 @@ mod tests {
         let background_only = VisualPaint::new(VisualizationPalette::parse_saved("", "#f6eeed"));
         assert_eq!(background_only.background, light);
         assert_eq!(background_only.rolling_background, light);
-        assert!(background_only.traces.iter().all(|&trace| contrast_ratio(trace, light) >= 3.0));
+        assert!(background_only
+            .traces
+            .iter()
+            .all(|&trace| contrast_ratio(trace, light) >= 3.0));
         assert_ne!(background_only.traces[0], background_only.traces[1]);
     }
 

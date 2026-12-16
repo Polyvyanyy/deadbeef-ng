@@ -761,7 +761,8 @@ mod tests {
         let service = Arc::new(Probe::default());
         let parent = gtk::Window::new();
         parent.present();
-        let (window, editor) = Editor::build(&parent, service.clone(), PlaybackBarsPalette::ThemeDefault);
+        let (window, editor) =
+            Editor::build(&parent, service.clone(), PlaybackBarsPalette::ThemeDefault);
         window.present();
         editor.load();
         await_gtk(|| editor.controls.is_sensitive());
