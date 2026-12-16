@@ -338,6 +338,27 @@ impl Player {
                 });
             }
         }
+        // The saved transport row wins when present. Otherwise a stopped
+        // session can reveal its last genuinely played occurrence from
+        // history. Never fall back to a lookalike or an earlier history row.
+        let focus = match session.current {
+            Some((id, _)) => state.entry(EntryId(id)),
+            None => state
+                .recent
+                .back()
+                .and_then(|recent| state.entry_matching(recent.entry.id, &recent.entry.track.key)),
+        };
+        if let Some((id, entry)) = focus {
+            if let Some(tab) = state.tabs.get_mut(&id) {
+                let marks = tab.data.selected.clone();
+                tab.select(marks.iter().copied().chain(std::iter::once(entry.id)));
+                state.active = id;
+                state.startup_focus = Some(SessionFocus {
+                    tab: id,
+                    entry: entry.id,
+                });
+            }
+        }
         state.next_id = highest
             .checked_add(1)
             .ok_or_else(|| bad("invalid session entry identifiers"))?;
@@ -391,6 +412,156 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_focus_restores_the_exact_last_occurrence_without_playback() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        for before_quit in [
+            PlaybackStatus::Playing,
+            PlaybackStatus::Paused,
+            PlaybackStatus::Stopped,
+        ] {
+            let source = Player::new();
+            let played_tab = source.snapshot().active.unwrap();
+            let other_tab = source.create_tab("Last viewed")?;
+            let copy = || ddb_playlist::uri_track("/synthetic/duplicate.flac");
+            source.apply(Command::Insert {
+                tab: played_tab,
+                at: None,
+                tracks: vec![copy(), copy()],
+            })?;
+            source.apply(Command::Insert {
+                tab: other_tab,
+                at: None,
+                tracks: vec![copy()],
+            })?;
+            let before = source.snapshot();
+            let [first, exact] = [before.tabs[0].entries[0].id, before.tabs[0].entries[1].id];
+            let lookalike = before.tabs[1].entries[0].id;
+            source.apply(Command::Select {
+                tab: played_tab,
+                entries: vec![first],
+            })?;
+            source.apply(Command::PlayEntry(exact))?;
+            let epoch = source.snapshot().playhead.epoch;
+            assert!(source.report_ready(epoch, 48_000, Some(96_000), true));
+            assert!(source.report_position(epoch, 12_345));
+            source.enqueue(&[lookalike, exact, first])?;
+            match before_quit {
+                PlaybackStatus::Paused => source.apply(Command::Pause)?,
+                PlaybackStatus::Stopped => source.apply(Command::Stop)?,
+                _ => (),
+            }
+            source.apply(Command::Select {
+                tab: other_tab,
+                entries: vec![lookalike],
+            })?;
+            let quitting = source.snapshot();
+            assert_eq!(quitting.active, Some(other_tab));
+            assert_eq!(quitting.playhead.status, before_quit);
+            source.save_session(&file)?;
+
+            let player = Player::load_session(&file)?;
+            let saved = player.snapshot();
+            let (control, focus) = (
+                &player as &dyn Control,
+                SessionFocus {
+                    tab: played_tab,
+                    entry: exact,
+                },
+            );
+            assert_eq!(control.startup_focus(), Some(focus));
+            assert_eq!(saved.active, Some(played_tab));
+            assert_eq!(saved.tabs[0].selected.as_ref(), &[first, exact]);
+            assert_eq!(saved.tabs[1].selected.as_ref(), &[lookalike]);
+            assert_eq!(saved.queue, quitting.queue);
+            assert_eq!(saved.playhead.status, PlaybackStatus::Stopped);
+            assert!(saved.playhead.entry.is_none() && saved.playing.is_none());
+            assert_eq!(
+                player.recent_history(1)[0]
+                    .available
+                    .as_ref()
+                    .unwrap()
+                    .entry_id,
+                exact
+            );
+
+            // A second clean restart without playback keeps the same row.
+            player.save_session(&file)?;
+            let player = Player::load_session(&file)?;
+            assert_eq!(player.startup_focus(), Some(focus));
+            if before_quit == PlaybackStatus::Stopped {
+                assert!(!player.resume_saved(false)?);
+            } else {
+                assert!(player.resume_saved(true)?);
+                let paused = player.snapshot();
+                assert_eq!(paused.playhead.entry, Some(exact));
+                assert_eq!(paused.playhead.position_frames, 12_345);
+                assert_eq!(paused.playhead.status, PlaybackStatus::Paused);
+                assert_eq!(paused.queue, quitting.queue);
+            }
+            player.apply(Command::Select {
+                tab: other_tab,
+                entries: vec![lookalike],
+            })?;
+            assert!(player.startup_focus().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_startup_focus_does_not_choose_another_occurrence_or_history_row() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.json");
+        let source = Player::new();
+        let tab = source.snapshot().active.unwrap();
+        let other_tab = source.create_tab("Last viewed")?;
+        let copy = || ddb_playlist::uri_track("/synthetic/duplicate.flac");
+        source.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![copy(), copy()],
+        })?;
+        source.apply(Command::Insert {
+            tab: other_tab,
+            at: None,
+            tracks: vec![copy()],
+        })?;
+        let initial = source.snapshot();
+        let [first, exact] = [initial.tabs[0].entries[0].id, initial.tabs[0].entries[1].id];
+        let lookalike = initial.tabs[1].entries[0].id;
+        for target in [first, exact] {
+            source.apply(Command::PlayEntry(target))?;
+            let epoch = source.snapshot().playhead.epoch;
+            assert!(source.report_ready(epoch, 48_000, Some(96_000), true));
+            assert!(source.report_position(epoch, 500));
+        }
+        source.apply(Command::Select {
+            tab: other_tab,
+            entries: vec![lookalike],
+        })?;
+        source.save_session(&file)?;
+        let mut invalid: serde_json::Value = read_json(&file)?;
+        invalid["current"][0] = serde_json::json!(99);
+        write_json(&file, &invalid)?;
+        let player = Player::load_session(&file)?;
+        assert!(player.startup_focus().is_none()); // even with an earlier live history row
+        assert_eq!(player.snapshot().active, Some(other_tab));
+        assert!(!player.resume_saved(false)?);
+
+        source.apply(Command::Stop)?;
+        source.remove_entries(tab, &[exact])?;
+        source.save_session(&file)?;
+        let player = Player::load_session(&file)?;
+        assert_eq!(player.recent_history(2).len(), 2);
+        assert!(player.recent_history(1)[0].available.is_none());
+        assert!(player.startup_focus().is_none());
+        assert_eq!(player.snapshot().active, Some(other_tab));
+        assert_eq!(player.snapshot().tabs[1].selected.as_ref(), &[lookalike]);
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Stopped);
+        Ok(())
+    }
+
     #[test]
     fn resume_paused_is_opt_in_and_retains_relative_position() {
         let dir = tempfile::tempdir().unwrap();

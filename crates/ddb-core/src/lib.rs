@@ -175,6 +175,13 @@ pub enum Command {
     Shutdown,
 }
 
+/// Exact playlist occurrence to focus on when reopening a saved session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionFocus {
+    pub tab: PlaylistId,
+    pub entry: EntryId,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabSnapshot {
     pub id: PlaylistId,
@@ -329,6 +336,11 @@ pub trait Control: Send + Sync {
     fn try_command(&self, cmd: Command) -> Result<RequestId, BusyOrClosed>;
     fn snapshot(&self) -> Arc<Snapshot>;
     fn subscribe(&self, capacity: usize) -> Receiver<Event>;
+    /// A saved row to reveal once when the playlist projection is ready.
+    /// This is not playback intent and does not consume saved resume state.
+    fn startup_focus(&self) -> Option<SessionFocus> {
+        None
+    }
     /// A bounded, newest-first log from existing in-memory state only.
     /// Fetch one immutable baseline for this exact row snapshot, not per row.
     /// A stale snapshot or a dynamic playlist has no manual baseline to read.

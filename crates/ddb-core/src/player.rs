@@ -339,6 +339,7 @@ struct State {
     stopped_at: Option<EntryId>,
     terminal_retry: Option<EntryId>,
     resume: Option<ResumePosition>,
+    startup_focus: Option<SessionFocus>,
     restoring_saved: bool,
     failed: BTreeSet<EntryId>,
     recent: VecDeque<HistoryEntry>,
@@ -382,6 +383,7 @@ impl State {
             stopped_at: None,
             terminal_retry: None,
             resume: None,
+            startup_focus: None,
             restoring_saved: false,
             failed: BTreeSet::new(),
             recent: VecDeque::new(),
@@ -2694,6 +2696,14 @@ impl Control for Player {
 
     fn original_order(&self, tab: &TabSnapshot) -> Option<OriginalOrder> {
         Player::original_order(self, tab)
+    }
+
+    fn startup_focus(&self) -> Option<SessionFocus> {
+        let state = self.lock();
+        let focus = state.startup_focus?;
+        let tab = state.tabs.get(&focus.tab)?;
+        (!state.closed && state.active == focus.tab && tab.data.selected.contains(&focus.entry))
+            .then_some(focus)
     }
 
     fn recent_history(&self, limit: usize) -> Arc<[RecentTrack]> {
