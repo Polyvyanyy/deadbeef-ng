@@ -37,6 +37,7 @@ mod playlist_clipboard;
 mod playlist_edit;
 mod plugins;
 mod preferences;
+mod relocate;
 mod signal_path;
 mod smart_playlists;
 mod spectrogram;
@@ -147,6 +148,9 @@ pub fn run_with_desktop_settings(
         if let Some(files) = &files {
             window_titles.load(files.clone());
             files::install(&window, control.clone(), files.clone(), &notice);
+            if files.can_relocate_local() {
+                relocate::install(&window, files.clone());
+            }
             let equalizer = equalizer::install(&window, files.clone(), appearance.bar_palette);
             preferences::install(
                 &window,

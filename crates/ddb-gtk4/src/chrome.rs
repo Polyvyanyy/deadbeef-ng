@@ -217,6 +217,9 @@ pub fn menu(
             ("Close playlist", "win.close-playlist"),
         ],
     );
+    if window.lookup_action("relocate-playlist").is_some() {
+        section(&file, &[("Relocate…", "win.relocate-playlist")]);
+    }
     if smart_playlists {
         section(
             &file,
