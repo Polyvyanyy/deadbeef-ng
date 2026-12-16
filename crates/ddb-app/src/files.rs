@@ -119,6 +119,7 @@ pub struct GtkFiles {
     flac_scan: std::sync::Mutex<()>,
     analysis_scan: std::sync::Mutex<()>,
     replaygain_write: crate::replaygain_write::GainEditor,
+    track_gain_batch: crate::track_gain_batch::Editor,
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
@@ -147,6 +148,7 @@ impl GtkFiles {
             flac_scan: std::sync::Mutex::new(()),
             analysis_scan: std::sync::Mutex::new(()),
             replaygain_write: crate::replaygain_write::GainEditor::default(),
+            track_gain_batch: crate::track_gain_batch::Editor::default(),
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
@@ -267,6 +269,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
             FileRequest::TrackVerifyFlac { .. }
                 | FileRequest::TrackSpectrogram { .. }
                 | FileRequest::AnalyzeTrack { .. }
+                | FileRequest::AnalyzeTrackGainBatch { .. }
                 | FileRequest::LibraryRevision
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
@@ -450,6 +453,26 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         values: analysis.values,
                         replaygain_ticket,
                     });
+                }
+                FileRequest::AnalyzeTrackGainBatch {
+                    target,
+                    mode,
+                    cancel,
+                } => {
+                    let _scan = self.analysis_scan.try_lock().map_err(|_| {
+                        io::Error::other("Another ReplayGain scan is already running")
+                    })?;
+                    let (ticket, rows) = self.track_gain_batch.scan(p, target, mode, &cancel)?;
+                    return Ok(FileReply::TrackGainBatchPreview { ticket, rows });
+                }
+                FileRequest::ApplyTrackGainBatch { ticket } => {
+                    return self
+                        .track_gain_batch
+                        .apply(p, ticket)
+                        .map(FileReply::TrackGainBatchSaved);
+                }
+                FileRequest::DiscardTrackGainBatch { ticket } => {
+                    self.track_gain_batch.discard(ticket)?
                 }
                 FileRequest::PreviewTrackReplayGain { ticket } => {
                     return Ok(FileReply::TrackReplayGainPreview(

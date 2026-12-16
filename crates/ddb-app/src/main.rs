@@ -44,6 +44,8 @@ mod source_info;
 #[cfg(feature = "gtk4")]
 mod spectrogram;
 #[cfg(feature = "gtk4")]
+mod track_gain_batch;
+#[cfg(feature = "gtk4")]
 mod track_properties;
 #[cfg(feature = "gtk4")]
 mod visualization;
