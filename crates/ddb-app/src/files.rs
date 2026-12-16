@@ -111,6 +111,8 @@ pub struct GtkFiles {
     track_gain_batch: crate::track_gain_batch::Editor,
     #[cfg(target_os = "linux")]
     legacy_replaygain: crate::legacy_replaygain::Editor,
+    #[cfg(target_os = "linux")]
+    local_trash: crate::local_trash::Editor,
     spectrogram_scan: std::sync::Mutex<()>,
     live_visual: Option<std::sync::Arc<crate::visualization::Lens>>,
     bookmarks: Option<crate::bookmarks::Requester>,
@@ -147,6 +149,8 @@ impl GtkFiles {
             track_gain_batch: crate::track_gain_batch::Editor::default(),
             #[cfg(target_os = "linux")]
             legacy_replaygain: crate::legacy_replaygain::Editor::default(),
+            #[cfg(target_os = "linux")]
+            local_trash: crate::local_trash::Editor::default(),
             spectrogram_scan: std::sync::Mutex::new(()),
             live_visual: None,
             bookmarks: None,
@@ -246,6 +250,10 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
     }
 
     fn can_relocate_local(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    fn can_move_files_to_trash(&self) -> bool {
         cfg!(target_os = "linux")
     }
 
@@ -609,6 +617,29 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "Local FLAC ReplayGain requires the Linux file guard.",
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::PreviewMoveToTrash { target } => {
+                    let (ticket, paths) = self.local_trash.preview(p, target)?;
+                    return Ok(FileReply::MoveToTrashPreview { ticket, paths });
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::ApplyMoveToTrash { ticket } => {
+                    return self
+                        .local_trash
+                        .apply(p, ticket)
+                        .map(FileReply::MoveToTrashFinished);
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::DiscardMoveToTrash { ticket } => self.local_trash.discard(ticket)?,
+                #[cfg(not(target_os = "linux"))]
+                FileRequest::PreviewMoveToTrash { .. }
+                | FileRequest::ApplyMoveToTrash { .. }
+                | FileRequest::DiscardMoveToTrash { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Moving media to Trash requires the Linux local file guard.",
                     ));
                 }
                 FileRequest::PreviewTrackReplayGain { ticket } => {

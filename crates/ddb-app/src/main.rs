@@ -30,6 +30,8 @@ mod legacy_replaygain;
 #[cfg(feature = "medialib")]
 mod library;
 #[cfg(all(feature = "gtk4", target_os = "linux"))]
+mod local_trash;
+#[cfg(all(feature = "gtk4", target_os = "linux"))]
 mod metadata_reload;
 #[cfg(feature = "gtk4")]
 mod migration;
@@ -58,6 +60,8 @@ mod spectrogram;
 mod track_gain_batch;
 #[cfg(feature = "gtk4")]
 mod track_properties;
+#[cfg(all(feature = "gtk4", target_os = "linux"))]
+mod trash_backend;
 #[cfg(feature = "gtk4")]
 mod visualization;
 
