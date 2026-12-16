@@ -2,6 +2,7 @@
 //! check and atomic rename are not a compare-and-swap with an external writer.
 use super::{read_session_bytes, SESSION_LIMIT};
 use ddb_vfs::GuardedLocalDirectory;
+use rustix::fs::{self as linux_fs, Mode, OFlags};
 use std::{
     ffi::OsString,
     fs::{self, File, Metadata},
@@ -242,6 +243,7 @@ impl ExistingSessionSlot {
                 "session replacement requires a writable file with no other hard links",
             ));
         }
+        let label = self.authorize_replacement()?;
         let destination = self.parent.child_path(&self.name)?;
         let directory = destination
             .parent()
@@ -271,9 +273,74 @@ impl ExistingSessionSlot {
         }
         stage.as_file().sync_all()?;
         self.verify()?;
+        if replacement_label(stage.as_file())? != label || self.authorize_replacement()? != label {
+            return Err(unsupported_attributes());
+        }
         stage.persist(destination)?;
         Ok(())
     }
+
+    fn authorize_replacement(&self) -> io::Result<Option<Vec<u8>>> {
+        let child = self.parent.child_path(&self.name)?;
+        let named = fs::symlink_metadata(&child)?;
+        if !named.is_file() || FileStamp::from(&named) != self.observed {
+            return Err(changed());
+        }
+        // Rename permission on the parent does not authorize access to the
+        // file (its owner/group mode, a named ACL or an LSM may deny it).
+        // Do not truncate or write the original descriptor.
+        let writable = File::from(linux_fs::open(
+            &child,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let info = writable.metadata()?;
+        if !info.is_file() || FileStamp::from(&info) != self.observed {
+            return Err(changed());
+        }
+        let label = replacement_label(&writable)?;
+        if FileStamp::from(&writable.metadata()?) != self.observed {
+            return Err(changed());
+        }
+        Ok(label)
+    }
+}
+
+fn unsupported_attributes() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "cannot safely preserve session ACLs or extended attributes",
+    )
+}
+
+/// Refuse visible ACLs or other metadata we do not preserve. The standard
+/// SELinux label is supported only when the filesystem already assigns the
+/// exact same label to the staged file; never apply an old label ourselves.
+fn replacement_label(file: &File) -> io::Result<Option<Vec<u8>>> {
+    match linux_fs::fgetxattr_query(file, "system.posix_acl_access") {
+        Ok(_) => return Err(unsupported_attributes()),
+        Err(err) if err == rustix::io::Errno::NODATA || err == rustix::io::Errno::OPNOTSUPP => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut names = [0; 4096];
+    let used = match linux_fs::flistxattr(file, &mut names[..]) {
+        Ok(used) => used,
+        Err(err) if err == rustix::io::Errno::OPNOTSUPP => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut label = None;
+    for name in names[..used]
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        if name != b"security.selinux" || label.is_some() {
+            return Err(unsupported_attributes());
+        }
+        let mut content = [0; 4096];
+        let len = linux_fs::fgetxattr(file, "security.selinux", &mut content[..])?;
+        label = Some(content[..len].to_vec());
+    }
+    Ok(label)
 }
 
 #[cfg(test)]
@@ -295,6 +362,63 @@ mod tests {
         let mut alternate = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
         alternate.write_all(bytes)?;
         alternate.persist(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_cannot_use_directory_rename_to_bypass_file_access() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("session.json");
+        Player::new().save_session(&path)?;
+        let before = fs::metadata(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o460))?;
+        let (player, slot) = Player::load_existing_session_guarded(&path)?;
+        if matches!(
+            fs::OpenOptions::new().write(true).open(&path),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+        ) {
+            assert_eq!(
+                player
+                    .save_existing_session_guarded(&slot)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(fs::metadata(&path)?.ino(), before.ino());
+            assert_eq!(fs::read_dir(scratch.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_extended_metadata_is_not_silently_lost() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("session.json");
+        Player::new().save_session(&path)?;
+        let before = fs::metadata(&path)?;
+        let fd = fs::File::open(&path)?;
+        match linux_fs::fsetxattr(
+            &fd,
+            "user.ddb_session_fixture",
+            b"keep intact",
+            linux_fs::XattrFlags::CREATE,
+        ) {
+            Err(err) if err == rustix::io::Errno::OPNOTSUPP => return Ok(()),
+            result => result?,
+        }
+        let (player, slot) = Player::load_existing_session_guarded(&path)?;
+        assert_eq!(
+            player
+                .save_existing_session_guarded(&slot)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::metadata(&path)?.ino(), before.ino());
+        let mut persisted = [0; 32];
+        let len = linux_fs::fgetxattr(&fd, "user.ddb_session_fixture", &mut persisted[..])?;
+        assert_eq!(&persisted[..len], b"keep intact");
+        assert_eq!(fs::read_dir(scratch.path())?.count(), 1);
         Ok(())
     }
 
