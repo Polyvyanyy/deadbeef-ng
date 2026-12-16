@@ -1,4 +1,4 @@
-use crate::{timeline, AudioProducer, AudioRender, VisualRead};
+use crate::{timeline, AudioProducer, AudioRender, PcmRatePolicy, VisualRead};
 use ddb_dsp::{
     Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
     ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
@@ -1196,7 +1196,7 @@ pub struct Playback {
     released: bool,
     gain: f64,
     requested_gain: f64,
-    rate_override: Option<u32>,
+    pcm_rate_policy: PcmRatePolicy,
     format_preroll_ms: u32,
     last_started_wire: Option<WireFormat>,
     drained_outgoing_tail_epoch: Option<u64>,
@@ -1216,7 +1216,7 @@ impl Playback {
             released: false,
             gain: 1.0,
             requested_gain: 1.0,
-            rate_override: None,
+            pcm_rate_policy: PcmRatePolicy::Original,
             format_preroll_ms: 0,
             last_started_wire: None,
             drained_outgoing_tail_epoch: None,
@@ -1315,7 +1315,7 @@ impl Playback {
         let mut unsupported = None;
         let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
             Format {
-                rate: self.rate_override.unwrap_or(input.rate),
+                rate: self.pcm_rate_policy.target_hz(input.rate),
                 ..input
             }
         } else {
@@ -1812,21 +1812,36 @@ impl Playback {
         Ok(())
     }
 
-    /// Set the requested output rate for PCM processing, or keep the decoder's
-    /// presentation rate with `None`. This does not change the position clock.
-    /// Passthrough and bit-perfect PCM never use the override. A change to the
-    /// active non-exact PCM rate reopens that output from the current position.
-    pub fn set_rate_override(&mut self, rate: Option<u32>) -> Result<(), PlaybackError> {
-        if rate.is_some_and(|r| !(8_000..=768_000).contains(&r)) {
-            return Err(invalid("invalid sample rate override"));
+    /// Configure the next playback plan while stopped. This only changes
+    /// application settings: no device is probed or opened and no transport
+    /// epoch advances. Playing, paused, and preparing plans are unaffected.
+    pub fn configure_pcm_rate_policy(
+        &mut self,
+        policy: PcmRatePolicy,
+    ) -> Result<(), PlaybackError> {
+        if self.session.is_some() || self.current.status != PlaybackStatus::Stopped {
+            return Err(invalid(
+                "stop playback before configuring the next PCM clock policy",
+            ));
         }
-        if self.rate_override == rate {
+        policy.validate()?;
+        self.pcm_rate_policy = policy;
+        Ok(())
+    }
+
+    /// Legacy immediate fixed-rate control. A change to eligible active PCM
+    /// reopens the output from the same source position. Prefer
+    /// `configure_pcm_rate_policy` for saved settings that must not reopen it.
+    pub fn set_rate_override(&mut self, rate: Option<u32>) -> Result<(), PlaybackError> {
+        let policy = rate.map_or(PcmRatePolicy::Original, PcmRatePolicy::Fixed);
+        policy.validate()?;
+        if self.pcm_rate_policy == policy {
             return Ok(());
         }
-        self.rate_override = rate;
+        self.pcm_rate_policy = policy;
         if !self.effects.bit_perfect
             && self.session.as_ref().is_some_and(|s| {
-                !s.wire.is_passthrough() && s.wire.rate != rate.unwrap_or(s.source.rate)
+                !s.wire.is_passthrough() && s.wire.rate != policy.target_hz(s.source.rate)
             })
         {
             self.seek(self.current.absolute_frames)?;
@@ -2520,6 +2535,97 @@ mod tests {
     }
 
     #[test]
+    fn next_plan_family_changes_wire_not_source_or_the_current_stream() {
+        let family = PcmRatePolicy::Family {
+            fallback_hz: 64_000,
+            hz_44100_family: 88_200,
+            hz_48000_family: 96_000,
+        };
+        let sink = Harness::default();
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        let load = |playback: &mut Playback, rate| {
+            playback.play(
+                EntryId(1),
+                Box::new(FloatPcm {
+                    rate,
+                    channels: 1,
+                    samples: vec![0.5; 160],
+                    at: 0,
+                }),
+                TrackRange::new(0, Some(160)).unwrap(),
+            )
+        };
+        let epoch = playback.transport_epoch();
+        playback.configure_pcm_rate_policy(family).unwrap();
+        assert_eq!(trace.lock().unwrap().opens, 0);
+        assert_eq!(playback.transport_epoch(), epoch);
+
+        for (source, wire, frames) in [
+            (44_100, 88_200, 320),
+            (48_000, 96_000, 320),
+            (32_000, 64_000, 320),
+        ] {
+            let opens = trace.lock().unwrap().opens;
+            load(&mut playback, source).unwrap();
+            let epoch = playback.transport_epoch();
+            assert!(playback
+                .configure_pcm_rate_policy(PcmRatePolicy::Original)
+                .is_err());
+            assert_eq!(playback.transport_epoch(), epoch);
+            assert_eq!(playback.negotiated_format().unwrap().rate, wire);
+            wait_eof(&mut playback);
+            let position = playback.poll().unwrap();
+            assert_eq!(position.absolute_frames, 160);
+            assert_eq!(position.rate_hz, source);
+            {
+                let trace = trace.lock().unwrap();
+                assert_eq!(trace.opens, opens + 1);
+                assert_eq!(trace.wire.len(), 4 * frames);
+            }
+            playback.stop().unwrap();
+        }
+        playback.set_bit_perfect(true).unwrap();
+        load(&mut playback, 44_100).unwrap();
+        assert_eq!(playback.negotiated_format().unwrap().rate, 44_100);
+    }
+
+    #[test]
+    fn rejected_family_rate_does_not_try_the_original_clock() {
+        let sink = Harness {
+            reject_rate: Some(96_000),
+            ..Default::default()
+        };
+        let trace = sink.trace.clone();
+        let mut playback = Playback::new(Box::new(sink), PlaybackOptions::default());
+        playback
+            .configure_pcm_rate_policy(PcmRatePolicy::Family {
+                fallback_hz: 48_000,
+                hz_44100_family: 96_000,
+                hz_48000_family: 192_000,
+            })
+            .unwrap();
+        let result = playback.play(
+            EntryId(1),
+            Box::new(FloatPcm {
+                rate: 44_100,
+                channels: 1,
+                samples: vec![0.5; 160],
+                at: 0,
+            }),
+            TrackRange::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(PlaybackError::Output(OutputError::Unsupported(format))) if format.rate == 96_000
+        ));
+        let trace = trace.lock().unwrap();
+        assert!(!trace.requests.is_empty());
+        assert!(trace.requests.iter().all(|request| request.rate == 96_000));
+        assert_eq!(trace.opens, 0);
+    }
+
+    #[test]
     fn pcm_rate_override_changes_transport_without_changing_the_position_clock() {
         const FRAMES: u64 = 200;
         for (presentation, override_rate, wire_rate, wire_frames) in [
@@ -3160,7 +3266,13 @@ mod tests {
                 },
             );
             playback.set_visualization_enabled(true);
-            playback.set_rate_override(Some(48_000)).unwrap();
+            playback
+                .configure_pcm_rate_policy(PcmRatePolicy::Family {
+                    fallback_hz: 48_000,
+                    hz_44100_family: 48_000,
+                    hz_48000_family: 48_000,
+                })
+                .unwrap();
             playback.set_replaygain(EntryId(1), replaygain_preamp(6.0), &TagMap::new());
             playback
                 .set_equalizer(
