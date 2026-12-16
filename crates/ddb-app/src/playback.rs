@@ -1,11 +1,11 @@
 //! Bridge from player intent to the non-real-time audio controller.
 
 use crate::output_binding::OutputBinding;
-use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment};
+use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment, PlaybackStartError};
 use ddb_cli::Output;
 use ddb_core::{
     bookmarks::Observation as BookmarkEvent,
-    device_profiles::{PeqKind, PeqProfile, ResolvedProfile},
+    device_profiles::{DeviceKey, OutputBackend, PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
     Control, CrossFileCueCompletion, Event, PlaybackStatus, Player, SignalBackend, SignalDither,
     SignalDsp, SignalDspRack, SignalDspStages, SignalPath, SignalProcessing, SignalRackStage,
@@ -14,8 +14,8 @@ use ddb_core::{
 #[cfg(feature = "dsd")]
 use ddb_plugin_api::DecoderFactory;
 use ddb_plugin_api::{
-    AlsaRoute, AudioOutput, Decoder, Encoding, EntryId, Format, Media, OutputDiagnostics, Track,
-    WireFormat,
+    AlsaRoute, AudioOutput, Decoder, Encoding, EntryId, Format, Media, OutputDiagnostics,
+    OutputError, Track, WireFormat,
 };
 use std::{
     collections::HashSet,
@@ -608,6 +608,16 @@ impl SignalReporter {
         }
     }
 
+    fn named_alsa_pcm(&self) -> Option<&str> {
+        let device = self.device.as_deref()?;
+        (self.backend == Output::Alsa
+            && self.mode == DsdMode::Auto
+            && !self.alsa_alias
+            && self.alsa_refusal.is_none()
+            && DeviceKey::new(OutputBackend::Alsa, device).is_ok())
+        .then_some(device)
+    }
+
     fn describe(&self, observed: Observation) -> SignalPath {
         let is_dsd = observed
             .source
@@ -806,6 +816,7 @@ fn drive(
             .latest_seek(head.epoch)
             .filter(|(sequence, _)| applied_seek != Some((head.epoch, *sequence)));
         let mut cross_error_is_terminal = cross_tail.is_some();
+        let mut selected_alsa_busy = None;
         #[cfg(feature = "gtk4")]
         let mut dsp_runtime = None;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -1088,6 +1099,47 @@ fn drive(
                         // accepted cursor, without a discarded stream or a
                         // shortened plan that rejects a later backward seek.
                         audio.play_segments_from(decoder, &segments, absolute)?;
+                    } else if let Some(device) = signal.named_alsa_pcm().filter(|_| {
+                        !profile.profile().bit_perfect
+                            && format.encoding != Encoding::DsdMsb
+                            && track.cue.is_none()
+                            && track.key.stream.is_none()
+                            && track.key.range == ddb_plugin_api::TrackRange::default()
+                            && metadata.as_ref().is_some_and(Metadata::is_file)
+                            && seekable
+                            && matches!(segments.as_slice(), [only] if only.pregap_frames == 0)
+                            && cross_candidate.is_none()
+                            && resume_from_tail.is_none()
+                            && bookmark_target.is_none()
+                            && restored == 0
+                            && seek.is_none()
+                            && head.position_frames == 0
+                            && head.status == PlaybackStatus::Buffering
+                    }) {
+                        let now = player.snapshot();
+                        let fresh = now.playhead.epoch == head.epoch
+                            && now.playhead.entry == Some(id)
+                            && now.playhead.status == PlaybackStatus::Buffering
+                            && now.playhead.position_frames == 0
+                            && now.playing.as_ref().is_some_and(|row| row.key == track.key)
+                            && player.latest_seek(head.epoch).is_none();
+                        if fresh {
+                            if let Err(error) = audio.play_segments_detailed(decoder, &segments) {
+                                if let PlaybackStartError::OutputNegotiation(OutputError::Busy(
+                                    detail,
+                                )) = &error
+                                {
+                                    // A failed snd_pcm_open cannot yield a handle type;
+                                    // name the selected logical address, not assumed hardware.
+                                    selected_alsa_busy = Some(format!(
+                                        "The selected ALSA output {device:?} is busy: {detail}. Playback stopped; no other output was selected."
+                                    ));
+                                }
+                                return Err(error.into_playback_error().into());
+                            }
+                        } else {
+                            audio.play_segments(decoder, &segments)?;
+                        }
                     } else {
                         audio.play_segments(decoder, &segments)?;
                     }
@@ -1371,7 +1423,7 @@ fn drive(
                     error.downcast_ref::<ddb_audio::PlaybackError>(),
                     Some(ddb_audio::PlaybackError::Output(_))
                 );
-            if forced_dsd || aliased_output_failed {
+            if forced_dsd || aliased_output_failed || selected_alsa_busy.is_some() {
                 signal.observe(
                     player,
                     Observation {
@@ -1387,7 +1439,10 @@ fn drive(
                 );
             }
             let _ = audio.stop();
-            let reason = if forced_dsd {
+            let terminal_alsa_busy = selected_alsa_busy.is_some();
+            let reason = if let Some(reason) = selected_alsa_busy {
+                reason
+            } else if forced_dsd {
                 let mode = if signal.mode == DsdMode::Native {
                     "Native DSD"
                 } else {
@@ -1397,7 +1452,8 @@ fn drive(
             } else {
                 error.to_string()
             };
-            let reported = if forced_dsd
+            let reported = if terminal_alsa_busy
+                || forced_dsd
                 || aliased_output_failed
                 || cross_error_is_terminal
                 || profile.profile().bit_perfect
@@ -1813,6 +1869,261 @@ mod playback_start_tests {
         wave.extend_from_slice(&size.to_le_bytes());
         wave.resize(44 + size as usize, 0);
         std::fs::write(path, wave)
+    }
+
+    #[test]
+    fn selected_alsa_pcm_busy_at_new_open_stops_without_consuming_queue() -> io::Result<()> {
+        use ddb_core::{config::Preferences, device_profiles::DeviceProfiles, Command};
+        use ddb_plugin_api::{OutputDevice, Render};
+        use std::{sync::Mutex, time::Instant};
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Fault {
+            Open,
+            FirstFormatThenOpen,
+            OldStop,
+            AfterStart,
+            Unsupported,
+        }
+
+        #[derive(Default)]
+        struct Trace {
+            opens: Vec<(Option<String>, WireEncoding)>,
+            starts: usize,
+        }
+
+        struct SimulatedOutput {
+            fault: Fault,
+            trace: Arc<Mutex<Trace>>,
+            stop: Arc<AtomicBool>,
+            stops: usize,
+            started: bool,
+        }
+
+        impl AudioOutput for SimulatedOutput {
+            fn devices(&mut self) -> Result<Vec<OutputDevice>, OutputError> {
+                panic!("playback must not discover another output")
+            }
+
+            fn open(
+                &mut self,
+                device: Option<&str>,
+                format: WireFormat,
+            ) -> Result<(), OutputError> {
+                let mut trace = self.trace.lock().unwrap();
+                trace
+                    .opens
+                    .push((device.map(str::to_owned), format.encoding));
+                match self.fault {
+                    Fault::Unsupported => {
+                        self.stop.store(true, Ordering::Release);
+                        Err(OutputError::Unsupported(format))
+                    }
+                    Fault::FirstFormatThenOpen if trace.opens.len() == 1 => {
+                        Err(OutputError::Unsupported(format))
+                    }
+                    Fault::Open | Fault::FirstFormatThenOpen => {
+                        self.stop.store(true, Ordering::Release);
+                        Err(OutputError::Busy("synthetic snd_pcm_open EBUSY".into()))
+                    }
+                    Fault::AfterStart => Ok(()),
+                    Fault::OldStop => panic!("opened a new output after release failed"),
+                }
+            }
+
+            fn start(&mut self, _render: Box<dyn Render>) -> Result<(), OutputError> {
+                assert_eq!(self.fault, Fault::AfterStart);
+                self.trace.lock().unwrap().starts += 1;
+                self.started = true;
+                Ok(())
+            }
+
+            fn set_active(&mut self, _active: bool) -> Result<(), OutputError> {
+                Ok(())
+            }
+
+            fn delay_frames(&self) -> u64 {
+                0
+            }
+
+            fn drain(&mut self) -> Result<(), OutputError> {
+                panic!("test never submitted audio")
+            }
+
+            fn stop(&mut self) -> Result<(), OutputError> {
+                self.stops += 1;
+                // App stops at the new Core epoch first; fail the
+                // release immediately preceding Playback negotiation.
+                if self.fault == Fault::OldStop && self.stops == 2 {
+                    self.stop.store(true, Ordering::Release);
+                    return Err(OutputError::Busy("synthetic old release EBUSY".into()));
+                }
+                Ok(())
+            }
+
+            fn poll_error(&mut self) -> Option<OutputError> {
+                self.started.then(|| {
+                    self.stop.store(true, Ordering::Release);
+                    OutputError::Busy("synthetic running output EBUSY".into())
+                })
+            }
+        }
+
+        const ID: &str = "hw:CARD=Synthetic,DEV=0";
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("same-source.wav");
+        write_pcm(&path, 48_000, 1)?;
+        let track = ddb_playlist::uri_track(path.to_string_lossy());
+
+        for (fault, device, terminal, expected_opens) in [
+            (Fault::Open, Some(ID), true, 1),
+            (Fault::FirstFormatThenOpen, Some(ID), true, 2),
+            (Fault::OldStop, Some(ID), false, 0),
+            (Fault::AfterStart, Some(ID), false, 1),
+            (Fault::Unsupported, Some(ID), false, 5),
+            (Fault::Open, None, false, 1),
+        ] {
+            let player = Player::new();
+            let list = player.snapshot().active.unwrap();
+            let requests = player.create_tab("Requests")?;
+            for (tab, tracks) in [
+                (list, vec![track.clone(), track.clone()]),
+                (requests, vec![track.clone()]),
+            ] {
+                player.apply(Command::Insert {
+                    tab,
+                    at: None,
+                    tracks,
+                })?;
+            }
+            let current = player.snapshot();
+            let original = current.tabs.iter().find(|tab| tab.id == list).unwrap();
+            let a = original.entries[0].id;
+            let b = original.entries[1].id;
+            let c = current
+                .tabs
+                .iter()
+                .find(|tab| tab.id == requests)
+                .unwrap()
+                .entries[0]
+                .id;
+            assert_ne!(a, b);
+            player.apply(Command::PlayEntry(b))?;
+            player.apply(Command::Select {
+                tab: list,
+                entries: vec![b],
+            })?;
+            player.enqueue(&[c, a])?;
+            let before = player.snapshot();
+            assert_eq!(before.playhead.entry, Some(b));
+            let trace = Arc::new(Mutex::new(Trace::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let options = PlaybackOptions {
+                device: device.map(str::to_owned),
+                ..Default::default()
+            };
+            let output = SimulatedOutput {
+                fault,
+                trace: trace.clone(),
+                stop: stop.clone(),
+                stops: 0,
+                started: false,
+            };
+            let events = player.subscribe(16);
+            let observations = player.subscribe(16);
+            let profile = DeviceProfiles::default()
+                .resolve(OutputBackend::Alsa, device, &Preferences::default())
+                .map_err(io::Error::other)?;
+            let reason = thread::scope(|scope| {
+                let worker_stop = stop.clone();
+                let borrowed_player = &player;
+                let worker = scope.spawn(move || {
+                    drive(
+                        borrowed_player,
+                        worker_stop,
+                        events,
+                        Playback::new(Box::new(output), options),
+                        SignalReporter::new(Output::Alsa, DsdMode::Auto, device.map(str::to_owned)),
+                        LoopSettings {
+                            profile,
+                            bookmarks: None,
+                            dsp_error: None,
+                            pcm_policy_error: None,
+                            graphic_eq: TrackEqOverrides::default(),
+                            global_eq: None,
+                            #[cfg(feature = "gtk4")]
+                            eq_edits: None,
+                            #[cfg(feature = "gtk4")]
+                            dsp_live: None,
+                            #[cfg(feature = "gtk4")]
+                            next_pcm_widening: None,
+                            #[cfg(feature = "gtk4")]
+                            abx: None,
+                            #[cfg(feature = "gtk4")]
+                            bookmark_requests: None,
+                            #[cfg(feature = "dsd")]
+                            dsd_pcm_fir: Ok(None),
+                            headless: true,
+                            #[cfg(feature = "gtk4")]
+                            visual: None,
+                        },
+                    );
+                });
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let reason = loop {
+                    match observations
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(Event::Failure { reason, .. }) => break Some(reason),
+                        Ok(_) if Instant::now() < deadline => {}
+                        _ => break None,
+                    }
+                };
+                stop.store(true, Ordering::Release);
+                worker.join().unwrap();
+                reason.expect("the real App driver must publish the failure")
+            });
+
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.opens.len(), expected_opens, "{fault:?}");
+            assert!(trace
+                .opens
+                .iter()
+                .all(|(attempt, _)| attempt.as_deref() == device));
+            assert_eq!(trace.starts, usize::from(fault == Fault::AfterStart));
+            let result = player.snapshot();
+            if terminal {
+                assert_eq!(result.playhead.status, PlaybackStatus::Stopped);
+                assert_eq!(result.playhead.entry, None);
+                assert_eq!(result.active, before.active);
+                assert_eq!(result.tabs, before.tabs);
+                assert_eq!(result.queue.as_ref(), &[c, a]);
+                assert!(reason.contains(ID));
+                assert!(reason.contains("synthetic snd_pcm_open EBUSY"));
+                let failure = result.signal_path_failure.as_ref().unwrap();
+                assert_eq!(failure.reason, reason);
+                assert_eq!(failure.attempted.backend, SignalBackend::Alsa);
+                assert_eq!(failure.attempted.requested_sink.as_deref(), Some(ID));
+                assert!(failure.attempted.source.is_some());
+                assert!(failure.attempted.wire.is_none());
+                assert!(failure.attempted.alsa_route.is_none());
+                // Existing Play still refers to the original occurrence B,
+                // not A (same source) or the unrelated queued request C.
+                player.apply(Command::Play)?;
+                assert_eq!(player.snapshot().playhead.entry, Some(b));
+                assert_eq!(player.snapshot().queue.as_ref(), &[c, a]);
+            } else {
+                assert_eq!(result.playhead.entry, Some(c), "{fault:?}");
+                assert_eq!(result.queue.as_ref(), &[a]);
+                assert!(result.signal_path_failure.is_none());
+                assert!(!reason.contains("The selected ALSA output"));
+                assert_eq!(
+                    reason.contains("unsupported output format"),
+                    fault == Fault::Unsupported
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

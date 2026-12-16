@@ -101,6 +101,18 @@ fn device_error(err: alsa::Error) -> OutputError {
     }
 }
 
+fn pcm_constraint_error(
+    error: alsa::Error,
+    format: WireFormat,
+    preserve_busy: bool,
+) -> OutputError {
+    if preserve_busy && error.errno() == libc::EBUSY {
+        device_error(error)
+    } else {
+        OutputError::Unsupported(format)
+    }
+}
+
 fn verify_hardware_pcm(name: &str, kind: alsa::Result<Type>) -> Result<(), OutputError> {
     match kind {
         Ok(Type::Hw) => Ok(()),
@@ -136,14 +148,18 @@ fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opene
     }
     {
         let hw = HwParams::any(&pcm).map_err(device_error)?;
-        hw.set_access(Access::RWInterleaved)
-            .map_err(|_| unsupported())?;
-        hw.set_rate_resample(false).map_err(|_| unsupported())?;
-        hw.set_format(raw).map_err(|_| unsupported())?;
+        // Preserve a real contention failure when negotiating a named direct
+        // PCM. Do not change the format retry rules for ALSA plugins or
+        // strict/raw modes, and do not infer hardware from the name alone.
+        let preserve_busy = !strict && name.starts_with("hw:CARD=") && matches!(kind, Ok(Type::Hw));
+        let constraint = |error| pcm_constraint_error(error, format, preserve_busy);
+        hw.set_access(Access::RWInterleaved).map_err(constraint)?;
+        hw.set_rate_resample(false).map_err(constraint)?;
+        hw.set_format(raw).map_err(constraint)?;
         hw.set_channels(format.channels as u32)
-            .map_err(|_| unsupported())?;
+            .map_err(constraint)?;
         hw.set_rate(format.rate, ValueOr::Nearest)
-            .map_err(|_| unsupported())?;
+            .map_err(constraint)?;
         // Request a time-based period instead of sleeping a fixed interval at
         // every sample rate. The actual period is read back after applying it.
         hw.set_period_size_near((format.rate / 200).max(32).into(), ValueOr::Nearest)
@@ -547,6 +563,32 @@ mod tests {
         // Playback polls for faults before starting to feed the new output.
         assert_eq!(output.poll_error(), None);
         output.stop().unwrap();
+    }
+
+    #[test]
+    fn named_direct_pcm_constraint_preserves_only_real_busy() {
+        let wire = WireFormat {
+            rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            encoding: WireEncoding::S16Le,
+        };
+        let injected = |errno, preserve_busy| {
+            pcm_constraint_error(
+                alsa::Error::new("snd_pcm_hw_params_set_format", errno),
+                wire,
+                preserve_busy,
+            )
+        };
+        assert!(matches!(injected(libc::EBUSY, true), OutputError::Busy(_)));
+        assert_eq!(injected(libc::EBUSY, false), OutputError::Unsupported(wire));
+        for errno in [libc::EINVAL, libc::ENOTSUP] {
+            assert_eq!(injected(errno, true), OutputError::Unsupported(wire));
+        }
+        assert!(matches!(
+            device_error(alsa::Error::new("snd_pcm_open", libc::EBUSY)),
+            OutputError::Busy(_)
+        ));
     }
 
     #[test]

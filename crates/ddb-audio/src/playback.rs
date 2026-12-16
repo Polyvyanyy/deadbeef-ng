@@ -193,6 +193,35 @@ impl fmt::Display for PlaybackError {
 
 impl Error for PlaybackError {}
 
+/// Where starting a new plan failed. Negotiation starts only after the
+/// previous output has been stopped, before the new session can submit audio.
+#[derive(Debug)]
+pub enum PlaybackStartError {
+    OutputNegotiation(OutputError),
+    Other(PlaybackError),
+}
+
+impl PlaybackStartError {
+    pub fn into_playback_error(self) -> PlaybackError {
+        match self {
+            Self::OutputNegotiation(error) => PlaybackError::Output(error),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<PlaybackError> for PlaybackStartError {
+    fn from(error: PlaybackError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<io::Error> for PlaybackStartError {
+    fn from(error: io::Error) -> Self {
+        PlaybackError::from(error).into()
+    }
+}
+
 fn invalid(message: &str) -> PlaybackError {
     io::Error::new(io::ErrorKind::InvalidInput, message).into()
 }
@@ -1625,7 +1654,7 @@ impl Playback {
         self.last_output_failure
     }
 
-    fn negotiate(&mut self, input: Format) -> Result<WireFormat, PlaybackError> {
+    fn negotiate(&mut self, input: Format) -> Result<WireFormat, OutputError> {
         let mut unsupported = None;
         let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
             Format {
@@ -1656,14 +1685,12 @@ impl Playback {
             match self.output.open(self.options.device.as_deref(), candidate) {
                 Ok(()) => return Ok(candidate),
                 Err(e @ OutputError::Unsupported(_)) => unsupported = Some(e),
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         }
-        Err(unsupported
-            .unwrap_or_else(|| {
-                OutputError::Unavailable("no compatible transport for source".into())
-            })
-            .into())
+        Err(unsupported.unwrap_or_else(|| {
+            OutputError::Unavailable("no compatible transport for source".into())
+        }))
     }
 
     pub fn play(
@@ -1700,6 +1727,17 @@ impl Playback {
         decoder: Box<dyn Decoder>,
         plan: &[PlaybackSegment],
     ) -> Result<(), PlaybackError> {
+        self.play_segments_detailed(decoder, plan)
+            .map_err(PlaybackStartError::into_playback_error)
+    }
+
+    /// Same fresh start as [Self::play_segments], with output negotiation
+    /// distinguished from decoder, previous-release and session errors.
+    pub fn play_segments_detailed(
+        &mut self,
+        decoder: Box<dyn Decoder>,
+        plan: &[PlaybackSegment],
+    ) -> Result<(), PlaybackStartError> {
         self.play_segments_inner(decoder, plan, None)
     }
 
@@ -1715,6 +1753,7 @@ impl Playback {
         absolute: u64,
     ) -> Result<(), PlaybackError> {
         self.play_segments_inner(decoder, plan, Some(absolute))
+            .map_err(PlaybackStartError::into_playback_error)
     }
 
     fn play_segments_inner(
@@ -1722,11 +1761,11 @@ impl Playback {
         mut decoder: Box<dyn Decoder>,
         plan: &[PlaybackSegment],
         explicit_start: Option<u64>,
-    ) -> Result<(), PlaybackError> {
+    ) -> Result<(), PlaybackStartError> {
         let segments: Vec<_> = plan.iter().map(|p| (p.entry, p.range)).collect();
         let pregaps: Vec<_> = plan.iter().map(|p| p.pregap_frames).collect();
         if decoder.format().encoding == Encoding::DsdMsb && pregaps.iter().any(|&n| n != 0) {
-            return Err(invalid("authored pregap requires a PCM source"));
+            return Err(invalid("authored pregap requires a PCM source").into());
         }
         let &(first_id, first) = segments
             .first()
@@ -1736,23 +1775,25 @@ impl Playback {
         }
         for pair in segments.windows(2) {
             if pair[0].1.end != Some(pair[1].1.start) {
-                return Err(invalid("playback ranges are not adjacent"));
+                return Err(invalid("playback ranges are not adjacent").into());
             }
         }
         decoder.format().validate()?;
         if decoder.format().channels > 32 {
-            return Err(invalid("too many playback channels"));
+            return Err(invalid("too many playback channels").into());
         }
         let absolute = explicit_start.unwrap_or(first.start);
         if absolute < first.start || first.end.is_some_and(|end| absolute > end) {
-            return Err(invalid("start outside the first playback range"));
+            return Err(invalid("start outside the first playback range").into());
         }
         if explicit_start.is_some() || decoder.position() != absolute {
             decoder.seek(absolute)?;
         }
         self.stop()?;
         let source = decoder.format();
-        let wire = self.negotiate(source)?;
+        let wire = self
+            .negotiate(source)
+            .map_err(PlaybackStartError::OutputNegotiation)?;
         let epoch = self.current.epoch;
         self.current.entry = Some(first_id);
         self.current.absolute_frames = absolute;
@@ -1773,7 +1814,7 @@ impl Playback {
             Ok(session) => session,
             Err(error) => {
                 let _ = self.stop();
-                return Err(error);
+                return Err(error.into());
             }
         };
         if explicit_start.is_some() {

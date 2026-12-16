@@ -42,7 +42,7 @@ pub use playback::EqOverrideRemoval;
 pub use playback::{
     DsdMode, GlobalEqualizerUpdate, LivePcmDspPreparation, OutgoingPcmTail, PcmProcessingSnapshot,
     PcmStages, Playback, PlaybackError, PlaybackOptions, PlaybackPosition, PlaybackSegment,
-    PlaybackStatus, PreparedLivePcmDspChange, ReplayGainEvidence,
+    PlaybackStartError, PlaybackStatus, PreparedLivePcmDspChange, ReplayGainEvidence,
 };
 
 mod fallback;
