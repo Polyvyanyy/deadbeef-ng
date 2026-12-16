@@ -1276,7 +1276,21 @@ fn drive(
                             cross_tail = Some(candidate);
                         }
                     }
-                    if !player.report_ready(head.epoch, rate, len, seekable) {
+                    #[cfg(feature = "gtk4")]
+                    let changing_pcm_plan = pcm_admission.is_some();
+                    #[cfg(not(feature = "gtk4"))]
+                    let changing_pcm_plan = false;
+                    let ready = if changing_pcm_plan {
+                        // Pause or another Core command can arrive between
+                        // the earlier check and this commit of an opened plan.
+                        player.report_fresh_plan_ready(head.epoch, id, &track.key, rate, len)
+                    } else {
+                        player.report_ready(head.epoch, rate, len, seekable)
+                    };
+                    if !ready {
+                        if changing_pcm_plan {
+                            epoch = None;
+                        }
                         audio.stop()?;
                         #[cfg(feature = "gtk4")]
                         if let Some(reply) = resume_reply.take() {
