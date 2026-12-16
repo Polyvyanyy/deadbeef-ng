@@ -25,7 +25,7 @@ pub(crate) struct Replacement {
 impl Replacement {
     fn chain(self, active_peq: Option<&PeqPreset>) -> io::Result<PcmDspChain> {
         use RackStage as Stage;
-        let mut peq = active_peq.filter(|preset| !preset.is_bypass()).cloned();
+        let mut peq = active_peq.cloned();
         let mut stages = Vec::with_capacity(4);
         let Self {
             rack,
@@ -33,29 +33,34 @@ impl Replacement {
             mut bs2b,
         } = self;
         if let Some(rack) = rack {
-            let missing = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
             for stage in rack.stages() {
-                let spec = match stage {
-                    Stage::GraphicEq => PcmStageSpec::GraphicEq,
-                    Stage::ParametricEq => PcmStageSpec::ParametricEq(
-                        peq.take()
-                            .ok_or_else(|| missing("No active PEQ on this output profile"))?,
-                    ),
-                    Stage::Fir => PcmStageSpec::Fir(
-                        fir.take()
-                            .ok_or_else(|| missing("No verified WAV impulse for FIR"))?,
-                    ),
-                    Stage::Bs2b => PcmStageSpec::Bs2b(
-                        bs2b.take()
-                            .ok_or_else(|| missing("No active BS2B preset for this rack"))?,
-                    ),
-                };
-                stages.push(spec);
+                match stage {
+                    Stage::GraphicEq => stages.push(PcmStageSpec::GraphicEq),
+                    // Same optional slots as startup: no device PEQ or
+                    // BS2B preset means no active processor. Keep a supplied
+                    // flat PEQ's typed slot for the same startup ordering.
+                    Stage::ParametricEq => {
+                        stages.extend(peq.take().map(PcmStageSpec::ParametricEq))
+                    }
+                    Stage::Bs2b => stages.extend(bs2b.take().map(PcmStageSpec::Bs2b)),
+                    Stage::Fir => {
+                        let impulse = fir.take().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "No verified WAV impulse for FIR",
+                            )
+                        })?;
+                        stages.push(PcmStageSpec::Fir(impulse));
+                    }
+                }
             }
         } else {
             // The same automatic order as the startup compatibility setters.
             stages.push(PcmStageSpec::GraphicEq);
-            stages.extend(peq.map(PcmStageSpec::ParametricEq));
+            stages.extend(
+                peq.filter(|preset| !preset.is_bypass())
+                    .map(PcmStageSpec::ParametricEq),
+            );
             stages.extend(fir.map(PcmStageSpec::Fir));
             stages.extend(bs2b.map(PcmStageSpec::Bs2b));
         }
@@ -614,7 +619,8 @@ mod tests {
             bs2b: Some(Bs2bPreset::Default),
         };
         let custom = Rack::new(vec![RackStage::Fir, RackStage::ParametricEq]).unwrap();
-        assert!(make(Some(custom.clone())).chain(None).is_err());
+        let dormant_peq = make(Some(custom.clone())).chain(None).unwrap();
+        assert_eq!(dormant_peq.stages(), &[PcmStageSpec::Fir(fir.clone())]);
         let chain = make(Some(custom)).chain(Some(&peq)).unwrap();
         assert_eq!(
             chain.stages(),
@@ -641,5 +647,35 @@ mod tests {
             .chain(Some(&peq))
             .unwrap();
         assert!(explicit_off.stages().is_empty());
+
+        let dormant_bs2b = Replacement {
+            rack: Some(Rack::new(vec![RackStage::Bs2b, RackStage::GraphicEq]).unwrap()),
+            fir: None,
+            bs2b: None,
+        };
+        assert_eq!(
+            dormant_bs2b.chain(Some(&peq)).unwrap().stages(),
+            &[PcmStageSpec::GraphicEq],
+        );
+
+        let flat = PeqPreset::default();
+        let flat_slot = make(Some(
+            Rack::new(vec![RackStage::ParametricEq, RackStage::GraphicEq]).unwrap(),
+        ))
+        .chain(Some(&flat))
+        .unwrap();
+        assert_eq!(
+            flat_slot.stages(),
+            &[PcmStageSpec::ParametricEq(flat), PcmStageSpec::GraphicEq],
+        );
+
+        let missing_fir = Replacement {
+            rack: Some(Rack::new(vec![RackStage::Fir]).unwrap()),
+            fir: None,
+            bs2b: None,
+        };
+        let error = missing_fir.chain(Some(&peq)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("WAV impulse"));
     }
 }
