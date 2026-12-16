@@ -481,6 +481,18 @@ pub enum DsdSetting {
     Dop,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PcmRateSetting {
+    #[default]
+    Original,
+    Fixed(u32),
+    Family {
+        fallback_hz: u32,
+        hz_44100_family: u32,
+        hz_48000_family: u32,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayGainSourceSetting {
     PlaybackOrder,
@@ -562,6 +574,7 @@ pub struct PreferencesValues {
     pub appearance: AppearanceSettings,
     pub backend: AudioBackend,
     pub device: Option<String>,
+    pub pcm_rate: PcmRateSetting,
     pub dsd: DsdSetting,
     /// None selects the existing automatic DSD-to-PCM route.
     pub dsd_pcm_fir: Option<PcmFirSetting>,
@@ -600,6 +613,8 @@ pub struct CueDiscoverySettings {
 #[derive(Clone, Debug)]
 pub struct PreferencesSnapshot {
     pub values: PreferencesValues,
+    /// A persisted PCM policy that must be repaired via an explicit Save.
+    pub pcm_rate_warning: Option<String>,
     pub backends: Vec<AudioBackend>,
     pub current_backend: AudioBackend,
     pub bookmarks_available: bool,

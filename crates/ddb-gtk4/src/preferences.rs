@@ -5,9 +5,10 @@ use crate::{
     dsp_preferences::DspPage,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
-        PluginSettingsPage, PreferencesSnapshot, PreferencesValues, ReplayGainProcessingSetting,
-        ReplayGainSourceSetting,
+        PcmRateSetting, PluginSettingsPage, PreferencesSnapshot, PreferencesValues,
+        ReplayGainProcessingSetting, ReplayGainSourceSetting,
     },
+    pcm_rate_preferences::RateEditor,
     plugins,
 };
 use ddb_core::StopAfterPolicy;
@@ -665,6 +666,7 @@ struct Form {
     device_note: gtk::Label,
     profile_button: gtk::Button,
     profile_loading: Cell<bool>,
+    pcm_rate: RateEditor,
     dsd: gtk::DropDown,
     dsd_note: gtk::Label,
     fir: Option<dsd_fir::FirPanel>,
@@ -808,7 +810,7 @@ impl Form {
         });
     }
 
-    fn values(&self) -> PreferencesValues {
+    fn values(&self, pcm_rate: PcmRateSetting) -> PreferencesValues {
         let value = self.device.text();
         let value = value.trim();
         let dsd = self.dsd_mode();
@@ -829,6 +831,7 @@ impl Form {
             } else {
                 Some(value.to_owned())
             },
+            pcm_rate,
             dsd,
             dsd_pcm_fir: dsd_fir::saved_value(self.fir.as_ref(), dsd, self.original.dsd_pcm_fir),
             pipewire_dop_confirmed: self.effective_backend() == AudioBackend::PipeWire
@@ -1053,6 +1056,12 @@ fn build(
         audio.append(&panel.widget);
         panel
     });
+    let pcm_rate = RateEditor::new(
+        snapshot.values.pcm_rate,
+        snapshot.pcm_rate_warning.as_deref(),
+    );
+    audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    audio.append(&pcm_rate.widget);
     audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     audio.append(&heading("Per-device profile"));
     audio.append(&note("Select PipeWire or ALSA and a stable device ID to edit a separate profile. Use a named PipeWire sink or ALSA hw:CARD=name,DEV=n."));
@@ -1172,6 +1181,7 @@ fn build(
         device_note,
         profile_button: profile_button.clone(),
         profile_loading: Cell::new(false),
+        pcm_rate,
         dsd: dsd.clone(),
         dsd_note,
         fir,
@@ -1267,7 +1277,15 @@ fn build(
             form.status.set_label("Wait for impulse response validation before saving.");
             return;
         }
-        let values = form.values();
+        let pcm_rate = match form.pcm_rate.value() {
+            Ok(value) => value,
+            Err(invalid) => {
+                tabs.set_current_page(Some(0));
+                form.status.set_label(&invalid.reveal());
+                return;
+            }
+        };
+        let values = form.values(pcm_rate);
         if let Some(fields) = &form.notification_templates {
             if let Err(message) = values.notification_templates.preview() {
                 fields.reveal();
@@ -1316,6 +1334,7 @@ fn build(
         glib::MainContext::default().spawn_local(async move {
             match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
                 Ok(FileReply::Done) => {
+                    form.pcm_rate.clear_warning();
                     title_runtime.saved(&titles);
                     form.status.set_label(if titles == form.original.window_titles {
                         "Saved. Restart DeaDBeeF to apply changes."
@@ -1506,6 +1525,7 @@ mod tests {
             appearance: Default::default(),
             backend: AudioBackend::Null,
             device: None,
+            pcm_rate: PcmRateSetting::Original,
             dsd: DsdSetting::Auto,
             dsd_pcm_fir: None,
             pipewire_dop_confirmed: false,
@@ -1536,6 +1556,7 @@ mod tests {
             service.clone(),
             PreferencesSnapshot {
                 values: seed.clone(),
+                pcm_rate_warning: None,
                 backends: vec![
                     AudioBackend::Auto,
                     AudioBackend::PipeWire,
@@ -1693,6 +1714,51 @@ mod tests {
         assert!(verified.is_visible() && !verified.is_active());
         verified.set_active(true);
 
+        let rate_panel = descendants::<gtk::Box>(&sound)
+            .into_iter()
+            .find(|panel| panel.widget_name() == "pcm-rate-settings")
+            .unwrap();
+        let rate_grid = descendants::<gtk::Grid>(rate_panel.upcast_ref()).remove(0);
+        let rate_mode = rate_grid
+            .child_at(1, 0)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap();
+        let rate_entry = |n| {
+            rate_grid
+                .child_at(1, n)
+                .and_downcast::<gtk::Entry>()
+                .unwrap()
+        };
+        let fixed = rate_entry(1);
+        let fallback = rate_entry(2);
+        let family_44 = rate_entry(3);
+        let family_48 = rate_entry(4);
+        assert_eq!(rate_mode.selected(), 0);
+        assert!(!fixed.is_visible() && !fallback.is_visible() && !family_44.is_visible());
+        rate_mode.set_selected(1);
+        assert!(fixed.is_visible() && !fallback.is_visible() && !family_48.is_visible());
+        fixed.set_text("48000.0");
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(service.saved.lock().unwrap().is_none());
+        assert!(fixed.has_css_class("error"));
+        fixed.set_text("96000");
+        assert!(!fixed.has_css_class("error"));
+        rate_mode.set_selected(0);
+        assert!(!fixed.is_visible());
+        rate_mode.set_selected(1);
+        assert_eq!(fixed.text(), "96000");
+
+        rate_mode.set_selected(2);
+        assert!(!fixed.is_visible() && fallback.is_visible() && family_44.is_visible());
+        assert!(family_48.is_visible());
+        fallback.set_text("7999");
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(service.saved.lock().unwrap().is_none());
+        assert!(fallback.has_css_class("error"));
+        fallback.set_text("32000");
+        family_44.set_text("88200");
+        family_48.set_text("44100"); // 48 kHz sources may target another family.
+
         let playback = notebook.nth_page(Some(1)).unwrap();
         let pause = check_button(&playback, "Always resume in a paused state");
         assert!(!pause.is_sensitive());
@@ -1839,6 +1905,11 @@ mod tests {
             },
             backend: AudioBackend::Auto,
             device: Some("alsa_output.synthetic.final".into()),
+            pcm_rate: PcmRateSetting::Family {
+                fallback_hz: 32_000,
+                hz_44100_family: 88_200,
+                hz_48000_family: 44_100,
+            },
             dsd: DsdSetting::Dop,
             pipewire_dop_confirmed: true,
             resume_previous: true,
@@ -1873,7 +1944,7 @@ mod tests {
             prevent_sleep_while_playing: true,
             ..seed
         };
-        loop {
+        let saved = loop {
             for _ in 0..32 {
                 if !context.pending() {
                     break;
@@ -1882,14 +1953,28 @@ mod tests {
             }
             if let Some(values) = service.saved.lock().unwrap().take() {
                 assert_eq!(values, expected);
-                break;
+                break values;
             }
             assert!(
                 Instant::now() < deadline,
                 "Save request did not reach the service"
             );
             std::thread::sleep(Duration::from_millis(5));
-        }
+        };
         window.close();
+
+        let reloaded = RateEditor::new(saved.pcm_rate, None);
+        assert_eq!(reloaded.value().ok(), Some(expected.pcm_rate));
+        let mock_warning =
+            "Stored PCM sample rate is invalid. Choose a policy and save to repair it.";
+        let repair = RateEditor::new(PcmRateSetting::Original, Some(mock_warning));
+        let repair_warning = descendants::<gtk::Label>(repair.widget.upcast_ref())
+            .into_iter()
+            .find(|label| label.label() == mock_warning)
+            .unwrap();
+        assert!(repair_warning.is_visible());
+        assert_eq!(repair.value().ok(), Some(PcmRateSetting::Original));
+        repair.clear_warning();
+        assert!(!repair_warning.is_visible());
     }
 }

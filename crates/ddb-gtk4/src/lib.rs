@@ -28,6 +28,7 @@ mod live_visual;
 mod migration;
 pub mod model;
 mod notification_preferences;
+mod pcm_rate_preferences;
 pub mod playlist;
 mod playlist_clipboard;
 mod playlist_edit;
