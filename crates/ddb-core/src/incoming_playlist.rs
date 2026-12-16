@@ -1,0 +1,483 @@
+//! Checked destination and atomic publication for external media imports.
+use super::*;
+
+const MAX_INCOMING_TRACKS: usize = 1_000_000;
+const MAX_INCOMING_NAME_BYTES: usize = 4096;
+
+/// Destination of one incoming media request. Playlist-file opening and
+/// explicit in-window Add use separate entrypoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IncomingPlaylistTarget {
+    Active,
+    Named(String),
+    New,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IncomingPlaylistMode {
+    /// Append to a playlist, not to the playback queue. Never start output.
+    Append,
+    /// Replace this reviewed destination, then start its first new row.
+    ReplaceAndPlay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IncomingPlaylistApplied {
+    pub tab: PlaylistId,
+    pub created: bool,
+    pub inserted: usize,
+}
+
+/// An observed playlist destination, tied to its originating player. Media
+/// probing runs outside the player lock, between planning and publication.
+pub struct IncomingPlaylist<'a> {
+    player: &'a Player,
+    destination: Destination,
+    mode: IncomingPlaylistMode,
+}
+
+struct ObservedTab {
+    id: PlaylistId,
+    revision: u64,
+    duplicate_filter: bool,
+    rows: Weak<[Entry]>,
+}
+
+impl ObservedTab {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            id: tab.data.id,
+            revision: tab.data.revision,
+            duplicate_filter: tab.duplicate_filter,
+            rows: Arc::downgrade(&tab.data.entries),
+        }
+    }
+
+    fn check(&self, state: &State) -> io::Result<PlaylistId> {
+        let current = state.editable(self.id)?;
+        if current.data.revision != self.revision
+            || current.duplicate_filter != self.duplicate_filter
+            || !self.rows.ptr_eq(&Arc::downgrade(&current.data.entries))
+        {
+            return Err(bad("incoming playlist changed during import; try again"));
+        }
+        Ok(self.id)
+    }
+}
+
+enum Destination {
+    Active(ObservedTab),
+    Named {
+        name: String,
+        observed: Option<ObservedTab>,
+    },
+    New,
+}
+
+enum CommitTarget {
+    Existing(PlaylistId),
+    Create(String),
+}
+
+impl Player {
+    /// Capture the exact destination before scanning files. Planning does
+    /// not activate, create, empty or change any playlist.
+    pub fn plan_incoming_playlist(
+        &self,
+        target: IncomingPlaylistTarget,
+        mode: IncomingPlaylistMode,
+    ) -> io::Result<IncomingPlaylist<'_>> {
+        let state = self.lock();
+        Self::ensure_open(&state)?;
+        let destination = match target {
+            IncomingPlaylistTarget::Active => {
+                Destination::Active(ObservedTab::new(state.editable(state.active)?))
+            }
+            IncomingPlaylistTarget::Named(name) => {
+                if name.trim().is_empty()
+                    || name.len() > MAX_INCOMING_NAME_BYTES
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(bad("invalid incoming playlist name"));
+                }
+                let observed = named_playlist(&state, &name)?
+                    .map(|id| state.editable(id).map(ObservedTab::new))
+                    .transpose()?;
+                Destination::Named { name, observed }
+            }
+            IncomingPlaylistTarget::New => Destination::New,
+        };
+        Ok(IncomingPlaylist {
+            player: self,
+            destination,
+            mode,
+        })
+    }
+}
+
+impl IncomingPlaylist<'_> {
+    /// Publish already validated playable rows. Never performs file I/O. An
+    /// empty result, stale or ambiguous destination or failed preflight
+    /// leaves the player untouched. Respect the destination's duplicate rule.
+    pub fn commit(self, mut tracks: Vec<Track>) -> io::Result<IncomingPlaylistApplied> {
+        if tracks.is_empty() {
+            return Err(bad("no playable incoming tracks"));
+        }
+        if tracks.len() > MAX_INCOMING_TRACKS {
+            return Err(bad("too many incoming tracks"));
+        }
+        let mut state = self.player.lock();
+        Player::ensure_open(&state)?;
+        let target = self.destination.resolve(&state)?;
+        let replace = self.mode == IncomingPlaylistMode::ReplaceAndPlay;
+        if let CommitTarget::Existing(id) = &target {
+            let value = state.editable(*id)?;
+            if value.duplicate_filter {
+                let known: HashSet<_> = if replace {
+                    HashSet::new()
+                } else {
+                    value
+                        .data
+                        .entries
+                        .iter()
+                        .map(|entry| &entry.track.key)
+                        .collect()
+                };
+                let mut added = HashSet::new();
+                tracks
+                    .retain(|track| !known.contains(&track.key) && added.insert(track.key.clone()));
+            }
+            if tracks.is_empty() {
+                // No new occurrences passed this tab's append filter.
+                return Ok(IncomingPlaylistApplied {
+                    tab: *id,
+                    created: false,
+                    inserted: 0,
+                });
+            }
+        }
+
+        let created = matches!(&target, CommitTarget::Create(_));
+        if created && state.tabs.len() >= session::MAX_SESSION_TABS {
+            return Err(bad("too many playlists"));
+        }
+        let inserted = tracks.len();
+        // Reserve the full identifier range before changing anything. The
+        // allocator cannot partially insert a batch at the end of its range.
+        let ids = u64::try_from(inserted + usize::from(created))
+            .map_err(|_| bad("incoming playlist exceeds identifier space"))?;
+        state
+            .next_id
+            .checked_add(ids)
+            .ok_or_else(|| io::Error::other("identifier space exhausted"))?;
+
+        let tab = match target {
+            CommitTarget::Existing(id) => {
+                state.insert(id, None, tracks, replace)?;
+                id
+            }
+            CommitTarget::Create(title) => {
+                let id = PlaylistId(state.id()?);
+                let entries = state.new_entries(tracks)?;
+                let empty = Tab::new(id, title);
+                let mut filled = empty.clone();
+                filled.manual = entries.iter().map(|row| row.id).collect();
+                filled.replace(entries);
+                state.tabs.insert(id, filled);
+                state.remember([(id, empty)]);
+                id
+            }
+        };
+        if replace {
+            // There was at least one accepted row. Start the first row in
+            // the resulting order, without using or consuming the queue.
+            if let Some(first) = state
+                .tabs
+                .get(&tab)
+                .and_then(|tab| tab.data.entries.first())
+                .cloned()
+            {
+                state.start_entry(tab, first);
+            }
+        } else {
+            state.active = tab;
+        }
+        state.startup_focus = None;
+        state.changed();
+        Ok(IncomingPlaylistApplied {
+            tab,
+            created,
+            inserted,
+        })
+    }
+}
+
+impl Destination {
+    fn resolve(self, state: &State) -> io::Result<CommitTarget> {
+        match self {
+            Self::Active(observed) => {
+                if state.active != observed.id {
+                    return Err(bad("the active playlist changed during import; try again"));
+                }
+                Ok(CommitTarget::Existing(observed.check(state)?))
+            }
+            Self::Named { name, observed } => match (named_playlist(state, &name)?, observed) {
+                (Some(id), Some(observed)) if id == observed.id => {
+                    Ok(CommitTarget::Existing(observed.check(state)?))
+                }
+                (None, None) => Ok(CommitTarget::Create(name)),
+                _ => Err(bad(
+                    "the named incoming playlist changed during import; try again",
+                )),
+            },
+            Self::New => Ok(CommitTarget::Create(new_playlist_title(state))),
+        }
+    }
+}
+
+fn named_playlist(state: &State, name: &str) -> io::Result<Option<PlaylistId>> {
+    let mut found = state.tabs.values().filter(|tab| tab.data.title == name);
+    let first = found.next().map(|tab| tab.data.id);
+    if found.next().is_some() {
+        return Err(bad("the incoming playlist name is ambiguous"));
+    }
+    Ok(first)
+}
+
+fn new_playlist_title(state: &State) -> String {
+    const BASE: &str = "New Playlist";
+    let titles: HashSet<_> = state
+        .tabs
+        .values()
+        .map(|tab| tab.data.title.to_ascii_lowercase())
+        .collect();
+    if !titles.contains(&BASE.to_ascii_lowercase()) {
+        return BASE.into();
+    }
+    for number in 1..=titles.len() {
+        let title = format!("{BASE} ({number})");
+        if !titles.contains(&title.to_ascii_lowercase()) {
+            return title;
+        }
+    }
+    // The base and all numbered candidates cannot simultaneously be in a
+    // set with only that many entries.
+    unreachable!("one more candidate than existing titles")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tracks(names: &[&str]) -> Vec<Track> {
+        names
+            .iter()
+            .map(|&name| ddb_playlist::uri_track(name))
+            .collect()
+    }
+
+    fn rows(player: &Player, id: PlaylistId) -> TabSnapshot {
+        player
+            .snapshot()
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .unwrap()
+            .clone()
+    }
+
+    fn add(player: &Player, tab: PlaylistId, names: &[&str]) -> io::Result<()> {
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: tracks(names),
+        })
+    }
+
+    fn named(title: &str) -> IncomingPlaylistTarget {
+        IncomingPlaylistTarget::Named(title.into())
+    }
+
+    #[test]
+    fn incoming_append_targets_a_named_playlist_without_starting_or_enqueuing() -> io::Result<()> {
+        let player = Player::new();
+        let first = player.snapshot().active.unwrap();
+        add(&player, first, &["/test/now.flac", "/test/queued.flac"])?;
+        let inbox = player.create_tab("Inbox")?;
+        add(&player, inbox, &["/test/existing.flac"])?;
+        let existing = rows(&player, inbox).entries[0].id;
+        let originals = rows(&player, first);
+        player.apply(Command::PlayEntry(originals.entries[0].id))?;
+        player.enqueue(&[originals.entries[1].id, existing])?;
+        let before = player.snapshot();
+        let plan = player.plan_incoming_playlist(named("Inbox"), IncomingPlaylistMode::Append)?;
+        assert_eq!(player.snapshot(), before);
+        let applied = plan.commit(tracks(&["/test/incoming.flac"]))?;
+        assert_eq!(
+            applied,
+            IncomingPlaylistApplied {
+                tab: inbox,
+                created: false,
+                inserted: 1
+            }
+        );
+        let appended = rows(&player, inbox);
+        assert_eq!(appended.entries.len(), 2);
+        assert_eq!(appended.entries[0].id, existing);
+        assert_eq!(appended.entries[1].track.key.uri, "/test/incoming.flac");
+        let after = player.snapshot();
+        assert_eq!(after.active, Some(inbox));
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.playing, before.playing);
+        assert_eq!(after.queue, before.queue);
+        assert_eq!(rows(&player, first), originals);
+
+        // Respect the existing tab's duplicate setting without dirtying or
+        // replaying a playlist when every input is already present.
+        player.set_playlist_rules(inbox, false, true)?;
+        let unchanged = player.snapshot();
+        let result = player
+            .plan_incoming_playlist(named("Inbox"), IncomingPlaylistMode::Append)?
+            .commit(tracks(&["/test/incoming.flac"]))?;
+        assert_eq!(result.inserted, 0);
+        assert_eq!(player.snapshot(), unchanged);
+
+        let replaced = player
+            .plan_incoming_playlist(named("Inbox"), IncomingPlaylistMode::ReplaceAndPlay)?
+            .commit(tracks(&["/test/new-first.flac", "/test/new-second.flac"]))?;
+        assert_eq!(replaced.inserted, 2);
+        let after = player.snapshot();
+        let new_rows = rows(&player, inbox);
+        assert_eq!(new_rows.entries[0].track.key.uri, "/test/new-first.flac");
+        assert_eq!(after.playhead.entry, Some(new_rows.entries[0].id));
+        assert_eq!(after.playhead.status, PlaybackStatus::Buffering);
+        assert_eq!(after.queue, before.queue);
+        player.apply(Command::Undo)?;
+        assert_eq!(rows(&player, inbox).entries, appended.entries);
+        assert_eq!(rows(&player, first), originals);
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_empty_or_stale_import_never_retargets_or_clears() -> io::Result<()> {
+        let player = Player::new();
+        let first = player.snapshot().active.unwrap();
+        add(&player, first, &["/test/preserved.flac"])?;
+        let original = player.snapshot();
+        for target in [
+            IncomingPlaylistTarget::Active,
+            named("Absent"),
+            IncomingPlaylistTarget::New,
+        ] {
+            let plan =
+                player.plan_incoming_playlist(target, IncomingPlaylistMode::ReplaceAndPlay)?;
+            assert!(plan.commit(Vec::new()).is_err());
+            assert_eq!(player.snapshot(), original);
+        }
+
+        let plan = player.plan_incoming_playlist(
+            IncomingPlaylistTarget::Active,
+            IncomingPlaylistMode::ReplaceAndPlay,
+        )?;
+        let second = player.create_tab("Other")?;
+        add(&player, second, &["/test/other.flac"])?;
+        let changed = player.snapshot();
+        assert!(plan.commit(tracks(&["/test/incoming.flac"])).is_err());
+        assert_eq!(player.snapshot(), changed);
+        let plan = player.plan_incoming_playlist(
+            IncomingPlaylistTarget::Active,
+            IncomingPlaylistMode::ReplaceAndPlay,
+        )?;
+        add(&player, second, &["/test/arrived-during-probe.flac"])?;
+        let changed = player.snapshot();
+        assert!(plan.commit(tracks(&["/test/incoming.flac"])).is_err());
+        assert_eq!(player.snapshot(), changed);
+
+        let plan =
+            player.plan_incoming_playlist(named("Absent"), IncomingPlaylistMode::ReplaceAndPlay)?;
+        let appeared = player.create_tab("Absent")?;
+        add(&player, appeared, &["/test/arrived.flac"])?;
+        let changed = player.snapshot();
+        assert!(plan.commit(tracks(&["/test/incoming.flac"])).is_err());
+        assert_eq!(player.snapshot(), changed);
+        let plan =
+            player.plan_incoming_playlist(named("Absent"), IncomingPlaylistMode::ReplaceAndPlay)?;
+        player.rename_tab(appeared, "Renamed".into())?;
+        let changed = player.snapshot();
+        assert!(plan.commit(tracks(&["/test/incoming.flac"])).is_err());
+        assert_eq!(player.snapshot(), changed);
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_rejects_locked_smart_or_ambiguous_names_and_creates_only_unique_new_tabs(
+    ) -> io::Result<()> {
+        let player = Player::new();
+        let first = player.snapshot().active.unwrap();
+        let locked = player.create_tab("Locked")?;
+        add(&player, locked, &["/test/owned.flac"])?;
+        let names = [IncomingPlaylistTarget::Active, named("Locked")];
+        let planned =
+            player.plan_incoming_playlist(named("Locked"), IncomingPlaylistMode::ReplaceAndPlay)?;
+        player.set_playlist_rules(locked, true, false)?;
+        let locked_snapshot = player.snapshot();
+        assert!(planned.commit(tracks(&["/test/incoming.flac"])).is_err());
+        for target in names {
+            assert!(player
+                .plan_incoming_playlist(target, IncomingPlaylistMode::Append)
+                .is_err());
+        }
+        assert_eq!(player.snapshot(), locked_snapshot);
+        player.create_smart_tab(crate::smart_playlist::Definition::new(
+            "Smart",
+            r#"genre HAS "Jazz""#,
+        )?)?;
+        for target in [IncomingPlaylistTarget::Active, named("Smart")] {
+            assert!(player
+                .plan_incoming_playlist(target, IncomingPlaylistMode::Append)
+                .is_err());
+        }
+        player.create_tab("Ambiguous")?;
+        player.create_tab("Ambiguous")?;
+        let ambiguous = player.snapshot();
+        assert!(player
+            .plan_incoming_playlist(named("Ambiguous"), IncomingPlaylistMode::ReplaceAndPlay)
+            .is_err());
+        assert_eq!(player.snapshot(), ambiguous);
+
+        player.rename_tab(first, "new playlist".into())?;
+        let before = player.snapshot();
+        let one = player
+            .plan_incoming_playlist(IncomingPlaylistTarget::New, IncomingPlaylistMode::Append)?
+            .commit(tracks(&["/test/incoming.flac"]))?;
+        let two = player
+            .plan_incoming_playlist(IncomingPlaylistTarget::New, IncomingPlaylistMode::Append)?
+            .commit(tracks(&["/test/incoming.flac"]))?;
+        assert!(one.created && two.created);
+        assert_ne!(one.tab, two.tab);
+        assert_eq!(rows(&player, one.tab).title, "New Playlist (1)");
+        assert_eq!(rows(&player, two.tab).title, "New Playlist (2)");
+        assert_eq!(player.snapshot().active, Some(two.tab));
+        assert_eq!(player.snapshot().playhead, before.playhead);
+        assert_eq!(player.snapshot().queue, before.queue);
+        let case_sensitive = player
+            .plan_incoming_playlist(named("inbox"), IncomingPlaylistMode::Append)?
+            .commit(tracks(&["/test/incoming.flac"]))?;
+        assert!(case_sensitive.created);
+        assert_eq!(rows(&player, case_sensitive.tab).title, "inbox");
+        let alias = player
+            .plan_incoming_playlist(named("Inbox"), IncomingPlaylistMode::Append)?
+            .commit(tracks(&["/test/incoming.flac"]))?;
+        assert!(alias.created);
+        assert_ne!(alias.tab, case_sensitive.tab);
+
+        let plan = player
+            .plan_incoming_playlist(IncomingPlaylistTarget::New, IncomingPlaylistMode::Append)?;
+        player.lock().next_id = u64::MAX - 1;
+        let before = player.snapshot();
+        assert!(plan.commit(tracks(&["/test/incoming.flac"])).is_err());
+        assert_eq!(player.snapshot(), before);
+        assert_eq!(player.lock().next_id, u64::MAX - 1);
+        Ok(())
+    }
+}

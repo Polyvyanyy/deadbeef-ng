@@ -1,6 +1,11 @@
 #[cfg(target_os = "linux")]
 #[path = "front_cover_write.rs"]
 pub mod front_cover_write;
+#[path = "incoming_playlist.rs"]
+mod incoming_playlist;
+pub use incoming_playlist::{
+    IncomingPlaylist, IncomingPlaylistApplied, IncomingPlaylistMode, IncomingPlaylistTarget,
+};
 #[path = "migration_apply.rs"]
 mod migration_apply;
 #[cfg(target_os = "linux")]
