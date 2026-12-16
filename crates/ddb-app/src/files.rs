@@ -1582,7 +1582,8 @@ mod tests {
     }
 
     #[test]
-    fn linked_save_reports_external_conflict_and_only_allows_a_new_recovery_file() -> io::Result<()> {
+    fn linked_save_reports_external_conflict_and_only_allows_a_new_recovery_file() -> io::Result<()>
+    {
         let folder = tempfile::tempdir()?;
         let old = folder.path().join("stored.m3u8");
         let existing = folder.path().join("existing.json");
