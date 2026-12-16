@@ -3,6 +3,7 @@ pub use crate::appearance::palette::{
     PlaylistSelectionPalette, SelectionColors, SelectionPaletteError, VisualizationColor,
     VisualizationPalette,
 };
+pub use crate::appearance::playlist_detail::{PlaylistDetailColor, PlaylistDetailPalette};
 pub use crate::appearance::tabs_palette::{PlaylistTabColors, PlaylistTabsPalette};
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::{
@@ -715,6 +716,7 @@ pub struct AppearanceSettings {
     pub bar_palette: PlaybackBarsPalette,
     pub visualization_palette: VisualizationPalette,
     pub tab_palette: PlaylistTabsPalette,
+    pub playlist_detail_palette: PlaylistDetailPalette,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

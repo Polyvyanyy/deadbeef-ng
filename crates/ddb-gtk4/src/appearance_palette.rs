@@ -134,6 +134,7 @@ pub enum SelectionPaletteError {
     IncompleteTabs,
     TransparentTabs,
     LowContrastTabs,
+    TransparentPlaylistDetail,
 }
 
 impl fmt::Display for SelectionPaletteError {
@@ -154,6 +155,7 @@ impl fmt::Display for SelectionPaletteError {
             Self::IncompleteTabs => "Choose both tab backgrounds and both tab text colors, or use the GTK theme.",
             Self::TransparentTabs => "Tab colors must be opaque.",
             Self::LowContrastTabs => "Tab text needs at least 4.5:1 contrast against its background.",
+            Self::TransparentPlaylistDetail => "Playlist detail colors must be opaque.",
         })
     }
 }

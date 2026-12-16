@@ -7,8 +7,11 @@ use gtk::prelude::*;
 
 #[path = "appearance_palette.rs"]
 pub(crate) mod palette;
+#[path = "appearance_playlist_detail.rs"]
+pub(crate) mod playlist_detail;
 #[path = "appearance_tabs.rs"]
 pub(crate) mod tabs_palette;
+use playlist_detail::{attach_playlist_detail, PlaylistDetailEditor};
 use tabs_palette::{attach_tab_palette, TabPaletteEditor};
 use palette::{
     attach_bars, BarsSurface, PaletteColor, PlaybackBarColors, PlaybackBarsPalette,
@@ -37,6 +40,7 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
     }
     attach_bars(root, settings.bar_palette, BarsSurface::Transport);
     attach_tab_palette(root, settings.tab_palette);
+    attach_playlist_detail(root, settings.playlist_detail_palette);
     if matches!(settings.selection_palette, PlaylistSelectionPalette::Custom(_))
         || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
     {
@@ -56,6 +60,7 @@ pub(crate) struct AppearancePage {
     alternating_rows: gtk::CheckButton,
     selection_palette: SelectionPaletteEditor,
     rows_palette: RowsPaletteEditor,
+    playlist_detail: PlaylistDetailEditor,
     bars_palette: BarsPaletteEditor,
     visualization: VisualizationPaletteEditor,
     tab_palette: TabPaletteEditor,
@@ -93,6 +98,9 @@ impl AppearancePage {
         let rows_palette = RowsPaletteEditor::new(saved.row_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         widget.append(&rows_palette.widget);
+        let playlist_detail = PlaylistDetailEditor::new(saved.playlist_detail_palette);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        widget.append(&playlist_detail.widget);
         let bars_palette = BarsPaletteEditor::new(saved.bar_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         widget.append(&bars_palette.widget);
@@ -108,6 +116,7 @@ impl AppearancePage {
             alternating_rows,
             selection_palette,
             rows_palette,
+            playlist_detail,
             bars_palette,
             visualization,
             tab_palette,
@@ -123,6 +132,7 @@ impl AppearancePage {
             alternating_rows: self.alternating_rows.is_active(),
             selection_palette: self.selection_palette.value()?,
             row_palette: self.rows_palette.value()?,
+            playlist_detail_palette: self.playlist_detail.value()?,
             bar_palette: self.bars_palette.value()?,
             visualization_palette: self.visualization.value()?,
             tab_palette: self.tab_palette.value()?,
@@ -142,6 +152,7 @@ impl AppearancePage {
             self.bars_palette.invalid_saved.set(false);
             self.bars_palette.warning.set_visible(false);
         }
+        self.playlist_detail.acknowledge(saved.playlist_detail_palette);
         self.visualization.acknowledge(saved.visualization_palette);
         self.tab_palette.acknowledge(saved.tab_palette);
     }
