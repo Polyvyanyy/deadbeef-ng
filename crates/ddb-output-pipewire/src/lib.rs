@@ -730,8 +730,20 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         loop_.loop_().iterate(ITERATION);
     }
     stream.set_active(false).map_err(backend)?;
+    let pinned_serial = alsa_sink
+        .as_ref()
+        .and_then(|bound| bound.identity.serial.parse().ok());
     let monitor = sink.and_then(|id| {
-        diagnostics::Monitor::new(&core, stream.node_id(), id, format, route, evidence.clone()).ok()
+        diagnostics::Monitor::new(
+            &core,
+            stream.node_id(),
+            id,
+            format,
+            route,
+            evidence.clone(),
+            pinned_serial,
+        )
+        .ok()
     });
     let _ = ready.send(Ok(()));
     let mut draining = None::<(Instant, Reply, bool)>;
@@ -799,6 +811,15 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         loop_.loop_().iterate(ITERATION);
         if let Some(monitor) = &monitor {
             monitor.publish();
+            if let Some(reason) = monitor.bound_route_loss(active_at.is_some()) {
+                let error = OutputError::Unavailable(reason.into());
+                // If EOF is already waiting on drain, deliver the same
+                // typed failure rather than a dropped-control timeout.
+                if let Some((_, reply, _)) = draining.take() {
+                    let _ = reply.send(Err(error.clone()));
+                }
+                return Err(error);
+            }
         }
         let mut observed_hz = None;
         if let Some(time) = stream_time(&stream) {

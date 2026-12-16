@@ -118,10 +118,94 @@ fn volume_unity(pod: &Pod, channels: usize) -> Option<bool> {
     (saw_volume && !incomplete).then_some(true)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PinPresence {
+    Unobserved,
+    Present,
+    Removed,
+}
+
+/// Control-loop proof for a bound ALSA alias. A registry id can be reused,
+/// so only the originally bound serial can arm loss detection.
+struct PinnedRoute {
+    sink_id: u32,
+    sink_serial: u64,
+    presence: PinPresence,
+    link_failed: bool,
+}
+
+impl PinnedRoute {
+    fn new(sink_id: u32, sink_serial: u64) -> Self {
+        Self {
+            sink_id,
+            sink_serial,
+            presence: PinPresence::Unobserved,
+            link_failed: false,
+        }
+    }
+
+    fn observed(&mut self, id: u32, serial: Option<u64>) {
+        if self.presence == PinPresence::Unobserved
+            && id == self.sink_id
+            && serial == Some(self.sink_serial)
+        {
+            self.presence = PinPresence::Present;
+        }
+    }
+
+    fn removed(&mut self, id: u32) {
+        if self.presence == PinPresence::Present && id == self.sink_id {
+            self.presence = PinPresence::Removed;
+        }
+    }
+
+    fn link_failed(&mut self) {
+        if self.presence == PinPresence::Present {
+            self.link_failed = true;
+        }
+    }
+
+    fn loss(&mut self, active: bool) -> Option<&'static str> {
+        if self.presence == PinPresence::Removed {
+            Some("the PipeWire sink pinned to this ALSA endpoint disappeared")
+        } else if std::mem::take(&mut self.link_failed) && active {
+            Some("the active PipeWire link to the pinned ALSA endpoint failed")
+        } else {
+            None
+        }
+    }
+}
+
+enum LinkEvent {
+    ExactActive,
+    Unlinked,
+    Failed,
+    Other,
+}
+
+#[derive(Default)]
+struct LinkContinuity(Cell<bool>);
+
+impl LinkContinuity {
+    /// A plain unlink is also how the graph tears down a link deliberately.
+    /// Only a terminal error on a previously exact, active link is a fault
+    /// while the sink itself is still present.
+    fn observe(&self, event: LinkEvent) -> bool {
+        match event {
+            LinkEvent::ExactActive => self.0.set(true),
+            LinkEvent::Unlinked => self.0.set(false),
+            LinkEvent::Failed => return self.0.replace(false),
+            LinkEvent::Other => {}
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 struct Objects {
     node: Option<Sink>,
     links: BTreeMap<u32, Link>,
+    pinned: Option<PinnedRoute>,
 }
 
 struct Sink {
@@ -151,11 +235,15 @@ impl Monitor {
         format: WireFormat,
         route: Option<Positions>,
         evidence: Arc<Evidence>,
+        pinned_serial: Option<u64>,
     ) -> Result<Self, pw::Error> {
         use pw::types::ObjectType;
         let registry = core.get_registry_rc()?;
         let weak = registry.downgrade();
-        let objects = Rc::new(RefCell::new(Objects::default()));
+        let objects = Rc::new(RefCell::new(Objects {
+            pinned: pinned_serial.map(|serial| PinnedRoute::new(sink_id, serial)),
+            ..Objects::default()
+        }));
         let added = objects.clone();
         let removed = objects.clone();
         let node_evidence = evidence.clone();
@@ -182,6 +270,13 @@ impl Monitor {
                     return;
                 };
                 if global.id == sink_id && global.type_ == ObjectType::Node {
+                    if let Some(pin) = added.borrow_mut().pinned.as_mut() {
+                        let serial = global
+                            .props
+                            .and_then(|p| p.get("object.serial"))
+                            .and_then(|s| s.parse().ok());
+                        pin.observed(global.id, serial);
+                    }
                     let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
                         return;
                     };
@@ -216,6 +311,8 @@ impl Monitor {
                     };
                     let exact = Rc::new(Cell::new(None));
                     let seen = exact.clone();
+                    let continuity = LinkContinuity::default();
+                    let pinned = Rc::downgrade(&added);
                     let link_events = link
                         .add_listener_local()
                         .info(move |info| {
@@ -229,6 +326,24 @@ impl Monitor {
                                 _ => None,
                             };
                             seen.set(accepted);
+                            let event = match info.state() {
+                                LinkState::Active if accepted == Some(true) => {
+                                    LinkEvent::ExactActive
+                                }
+                                LinkState::Unlinked => LinkEvent::Unlinked,
+                                LinkState::Error(_) if info.input_node_id() == sink_id => {
+                                    LinkEvent::Failed
+                                }
+                                _ => LinkEvent::Other,
+                            };
+                            if continuity.observe(event) {
+                                if let Some(pinned) = pinned.upgrade() {
+                                    let mut objects = pinned.borrow_mut();
+                                    if let Some(pin) = objects.pinned.as_mut() {
+                                        pin.link_failed();
+                                    }
+                                }
+                            }
                         })
                         .register();
                     added.borrow_mut().links.insert(
@@ -244,6 +359,9 @@ impl Monitor {
             })
             .global_remove(move |id| {
                 let mut objects = removed.borrow_mut();
+                if let Some(pin) = objects.pinned.as_mut() {
+                    pin.removed(id);
+                }
                 if id == sink_id {
                     objects.node.take();
                     record(&removed_evidence.sink_volume, None);
@@ -264,6 +382,14 @@ impl Monitor {
             objects,
             evidence,
         })
+    }
+
+    pub(crate) fn bound_route_loss(&self, active: bool) -> Option<&'static str> {
+        self.objects
+            .borrow_mut()
+            .pinned
+            .as_mut()
+            .and_then(|pin| pin.loss(active))
     }
 
     pub(crate) fn publish(&self) {
@@ -323,6 +449,60 @@ mod tests {
             Some(false)
         );
         assert_eq!(properties(vec![muted(true)]), Some(false));
+    }
+
+    #[test]
+    fn previously_observed_exact_sink_removal_is_terminal_and_cannot_be_rebound() {
+        let mut pin = PinnedRoute::new(52, 314);
+        pin.removed(52);
+        assert_eq!(pin.loss(true), None);
+        pin.observed(52, None);
+        pin.observed(52, Some(315));
+        pin.observed(53, Some(314));
+        pin.removed(52);
+        assert_eq!(pin.loss(true), None);
+
+        pin.observed(52, Some(314));
+        pin.removed(53);
+        assert_eq!(pin.loss(true), None);
+        pin.removed(52);
+        let lost = Some("the PipeWire sink pinned to this ALSA endpoint disappeared");
+        assert_eq!(pin.loss(true), lost);
+        pin.observed(52, Some(315));
+        assert_eq!(pin.loss(false), lost);
+    }
+
+    #[test]
+    fn only_an_error_on_a_previously_active_exact_link_is_a_link_fault() {
+        use LinkEvent::*;
+        let link = LinkContinuity::default();
+        let unrelated = LinkContinuity::default();
+        assert!(!link.observe(Failed)); // startup negotiation
+        assert!(!link.observe(ExactActive));
+        assert!(!unrelated.observe(Failed));
+        assert!(!link.observe(Other)); // pause/scheduler gap
+        assert!(link.observe(Failed));
+        assert!(!link.observe(Failed));
+        assert!(!link.observe(ExactActive));
+        assert!(!link.observe(Unlinked)); // intentional teardown, node still present
+        assert!(!link.observe(Failed));
+    }
+
+    #[test]
+    fn link_errors_do_not_survive_a_non_active_transport_to_poison_resume() {
+        let mut pin = PinnedRoute::new(52, 314);
+        pin.link_failed();
+        assert_eq!(pin.loss(true), None);
+        pin.observed(52, Some(314));
+        pin.link_failed();
+        assert_eq!(pin.loss(false), None);
+        assert_eq!(pin.loss(true), None);
+        pin.link_failed();
+        assert_eq!(
+            pin.loss(true),
+            Some("the active PipeWire link to the pinned ALSA endpoint failed"),
+        );
+        assert_eq!(pin.loss(true), None);
     }
 
     #[test]
