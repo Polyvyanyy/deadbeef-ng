@@ -7,6 +7,7 @@ use crate::{
     preferences::{heading, note, page, picker, row, selected},
 };
 
+mod presets;
 mod rack;
 use gtk::{gio, glib, prelude::*};
 use rack::RackEditor;
@@ -54,6 +55,8 @@ pub(crate) struct DspPage {
     impulse: RefCell<Option<PathBuf>>,
     verified_impulse: Cell<bool>,
     rack: Rc<RackEditor>,
+    preset_button: gtk::Button,
+    preset_window: glib::WeakRef<gtk::Window>,
     name: gtk::Label,
     details: gtk::Label,
     feedback: gtk::Label,
@@ -74,6 +77,9 @@ impl DspPage {
         let choose = gtk::Button::with_label("Choose WAV…");
         let rack = RackEditor::new(settings.rack.clone(), &choose);
         content.append(&rack.widget);
+        let preset_button = gtk::Button::with_label("Rack Presets…");
+        preset_button.set_halign(gtk::Align::Start);
+        content.append(&preset_button);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
         content.append(&heading("Stereo crossfeed"));
@@ -132,6 +138,8 @@ impl DspPage {
             impulse: RefCell::new(settings.fir_wav.clone()),
             verified_impulse: Cell::new(false),
             rack,
+            preset_button: preset_button.clone(),
+            preset_window: glib::WeakRef::new(),
             name,
             details,
             feedback,
@@ -140,6 +148,23 @@ impl DspPage {
             loading: Cell::new(false),
         });
         page.refresh();
+        let weak = Rc::downgrade(&page);
+        let owner = window.downgrade();
+        preset_button.connect_clicked(move |_| {
+            if let (Some(page), Some(owner)) = (weak.upgrade(), owner.upgrade()) {
+                if let Some(existing) = page
+                    .preset_window
+                    .upgrade()
+                    .filter(gtk::prelude::WidgetExt::is_visible)
+                {
+                    existing.present();
+                } else if !page.loading() {
+                    let dialog = presets::manager(&owner, &page);
+                    page.preset_window.set(Some(&dialog));
+                    dialog.present();
+                }
+            }
+        });
         let weak = Rc::downgrade(&page);
         crossfeed.connect_selected_notify(move |_| {
             if let Some(page) = weak.upgrade() {
@@ -178,6 +203,30 @@ impl DspPage {
         }
     }
 
+    fn load_preset(self: &Rc<Self>, settings: DspSettings) {
+        let keep_impulse = self.verified_impulse.get()
+            && self.impulse.borrow().as_ref() == settings.fir_wav.as_ref();
+        self.rack.load_saved(settings.rack);
+        if let Some(index) = CROSSFEED
+            .iter()
+            .position(|&(value, _)| value == settings.bs2b)
+        {
+            self.crossfeed.set_selected(index as u32);
+        }
+        self.impulse.replace(settings.fir_wav.clone());
+        if !keep_impulse {
+            self.verified_impulse.set(false);
+            self.details.set_visible(false);
+            self.status("", false);
+            if let Some(path) = settings.fir_wav {
+                self.inspect(path, false);
+                return;
+            }
+        }
+        // Dither is an output choice and may have an unrelated unsaved draft.
+        self.refresh();
+    }
+
     pub(crate) fn save_problem(&self) -> Option<&'static str> {
         self.rack.save_problem()
     }
@@ -200,6 +249,7 @@ impl DspPage {
                 .map_or_else(|| "No impulse response selected.".into(), filename),
         );
         self.choose.set_sensitive(!self.loading.get());
+        self.preset_button.set_sensitive(!self.loading.get());
         self.clear
             .set_sensitive(!self.loading.get() && impulse.is_some());
         self.rack.set_configuration(

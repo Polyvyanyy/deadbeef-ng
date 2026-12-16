@@ -148,6 +148,12 @@ impl RackEditor {
         editor
     }
 
+    pub(super) fn load_saved(&self, setting: DspRackSetting) {
+        self.value.replace(setting);
+        self.set_message("");
+        self.render(None);
+    }
+
     pub(super) fn value(&self) -> DspRackSetting {
         self.value.borrow().clone()
     }

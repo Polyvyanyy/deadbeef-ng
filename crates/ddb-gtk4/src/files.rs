@@ -63,6 +63,19 @@ pub enum FileRequest {
     },
     /// Inspect a local WAV impulse response without saving or activating it.
     DspInspectFir(PathBuf),
+    DspPresetsList,
+    DspPresetSaveCurrent {
+        name: String,
+        replace: Option<u64>,
+    },
+    DspPresetApply {
+        name: String,
+        generation: u64,
+    },
+    DspPresetRemove {
+        name: String,
+        generation: u64,
+    },
     DeviceProfileLoad {
         backend: AudioBackend,
         device: String,
@@ -284,6 +297,8 @@ pub enum FileReply {
     GlobalEqualizerSaved(EqualizerDelivery),
     GlobalEqualizerPreset(ddb_core::track_eq::SuperEqPreset),
     DspFir(DspFirInfo),
+    DspPresets(Vec<DspPresetInfo>),
+    DspPresetApplied(DspSettings),
     PreferencesDevices(Vec<DeviceChoice>),
     DeviceProfile {
         profile: DeviceProfile,
@@ -619,6 +634,12 @@ pub struct DspSettings {
     pub bs2b: Bs2bSetting,
     pub fir_wav: Option<PathBuf>,
     pub dither: DitherSetting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DspPresetInfo {
+    pub name: String,
+    pub generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
