@@ -118,6 +118,8 @@ pub struct GtkFiles {
     relocation: crate::relocation::Relocator,
     #[cfg(target_os = "linux")]
     front_cover: crate::front_cover::CoverEditor,
+    #[cfg(target_os = "linux")]
+    artwork_gallery_read: std::sync::Mutex<()>,
     startup_output: Option<ddb_cli::Output>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
@@ -150,6 +152,8 @@ impl GtkFiles {
             relocation: crate::relocation::Relocator::default(),
             #[cfg(target_os = "linux")]
             front_cover: crate::front_cover::CoverEditor::default(),
+            #[cfg(target_os = "linux")]
+            artwork_gallery_read: std::sync::Mutex::new(()),
             startup_output: None,
             preferences: None,
             active_layout: None,
@@ -274,6 +278,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         let _guard = if matches!(
             &request,
             FileRequest::TrackVerifyFlac { .. }
+                | FileRequest::ListEmbeddedArtwork { .. }
                 | FileRequest::TrackSpectrogram { .. }
                 | FileRequest::AnalyzeTrack { .. }
                 | FileRequest::AnalyzeTrackGainBatch { .. }
@@ -590,6 +595,24 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     })?;
                     return Ok(FileReply::FlacVerification(
                         crate::track_properties::verify_flac(p, entry, cancel.as_ref())?,
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                FileRequest::ListEmbeddedArtwork { target } => {
+                    let _read = self.artwork_gallery_read.try_lock().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Another embedded artwork read is already in progress",
+                        )
+                    })?;
+                    return crate::front_cover::list_gallery(p, &target)
+                        .map(FileReply::EmbeddedArtwork);
+                }
+                #[cfg(not(target_os = "linux"))]
+                FileRequest::ListEmbeddedArtwork { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Embedded artwork requires the Linux local file guard",
                     ));
                 }
                 #[cfg(target_os = "linux")]
