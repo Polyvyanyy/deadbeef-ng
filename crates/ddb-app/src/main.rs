@@ -375,7 +375,9 @@ fn run(
         #[cfg(feature = "gtk4")]
         {
             let bookmark_available = playback.bookmarks.is_some();
-            let front = files::GtkFiles::new(player.clone()).with_startup_output(selected);
+            let front = files::GtkFiles::new(player.clone())
+                .with_startup_output(selected)
+                .with_session_exit(session_exit.clone());
             let front = front
                 .with_live_visual(visual)
                 .with_abx(playback.abx)

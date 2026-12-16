@@ -99,6 +99,10 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 }
 
 #[cfg(feature = "gtk4")]
+#[path = "files/session_close.rs"]
+mod session_close;
+
+#[cfg(feature = "gtk4")]
 pub struct GtkFiles {
     abx: Option<std::sync::Arc<crate::abx::Bridge>>,
     graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
@@ -125,6 +129,7 @@ pub struct GtkFiles {
     #[cfg(target_os = "linux")]
     artwork_gallery_read: std::sync::Mutex<()>,
     startup_output: Option<ddb_cli::Output>,
+    session_exit: Option<std::sync::Arc<crate::session_exit::SessionExit>>,
     preferences: Option<crate::preferences::Settings>,
     active_layout: Option<PathBuf>,
     migration: Option<crate::migration::Wizard>,
@@ -163,6 +168,7 @@ impl GtkFiles {
             #[cfg(target_os = "linux")]
             artwork_gallery_read: std::sync::Mutex::new(()),
             startup_output: None,
+            session_exit: None,
             preferences: None,
             active_layout: None,
             migration: None,
@@ -204,6 +210,14 @@ impl GtkFiles {
         self
     }
 
+    pub(crate) fn with_session_exit(
+        mut self,
+        exit: std::sync::Arc<crate::session_exit::SessionExit>,
+    ) -> Self {
+        self.session_exit = Some(exit);
+        self
+    }
+
     pub fn with_startup_output(mut self, output: ddb_cli::Output) -> Self {
         self.startup_output = Some(output);
         self
@@ -241,6 +255,10 @@ impl GtkFiles {
 
 #[cfg(feature = "gtk4")]
 impl ddb_gtk4::files::FileControl for GtkFiles {
+    fn supports_session_exit(&self) -> bool {
+        self.session_exit.is_some()
+    }
+
     fn abx(&self) -> Option<std::sync::Arc<dyn ddb_gtk4::abx_control::AbxControl>> {
         self.abx.clone().map(|service| service as _)
     }
@@ -302,9 +320,20 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryRevision
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
-                | FileRequest::SmartPlaylistApply { .. }
         ) {
             None
+        } else if session_close::try_barrier(&request) {
+            match self.files.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Ok(FileReply::SessionExit(
+                        ddb_gtk4::files::SessionExitResult::Busy,
+                    ));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err("The player could not acquire the session save barrier.".into());
+                }
+            }
         } else {
             Some(
                 self.files
@@ -314,7 +343,21 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
         };
         let p = self.player.as_ref();
         let operation = || -> io::Result<FileReply> {
+            if session_close::is_exit(&request) {
+                return session_close::execute(self.session_exit.as_deref(), p, request);
+            }
+            if p.session_mutations_closed() {
+                return Err(io::Error::other("The playback session is closing."));
+            }
             match request {
+                FileRequest::BeginSessionExit { .. }
+                | FileRequest::RetrySessionExit { .. }
+                | FileRequest::StayAfterSessionExitFailure { .. }
+                | FileRequest::DiscardSessionExit { .. }
+                | FileRequest::AcknowledgeSessionExit { .. }
+                | FileRequest::RecoverSessionExitFailure { .. } => {
+                    unreachable!("session exit requests have a separate barrier");
+                }
                 FileRequest::LoadActiveLayout => {
                     let Some(path) = &self.active_layout else {
                         return Ok(FileReply::ActiveLayout(None));
