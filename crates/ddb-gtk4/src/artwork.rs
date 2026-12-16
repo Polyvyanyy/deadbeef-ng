@@ -70,7 +70,13 @@ fn bounded_texture(sample: &FrontCoverThumbnail, extent: f64) -> Option<gdk::Tex
 }
 
 const MAX_GALLERY_ROWS: usize = 16;
-const GALLERY_THUMBNAIL_EXTENT: f64 = 64.0;
+const GALLERY_VISIBLE_ROWS: usize = 2;
+const GALLERY_THUMBNAIL_SIDE: i32 = 48;
+const GALLERY_ROW_MARGIN: i32 = 5;
+const GALLERY_ROW_HEIGHT: i32 = GALLERY_THUMBNAIL_SIDE + 2 * GALLERY_ROW_MARGIN;
+const GALLERY_FRAME_PADDING: i32 = 8;
+const MAX_GALLERY_HEIGHT: i32 =
+    GALLERY_VISIBLE_ROWS as i32 * GALLERY_ROW_HEIGHT + GALLERY_FRAME_PADDING;
 
 fn picture_caption(ordinal: u32, picture_type: u32) -> String {
     let kind = match picture_type {
@@ -130,9 +136,9 @@ impl Gallery {
         let scroller = gtk::ScrolledWindow::builder()
             .child(&rows)
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(76)
-            .max_content_height(184)
+            .max_content_height(MAX_GALLERY_HEIGHT)
             .propagate_natural_height(true)
+            .overlay_scrolling(false)
             .visible(false)
             .build();
         parent.append(&scroller);
@@ -162,19 +168,40 @@ impl Gallery {
     }
 
     fn display(&self, view: &EmbeddedArtworkView) {
-        let truncated = view.truncated || view.pictures.len() > MAX_GALLERY_ROWS;
-        self.status.set_label(if truncated {
-            "Some embedded pictures are not listed."
-        } else if view.pictures.is_empty() {
-            "No embedded pictures."
-        } else {
-            "Only the front cover can be edited below."
-        });
+        let shown = view.pictures.len().min(MAX_GALLERY_ROWS);
+        let truncated = view.truncated || shown < view.pictures.len();
+        let scroll = shown > GALLERY_VISIBLE_ROWS;
+        let mut summary = match shown {
+            0 if truncated => "No identifiable pictures to show.".into(),
+            0 => "No embedded pictures.".into(),
+            1 => "1 embedded picture.".into(),
+            count => format!("{count} embedded pictures."),
+        };
+        if truncated {
+            summary.push_str(" Some embedded pictures are not listed.");
+        }
+        if scroll {
+            summary.push_str(" Scroll for more pictures.");
+        }
+        self.status.set_label(&summary);
+        // The outer Artwork scroller can otherwise shrink this inner list
+        // to one thumbnail even when the Properties window has room for two.
+        self.scroller.set_min_content_height(
+            shown.min(GALLERY_VISIBLE_ROWS) as i32 * GALLERY_ROW_HEIGHT + GALLERY_FRAME_PADDING,
+        );
+        self.scroller.set_policy(
+            gtk::PolicyType::Never,
+            if scroll {
+                gtk::PolicyType::Always
+            } else {
+                gtk::PolicyType::Automatic
+            },
+        );
 
-        for item in view.pictures.iter().take(MAX_GALLERY_ROWS) {
+        for item in view.pictures.iter().take(shown) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            row.set_margin_top(6);
-            row.set_margin_bottom(6);
+            row.set_margin_top(GALLERY_ROW_MARGIN);
+            row.set_margin_bottom(GALLERY_ROW_MARGIN);
             row.set_margin_start(8);
             row.set_margin_end(8);
 
@@ -184,13 +211,13 @@ impl Gallery {
             details.append(&label(&caption));
 
             if let Some((sample, paintable)) = item.thumbnail.as_ref().and_then(|sample| {
-                bounded_texture(sample, GALLERY_THUMBNAIL_EXTENT)
+                bounded_texture(sample, f64::from(GALLERY_THUMBNAIL_SIDE))
                     .map(|paintable| (sample, paintable))
             }) {
                 let image = gtk::Picture::builder()
                     .alternative_text(&caption)
-                    .width_request(68)
-                    .height_request(64)
+                    .width_request(GALLERY_THUMBNAIL_SIDE + 4)
+                    .height_request(GALLERY_THUMBNAIL_SIDE)
                     .can_shrink(true)
                     .build();
                 image.set_paintable(Some(&paintable));
@@ -212,7 +239,7 @@ impl Gallery {
             row.append(&details);
             self.rows.append(&row);
         }
-        self.scroller.set_visible(!view.pictures.is_empty());
+        self.scroller.set_visible(shown != 0);
     }
 }
 
@@ -246,6 +273,8 @@ impl CoverPane {
             actions.append(button);
         }
         widget.append(&actions);
+        let status = label("");
+        widget.append(&status);
 
         let images = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let current = picture("Current embedded front cover");
@@ -262,10 +291,8 @@ impl CoverPane {
         }
         widget.append(&images);
 
-        let status = label("");
         let description = label("");
         widget.append(&description);
-        widget.append(&status);
         let pane = Rc::new(Self {
             widget,
             inspect,
@@ -577,26 +604,23 @@ mod tests {
                         return Err("Another embedded artwork read is still in progress.".into());
                     }
                     let removed = self.removed.load(Ordering::SeqCst);
-                    let mut pictures = Vec::new();
+                    let mut pictures = vec![EmbeddedArtworkItem {
+                        ordinal: 1,
+                        picture_type: 4,
+                        thumbnail: Some(self.back.clone()),
+                    }];
                     if !removed {
                         pictures.push(EmbeddedArtworkItem {
-                            ordinal: 1,
+                            ordinal: 2,
                             picture_type: 3,
                             thumbnail: Some(self.front.clone()),
                         });
                     }
-                    pictures.extend([
-                        EmbeddedArtworkItem {
-                            ordinal: if removed { 1 } else { 2 },
-                            picture_type: 4,
-                            thumbnail: Some(self.back.clone()),
-                        },
-                        EmbeddedArtworkItem {
-                            ordinal: if removed { 3 } else { 4 },
-                            picture_type: 18,
-                            thumbnail: None,
-                        },
-                    ]);
+                    pictures.push(EmbeddedArtworkItem {
+                        ordinal: if removed { 3 } else { 4 },
+                        picture_type: 18,
+                        thumbnail: None,
+                    });
                     Ok(FileReply::EmbeddedArtwork(EmbeddedArtworkView {
                         pictures,
                         truncated: true,
@@ -648,6 +672,31 @@ mod tests {
         )
     }
 
+    fn fully_visible(widget: &gtk::Widget, viewport: &gtk::Widget) -> bool {
+        widget.is_mapped()
+            && widget.compute_bounds(viewport).is_some_and(|bounds| {
+                let (width, height) = (bounds.width(), bounds.height());
+                width > 0.0
+                    && height > 0.0
+                    && bounds.x() >= -1.0
+                    && bounds.y() >= -1.0
+                    && bounds.x() + width <= viewport.width() as f32 + 1.0
+                    && bounds.y() + height <= viewport.height() as f32 + 1.0
+            })
+    }
+
+    fn picture_widgets(rows: &gtk::ListBox, position: i32) -> [gtk::Widget; 2] {
+        let row = rows.row_at_index(position).unwrap().child().unwrap();
+        let image = row.first_child().and_downcast::<gtk::Picture>().unwrap();
+        let caption = row
+            .last_child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        [image.upcast(), caption.upcast()]
+    }
+
     fn drive_until(done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -692,13 +741,33 @@ mod tests {
             front: thumbnail(0xff0000ff),
             back: thumbnail(0x0000ffff),
         });
-        let window = gtk::Window::new();
+        let window = gtk::Window::builder()
+            .default_width(850)
+            .default_height(600)
+            .build();
         let pane = CoverPane::new(&window, service.clone(), target);
         let tabs = gtk::Notebook::new();
+        tabs.set_vexpand(true);
         tabs.append_page(&label("Test metadata"), Some(&label("Metadata")));
-        tabs.append_page(&pane.widget, Some(&label("Artwork")));
+        let outer = gtk::ScrolledWindow::builder()
+            .child(&pane.widget)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        tabs.append_page(&outer, Some(&label("Artwork")));
         tabs.set_current_page(Some(0));
-        window.set_child(Some(&tabs));
+        // Match the Properties notebook's real outer scroller, heading and footer.
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let heading = label("1 track");
+        heading.set_margin_top(8);
+        heading.set_margin_bottom(8);
+        body.append(&heading);
+        body.append(&tabs);
+        let close = gtk::Button::with_label("Close");
+        close.set_halign(gtk::Align::End);
+        close.set_margin_top(6);
+        close.set_margin_bottom(6);
+        body.append(&close);
+        window.set_child(Some(&body));
         window.present();
         drive_until(|| tabs.is_mapped());
         assert_eq!(pane.gallery.generation.get(), 0);
@@ -712,15 +781,42 @@ mod tests {
         assert!(rows.row_at_index(0).is_none());
         assert!(!service.removed.load(Ordering::SeqCst));
         pane.gallery.reload.emit_clicked();
-        drive_until(|| rows.row_at_index(2).is_some());
+        let adjustment = pane.gallery.scroller.vadjustment();
+        drive_until(|| {
+            adjustment.page_size() > 0.0 && rows.row_at_index(2).is_some_and(|row| row.height() > 0)
+        });
+        assert_eq!((window.width(), window.height()), (850, 600));
+        let inner_clip = rows
+            .ancestor(gtk::Viewport::static_type())
+            .expect("inner gallery viewport");
+        let outer_clip = pane
+            .widget
+            .ancestor(gtk::Viewport::static_type())
+            .expect("outer Artwork viewport");
+        for position in [0, 1] {
+            for item in picture_widgets(rows, position) {
+                assert!(
+                    fully_visible(&item, &inner_clip) && fully_visible(&item, &outer_clip),
+                    "picture {position}: both real thumbnail and caption must fit before any scroll"
+                );
+            }
+        }
+        assert!(
+            adjustment.upper() > adjustment.page_size(),
+            "extra pictures must remain scrollable"
+        );
+        let extra = rows.row_at_index(2).unwrap().upcast::<gtk::Widget>();
+        adjustment.set_value(adjustment.upper() - adjustment.page_size());
+        drive_until(|| fully_visible(&extra, &inner_clip));
+        adjustment.set_value(0.0);
         assert_eq!(service.reads.load(Ordering::SeqCst), 2);
         assert_eq!(
             contents(rows, 0),
-            ("Picture 1 · Front cover".into(), true, "PNG · 2×2".into())
+            ("Picture 1 · Back cover".into(), true, "PNG · 2×2".into())
         );
         assert_eq!(
             contents(rows, 1),
-            ("Picture 2 · Back cover".into(), true, "PNG · 2×2".into())
+            ("Picture 2 · Front cover".into(), true, "PNG · 2×2".into())
         );
         assert_eq!(
             contents(rows, 2),
@@ -733,7 +829,7 @@ mod tests {
         assert!(rows.row_at_index(3).is_none());
         assert_eq!(
             pane.gallery.status.label(),
-            "Some embedded pictures are not listed."
+            "3 embedded pictures. Some embedded pictures are not listed. Scroll for more pictures."
         );
         assert!(!service.removed.load(Ordering::SeqCst));
         tabs.set_current_page(Some(0));
