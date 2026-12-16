@@ -7,7 +7,9 @@ use ddb_core::{
     config::{Paths, Preferences},
     Command, Control, Player,
 };
-use ddb_gtk4::files::{LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection};
+use ddb_gtk4::files::{
+    LibraryArtwork, LibraryGroup, LibraryGroupKey, LibraryPage, LibrarySelection,
+};
 use ddb_medialib::{AlbumKey, Group, GroupKey, Library, ProbedTrack, Root};
 use ddb_plugin_api::{Format, PlaylistId};
 use std::{
@@ -151,29 +153,15 @@ impl MediaLibrary {
             .groups(offset, PAGE)
             .filter_map(|(key, track_count)| {
                 let (ui_key, artwork) = match key {
-                    GroupKey::Album(album) => {
-                        let artwork = results.selection([key]).first().and_then(|track| {
-                            let file = ddb_vfs::local_path(&track.key.uri).ok()?;
-                            let root = roots.iter().find(|root| file.starts_with(&root.path))?;
-                            let picture = ddb_desktop::artwork::resolve(
-                                &file,
-                                &root.path,
-                                ddb_desktop::artwork::DEFAULT_PRIORITY,
-                                || Ok(None),
-                            )?;
-                            match picture {
-                                ddb_desktop::artwork::Artwork::LocalFile(path) => Some(path),
-                                ddb_desktop::artwork::Artwork::Embedded(_) => None,
-                            }
-                        });
-                        (
-                            LibraryGroupKey::Album {
-                                artist: album.artist.clone(),
-                                title: album.title.clone(),
-                            },
-                            artwork,
-                        )
-                    }
+                    // Images are resolved only for realized GTK tiles, not
+                    // for every album in a possibly large filtered page.
+                    GroupKey::Album(album) => (
+                        LibraryGroupKey::Album {
+                            artist: album.artist.clone(),
+                            title: album.title.clone(),
+                        },
+                        None,
+                    ),
                     GroupKey::Folder(path) => {
                         let root = roots
                             .iter()
@@ -200,6 +188,41 @@ impl MediaLibrary {
             revision: index.revision(),
             groups,
         }
+    }
+
+    pub fn artwork(&self, selection: LibrarySelection) -> io::Result<Option<LibraryArtwork>> {
+        let LibraryGroupKey::Album { artist, title } = selection.key else {
+            return Ok(None);
+        };
+        let index = lock(&self.index).clone();
+        if index.revision() != selection.revision {
+            return Ok(None);
+        }
+        let selected = index
+            .query(Group::Album, &selection.filter)
+            .selection([&GroupKey::Album(AlbumKey { artist, title })]);
+        let Some(track) = selected.first() else {
+            return Ok(None);
+        };
+        let file = ddb_vfs::local_path(&track.key.uri)?.canonicalize()?;
+        let roots = lock(&self.roots).clone();
+        let Some(root) = roots
+            .iter()
+            .filter(|root| file.starts_with(&root.path))
+            .max_by_key(|root| root.path.components().count())
+        else {
+            return Ok(None);
+        };
+        let artwork = album_artwork(&file, &root.path);
+        // A removed root or new revision cannot publish an old thumbnail.
+        let index_is_current = Arc::ptr_eq(&index, &lock(&self.index));
+        let root_is_present = lock(&self.roots)
+            .iter()
+            .any(|saved| saved.path == root.path);
+        if !index_is_current || !root_is_present {
+            return Ok(None);
+        }
+        Ok(artwork)
     }
 
     pub fn select(
@@ -355,6 +378,46 @@ impl MediaLibrary {
 
 /// Import and index the format from the same native decoder open. Each
 /// imported image is probed once even when it yields several CUE ranges.
+fn album_artwork(file: &Path, root: &Path) -> Option<LibraryArtwork> {
+    use ddb_desktop::artwork::{self, Artwork};
+    const MAX_EMBEDDED: usize = 4 * 1024 * 1024;
+    let canonical = file.canonicalize().ok()?;
+    let root = root.canonicalize().ok()?;
+    if !canonical.starts_with(&root) {
+        return None;
+    }
+    artwork::resolve(&canonical, &root, artwork::DEFAULT_PRIORITY, || {
+        let uri = canonical
+            .to_str()
+            .ok_or_else(|| io::Error::other("Non-UTF-8 artwork path"))?;
+        let (source, _) = ddb_vfs::open_local_with_metadata(uri)?;
+        let tags = ddb_tags::read(
+            source,
+            &ddb_tags::Options {
+                include_artwork: true,
+                ..Default::default()
+            },
+        )?;
+        let raster = |pic: &ddb_tags::Artwork| {
+            let bytes = &pic.bytes;
+            bytes.len() <= MAX_EMBEDDED
+                && (bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    || bytes.starts_with(b"\xff\xd8\xff")
+                    || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice())))
+        };
+        Ok(tags
+            .artwork
+            .into_iter()
+            .filter(raster)
+            .min_by_key(|pic| u8::from(pic.picture_type != 3))
+            .map(|pic| pic.bytes))
+    })
+    .map(|found| match found {
+        Artwork::LocalFile(path) => LibraryArtwork::LocalFile(path),
+        Artwork::Embedded(bytes) => LibraryArtwork::Embedded(bytes.into()),
+    })
+}
+
 fn probe_file(path: &Path, options: &ddb_core::ImportOptions) -> io::Result<Vec<ProbedTrack>> {
     let formats = RefCell::new(BTreeMap::<String, Format>::new());
     let imported = ddb_core::import_media_paths(&[path.to_path_buf()], options, &|uri| {
@@ -660,6 +723,51 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, first_entry);
         assert!(view.playing.is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn embedded_front_cover_is_scoped_to_the_library_and_loses_to_a_local_cover() -> io::Result<()>
+    {
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ];
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("library");
+        let album = root.join("album");
+        fs::create_dir_all(&album)?;
+        let media = album.join("track.flac");
+        fs::write(&media, include_bytes!("../../../tests/fixtures/fixed.flac"))?;
+        ddb_tags::write_path(
+            &media,
+            &ddb_tags::Edit {
+                artwork: Some(vec![ddb_tags::Artwork {
+                    bytes: PNG.to_vec(),
+                    mime: Some("image/png".into()),
+                    description: None,
+                    picture_type: 3,
+                }]),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            matches!(album_artwork(&media, &root), Some(LibraryArtwork::Embedded(found)) if found.as_ref() == PNG)
+        );
+        assert!(album_artwork(&media, &album.join("other-root")).is_none());
+        let local = album.join("cover.png");
+        fs::write(&local, PNG)?;
+        assert!(
+            matches!(album_artwork(&media, &root), Some(LibraryArtwork::LocalFile(found)) if found == local)
+        );
         Ok(())
     }
 }

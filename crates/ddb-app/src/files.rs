@@ -755,6 +755,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryArtwork(selection) => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    return Ok(FileReply::LibraryArtwork(library.artwork(selection)?));
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibrarySelect { selection, play } => {
                     self.library
                         .as_ref()
@@ -766,6 +774,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryRescan
                 | FileRequest::LibraryRevision
                 | FileRequest::LibraryGroups { .. }
+                | FileRequest::LibraryArtwork(_)
                 | FileRequest::LibrarySelect { .. } => {
                     return Err(io::Error::other("media library is unavailable"));
                 }

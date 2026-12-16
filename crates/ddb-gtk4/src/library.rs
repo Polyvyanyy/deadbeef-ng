@@ -137,7 +137,13 @@ fn folder_view(groups: Vec<LibraryGroup>, selection: &gtk::SingleSelection) -> g
     gtk::ListView::new(Some(selection.clone()), Some(factory)).upcast()
 }
 
-fn cover_grid(groups: Vec<LibraryGroup>, selection: &gtk::SingleSelection) -> gtk::Widget {
+fn cover_grid(
+    groups: Vec<LibraryGroup>,
+    selection: &gtk::SingleSelection,
+    service: Arc<dyn FileControl>,
+    revision: u64,
+    filter: String,
+) -> gtk::Widget {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for group in groups {
         store.append(&glib::BoxedAnyObject::new(group));
@@ -160,7 +166,7 @@ fn cover_grid(groups: Vec<LibraryGroup>, selection: &gtk::SingleSelection) -> gt
             row.set_child(Some(&panel));
         }
     });
-    factory.connect_bind(|_, item| {
+    factory.connect_bind(move |_, item| {
         let Some(row) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
@@ -178,15 +184,42 @@ fn cover_grid(groups: Vec<LibraryGroup>, selection: &gtk::SingleSelection) -> gt
             return;
         };
         picture.set_paintable(None::<&gtk::gdk::Paintable>);
-        let Some(path) = group.artwork.clone() else {
-            return;
+        let path = group.artwork.clone();
+        let target = LibrarySelection {
+            revision,
+            filter: filter.clone(),
+            key: group.key.clone(),
         };
         let weak_item = item.downgrade();
         let weak_row = row.downgrade();
+        let service = service.clone();
         glib::MainContext::default().spawn_local(async move {
+            use crate::files::LibraryArtwork;
+            let artwork = match path {
+                Some(path) => LibraryArtwork::LocalFile(path),
+                None => match ask(service, FileRequest::LibraryArtwork(target)).await {
+                    Ok(FileReply::LibraryArtwork(Some(artwork))) => artwork,
+                    _ => return,
+                },
+            };
             let loaded = gio::spawn_blocking(move || {
-                gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 128, 128, true)
-                    .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf))
+                let pixbuf = match artwork {
+                    LibraryArtwork::LocalFile(path) => {
+                        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 128, 128, true)
+                    }
+                    LibraryArtwork::Embedded(image) => {
+                        let stream =
+                            gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(image));
+                        gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+                            &stream,
+                            128,
+                            128,
+                            true,
+                            None::<&gio::Cancellable>,
+                        )
+                    }
+                }?;
+                Ok::<_, glib::Error>(gtk::gdk::Texture::for_pixbuf(&pixbuf))
             })
             .await;
             let (Some(row), Some(item)) = (weak_row.upgrade(), weak_item.upgrade()) else {
@@ -324,7 +357,13 @@ impl Panel {
                         .build();
                     let total = page.groups.len();
                     let child = if this.albums {
-                        cover_grid(page.groups, &selection)
+                        cover_grid(
+                            page.groups,
+                            &selection,
+                            this.service.clone(),
+                            page.revision,
+                            filter.clone(),
+                        )
                     } else {
                         folder_view(page.groups, &selection)
                     };

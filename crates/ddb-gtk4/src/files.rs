@@ -163,6 +163,7 @@ pub enum FileRequest {
         filter: String,
         offset: usize,
     },
+    LibraryArtwork(LibrarySelection),
     LibrarySelect {
         selection: LibrarySelection,
         play: bool,
@@ -272,6 +273,7 @@ pub enum FileReply {
         matches: usize,
     },
     LibraryGroups(LibraryPage),
+    LibraryArtwork(Option<LibraryArtwork>),
     LibraryRevision(u64),
 }
 
@@ -684,6 +686,12 @@ pub enum LibraryGroupKey {
         artist: Option<String>,
         title: Option<String>,
     },
+}
+
+#[derive(Clone, Debug)]
+pub enum LibraryArtwork {
+    LocalFile(PathBuf),
+    Embedded(Arc<[u8]>),
 }
 
 #[derive(Clone, Debug)]
