@@ -14,16 +14,18 @@ pub enum HotkeyAction {
     Stop,
     Previous,
     Next,
+    JumpToCurrentTrack,
 }
 
 impl HotkeyAction {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::PlayPause,
         Self::Play,
         Self::Pause,
         Self::Stop,
         Self::Previous,
         Self::Next,
+        Self::JumpToCurrentTrack,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -34,6 +36,7 @@ impl HotkeyAction {
             Self::Stop => "Stop",
             Self::Previous => "Previous track",
             Self::Next => "Next track",
+            Self::JumpToCurrentTrack => "Jump to current track",
         }
     }
 
@@ -45,6 +48,7 @@ impl HotkeyAction {
             Self::Stop => "win.stop",
             Self::Previous => "win.previous",
             Self::Next => "win.next",
+            Self::JumpToCurrentTrack => "win.jump-to-current-track",
         }
     }
 }
@@ -261,6 +265,13 @@ pub fn defaults() -> Vec<HotkeyBinding> {
             HotkeyAction::Next,
             HotkeyContext::Playlist,
         ),
+        binding(
+            HotkeyKey::Letter('j'),
+            true,
+            false,
+            HotkeyAction::JumpToCurrentTrack,
+            HotkeyContext::PlayerWindow,
+        ),
     ]
 }
 
@@ -377,6 +388,19 @@ fn classify_focus(mut focus: Option<gtk::Widget>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_to_current_uses_the_legacy_editable_local_default() {
+        let bindings = decode(&encode(&defaults()).unwrap()).unwrap();
+        let jump = bindings
+            .iter()
+            .find(|binding| binding.action == HotkeyAction::JumpToCurrentTrack)
+            .unwrap();
+        assert_eq!(jump.combination.key, HotkeyKey::Letter('j'));
+        assert!(jump.combination.ctrl && !jump.combination.alt && !jump.combination.shift);
+        assert_eq!(jump.context, HotkeyContext::PlayerWindow);
+        assert_eq!(jump.action.detailed_action(), "win.jump-to-current-track");
+    }
 
     #[test]
     fn local_shortcut_codec_keeps_empty_defaults_and_rejects_conflicts() {

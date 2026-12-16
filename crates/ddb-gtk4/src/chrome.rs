@@ -333,6 +333,10 @@ pub fn menu(
         choose(&stop_after, label, "win.stop-after", value);
     }
     playback.append_submenu(Some("Stop After"), &stop_after);
+    section(
+        &playback,
+        &[("Jump to current track", "win.jump-to-current-track")],
+    );
     let bookmarks = gio::Menu::new();
     section(
         &bookmarks,

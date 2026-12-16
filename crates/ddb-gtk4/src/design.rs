@@ -5,10 +5,12 @@ use crate::{
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
     model::PlaylistModel,
-    playlist::{PlaybackTextPalette, PlaylistPane, PlaylistSettings, StartupSelection},
+    playlist::{
+        CurrentRowReveal, PlaybackTextPalette, PlaylistPane, PlaylistSettings, StartupSelection,
+    },
     playlist_clipboard,
 };
-use ddb_core::{Command, Control};
+use ddb_core::{Command, Control, PlaybackStatus, Playhead, SessionFocus, Snapshot, TabSnapshot};
 use ddb_plugin_api::{Entry, EntryId};
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -16,6 +18,7 @@ use std::{
     io::Read,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 struct SearchTarget {
@@ -51,6 +54,8 @@ struct View {
     saving_layout: Cell<bool>,
     layout_ready: Cell<bool>,
     startup_selection: RefCell<Option<Rc<StartupSelection>>>,
+    jump_pending: Cell<bool>,
+    jump_input: Cell<u64>,
 }
 
 impl View {
@@ -90,6 +95,102 @@ impl View {
             .upgrade()
             .filter(|list| list.is_mapped())
             .or(first)
+    }
+
+    fn jump_to_current(self: &Rc<Self>) {
+        if self.jump_pending.get() {
+            return;
+        }
+        let Some(list) = self.playlist_with_focus() else {
+            self.notice("Show a playlist panel to jump to the current track.");
+            return;
+        };
+        let Some(observed) = CurrentTrack::observe(self.player.snapshot().playhead) else {
+            self.notice("There is no current track to jump to.");
+            return;
+        };
+        self.jump_pending.set(true);
+        let input = self.jump_input.get();
+        let list = list.downgrade();
+        let player = self.player.clone();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let receipt = gio::spawn_blocking(move || {
+                player.jump_to_current_track(observed.epoch, observed.entry)
+            })
+            .await;
+            let Some(owner) = weak.upgrade() else {
+                return;
+            };
+            let target = match receipt {
+                Ok(Ok(target)) if target.entry == observed.entry => target,
+                Ok(Err(error)) => {
+                    owner.finish_jump(input, &format!("Could not jump to the current track: {error}"));
+                    return;
+                }
+                _ => {
+                    owner.finish_jump(input, "The current track could not be located.");
+                    return;
+                }
+            };
+            drop(owner);
+            // The active-tab update and filtering/grouping projection are
+            // asynchronous. Never scroll a position from the previous view.
+            for _ in 0..80 {
+                let Some(owner) = weak.upgrade() else {
+                    return;
+                };
+                if owner.jump_input.get() != input {
+                    owner.jump_pending.set(false);
+                    return;
+                }
+                let Some(list) = list.upgrade().filter(WidgetExt::is_mapped) else {
+                    owner.finish_jump(input, "The target playlist panel is no longer visible.");
+                    return;
+                };
+                let snapshot = owner.player.snapshot();
+                let Some(tab) = observed.marked_tab(&snapshot, target) else {
+                    owner.finish_jump(input, "Playback or the playlist selection changed before the jump.");
+                    return;
+                };
+                let still_current = {
+                    let weak = weak.clone();
+                    move || {
+                        weak.upgrade().is_some_and(|owner| {
+                            owner.jump_input.get() == input
+                                && observed.marked_tab(&owner.player.snapshot(), target).is_some()
+                        })
+                    }
+                };
+                match PlaylistPane::reveal_current(&list, tab, target.entry, still_current) {
+                    CurrentRowReveal::WaitingForProjection => {}
+                    CurrentRowReveal::HiddenBySearch => {
+                        owner.finish_jump(input, "The current track is hidden by playlist search. Clear the search and try again.");
+                        return;
+                    }
+                    CurrentRowReveal::Missing => {
+                        owner.finish_jump(input, "The current occurrence is no longer displayed.");
+                        return;
+                    }
+                    CurrentRowReveal::Revealed => {
+                        owner.finish_jump(input, "Current track selected.");
+                        return;
+                    }
+                }
+                drop(owner);
+                glib::timeout_future(Duration::from_millis(33)).await;
+            }
+            if let Some(owner) = weak.upgrade() {
+                owner.finish_jump(input, "The playlist view is still updating. Try again.");
+            }
+        });
+    }
+
+    fn finish_jump(&self, input: u64, message: &str) {
+        self.jump_pending.set(false);
+        if self.jump_input.get() == input {
+            self.notice(message);
+        }
     }
 
     fn selected_entry(&self) -> Option<Entry> {
@@ -388,6 +489,37 @@ fn split_extent(pane: &gtk::Paned) -> i32 {
         pane.height()
     } else {
         pane.width()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CurrentTrack {
+    epoch: u64,
+    entry: EntryId,
+}
+
+impl CurrentTrack {
+    fn observe(playhead: Playhead) -> Option<Self> {
+        if playhead.status == PlaybackStatus::Stopped {
+            return None;
+        }
+        Some(Self {
+            epoch: playhead.epoch,
+            entry: playhead.entry?,
+        })
+    }
+
+    fn marked_tab(self, snapshot: &Snapshot, target: SessionFocus) -> Option<&TabSnapshot> {
+        if Self::observe(snapshot.playhead) != Some(self)
+            || target.entry != self.entry
+            || snapshot.active != Some(target.tab)
+        {
+            return None;
+        }
+        snapshot
+            .tabs
+            .iter()
+            .find(|tab| tab.id == target.tab && tab.selected.as_ref() == [target.entry])
     }
 }
 
@@ -721,24 +853,7 @@ pub(crate) fn surface(
         .startup_focus()
         .map(StartupSelection::new)
         .map(Rc::new);
-    if let Some(startup) = startup_selection.clone() {
-        let input = gtk::EventControllerLegacy::new();
-        input.set_propagation_phase(gtk::PropagationPhase::Capture);
-        input.connect_event(move |_, event| {
-            use gtk::gdk::EventType;
-            if matches!(
-                event.event_type(),
-                EventType::ButtonPress
-                    | EventType::KeyPress
-                    | EventType::TouchBegin
-                    | EventType::Scroll
-            ) {
-                startup.cancel();
-            }
-            glib::Propagation::Proceed
-        });
-        window.add_controller(input);
-    }
+    let cancel_startup = startup_selection.clone();
     let gain_batch = files.as_ref().map(|service| {
         crate::track_gain_batch::Actions::new(window, notice, player.clone(), service.clone())
     });
@@ -779,6 +894,36 @@ pub(crate) fn surface(
         saving_layout: Cell::new(false),
         layout_ready: Cell::new(false),
         startup_selection: RefCell::new(startup_selection),
+        jump_pending: Cell::new(false),
+        jump_input: Cell::new(0),
+    });
+    let input = gtk::EventControllerLegacy::new();
+    input.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(&view);
+    input.connect_event(move |_, event| {
+        use gtk::gdk::EventType;
+        if matches!(
+            event.event_type(),
+            EventType::ButtonPress
+                | EventType::KeyPress
+                | EventType::TouchBegin
+                | EventType::Scroll
+        ) {
+            if let Some(startup) = &cancel_startup {
+                startup.cancel();
+            }
+            if let Some(view) = weak.upgrade() {
+                view.jump_input.set(view.jump_input.get().wrapping_add(1));
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(input);
+    let weak = Rc::downgrade(&view);
+    chrome::action(window, "jump-to-current-track", move || {
+        if let Some(view) = weak.upgrade() {
+            view.jump_to_current();
+        }
     });
     let closing = Rc::downgrade(&view);
     window.connect_close_request(move |_| {
@@ -1081,7 +1226,51 @@ pub(crate) fn surface(
 
 #[cfg(test)]
 mod tests {
-    use super::split_limit;
+    use super::*;
+    use ddb_plugin_api::PlaylistId;
+
+    #[test]
+    fn current_jump_receipt_requires_unchanged_playback_and_exact_tab_marks() {
+        let focus = SessionFocus {
+            tab: PlaylistId(2),
+            entry: EntryId(9),
+        };
+        let same_track_other_row = EntryId(3);
+        let mut snapshot = Snapshot {
+            active: Some(focus.tab),
+            tabs: Arc::from([TabSnapshot {
+                id: focus.tab,
+                revision: 4,
+                title: "Second".into(),
+                entries: Arc::from([]),
+                selected: Arc::from([focus.entry]),
+            }]),
+            playhead: Playhead {
+                epoch: 7,
+                entry: Some(focus.entry),
+                status: PlaybackStatus::Paused,
+                ..Playhead::default()
+            },
+            ..Snapshot::default()
+        };
+        let observed = CurrentTrack::observe(snapshot.playhead).unwrap();
+        assert!(observed.marked_tab(&snapshot, focus).is_some());
+        snapshot.playhead.position_frames = 159;
+        assert!(observed.marked_tab(&snapshot, focus).is_some());
+        snapshot.playhead.epoch += 1;
+        assert!(observed.marked_tab(&snapshot, focus).is_none());
+        snapshot.playhead.epoch -= 1;
+        snapshot.playhead.entry = Some(same_track_other_row);
+        assert!(observed.marked_tab(&snapshot, focus).is_none());
+        snapshot.playhead.entry = Some(focus.entry);
+        snapshot.active = Some(PlaylistId(1));
+        assert!(observed.marked_tab(&snapshot, focus).is_none());
+        snapshot.active = Some(focus.tab);
+        Arc::make_mut(&mut snapshot.tabs)[0].selected = Arc::from([same_track_other_row]);
+        assert!(observed.marked_tab(&snapshot, focus).is_none());
+        snapshot.playhead.status = PlaybackStatus::Stopped;
+        assert!(CurrentTrack::observe(snapshot.playhead).is_none());
+    }
 
     #[test]
     fn divider_waits_for_allocation_before_using_gtk_position_limit() {

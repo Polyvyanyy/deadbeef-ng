@@ -1934,6 +1934,14 @@ impl Projection {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CurrentRowReveal {
+    WaitingForProjection,
+    HiddenBySearch,
+    Missing,
+    Revealed,
+}
+
 /// A concrete playlist panel with GTK widget handles for a window's focus actions.
 pub struct PlaylistPane {
     pub widget: gtk::Box,
@@ -2234,6 +2242,76 @@ impl PlaylistPane {
             marks,
         }));
         projection.apply_startup_mark(view, &selection);
+    }
+
+    pub(crate) fn reveal_current(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+        entry: EntryId,
+        still_current: impl Fn() -> bool + 'static,
+    ) -> CurrentRowReveal {
+        let Some((selection, projection)) = Self::visible_selection(view, &tab.entries) else {
+            return CurrentRowReveal::WaitingForProjection;
+        };
+        let data = projection.results();
+        if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
+            return CurrentRowReveal::WaitingForProjection;
+        }
+        if !still_current() {
+            return CurrentRowReveal::Missing;
+        }
+        let Some(&position) = data.positions.get(&entry) else {
+            if !data.filtered {
+                return CurrentRowReveal::Missing;
+            }
+            // Core marked this exact occurrence, not any currently shown row.
+            // Keep the filter intact and never persist this visual deselection.
+            let imp = projection.imp();
+            let muted = imp.writing_marks_muted.replace(true);
+            selection.unselect_all();
+            imp.primary.set(None);
+            imp.anchor.set(None);
+            imp.writing_marks_muted.set(muted);
+            return CurrentRowReveal::HiddenBySearch;
+        };
+        projection.primary(entry, true);
+        let imp = projection.imp();
+        let muted = imp.writing_marks_muted.replace(true);
+        selection.select_item(position, true);
+        imp.writing_marks_muted.set(muted);
+        // The explicit reveal takes precedence over a pending saved viewport.
+        imp.startup_scrolled.set(true);
+        let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
+        let weak = projection.downgrade();
+        let frames = Cell::new(0_u8);
+        view.add_tick_callback(move |view, _| {
+            let Some(projection) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !view.is_mapped()
+                || !still_current()
+                || !projection.imp().fresh.get()
+                || projection.imp().primary.get() != Some(entry)
+                || !Rc::ptr_eq(&projection.results(), &data)
+            {
+                return glib::ControlFlow::Break;
+            }
+            // Let the virtual scroll allocate the exact row before focusing it.
+            if frames.get() > 0 {
+                if let Some(row) = projection.bound_widget(entry) {
+                    if row.is_mapped() && row.grab_focus() {
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+            frames.set(frames.get() + 1);
+            if frames.get() < 20 {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        CurrentRowReveal::Revealed
     }
 
     pub(crate) fn projects_snapshot(view: &gtk::ListView, source: &PlaylistSnapshot) -> bool {
@@ -2998,6 +3076,110 @@ mod tests {
         source.replace_tab(&tab);
         await_gtk(|| is_current(&tab));
         assert!(selection.selection().is_empty());
+        window.close();
+    }
+
+    #[test]
+    fn jump_reveals_only_the_exact_virtual_occurrence_in_the_target_pane() {
+        use ddb_core::TabSnapshot;
+        use ddb_plugin_api::PlaylistId;
+
+        if std::env::var("DDB_TEST_JUMP_CURRENT_GTK").as_deref() != Ok("1") {
+            return;
+        }
+        gtk::init().unwrap();
+        let source = PlaylistModel::default();
+        let activations = Rc::new(Cell::new(0));
+        let make_pane = || {
+            let activations = activations.clone();
+            PlaylistPane::new(&source, &PlaylistSettings::default(), move |_| {
+                activations.set(activations.get() + 1);
+            })
+            .unwrap()
+        };
+        let (left, right) = (make_pane(), make_pane());
+        let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+        split.set_start_child(Some(&left.widget));
+        split.set_end_child(Some(&right.widget));
+        let window = gtk::Window::builder()
+            .default_width(1350)
+            .default_height(450)
+            .child(&split)
+            .build();
+        window.present();
+        let target = EntryId(9_999);
+        let mut entries: Vec<_> = (1..=10_000)
+            .map(|id| row(id, "Studio", "2010", None))
+            .collect();
+        entries[9_998].track = entries[1].track.clone();
+        entries[3] = row(4, "Encore", "2021", None);
+        let tab = TabSnapshot {
+            id: PlaylistId(78),
+            revision: 2,
+            title: "Current tab".into(),
+            entries: entries.into(),
+            selected: Arc::from([target]),
+        };
+        // Identical entries under another tab are not sufficient to reveal.
+        source.replace_tab(&TabSnapshot {
+            id: PlaylistId(77),
+            ..tab.clone()
+        });
+        await_gtk(|| right.live.model.imp().fresh.get());
+        assert_eq!(
+            PlaylistPane::reveal_current(&right.view, &tab, target, || true),
+            CurrentRowReveal::WaitingForProjection
+        );
+        source.replace_tab(&tab);
+        await_gtk(|| {
+            [&left, &right].into_iter().all(|pane| {
+                pane.live.model.imp().fresh.get()
+                    && pane.live.model.results().source.tab == Some(tab.id)
+            })
+        });
+        right.search_bar.set_search_mode(true);
+        right.search.set_text("album:Encore");
+        await_gtk(|| right.live.model.imp().fresh.get() && right.live.model.results().matched == 1);
+        let select = right
+            .view
+            .model()
+            .and_downcast::<gtk::MultiSelection>()
+            .unwrap();
+        select.select_item(right.live.model.results().positions[&EntryId(4)], true);
+        assert_eq!(
+            PlaylistPane::reveal_current(&right.view, &tab, target, || true),
+            CurrentRowReveal::HiddenBySearch
+        );
+        assert!(select.selection().is_empty());
+        assert!(right.search_bar.is_search_mode());
+        right.search_bar.set_search_mode(false);
+        await_gtk(|| {
+            right.live.model.imp().fresh.get() && right.live.model.results().matched == 10_000
+        });
+        assert_eq!(
+            PlaylistPane::reveal_current(&right.view, &tab, target, || false),
+            CurrentRowReveal::Missing
+        );
+        assert!(select.selection().is_empty());
+        assert_eq!(
+            PlaylistPane::reveal_current(&right.view, &tab, target, || true),
+            CurrentRowReveal::Revealed
+        );
+        assert_eq!(
+            PlaylistPane::property_selection(&right.view, &tab.entries),
+            Ok(vec![target])
+        );
+        assert!(left
+            .view
+            .model()
+            .and_downcast::<gtk::MultiSelection>()
+            .unwrap()
+            .selection()
+            .is_empty());
+        await_gtk(|| right.live.model.focused_row(&right.view) == Some(target));
+        assert!(right.view.vadjustment().unwrap().value() > 1000.0);
+        assert!(right.live.model.imp().materialized.get() < 1024);
+        assert_eq!(activations.get(), 0);
         window.close();
     }
 
