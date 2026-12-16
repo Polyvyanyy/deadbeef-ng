@@ -45,6 +45,23 @@ improvements from the issue list.
 | Reload Metadata | Change only the disposable fixture's metadata externally, then use the row menu. Refresh whole, local FLAC/DSF tags only on the exact marked rows; preserve the playback/selection state, source facts and unrelated rows. A changed selection/source or unsupported row must not cause a partial refresh or rewrite of media. Reload is not Save Tags. |
 | Relocate playlist references | In File → Relocate, enter old and new local folder paths. Preview the exact count for the current or all ordinary playlists, leave everything unchanged on Cancel, and apply only the reviewed new paths, including appropriate matches whose old location is missing. An adjacent path prefix is not a match. Confirm one Undo and one Redo preserve exact row IDs, marks, queue and audio bytes; stale or unavailable replacement fails without partial edits. This operation does not move, create, or write media files. |
 
+| Find then edit the matches | Edit → Find on a filtered A/B/A fixture, dismiss explicitly, and crop without re-marking. The two exact matching rows are marked, not a neighboring or hidden row. Ordinary inline search, invalid, unfinished and stale queries must not modify marks. The GTK4 commit point is explicit dismissal of stable results, rather than changing marks while typing. |
+| Embedded FLAC artwork | Track Properties → Artwork shows each bounded embedded Front/Back picture in physical order, including duplicate payloads of different types. Reload after a recoverable read error. If the user explicitly edits Front, verify the Back picture, other metadata and audio are untouched. |
+| Scan unscanned and remove ReplayGain | Edit → ReplayGain or the row menu. Conditional Scan reviews the entire active editable playlist, independently of marks or inline search, and skips any physically present Track Gain, including malformed values. Preserve album fields. Remove reviews only explicitly marked local, whole FLAC files and the exact four standard fields actually present. Both require a read-only preview and deliberate Apply while Stopped, and report skips/stale/partial outcomes; opening, closing or repeating an already empty removal does not write. These guarded operations examine at most 256 playlist rows and stage at most 128 eligible files at a time. |
+| Native DSF track analysis | Track Properties → Audio Analysis measures the whole native local DSF through an offline FIR PCM path, independent of playback, Native/DoP output and user DSP. Report the actual analysis rate and frame span (DSD64 produces F32 at 88.2 kHz). No DSF write ticket or publication as part of analysis. |
+| Move File to Trash | Keep this separate from Remove playlist rows. In a completely isolated synthetic Linux home Trash, require Stopped, show the exact reviewed absolute paths, default to Cancel, and use only the native system Trash after deliberate confirmation. Refuse an unsupported backend, source/file replacement detected by identity checks, linked or shared targets, hidden marks, or unintended paths with no fallback. Preserve playlist rows and queue. Check the relocated fixture bytes and original path in the trash receipt. |
+
+For the Trash action the approved scope is reversible **Trash only**; the
+reference's permanent-delete mode is deliberately excluded. Support is
+limited to unambiguous native whole local FLAC and DSF on a supported
+home-trash filesystem. Keep the home Trash and the source on the supported
+local device, verify the held identity immediately before each call, and
+report actual outcomes per file. A separate process could still rename a
+path between that last check and the OS call; this is not source-inode
+compare-and-swap. A confirmed batch is not atomic and does not undo already
+reported moves on a later failure. Never use the user's real media or Trash
+for acceptance.
+
 ## Evidence and publication order
 
 1. Keep a row-by-row inventory of applicable reference behavior, explicit

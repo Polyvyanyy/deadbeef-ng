@@ -1,5 +1,5 @@
 //! Read-only review and one-use whole-FLAC authorization for two legacy actions.
-use crate::track_gain_batch::{name, path_for, value};
+use crate::track_gain_batch::{path_for, value};
 use ddb_core::{
     replaygain_write::{
         AnalyzedFlacReplayGain, FlacReplayGainFileResult, FlacReplayGainScopedPreview,
@@ -410,7 +410,7 @@ impl Editor {
                 FlacReplayGainFileResult::NotAttempted => "Not attempted".into(),
             };
             result.push(TrackGainBatchOutcome {
-                file_name: name(&item.path),
+                file_name: item.path.display().to_string(),
                 result: text,
             });
         }
