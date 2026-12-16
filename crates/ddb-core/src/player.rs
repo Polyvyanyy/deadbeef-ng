@@ -341,7 +341,7 @@ struct DateSortKey {
 
 impl DateSortKey {
     fn for_track(track: &Track) -> io::Result<Self> {
-        let values = ["year", "date"].iter().find_map(|name| {
+        let values = ["year", "date"].into_iter().find_map(|name| {
             track.tags.get(name).filter(|values| {
                 values.len() > 1 || values.first().is_some_and(|value| !value.is_empty())
             })

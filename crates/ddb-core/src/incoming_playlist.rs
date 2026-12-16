@@ -438,13 +438,13 @@ mod tests {
         let after = player.snapshot();
         assert_eq!(after.playhead, before.playhead);
         assert_eq!(after.playing, before.playing);
-        assert_eq!(after.queue, vec![queued]);
+        assert_eq!(after.queue.as_ref(), &[queued]);
         assert_eq!(rows(&player, other), control);
         player.apply(Command::Undo)?;
         assert_eq!(rows(&player, tab).entries, edited.entries);
         player.apply(Command::Redo)?;
         assert_eq!(rows(&player, tab).entries, opened.entries);
-        assert_eq!(player.snapshot().queue, vec![queued]);
+        assert_eq!(player.snapshot().queue.as_ref(), &[queued]);
         Ok(())
     }
 
