@@ -1,6 +1,12 @@
 //! Scanning and querying a local media index independent of GTK.
 #![forbid(unsafe_code)]
 
+mod custom_query;
+pub use custom_query::{
+    CustomKey, CustomNode, CustomPath, CustomPreset, CustomPresets, CustomQuery, CustomScope,
+    MAX_CUSTOM_LEVELS, MAX_CUSTOM_PAGE, MAX_CUSTOM_PRESETS,
+};
+
 mod tree_presets;
 pub use tree_presets::{PresetAlbumKey, PresetKey, PresetQuery, TreePreset};
 
