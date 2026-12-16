@@ -13,6 +13,7 @@ use ddb_gtk4::files::{
 };
 use ddb_plugin_api::{PlaylistId, Track};
 use std::{
+    borrow::Cow,
     io::{self, Read},
     path::Path,
     sync::{Arc, Mutex},
@@ -102,6 +103,75 @@ impl GalleryScope {
     }
 }
 
+fn gallery_path_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Embedded artwork requires an unqualified absolute local file",
+    )
+}
+
+fn normal_gallery_path(path: &str) -> bool {
+    !path.chars().any(char::is_control)
+        && path.strip_prefix('/').is_some_and(|path| {
+            path.split('/')
+                .all(|segment| !matches!(segment, "" | "." | ".."))
+        })
+}
+
+fn plain_file_uri_segment(segment: &str) -> Option<()> {
+    fn hex(byte: u8) -> Option<u8> {
+        char::from(byte).to_digit(16).map(|value| value as u8)
+    }
+
+    // Validate components before URL parsing can normalize away a directory.
+    // The actual decoded path still goes through the tags layer's nofollow guard.
+    let mut bytes = segment.bytes();
+    let mut len = 0;
+    let mut all_dots = true;
+    while let Some(byte) = bytes.next() {
+        let decoded = match byte {
+            b'%' => hex(bytes.next()?)? * 16 + hex(bytes.next()?)?,
+            b if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) => b,
+            _ => return None,
+        };
+        if decoded.is_ascii_control() || matches!(decoded, b'/' | b'\\') {
+            return None;
+        }
+        len += 1;
+        all_dots &= decoded == b'.';
+    }
+    (len > 2 || (len != 0 && !all_dots)).then_some(())
+}
+
+fn gallery_media(track: &Track) -> io::Result<Cow<'_, Track>> {
+    let uri = &track.key.uri;
+    if normal_gallery_path(uri) {
+        return Ok(Cow::Borrowed(track));
+    }
+    let file_path = uri
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .and_then(|_| uri.get(7..))
+        .and_then(|path| path.strip_prefix('/'))
+        .ok_or_else(gallery_path_error)?;
+    if uri.contains(['?', '#'])
+        || !file_path
+            .split('/')
+            .all(|segment| plain_file_uri_segment(segment).is_some())
+    {
+        return Err(gallery_path_error());
+    }
+    let path = ddb_vfs::local_path(uri)?;
+    let path = path
+        .to_str()
+        .filter(|path| normal_gallery_path(path))
+        .ok_or_else(gallery_path_error)?;
+    // Never canonicalize: retain the traversed directories for the file guard.
+    let mut local = track.clone();
+    local.key.uri = path.to_owned();
+    Ok(Cow::Owned(local))
+}
+
 /// Read only the requested active occurrence; tags owns the guarded source
 /// open and metadata limits. It does not check playback or lock the writer.
 pub fn list_gallery(
@@ -109,7 +179,8 @@ pub fn list_gallery(
     target: &TrackActionTarget,
 ) -> io::Result<EmbeddedArtworkView> {
     let scope = GalleryScope::capture(&player.snapshot(), target)?;
-    let gallery = ddb_tags::front_cover::inspect_flac_artwork(&scope.track);
+    let gallery = gallery_media(&scope.track)
+        .and_then(|local| ddb_tags::front_cover::inspect_flac_artwork(&local));
     if !scope.still_current(&player.snapshot(), target) {
         return Err(gallery_changed());
     }
@@ -242,6 +313,43 @@ mod tests {
     use super::*;
     use ddb_core::{PlaybackStatus, TabSnapshot};
     use ddb_plugin_api::{Entry, EntryId};
+
+    #[test]
+    fn gallery_reads_plain_paths_and_unqualified_local_file_uris() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("a sample.flac");
+        let mut flac = b"fLaC\0\0\0\x22".to_vec();
+        flac.extend_from_slice(&[0; 34]);
+        flac.extend_from_slice(&[0x86, 0, 0, 4, 0, 0, 0, 4]);
+        std::fs::write(&file, flac)?;
+
+        let file = file.to_str().unwrap();
+        let plain = ddb_playlist::uri_track(file);
+        let uri = format!("file://{}/a%20sample.flac", dir.path().display());
+        let qualified = ddb_playlist::uri_track(&uri);
+        assert!(matches!(gallery_media(&plain)?, Cow::Borrowed(_)));
+        for row in [&plain, &qualified] {
+            let media = gallery_media(row)?;
+            assert_eq!(media.key.uri, file);
+            let gallery = ddb_tags::front_cover::inspect_flac_artwork(&media)?;
+            assert_eq!(gallery.pictures.len(), 1);
+            assert_eq!(gallery.pictures[0].picture_type, 4);
+        }
+        assert_eq!(qualified.key.uri, uri);
+        for invalid in [
+            "file://external.example/music/test.flac",
+            "file:///music/test.flac?query",
+            "file:///music/test.flac#track",
+            "file:///music/bad%2.flac",
+            "file:///music/%2e%2e/test.flac",
+            "file:///music/line%0Abreak.flac",
+            "relative.flac",
+            "/music/../test.flac",
+        ] {
+            assert!(gallery_media(&ddb_playlist::uri_track(invalid)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn gallery_scope_tracks_exact_active_revision_and_same_uri_occurrences() -> io::Result<()> {
