@@ -854,6 +854,22 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     return Ok(FileReply::LibraryPresetChildren { revision, nodes });
                 }
                 #[cfg(feature = "medialib")]
+                FileRequest::LibraryFolderTracks {
+                    root,
+                    path,
+                    filter,
+                    revision,
+                    offset,
+                } => {
+                    let library = self
+                        .library
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("media library is unavailable"))?;
+                    let (revision, tracks) =
+                        library.folder_tracks(&root, &path, &filter, revision, offset)?;
+                    return Ok(FileReply::LibraryFolderTracks { revision, tracks });
+                }
+                #[cfg(feature = "medialib")]
                 FileRequest::LibraryArtwork(selection) => {
                     let library = self
                         .library
@@ -876,6 +892,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryPresetViewLoad
                 | FileRequest::LibraryPresetViewSave(_)
                 | FileRequest::LibraryPresetChildren { .. }
+                | FileRequest::LibraryFolderTracks { .. }
                 | FileRequest::LibraryArtwork(_)
                 | FileRequest::LibrarySelect { .. } => {
                     return Err(io::Error::other("media library is unavailable"));

@@ -534,6 +534,12 @@ impl Query {
             .map(|(group, rows)| (group, rows.len()))
     }
 
+    /// The ordered tracks of one exact group without expanding or cloning its
+    /// neighbors. Folder groups contain direct tracks, never descendants.
+    pub fn group_tracks(&self, group: &GroupKey) -> &[Arc<Track>] {
+        self.entries.get(group).map_or(&[], Vec::as_slice)
+    }
+
     pub fn selection<'a>(&self, groups: impl IntoIterator<Item = &'a GroupKey>) -> Vec<Arc<Track>> {
         let mut seen = HashSet::new();
         groups

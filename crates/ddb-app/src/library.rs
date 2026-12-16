@@ -1,4 +1,5 @@
 //! Own the local library state and its background scans.
+mod folders;
 mod presets;
 
 use crate::{
@@ -38,6 +39,7 @@ pub struct MediaLibrary {
     selection: Mutex<Option<PlaylistId>>,
     pub drafts: Mutex<Drafts>,
     preset_query: Mutex<Option<presets::PresetCache>>,
+    folder_query: Mutex<Option<folders::FolderCache>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -88,6 +90,7 @@ impl MediaLibrary {
             selection: Mutex::new(selection),
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
+            folder_query: Mutex::default(),
         });
         let worker = library.clone();
         let _ = std::thread::Builder::new()
@@ -151,8 +154,11 @@ impl MediaLibrary {
     pub fn groups(&self, albums: bool, filter: &str, offset: usize) -> LibraryPage {
         let roots = lock(&self.roots).clone();
         let index = lock(&self.index).clone();
-        let group = if albums { Group::Album } else { Group::Folder };
-        let results = index.query(group, filter);
+        let results = if albums {
+            Arc::new(index.query(Group::Album, filter))
+        } else {
+            self.folder_query(&index, filter)
+        };
         let groups = results
             .groups(offset, PAGE)
             .filter_map(|(key, track_count)| {
@@ -258,6 +264,9 @@ impl MediaLibrary {
                     matches!(key, GroupKey::Folder(path) if path.starts_with(&parent))
                         .then_some(key)
                 }))
+            }
+            LibraryGroupKey::FolderTrack { root, path, track } => {
+                self.select_folder_track(&index, &root, &path, &selection.filter, &track)?
             }
             LibraryGroupKey::Preset { view, node } => {
                 self.select_tree_preset(&index, view, &selection.filter, node)?
@@ -518,6 +527,7 @@ mod tests {
             selection: Mutex::new(None),
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
+            folder_query: Mutex::default(),
         };
         let player = Player::new();
         let default = player.snapshot().active.unwrap();
@@ -601,6 +611,7 @@ mod tests {
             selection: Mutex::new(None),
             drafts: Mutex::default(),
             preset_query: Mutex::default(),
+            folder_query: Mutex::default(),
         });
         let player = Arc::new(Player::new());
         let service = crate::files::GtkFiles::new(player.clone()).with_library(library.clone());

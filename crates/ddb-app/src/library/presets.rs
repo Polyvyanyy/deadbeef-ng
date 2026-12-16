@@ -74,7 +74,7 @@ fn album_label(album: &PresetAlbumKey) -> String {
     }
 }
 
-fn track_label(track: &Track) -> String {
+pub(super) fn track_label(track: &Track) -> String {
     let title = track
         .tags
         .get("title")
