@@ -1010,6 +1010,86 @@ mod gtk_settings {
         Ok(())
     }
 
+    const VISUALIZATION_PALETTE: &str = "visualization_palette";
+
+    fn visualization_palette(prefs: &Preferences) -> ddb_gtk4::files::VisualizationPalette {
+        use ddb_gtk4::files::{VisualizationColor as Color, VisualizationPalette as Palette};
+        let Some(value) = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(VISUALIZATION_PALETTE))
+        else {
+            return Palette {
+                base: Color::ThemeDefault,
+                background: Color::ThemeDefault,
+            };
+        };
+        let Some(pair) = value.as_array().filter(|pair| pair.len() == 2) else {
+            return Palette {
+                base: Color::InvalidSaved,
+                background: Color::InvalidSaved,
+            };
+        };
+        match (pair[0].as_str(), pair[1].as_str()) {
+            (Some(base), Some(background)) => Palette::parse_saved(base, background),
+            (base, background) => Palette {
+                base: base.map_or(Color::InvalidSaved, Color::parse_saved),
+                background: background.map_or(Color::InvalidSaved, Color::parse_saved),
+            },
+        }
+    }
+
+    fn store_visualization_palette(
+        prefs: &mut Preferences,
+        desired: ddb_gtk4::files::VisualizationPalette,
+    ) -> io::Result<()> {
+        use ddb_gtk4::files::VisualizationColor as Color;
+        let previous = visualization_palette(prefs);
+        if previous == desired {
+            return Ok(()); // keep any malformed raw settings until deliberate repair
+        }
+        desired.validate().map_err(io::Error::other)?;
+        if desired.base == Color::ThemeDefault && desired.background == Color::ThemeDefault {
+            if let Some(appearance) = prefs.components.get_mut("appearance") {
+                appearance.remove(VISUALIZATION_PALETTE);
+            }
+            return Ok(());
+        }
+        let original = prefs
+            .components
+            .get("appearance")
+            .and_then(|values| values.get(VISUALIZATION_PALETTE));
+        let pair = original
+            .and_then(serde_json::Value::as_array)
+            .filter(|pair| pair.len() == 2);
+        let encode = |index: usize, before, color| -> io::Result<serde_json::Value> {
+            match color {
+                Color::ThemeDefault => Ok("".into()),
+                Color::Custom(color) => Ok(color.canonical_hex().into()),
+                Color::InvalidSaved if before == Color::InvalidSaved => {
+                    let raw = pair
+                        .and_then(|pair| pair.get(index))
+                        .or(original)
+                        .ok_or_else(|| error("Reload changed visualization colors"))?;
+                    // Keep a malformed counterpart. A formerly contrast-invalid
+                    // text must not become active simply because the other changed.
+                    Ok(if raw.as_str().is_some() || pair.is_none() {
+                        serde_json::json!({ "ignored_previous_color": raw })
+                    } else {
+                        raw.clone()
+                    })
+                }
+                Color::InvalidSaved => Err(error("Reload changed visualization colors")),
+            }
+        };
+        let colors = vec![
+            encode(0, previous.base, desired.base)?,
+            encode(1, previous.background, desired.background)?,
+        ];
+        prefs.set(Some("appearance"), VISUALIZATION_PALETTE, colors.into());
+        Ok(())
+    }
+
     pub fn appearance_settings(prefs: &Preferences) -> AppearanceSettings {
         let settings = prefs.components.get("appearance");
         let playlist_density = settings
@@ -1029,6 +1109,7 @@ mod gtk_settings {
             selection_palette: selection_palette(prefs),
             row_palette: row_palette(prefs),
             bar_palette: bar_palette(prefs),
+            visualization_palette: visualization_palette(prefs),
         }
     }
 
@@ -1576,6 +1657,7 @@ mod gtk_settings {
             store_selection_palette(&mut prefs, values.appearance.selection_palette)?;
             store_row_palette(&mut prefs, values.appearance.row_palette)?;
             store_bar_palette(&mut prefs, values.appearance.bar_palette)?;
+            store_visualization_palette(&mut prefs, values.appearance.visualization_palette)?;
             prefs.set(Some("appearance"), "playlist_density", density.into());
             prefs.set(
                 Some("appearance"),
@@ -2097,6 +2179,36 @@ mod gtk_settings {
             store_selection_palette(&mut prefs, Palette::ThemeDefault)?;
             assert_eq!(selection_palette(&prefs), Palette::ThemeDefault);
             assert!(store_selection_palette(&mut prefs, Palette::InvalidSaved).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn visual_colors_preserve_independent_slots_and_any_unrepaired_raw_value() -> io::Result<()>
+        {
+            use ddb_gtk4::files::{VisualizationColor as Color, VisualizationPalette as Palette};
+            let mut prefs = Preferences::default();
+            let desired = Palette::parse_saved("#EEE0FF", "");
+            assert!(matches!(desired.base, Color::Custom(_)));
+            assert_eq!(desired.background, Color::ThemeDefault);
+            store_visualization_palette(&mut prefs, desired)?;
+            assert_eq!(visualization_palette(&prefs), desired);
+            prefs.set(
+                Some("appearance"),
+                VISUALIZATION_PALETTE,
+                vec!["bad", "#14142C"].into(),
+            );
+            let damaged = visualization_palette(&prefs);
+            assert_eq!(damaged.base, Color::InvalidSaved);
+            assert!(matches!(damaged.background, Color::Custom(_)));
+            let prior = prefs.components.clone();
+            store_visualization_palette(&mut prefs, damaged)?;
+            assert_eq!(prefs.components, prior);
+            let reset = Palette {
+                base: Color::ThemeDefault,
+                background: damaged.background,
+            };
+            store_visualization_palette(&mut prefs, reset)?;
+            assert_eq!(visualization_palette(&prefs), reset);
             Ok(())
         }
 
