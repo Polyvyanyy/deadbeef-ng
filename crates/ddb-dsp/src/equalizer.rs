@@ -2,10 +2,7 @@ use ddb_plugin_api::{Dsp, Encoding, Format};
 use rustfft::{num_complex::Complex64, Fft, FftPlanner};
 use std::{f64::consts::PI, io, sync::Arc};
 
-pub const EQ_BANDS_HZ: [u32; 18] = [
-    55, 77, 110, 156, 220, 311, 440, 622, 880, 1200, 1800, 2500, 3500, 5000, 7000, 10_000, 14_000,
-    20_000,
-];
+pub use ddb_plugin_api::SUPER_EQ_BAND_HZ as EQ_BANDS_HZ;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EqPreset {
