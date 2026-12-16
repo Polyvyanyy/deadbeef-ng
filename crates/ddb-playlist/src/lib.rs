@@ -153,36 +153,41 @@ fn export_uri(uri: &str, destination: &str, relative: bool) -> String {
     uri.to_owned()
 }
 
-/// JSON emitted by the native player stores local paths, not separator
-/// heuristics. Keep the legacy resolver for foreign relative/Windows paths
-/// and URL bases, and do not change the rules of other playlist formats.
-fn resolve_json_uri(origin: &str, uri: &str) -> String {
-    #[cfg(unix)]
-    if let Some(local_base) = file_path(origin) {
-        if uri.starts_with('/') {
+/// Version 2 explicitly opts in to literal Unix relative paths marked with
+/// "./". Version 1 keeps its old relative/URL interpretation, even when a
+/// legacy list already starts a Windows-style relative path with "./".
+const NATIVE_UNIX_PATH_VERSION: u32 = 2;
+
+fn native_json_base(origin: &str) -> Option<std::path::PathBuf> {
+    let base = file_path(origin)?;
+    (cfg!(unix) && base.is_absolute()).then_some(base)
+}
+
+fn resolve_json_uri(origin: &str, uri: &str, version: u32) -> String {
+    if cfg!(unix) {
+        // Session JSON has no path base. For local files, an absolute Unix
+        // pathname is not shorthand for a Windows path or a URL authority.
+        let raw_local_base = origin.is_empty() || Path::new(origin).is_absolute();
+        if uri.starts_with('/')
+            && (raw_local_base
+                || version == NATIVE_UNIX_PATH_VERSION && native_json_base(origin).is_some())
+        {
             return uri.to_owned();
         }
-        // The writer deliberately marks ambiguous relative native paths.
-        // An unmarked relative path with backslashes keeps legacy behavior.
-        if let Some(path) = uri.strip_prefix("./").filter(|path| path.contains('\\')) {
-            return match local_base.parent() {
-                Some(parent) if !Path::new(path).is_absolute() => {
-                    parent.join(path).to_string_lossy().into_owned()
+        if version == NATIVE_UNIX_PATH_VERSION {
+            if let Some(path) = uri.strip_prefix("./").filter(|path| path.contains('\\')) {
+                if !Path::new(path).is_absolute() {
+                    if let Some(parent) = native_json_base(origin)
+                        .and_then(|base| base.parent().map(Path::to_path_buf))
+                    {
+                        return parent.join(path).to_string_lossy().into_owned();
+                    }
                 }
-                _ => uri.to_owned(),
-            };
+                return uri.to_owned();
+            }
         }
     }
     resolve_uri(origin, uri)
-}
-
-fn export_json_uri(uri: &str, destination: &str, relative: bool) -> String {
-    let location = export_uri(uri, destination, relative);
-    #[cfg(unix)]
-    if location != uri && location.contains('\\') && !Path::new(&location).is_absolute() {
-        return format!("./{location}");
-    }
-    location
 }
 
 pub fn uri_track(uri: impl Into<String>) -> Track {
@@ -606,14 +611,21 @@ impl PlaylistFormat for Format {
         let tracks = match self {
             Self::Json => {
                 let doc: Document = serde_json::from_slice(data).map_err(invalid_json)?;
-                if doc.version != 1 {
-                    return Err(invalid("unsupported JSON playlist version"));
-                }
+                let version = match doc.version {
+                    1 => 1,
+                    NATIVE_UNIX_PATH_VERSION if native_json_base(origin).is_some() => {
+                        NATIVE_UNIX_PATH_VERSION
+                    }
+                    NATIVE_UNIX_PATH_VERSION => {
+                        return Err(invalid("this native Unix playlist needs a local file base"));
+                    }
+                    _ => return Err(invalid("unsupported JSON playlist version")),
+                };
                 doc.tracks
                     .into_iter()
                     .map(|mut record| {
                         record.sample_rate = record.sample_rate.filter(|rate| *rate > 0);
-                        record.into_track(|uri| resolve_json_uri(origin, &uri))
+                        record.into_track(|uri| resolve_json_uri(origin, &uri, version))
                     })
                     .collect::<io::Result<_>>()?
             }
@@ -641,27 +653,37 @@ impl PlaylistFormat for Format {
         }
         let uri = |src: &str| export_uri(src, dest, relative);
         if *self == Self::Json {
-            let uri = |src: &str| export_json_uri(src, dest, relative);
-            return serde_json::to_vec_pretty(&Document {
-                version: 1,
-                tracks: tracks
-                    .iter()
-                    .map(|track| TrackRecord {
-                        uri: uri(&track.key.uri),
-                        stream: track.key.stream,
-                        start: track.key.range.start,
-                        end: track.key.range.end,
-                        sample_rate: track.sample_rate,
-                        tags: track.tags.clone(),
-                        cue: track.cue.as_ref().map(|cue| CueRecord {
-                            sheet_uri: uri(&cue.sheet_uri),
-                            number: cue.number,
-                            embedded: cue.embedded,
-                        }),
-                    })
-                    .collect::<Vec<_>>(),
-            })
-            .map_err(invalid_json);
+            let mut version = 1;
+            let mut location = |src: &str| {
+                let saved = uri(src);
+                if cfg!(unix)
+                    && saved != src
+                    && saved.contains('\\')
+                    && !Path::new(&saved).is_absolute()
+                {
+                    version = NATIVE_UNIX_PATH_VERSION;
+                    format!("./{saved}")
+                } else {
+                    saved
+                }
+            };
+            let tracks = tracks
+                .iter()
+                .map(|track| TrackRecord {
+                    uri: location(&track.key.uri),
+                    stream: track.key.stream,
+                    start: track.key.range.start,
+                    end: track.key.range.end,
+                    sample_rate: track.sample_rate,
+                    tags: track.tags.clone(),
+                    cue: track.cue.as_ref().map(|cue| CueRecord {
+                        sheet_uri: location(&cue.sheet_uri),
+                        number: cue.number,
+                        embedded: cue.embedded,
+                    }),
+                })
+                .collect::<Vec<_>>();
+            return serde_json::to_vec_pretty(&Document { version, tracks }).map_err(invalid_json);
         }
         let line = |s: &str| s.replace(['\r', '\n'], " ");
         let mut out = String::new();
@@ -938,6 +960,14 @@ mod tests {
             let encoded = Format::Json.export(std::slice::from_ref(&row), filename, relative)?;
             let parsed: Document = serde_json::from_slice(&encoded).map_err(invalid_json)?;
             assert_eq!(
+                parsed.version,
+                if relative {
+                    NATIVE_UNIX_PATH_VERSION
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
                 parsed.tracks[0].uri,
                 if relative {
                     r"./disc\song.flac"
@@ -970,6 +1000,7 @@ mod tests {
             {"uri":"C:\\Music\\x.flac"},
             {"uri":"\\\\Host\\Share\\x.flac"},
             {"uri":"Music\\x.flac"},
+            {"uri":"./Music\\x.flac"},
             {"uri":"file:///Music/x%5Cy.flac"}
         ]}"#;
         let imported = Format::Json.import(legacy, "/test/set.json")?;
@@ -982,12 +1013,22 @@ mod tests {
                 "C:/Music/x.flac",
                 "//Host/Share/x.flac",
                 "/test/Music/x.flac",
+                "/test/./Music/x.flac",
                 "file:///Music/x%5Cy.flac",
             ]
         );
         let remote = br#"{"version":1,"tracks":[{"uri":"/stream/x.flac"}]}"#;
         let imported = Format::Json.import(remote, "https://example.invalid/playlists/x.json")?;
         assert_eq!(imported[0].key.uri, "https://example.invalid/stream/x.flac");
+        assert!(Format::Json
+            .import(
+                br#"{"version":2,"tracks":[{"uri":"./Music\\x.flac"}]}"#,
+                "https://example.invalid/playlists/x.json",
+            )
+            .is_err());
+        assert!(Format::Json
+            .import(br#"{"version":2,"tracks":[{"uri":"./Music\\x.flac"}]}"#, "",)
+            .is_err());
         Ok(())
     }
 
