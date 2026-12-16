@@ -1014,6 +1014,7 @@ fn build(
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
     equalizer: crate::equalizer::Launcher,
+    live_rows: crate::appearance::LiveRows,
 ) -> gtk::Window {
     let (width, height) = preference_size(parent);
     let window = gtk::Window::builder()
@@ -1410,6 +1411,7 @@ fn build(
         let title_runtime = title_runtime.clone();
         let titles = values.window_titles.clone();
         let saved_appearance = values.appearance;
+        let live_rows = live_rows.clone();
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
@@ -1418,6 +1420,7 @@ fn build(
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
                     form.appearance.acknowledge_palettes(saved_appearance);
+                    live_rows.saved(saved_appearance);
                     if form.playback.incoming.has_warning() {
                         form.playback.incoming.clear_warning();
                     }
@@ -1447,6 +1450,7 @@ pub(crate) fn install(
     hotkeys: crate::hotkeys::Runtime,
     title_runtime: crate::window_title::Runtime,
     equalizer: crate::equalizer::Launcher,
+    live_rows: crate::appearance::LiveRows,
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
@@ -1468,12 +1472,21 @@ pub(crate) fn install(
         let hotkeys = hotkeys.clone();
         let title_runtime = title_runtime.clone();
         let equalizer = equalizer.clone();
+        let live_rows = live_rows.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = ask(files.clone(), FileRequest::PreferencesLoad).await;
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(&owner, files, *snapshot, hotkeys, title_runtime, equalizer);
+                    let dialog = build(
+                        &owner,
+                        files,
+                        *snapshot,
+                        hotkeys,
+                        title_runtime,
+                        equalizer,
+                        live_rows,
+                    );
                     current.replace(dialog.downgrade());
                     dialog.present();
                 }
@@ -1496,13 +1509,17 @@ mod tests {
     use super::*;
     use gtk::gio;
     use std::{
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
         time::{Duration, Instant},
     };
 
     #[derive(Default)]
     struct PrefService {
         saved: Mutex<Option<PreferencesValues>>,
+        reject_save: AtomicBool,
     }
 
     impl FileControl for PrefService {
@@ -1526,6 +1543,9 @@ mod tests {
                     Ok(FileReply::PreferencesDevices(choices))
                 }
                 FileRequest::PreferencesSave(values) => {
+                    if self.reject_save.load(Ordering::Acquire) {
+                        return Err("Synthetic preferences write failed".into());
+                    }
                     *self.saved.lock().unwrap() = Some(*values);
                     Ok(FileReply::Done)
                 }
@@ -1619,7 +1639,11 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
-        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let player_root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let parent = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .child(&player_root)
+            .build();
         let first = PathBuf::from("/synthetic/First Tunes");
         let second = PathBuf::from("/synthetic/More Tunes");
         let seed = PreferencesValues {
@@ -1679,6 +1703,7 @@ mod tests {
             crate::hotkeys::Runtime::new(crate::hotkeys::defaults()),
             crate::window_title::Runtime::default(),
             crate::equalizer::install(&parent, service.clone(), Default::default()),
+            crate::appearance::LiveRows::new(&player_root),
         );
         window.present();
         let notebook = descendants::<gtk::Notebook>(window.upcast_ref())
@@ -2050,6 +2075,8 @@ mod tests {
         let alternating = check_button(&appearance, "Shade alternating playlist rows");
         assert!(!alternating.is_active());
         alternating.set_active(true);
+        assert!(!player_root.has_css_class("ddb-relaxed"));
+        assert!(!player_root.has_css_class("ddb-alternating"));
 
         let library = notebook.nth_page(Some(5)).unwrap();
         let enable = check_button(&library, "Enable Media Library");
@@ -2109,10 +2136,31 @@ mod tests {
             .any(|label| { label.label().contains("Enter an HTTP proxy address") }));
         endpoint.set_text("http://192.0.2.1:3128");
 
+        assert!(!player_root.has_css_class("ddb-relaxed"));
+        assert!(!player_root.has_css_class("ddb-alternating"));
         assert!(service.saved.lock().unwrap().is_none());
-        button(window.upcast_ref(), "Save").emit_clicked();
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let save = button(window.upcast_ref(), "Save");
         let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        service.reject_save.store(true, Ordering::Release);
+        save.emit_clicked();
+        while !save.is_sensitive() {
+            context.iteration(false);
+            assert!(
+                Instant::now() < deadline,
+                "Failed Save was not acknowledged"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(descendants::<gtk::Label>(window.upcast_ref())
+            .iter()
+            .any(|label| { label.label() == "Synthetic preferences write failed" }));
+        assert!(!player_root.has_css_class("ddb-relaxed"));
+        assert!(!player_root.has_css_class("ddb-alternating"));
+        assert!(service.saved.lock().unwrap().is_none());
+        service.reject_save.store(false, Ordering::Release);
+        save.emit_clicked();
+        let deadline = Instant::now() + Duration::from_secs(4);
         let expected = PreferencesValues {
             window_titles: Default::default(),
             appearance: crate::files::AppearanceSettings {
@@ -2182,13 +2230,21 @@ mod tests {
                 }
                 context.iteration(false);
             }
-            if let Some(values) = service.saved.lock().unwrap().take() {
+            if player_root.has_css_class("ddb-relaxed")
+                && player_root.has_css_class("ddb-alternating")
+            {
+                let values = service
+                    .saved
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("save acknowledged");
                 assert_eq!(values, expected);
                 break values;
             }
             assert!(
                 Instant::now() < deadline,
-                "Save request did not reach the service"
+                "Save acknowledgment did not update the existing player"
             );
             std::thread::sleep(Duration::from_millis(5));
         };

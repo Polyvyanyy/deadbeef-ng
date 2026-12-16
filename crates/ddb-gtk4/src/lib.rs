@@ -163,6 +163,7 @@ pub fn run_with_desktop_settings(
                 hotkeys.clone(),
                 window_titles.clone(),
                 equalizer,
+                appearance::LiveRows::new(&panel),
             );
             if files.can_migrate_legacy() {
                 migration::install(&window, files.clone(), window_titles.clone());

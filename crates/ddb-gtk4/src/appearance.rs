@@ -29,18 +29,47 @@ const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Relaxed,
 ];
 
+/// Apply only row geometry and theme shading to the existing player subtree.
+fn decorate_rows(root: &gtk::Box, settings: AppearanceSettings) {
+    for (class, enabled) in [
+        (
+            "ddb-compact",
+            settings.playlist_density == PlaylistDensity::Compact,
+        ),
+        (
+            "ddb-relaxed",
+            settings.playlist_density == PlaylistDensity::Relaxed,
+        ),
+        ("ddb-alternating", settings.alternating_rows),
+    ] {
+        if root.has_css_class(class) != enabled {
+            if enabled {
+                root.add_css_class(class);
+            } else {
+                root.remove_css_class(class);
+            }
+        }
+    }
+}
+
+/// A Preferences save restyles existing panes without owning or rebuilding them.
+#[derive(Clone)]
+pub(crate) struct LiveRows(gtk::glib::WeakRef<gtk::Box>);
+
+impl LiveRows {
+    pub(crate) fn new(root: &gtk::Box) -> Self {
+        Self(root.downgrade())
+    }
+
+    pub(crate) fn saved(&self, settings: AppearanceSettings) {
+        if let Some(root) = self.0.upgrade() {
+            decorate_rows(&root, settings);
+        }
+    }
+}
+
 pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
-    root.remove_css_class("ddb-compact");
-    root.remove_css_class("ddb-relaxed");
-    root.remove_css_class("ddb-alternating");
-    match settings.playlist_density {
-        PlaylistDensity::Compact => root.add_css_class("ddb-compact"),
-        PlaylistDensity::Normal => {}
-        PlaylistDensity::Relaxed => root.add_css_class("ddb-relaxed"),
-    }
-    if settings.alternating_rows {
-        root.add_css_class("ddb-alternating");
-    }
+    decorate_rows(root, settings);
     attach_bars(root, settings.bar_palette, BarsSurface::Transport);
     attach_tab_palette(root, settings.tab_palette);
     attach_playlist_detail(root, settings.playlist_detail_palette);
@@ -95,7 +124,7 @@ impl AppearancePage {
         alternating_rows.set_active(saved.alternating_rows);
         widget.append(&alternating_rows);
         widget.append(&note(
-            "Save and restart DeaDBeeF to apply playlist spacing and shading. The player still follows your desktop's GTK theme.",
+            "Save to apply playlist spacing and theme shading to the open player. Custom even and odd row colors take precedence over theme shading.",
         ));
         let selection_palette = SelectionPaletteEditor::new(saved.selection_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -911,57 +940,101 @@ mod tests {
                 }),
             })
             .collect();
-        let measure = |playlist_density, alternating_rows| {
-            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let source = PlaylistModel::default();
-            source.replace(rows.clone());
-            let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {}).unwrap();
-            root.append(&pane.widget);
-            decorate(
-                &root,
-                AppearanceSettings {
-                    playlist_density,
-                    alternating_rows,
-                    ..Default::default()
-                },
-            );
-            let window = gtk::ApplicationWindow::builder()
-                .application(&app)
-                .default_width(800)
-                .default_height(380)
-                .child(&root)
-                .build();
-            crate::chrome::style(&window);
-            window.present();
-            let view: &gtk::Widget = pane.view.upcast_ref();
-            let context = glib::MainContext::default();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let starts = loop {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let player_root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        player_root.set_hexpand(true);
+        let source = PlaylistModel::default();
+        source.replace(rows.clone());
+        let make_pane = || {
+            let pane = PlaylistPane::new(&source, &PlaylistSettings::default(), |_| {
+                panic!("restyling must not activate a track");
+            })
+            .unwrap();
+            pane.widget.set_hexpand(true);
+            pane
+        };
+        let main = make_pane();
+        let design = make_pane();
+        let independent = make_pane();
+        player_root.append(&main.widget);
+        player_root.append(&design.widget);
+        root.append(&player_root);
+        root.append(&independent.widget);
+        decorate(&player_root, AppearanceSettings::default());
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(920)
+            .default_height(380)
+            .child(&root)
+            .build();
+        crate::chrome::style(&window);
+        window.present();
+        let panes = [&main, &design, &independent];
+        let context = glib::MainContext::default();
+        let pitches = || {
+            panes.map(|pane| {
+                let view: &gtk::Widget = pane.view.upcast_ref();
                 let mut starts = Vec::new();
                 collect_positions(view, view, &mut starts);
-                if starts.len() == rows.len() {
-                    starts.sort_by(f32::total_cmp);
-                    break starts;
+                starts.sort_by(f32::total_cmp);
+                (starts.len() == rows.len()).then(|| (starts[5] - starts[0]) / 5.0)
+            })
+        };
+        let wait_for = |check: &dyn Fn([f32; 3]) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                for _ in 0..16 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
                 }
-                context.iteration(false);
+                if let [Some(a), Some(b), Some(c)] = pitches() {
+                    if check([a, b, c]) {
+                        break [a, b, c];
+                    }
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "playlist rows were not allocated"
+                    "row pitch: {:?}",
+                    pitches()
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-            assert_eq!(root.has_css_class("ddb-alternating"), alternating_rows);
-            let pitch = (starts[5] - starts[0]) / 5.0;
-            window.close();
-            pitch
+            }
         };
-        let compact = measure(PlaylistDensity::Compact, true);
-        let normal = measure(PlaylistDensity::Normal, false);
-        let relaxed = measure(PlaylistDensity::Relaxed, false);
-        assert!(
-            compact < normal && normal < relaxed,
-            "{compact}/{normal}/{relaxed}"
-        );
+
+        let normal = wait_for(&|_| true);
+        let models = panes.map(|pane| pane.view.model().unwrap());
+        let scrolls = panes.map(|pane| pane.view.vadjustment());
+        models[0].select_item(1, true);
+        models[1].select_item(4, true);
+        let live = LiveRows::new(&player_root);
+        live.saved(AppearanceSettings {
+            playlist_density: PlaylistDensity::Compact,
+            alternating_rows: true,
+            ..Default::default()
+        });
+        wait_for(&|pitch| pitch[0] < normal[0] && pitch[1] < normal[1] && pitch[2] == normal[2]);
+        assert!(player_root.has_css_class("ddb-alternating"));
+        assert!(!root.has_css_class("ddb-alternating"));
+
+        live.saved(AppearanceSettings {
+            playlist_density: PlaylistDensity::Relaxed,
+            ..Default::default()
+        });
+        wait_for(&|pitch| pitch[0] > normal[0] && pitch[1] > normal[1] && pitch[2] == normal[2]);
+        assert!(!player_root.has_css_class("ddb-alternating"));
+        live.saved(AppearanceSettings::default());
+        wait_for(&|pitch| pitch == normal);
+
+        for (index, pane) in panes.into_iter().enumerate() {
+            assert_eq!(pane.view.model().as_ref(), Some(&models[index]));
+            assert_eq!(pane.view.vadjustment(), scrolls[index]);
+            assert_eq!(models[index].n_items() as usize, rows.len());
+        }
+        assert!(models[0].is_selected(1));
+        assert!(models[1].is_selected(4));
+        window.close();
     }
 
     #[test]
