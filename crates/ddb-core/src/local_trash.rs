@@ -87,10 +87,12 @@ impl Player {
                 }
                 let path = local_path_identity(&row.track.key.uri, false)
                     .filter(|path| {
-                        !path
-                            .extension()
+                        path.extension()
                             .and_then(|part| part.to_str())
-                            .is_some_and(|part| part.eq_ignore_ascii_case("cue"))
+                            .is_some_and(|part| {
+                                part.eq_ignore_ascii_case("flac")
+                                    || part.eq_ignore_ascii_case("dsf")
+                            })
                     })
                     .ok_or_else(unsupported_source)?;
                 if !paths.insert(path.clone()) {
@@ -196,7 +198,7 @@ fn stale() -> io::Error {
 fn unsupported_source() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "Move File to Trash requires whole local files, not CUE or streamed tracks",
+        "Move File to Trash requires a whole local FLAC or DSF, not CUE or streamed tracks",
     )
 }
 
@@ -204,15 +206,16 @@ fn virtual_track(track: &Track) -> bool {
     track.cue.is_some() || track.key.stream.is_some() || track.key.range != TrackRange::default()
 }
 
-fn local_path_identity(uri: &str, allow_parent: bool) -> Option<PathBuf> {
+// Dependency references follow the path the VFS opens. A selected target
+// must be authored unambiguously: no URI suffix or parent component.
+fn local_path_identity(uri: &str, dependency: bool) -> Option<PathBuf> {
     let file_url_has_suffix = uri
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
         && uri.contains(['?', '#']);
     if uri.is_empty()
         || uri.len() > 2 * MAX_LOCAL_PATH
-        || uri.chars().any(char::is_control)
-        || file_url_has_suffix
+        || (!dependency && (file_url_has_suffix || uri.chars().any(char::is_control)))
     {
         return None;
     }
@@ -231,7 +234,7 @@ fn local_path_identity(uri: &str, allow_parent: bool) -> Option<PathBuf> {
         match part {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => path.push(name),
-            Component::ParentDir if allow_parent => {
+            Component::ParentDir if dependency => {
                 path.pop();
             }
             _ => return None,
@@ -322,7 +325,7 @@ mod tests {
         let player = Player::new();
         let tab = player.snapshot().active.unwrap();
         let tracks =
-            ["/fixture/first.flac", "file:///fixture/second.flac"].map(ddb_playlist::uri_track);
+            ["/fixture/first.flac", "file:///fixture/second.DSF"].map(ddb_playlist::uri_track);
         let entries = add(&player, tab, tracks.to_vec())?;
         let revision = revision(&player, tab);
         let [first, second] = [entries[0].id, entries[1].id];
@@ -352,7 +355,7 @@ mod tests {
                 rows.iter().map(LocalTrashRow::entry).collect::<Vec<_>>(),
                 [first, second]
             );
-            assert_eq!(rows[1].path(), Path::new("/fixture/second.flac"));
+            assert_eq!(rows[1].path(), Path::new("/fixture/second.DSF"));
             Ok(())
         })?;
         assert_eq!(player.snapshot(), before);
@@ -434,6 +437,24 @@ mod tests {
                 .kind(),
             io::ErrorKind::Unsupported
         );
+        // These references still open the selected FLAC via the local VFS.
+        for uri in [
+            "file:///fixture/test.flac?view=other",
+            "file://localhost/fixture/test.flac#bookmark",
+        ] {
+            player.apply(Command::Replace {
+                tab: other,
+                tracks: vec![ddb_playlist::uri_track(uri)],
+            })?;
+            assert_eq!(
+                player
+                    .capture_local_trash(tab, revision, &selected)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+
         player.apply(Command::Replace {
             tab: other,
             tracks: vec![],
@@ -459,7 +480,10 @@ mod tests {
             "https://example.invalid/remote.flac",
             "/fixture/../unsafe.flac",
             "file:///fixture/test.flac?download",
+            "file:///fixture/test.flac#bookmark",
             "/fixture/album.cue",
+            "/fixture/archive.zip",
+            "/fixture/other.wav",
         ] {
             let player = Player::new();
             let tab = player.snapshot().active.unwrap();
