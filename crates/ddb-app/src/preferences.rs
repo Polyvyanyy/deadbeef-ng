@@ -134,16 +134,23 @@ fn store_pcm_rate_policy(prefs: &mut Preferences, policy: PcmRatePolicy) -> io::
 }
 
 const PCM_PRECISION_COMPONENT: &str = "pcm_precision_v1";
+// Pinned DeaDBeeF streamer.8_to_16 defaults to on. This is an ordinary
+// PCM preference; the lower-layer transport-neutral Default stays unchanged.
+const LEGACY_PCM_PRECISION_DEFAULT: PcmPrecisionPolicy = PcmPrecisionPolicy {
+    widen_8_to_16: true,
+    widen_16_to_24: false,
+    override_precision: None,
+};
 
 pub(crate) fn pcm_precision_policy(prefs: &Preferences) -> io::Result<PcmPrecisionPolicy> {
     let Some(values) = prefs.components.get(PCM_PRECISION_COMPONENT) else {
-        return Ok(PcmPrecisionPolicy::default());
+        return Ok(LEGACY_PCM_PRECISION_DEFAULT);
     };
-    let boolean = |name| match values.get(name) {
+    let boolean = |name, default| match values.get(name) {
         Some(value) => value
             .as_bool()
             .ok_or_else(|| error(format!("Invalid PCM precision setting: {name}"))),
-        None => Ok(false),
+        None => Ok(default),
     };
     let override_precision = match values.get("override") {
         None => None,
@@ -155,8 +162,11 @@ pub(crate) fn pcm_precision_policy(prefs: &Preferences) -> io::Result<PcmPrecisi
         },
     };
     Ok(PcmPrecisionPolicy {
-        widen_8_to_16: boolean("widen_8_to_16")?,
-        widen_16_to_24: boolean("widen_16_to_24")?,
+        widen_8_to_16: boolean("widen_8_to_16", LEGACY_PCM_PRECISION_DEFAULT.widen_8_to_16)?,
+        widen_16_to_24: boolean(
+            "widen_16_to_24",
+            LEGACY_PCM_PRECISION_DEFAULT.widen_16_to_24,
+        )?,
         override_precision,
     })
 }
@@ -164,7 +174,7 @@ pub(crate) fn pcm_precision_policy(prefs: &Preferences) -> io::Result<PcmPrecisi
 #[cfg(feature = "gtk4")]
 fn store_pcm_precision_policy(prefs: &mut Preferences, policy: PcmPrecisionPolicy) {
     prefs.components.remove(PCM_PRECISION_COMPONENT);
-    if policy == PcmPrecisionPolicy::default() {
+    if policy == LEGACY_PCM_PRECISION_DEFAULT {
         return;
     }
     prefs.set(
@@ -191,7 +201,7 @@ fn store_pcm_precision_policy(prefs: &mut Preferences, policy: PcmPrecisionPolic
 fn saved_precision_preferences_round_trip_and_fail_closed_for_unsupported_override(
 ) -> io::Result<()> {
     let mut prefs = Preferences::default();
-    assert_eq!(pcm_precision_policy(&prefs)?, PcmPrecisionPolicy::default());
+    assert_eq!(pcm_precision_policy(&prefs)?, LEGACY_PCM_PRECISION_DEFAULT);
     let chosen = PcmPrecisionPolicy {
         widen_8_to_16: true,
         widen_16_to_24: true,
@@ -201,8 +211,17 @@ fn saved_precision_preferences_round_trip_and_fail_closed_for_unsupported_overri
     assert_eq!(pcm_precision_policy(&prefs)?, chosen);
     prefs.set(Some(PCM_PRECISION_COMPONENT), "override", "s8".into());
     assert!(pcm_precision_policy(&prefs).is_err());
+    // Saving an explicit Off must not be optimized back to the new
+    // default (enabled), and storing the legacy default needs no override.
     store_pcm_precision_policy(&mut prefs, PcmPrecisionPolicy::default());
     assert_eq!(pcm_precision_policy(&prefs)?, PcmPrecisionPolicy::default());
+    assert_eq!(
+        prefs.components[PCM_PRECISION_COMPONENT]["widen_8_to_16"].as_bool(),
+        Some(false)
+    );
+    store_pcm_precision_policy(&mut prefs, LEGACY_PCM_PRECISION_DEFAULT);
+    assert!(!prefs.components.contains_key(PCM_PRECISION_COMPONENT));
+    assert_eq!(pcm_precision_policy(&prefs)?, LEGACY_PCM_PRECISION_DEFAULT);
     Ok(())
 }
 
@@ -2816,7 +2835,7 @@ mod gtk_settings {
             assert_eq!(live_context(&pristine)?, live_context(&saved)?);
             let mut explicit_defaults = saved.clone();
             explicit_defaults.set(Some(PCM_RATE_COMPONENT), "mode", "original".into());
-            explicit_defaults.set(Some(PCM_PRECISION_COMPONENT), "widen_8_to_16", false.into());
+            explicit_defaults.set(Some(PCM_PRECISION_COMPONENT), "widen_8_to_16", true.into());
             explicit_defaults.set(
                 Some(PCM_PRECISION_COMPONENT),
                 "widen_16_to_24",
