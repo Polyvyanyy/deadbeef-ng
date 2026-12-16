@@ -51,6 +51,8 @@ pub(crate) struct Started {
     pub bookmarks: Option<BookmarkRequester>,
     #[cfg(feature = "gtk4")]
     pub graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
+    #[cfg(feature = "gtk4")]
+    pub dsp_live: Option<crate::dsp_live::Sender>,
 }
 
 pub(crate) struct Startup {
@@ -141,6 +143,18 @@ pub fn start(
     audio.set_dither_mode(dither).map_err(io::Error::other)?;
     let mut dsp_errors = Vec::new();
     let peq = profile.profile().peq.as_ref().map(peq_preset);
+    #[cfg(feature = "gtk4")]
+    let (dsp_live, dsp_live_worker) = if headless {
+        (None, None)
+    } else {
+        match crate::dsp_live::channel(&player, peq.clone(), profile.profile().bit_perfect) {
+            Ok((sender, worker)) => (Some(sender), Some(worker)),
+            Err(error) => {
+                eprintln!("deadbeef-rs: live DSP rack unavailable: {error}");
+                (None, None)
+            }
+        }
+    };
     let crate::dsp_settings::Effects {
         bs2b,
         fir,
@@ -259,6 +273,8 @@ pub fn start(
                     #[cfg(feature = "gtk4")]
                     eq_edits,
                     #[cfg(feature = "gtk4")]
+                    dsp_live: dsp_live_worker,
+                    #[cfg(feature = "gtk4")]
                     abx: abx_worker,
                     #[cfg(feature = "gtk4")]
                     bookmark_requests,
@@ -278,6 +294,8 @@ pub fn start(
         bookmarks: bookmark_control,
         #[cfg(feature = "gtk4")]
         graphic_equalizer,
+        #[cfg(feature = "gtk4")]
+        dsp_live,
     })
 }
 
@@ -602,6 +620,8 @@ struct LoopSettings {
     #[cfg(feature = "gtk4")]
     eq_edits: Option<crate::graphic_equalizer::Receiver>,
     #[cfg(feature = "gtk4")]
+    dsp_live: Option<crate::dsp_live::Worker>,
+    #[cfg(feature = "gtk4")]
     abx: Option<crate::abx::Worker>,
     #[cfg(feature = "gtk4")]
     bookmark_requests: Option<BookmarkRequests>,
@@ -629,6 +649,8 @@ fn drive(
         global_eq,
         #[cfg(feature = "gtk4")]
         eq_edits,
+        #[cfg(feature = "gtk4")]
+        mut dsp_live,
         #[cfg(feature = "gtk4")]
         mut abx,
         #[cfg(feature = "gtk4")]
@@ -669,6 +691,9 @@ fn drive(
             // While the comparison owns the output, do not enter the normal
             // media route; epoch-changing core commands still reach its watch.
             // Preserve normal seeks queued for the subsequent playback epoch.
+            if let Some(dsp) = &mut dsp_live {
+                dsp.pulse(player, &mut audio, None);
+            }
             thread::sleep(Duration::from_millis(10));
             continue;
         }
@@ -714,6 +739,8 @@ fn drive(
             .latest_seek(head.epoch)
             .filter(|(sequence, _)| applied_seek != Some((head.epoch, *sequence)));
         let mut cross_error_is_terminal = cross_tail.is_some();
+        #[cfg(feature = "gtk4")]
+        let mut dsp_runtime = None;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             if epoch != Some(head.epoch) {
                 audio.stop()?;
@@ -1071,6 +1098,20 @@ fn drive(
                 } else {
                     audio.poll()?
                 };
+                #[cfg(feature = "gtk4")]
+                if current.status == ddb_audio::PlaybackStatus::Playing
+                    && !current.ended
+                    && current.entry == head.entry
+                    && epoch == Some(head.epoch)
+                {
+                    dsp_runtime = current.entry.map(|entry| crate::dsp_live::Runtime {
+                        epoch: head.epoch,
+                        entry,
+                        applied_seek: applied_seek
+                            .filter(|(seek_epoch, _)| *seek_epoch == head.epoch)
+                            .map(|(_, sequence)| sequence),
+                    });
+                }
                 if !current.ended && (current.entry.is_none() || current.entry == head.entry) {
                     signal.observe(
                         player,
@@ -1214,6 +1255,10 @@ fn drive(
             }
             Ok(())
         })();
+        #[cfg(feature = "gtk4")]
+        if result.is_err() {
+            dsp_runtime = None;
+        }
         if let Err(error) = result {
             #[cfg(feature = "gtk4")]
             if let Some(reply) = resume_reply.take() {
@@ -1267,6 +1312,12 @@ fn drive(
             if reported && headless {
                 eprintln!("deadbeef-rs: playback failed: {reason}");
             }
+        }
+        // Stage only after authoritative Pause/Seek/Stop and this poll. The
+        // next loop services any newly accepted control before decoding again.
+        #[cfg(feature = "gtk4")]
+        if let Some(dsp) = &mut dsp_live {
+            dsp.pulse(player, &mut audio, dsp_runtime);
         }
         #[cfg(feature = "gtk4")]
         if let Some(visual) = &mut visual {
@@ -1901,6 +1952,8 @@ mod playback_start_tests {
                     global_eq: None,
                     #[cfg(feature = "gtk4")]
                     eq_edits: None,
+                    #[cfg(feature = "gtk4")]
+                    dsp_live: None,
                     #[cfg(feature = "gtk4")]
                     abx: None,
                     #[cfg(feature = "gtk4")]
