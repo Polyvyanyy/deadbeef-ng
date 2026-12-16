@@ -2430,8 +2430,16 @@ mod gtk_settings {
             if before_context != after_context && !compatible {
                 effects.restart.push("audio routing or processing");
             }
-            if before.appearance != after.appearance {
-                effects.restart.push("appearance");
+            let live_appearance = AppearanceSettings {
+                playlist_density: after.appearance.playlist_density,
+                alternating_rows: after.appearance.alternating_rows,
+                ..before.appearance
+            };
+            if live_appearance != before.appearance {
+                effects.immediate.push("playlist row spacing and shading");
+            }
+            if live_appearance != after.appearance {
+                effects.restart.push("appearance colors");
             }
             if (
                 before.bookmark_autosave,
