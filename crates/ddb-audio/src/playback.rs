@@ -5455,6 +5455,7 @@ mod tests {
         // install anything or change the next plan's saved effect settings.
         let peq = PcmStageSpec::ParametricEq(PeqPreset::parse_apo("Preamp: -3 dB").unwrap());
         let incompatible = PcmDspChain::new(vec![
+            GraphicEq,
             peq.clone(),
             Fir(FirImpulse::from_samples(44_100, 1, vec![0.75, 0.25]).unwrap()),
         ])
