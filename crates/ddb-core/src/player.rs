@@ -2745,6 +2745,53 @@ impl Control for Player {
         Arc::new(self.lock().snapshot())
     }
 
+    fn jump_to_current_track(
+        &self,
+        expected_epoch: u64,
+        expected_entry: EntryId,
+    ) -> io::Result<SessionFocus> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if state.playhead.epoch != expected_epoch
+            || state.playhead.entry != Some(expected_entry)
+            || state.playhead.status == PlaybackStatus::Stopped
+        {
+            return Err(bad(
+                "playback changed before the current track could be located",
+            ));
+        }
+        let playing = state
+            .playing
+            .as_ref()
+            .filter(|playing| playing.id == expected_entry)
+            .ok_or_else(|| bad("there is no current track"))?;
+        let key = &playing.track.key;
+        let (tab, _) = state.entry_matching(expected_entry, key).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "the current occurrence no longer belongs to a playlist",
+            )
+        })?;
+        let activate = state.active != tab;
+        let target = state
+            .tabs
+            .get_mut(&tab)
+            .ok_or_else(|| bad("unknown playlist"))?;
+        let mark = target.data.selected.as_ref() != [expected_entry];
+        if mark {
+            target.data.selected = Arc::from([expected_entry]);
+        }
+        if activate || mark {
+            state.active = tab;
+            state.startup_focus = None;
+            state.changed();
+        }
+        Ok(SessionFocus {
+            tab,
+            entry: expected_entry,
+        })
+    }
+
     fn sort_playlist_matching(
         &self,
         tab: PlaylistId,
@@ -2879,6 +2926,119 @@ impl Control for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_marks_the_current_duplicate_in_its_tab_without_transport_side_effects() -> io::Result<()>
+    {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let other = control.snapshot().active.unwrap();
+        let decoy = insert_named(&player, other, &["same.flac"])[0];
+        let tab = player.create_tab("Current")?;
+        let ids = insert_named(&player, tab, &["same.flac", "same.flac"]);
+        let exact = ids[1];
+
+        player.apply(Command::PlayEntry(exact))?;
+        let epoch = control.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48_000, Some(48_000), true));
+        assert!(player.report_position(epoch, 600));
+        player.enqueue(&[decoy, ids[0]])?;
+        player.apply(Command::Pause)?;
+        player.apply(Command::Select {
+            tab,
+            entries: vec![ids[0]],
+        })?;
+        player.apply(Command::Select {
+            tab: other,
+            entries: vec![decoy],
+        })?;
+
+        let before = control.snapshot();
+        let undo_depth = player.lock().undo.len();
+        let target = before.tabs.iter().find(|entry| entry.id == tab).unwrap();
+        let viewport = PlaylistViewport {
+            anchor: ids[0],
+            row_offset_per_mille: 125,
+        };
+        control.set_playlist_viewport(tab, target.revision, Some(viewport))?;
+        assert_eq!(target.entries[0].track.key, target.entries[1].track.key);
+        assert_ne!(target.entries[0].id, target.entries[1].id);
+        assert_eq!(before.playhead.status, PlaybackStatus::Paused);
+
+        assert_eq!(
+            control.jump_to_current_track(epoch, exact)?,
+            SessionFocus { tab, entry: exact },
+        );
+        let after = control.snapshot();
+        let selected = after.tabs.iter().find(|entry| entry.id == tab).unwrap();
+        let untouched = after.tabs.iter().find(|entry| entry.id == other).unwrap();
+        assert_eq!(after.active, Some(tab));
+        assert_eq!(selected.selected.as_ref(), [exact]);
+        assert_eq!(untouched.selected.as_ref(), [decoy]);
+        assert_eq!(selected.revision, target.revision);
+        assert!(Arc::ptr_eq(&selected.entries, &target.entries));
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.queue, before.queue);
+        assert_eq!(
+            control.playlist_viewport(tab, target.revision),
+            Some(viewport)
+        );
+        assert_eq!(player.lock().undo.len(), undo_depth);
+        assert_eq!(
+            player
+                .history()
+                .iter()
+                .map(|row| row.entry.id)
+                .collect::<Vec<_>>(),
+            [exact],
+        );
+        control.jump_to_current_track(epoch, exact)?;
+        assert_eq!(control.snapshot(), after);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_jump_cannot_select_a_new_epoch_or_a_same_source_lookalike() -> io::Result<()> {
+        let player = Player::new();
+        let control: &dyn Control = &player;
+        let other = control.snapshot().active.unwrap();
+        let decoy = insert_named(&player, other, &["same.flac"])[0];
+        let tab = player.create_tab("Current")?;
+        let exact = insert_named(&player, tab, &["same.flac"])[0];
+        player.apply(Command::PlayEntry(exact))?;
+        let old_epoch = control.snapshot().playhead.epoch;
+        player.apply(Command::PlayEntry(exact))?;
+        player.apply(Command::Select {
+            tab: other,
+            entries: vec![decoy],
+        })?;
+        let current = control.snapshot();
+        let epoch = current.playhead.epoch;
+        assert_ne!(old_epoch, epoch);
+        assert!(control.jump_to_current_track(old_epoch, exact).is_err());
+        assert!(control.jump_to_current_track(epoch, decoy).is_err());
+        assert_eq!(control.snapshot(), current);
+
+        player.close_tab(tab, true)?;
+        let detached = control.snapshot();
+        // A playlist close can leave the active decoder playing an orphan.
+        assert_eq!(detached.playhead.entry, Some(exact));
+        assert_eq!(
+            control
+                .jump_to_current_track(detached.playhead.epoch, exact)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound,
+        );
+        assert_eq!(control.snapshot(), detached);
+        player.apply(Command::Stop)?;
+        let stopped = control.snapshot();
+        assert!(control
+            .jump_to_current_track(stopped.playhead.epoch, exact)
+            .is_err());
+        assert_eq!(control.snapshot(), stopped);
+        Ok(())
+    }
 
     #[test]
     fn checked_marks_do_not_change_transport_or_undo() -> io::Result<()> {

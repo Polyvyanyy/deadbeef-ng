@@ -181,7 +181,7 @@ pub enum Command {
     Shutdown,
 }
 
-/// Exact playlist occurrence to focus on when reopening a saved session.
+/// Exact playlist occurrence to reveal and focus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionFocus {
     pub tab: PlaylistId,
@@ -411,6 +411,21 @@ pub trait Control: Send + Sync {
     /// ready. Never overrides explicit marks or starts or resumes playback.
     fn startup_focus(&self) -> Option<SessionFocus> {
         None
+    }
+    /// Activate the current occurrence's owning playlist and mark only that
+    /// row, if the observed playback epoch and occurrence are still current.
+    /// Even a successful no-op returns the row for the view to scroll to.
+    /// This never starts, pauses or seeks playback and does not edit the
+    /// playlist, queue or history.
+    fn jump_to_current_track(
+        &self,
+        _expected_epoch: u64,
+        _expected_entry: EntryId,
+    ) -> std::io::Result<SessionFocus> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "jumping to the current track is unavailable",
+        ))
     }
     /// Replace explicit view marks only if this is still the active tab at
     /// the observed structural revision and its ordered marks equal
