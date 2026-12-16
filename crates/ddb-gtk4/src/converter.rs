@@ -184,6 +184,7 @@ struct Form {
     rows: Vec<ConversionRow>,
     folder: RefCell<Option<PathBuf>>,
     phase: RefCell<Phase>,
+    options_epoch: Cell<u64>,
     named: NamedPresets,
     folder_label: gtk::Label,
     browse: gtk::Button,
@@ -191,6 +192,7 @@ struct Form {
     dither: gtk::DropDown,
     filename: gtk::Entry,
     classic: gtk::Button,
+    preserve: gtk::CheckButton,
     preview: gtk::Button,
     convert: gtk::Button,
     cancel: gtk::Button,
@@ -228,7 +230,7 @@ impl Form {
             preset,
             dither,
             filename_pattern: (!pattern.is_empty()).then(|| pattern.to_string()),
-            preserve_structure: false,
+            preserve_structure: self.preserve.is_active(),
         })
     }
 
@@ -241,6 +243,7 @@ impl Form {
         self.preset.set_sensitive(editable);
         self.filename.set_sensitive(editable);
         self.classic.set_sensitive(editable);
+        self.preserve.set_sensitive(editable);
         self.dither
             .set_sensitive(editable && integer_preset(self.preset()));
         self.preview
@@ -271,6 +274,8 @@ impl Form {
     }
 
     fn invalidate(&self) {
+        self.options_epoch
+            .set(self.options_epoch.get().wrapping_add(1));
         self.discard_ready();
         self.details.set_label("");
         self.status.set_label(if self.folder.borrow().is_some() {
@@ -466,6 +471,7 @@ impl Form {
         let Some(options) = self.options() else {
             return;
         };
+        let epoch = self.options_epoch.get();
         self.phase.replace(Phase::Previewing);
         self.details.set_label("");
         self.status
@@ -483,6 +489,7 @@ impl Form {
                 .window
                 .upgrade()
                 .is_some_and(|window| window.is_visible())
+                || form.options_epoch.get() != epoch
                 || form.options().as_ref() != Some(&options)
             {
                 if let Ok(FileReply::ConverterPreview { ticket, .. }) = reply {
@@ -884,6 +891,17 @@ fn dialog(
         2,
         1,
     );
+    let preserve = gtk::CheckButton::with_label("Preserve folder structure");
+    options.attach(&preserve, 1, 8, 2, 1);
+    options.attach(
+        &label(
+            "Keep subfolders below the selected tracks’ common source folder. Preview creates nothing; Convert creates the listed folders.",
+        ),
+        1,
+        9,
+        2,
+        1,
+    );
     body.append(&label("Preview shows the effective encoding and dither. Audio byte counts do not include headers."));
     let details = label("");
     details.set_selectable(true);
@@ -942,6 +960,7 @@ fn dialog(
         rows,
         folder: RefCell::default(),
         phase: RefCell::new(Phase::Editing),
+        options_epoch: Cell::new(0),
         named,
         folder_label,
         browse,
@@ -949,6 +968,7 @@ fn dialog(
         dither,
         filename,
         classic,
+        preserve,
         preview,
         convert,
         cancel,
@@ -992,6 +1012,12 @@ fn dialog(
     }
     let weak = Rc::downgrade(&form);
     form.filename.connect_changed(move |_| {
+        if let Some(form) = weak.upgrade() {
+            form.invalidate();
+        }
+    });
+    let weak = Rc::downgrade(&form);
+    form.preserve.connect_toggled(move |_| {
         if let Some(form) = weak.upgrade() {
             form.invalidate();
         }
@@ -1184,12 +1210,14 @@ mod tests {
     use super::*;
     use ddb_plugin_api::{EntryId, Track, TrackKey, TrackRange};
     use std::{
-        sync::mpsc,
+        sync::{atomic::AtomicU64, mpsc},
         time::{Duration, Instant},
     };
 
     struct ConverterService {
         requests: mpsc::SyncSender<FileRequest>,
+        release_preserve: Option<Arc<AtomicBool>>,
+        preserve_ticket: AtomicU64,
     }
 
     impl FileControl for ConverterService {
@@ -1243,11 +1271,25 @@ mod tests {
                     if options.filename_pattern.as_deref() == Some("%unterminated") {
                         return Err("Invalid filename format: unterminated field".into());
                     }
-                    let (ticket, bits) = match options.preset {
+                    let (mut ticket, bits) = match options.preset {
                         WavePreset::Pcm16 => (1, Some(16)),
                         WavePreset::Float32 => (2, None),
                         _ => return Err("Unsupported fixture option".into()),
                     };
+                    if options.preserve_structure {
+                        ticket = self.preserve_ticket.fetch_add(1, Ordering::Relaxed);
+                        if ticket == 3 {
+                            if let Some(release) = &self.release_preserve {
+                                let end = Instant::now() + Duration::from_secs(4);
+                                while !release.load(Ordering::Acquire) {
+                                    if Instant::now() >= end {
+                                        return Err("fixture did not release preview".into());
+                                    }
+                                    std::thread::sleep(Duration::from_millis(3));
+                                }
+                            }
+                        }
+                    }
                     Ok(FileReply::ConverterPreview {
                         ticket,
                         outputs: options
@@ -1255,11 +1297,14 @@ mod tests {
                             .iter()
                             .enumerate()
                             .map(|(index, _)| ConversionOutput {
-                                path: options.folder.join(if index == 0 {
-                                    "exact.wav"
-                                } else {
-                                    "exact (2).wav"
-                                }),
+                                path: options.folder.join(
+                                    match (options.preserve_structure, index) {
+                                        (true, 0) => "A/exact.wav",
+                                        (true, _) => "B/exact.wav",
+                                        (false, 0) => "exact.wav",
+                                        (false, _) => "exact (2).wav",
+                                    },
+                                ),
                                 frames: 24_000,
                                 pcm_bytes: 96_000,
                                 rate_hz: 48_000,
@@ -1439,7 +1484,11 @@ mod tests {
         };
         let (window, form) = dialog(
             &owner,
-            Arc::new(ConverterService { requests: sender }),
+            Arc::new(ConverterService {
+                requests: sender,
+                release_preserve: None,
+                preserve_ticket: AtomicU64::new(3),
+            }),
             vec![row],
             "Selected track: Fixture",
         );
@@ -1545,9 +1594,14 @@ mod tests {
         };
         let rows = vec![exact, sibling];
         let folder = PathBuf::from("/synthetic/outputs");
+        let release_preserve = Arc::new(AtomicBool::new(false));
         let (window, form) = dialog(
             &owner,
-            Arc::new(ConverterService { requests: sender }),
+            Arc::new(ConverterService {
+                requests: sender,
+                release_preserve: Some(release_preserve.clone()),
+                preserve_ticket: AtomicU64::new(3),
+            }),
             rows.clone(),
             "Selected tracks: 2",
         );
@@ -1555,6 +1609,7 @@ mod tests {
         assert!(!form.preview.is_sensitive());
         assert!(!form.convert.is_sensitive());
         assert!(!form.dither.is_sensitive());
+        assert!(!form.preserve.is_active());
         form.convert.emit_clicked();
         assert!(requests.try_recv().is_err());
 
@@ -1581,6 +1636,7 @@ mod tests {
                 && options.preset == WavePreset::Pcm16
                 && options.dither == DitherSetting::NoiseShaped
                 && options.filename_pattern.is_none()
+                && !options.preserve_structure
         ));
         assert!(requests.try_recv().is_err());
 
@@ -1617,6 +1673,65 @@ mod tests {
                 && options.dither == DitherSetting::Off
                 && options.filename_pattern.as_deref() == Some("%title%")
         ));
+        form.preserve.set_active(true);
+        assert!(!form.convert.is_sensitive() && form.details.text().is_empty());
+        expect_discard(&requests, 2);
+        form.convert.emit_clicked();
+        assert!(requests.try_recv().is_err());
+
+        form.preview.emit_clicked();
+        let mut request = None;
+        drive(|| {
+            request = requests.try_recv().ok();
+            request.is_some()
+        });
+        assert!(matches!(
+            request,
+            Some(FileRequest::ConverterPreview(options))
+                if options.preserve_structure
+                    && options.filename_pattern.as_deref() == Some("%title%")
+                    && options.rows == rows
+        ));
+        assert!(!form.preserve.is_sensitive());
+        // A delayed result must not be armed even after programmatic edits
+        // return every control to the original value.
+        form.preserve.set_active(false);
+        form.preserve.set_active(true);
+        release_preserve.store(true, Ordering::Release);
+        expect_discard(&requests, 3);
+        assert!(!form.convert.is_sensitive() && form.details.text().is_empty());
+        form.convert.emit_clicked();
+        assert!(requests.try_recv().is_err());
+
+        form.preview.emit_clicked();
+        drive(|| form.convert.is_sensitive());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(FileRequest::ConverterPreview(options)) if options.preserve_structure
+        ));
+        assert!(form
+            .details
+            .text()
+            .contains("/synthetic/outputs/A/exact.wav"));
+        assert!(form
+            .details
+            .text()
+            .contains("/synthetic/outputs/B/exact.wav"));
+        assert!(!form.details.text().contains("exact (2).wav"));
+
+        form.preserve.set_active(false);
+        expect_discard(&requests, 4);
+        form.preview.emit_clicked();
+        drive(|| form.convert.is_sensitive());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(FileRequest::ConverterPreview(options)) if !options.preserve_structure
+        ));
+        assert!(form
+            .details
+            .text()
+            .contains("/synthetic/outputs/exact (2).wav"));
+
         form.convert.emit_clicked();
         drive(|| form.cancel.is_visible() && form.cancel.is_sensitive());
         form.cancel.emit_clicked();
