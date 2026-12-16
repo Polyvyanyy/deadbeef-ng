@@ -88,8 +88,9 @@ fn read_cuesheet(payload: &[u8], source: &SourceInfo, tags: &TagMap) -> io::Resu
     }
     timings
         .windows(2)
-        .filter(|pair| pair[0].audio)
-        .map(|pair| {
+        .enumerate()
+        .filter(|(_, pair)| pair[0].audio)
+        .map(|(ordinal, pair)| {
             let here = &pair[0];
             let next = &pair[1];
             let finish = next.pregap.unwrap_or(next.start);
@@ -111,6 +112,20 @@ fn read_cuesheet(payload: &[u8], source: &SourceInfo, tags: &TagMap) -> io::Resu
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<TagMap>();
             selected.remove("cuesheet");
+            // Historical FLAC metadata uses the one-based physical TOC row,
+            // not the track number encoded in that row. The explicit
+            // cue_trackNN_ field below still takes precedence.
+            for field in ["title", "artist"] {
+                let legacy = format!("{field}[{}]", ordinal + 1);
+                let values = tags.get(&legacy).or_else(|| {
+                    tags.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&legacy))
+                        .map(|(_, values)| values)
+                });
+                if let Some(values) = values.filter(|values| values.iter().any(|v| !v.is_empty())) {
+                    selected.insert(field.to_owned(), values.clone());
+                }
+            }
             for (key, values) in tags {
                 if let Some(key) = key.to_ascii_lowercase().strip_prefix(&prefix) {
                     selected.insert(key.to_owned(), values.clone());
@@ -195,6 +210,62 @@ mod tests {
             buffer.extend([*index, 0, 0, 0]);
         }
     }
+    #[test]
+    fn native_cue_historical_numbered_tags_follow_toc_ordinal_and_keep_index_ranges(
+    ) -> io::Result<()> {
+        let mut data = vec![0; 395];
+        data.push(3);
+        track(0, 2, &[(1, 0)], &mut data);
+        track(1234, 7, &[(0, 0), (1, 7)], &mut data);
+        track(5678, 255, &[], &mut data);
+        let mut container = b"fLaC".to_vec();
+        let size = (data.len() as u32).to_be_bytes();
+        container.extend([0x85, size[1], size[2], size[3]]);
+        container.extend(data);
+        let source = SourceInfo {
+            uri: "/synthetic/disc.flac".into(),
+            sample_rate: 44_100,
+            total_frames: 5678,
+        };
+        let tags = TagMap::from([
+            ("title".into(), vec!["Source title".into()]),
+            ("artist".into(), vec!["Source performer".into()]),
+            ("TITLE[1]".into(), vec!["First title by ordinal".into()]),
+            (
+                "ARTIST[1]".into(),
+                vec!["First performer by ordinal".into()],
+            ),
+            ("title[2]".into(), vec!["Second legacy title".into()]),
+            (
+                "artist[2]".into(),
+                vec!["Second performer".into(), "Guest".into()],
+            ),
+            (
+                "TITLE[7]".into(),
+                vec!["Wrong declared-number alias".into()],
+            ),
+            (
+                "cue_track07_title".into(),
+                vec!["Explicit second title".into()],
+            ),
+        ]);
+        let rows = read_flac_cuesheet(&mut Cursor::new(container), &source, &tags)?.unwrap();
+        assert_eq!(rows[0].track.cue.as_ref().unwrap().number, 2);
+        assert_eq!(rows[0].track.tags["title"], ["First title by ordinal"]);
+        assert_eq!(rows[0].track.tags["artist"], ["First performer by ordinal"]);
+        assert_eq!(rows[0].track.key.range, TrackRange::new(0, Some(1234))?);
+        assert_eq!(rows[1].track.cue.as_ref().unwrap().number, 7);
+        assert_eq!(rows[1].track.tags["title"], ["Explicit second title"]);
+        assert_eq!(rows[1].track.tags["artist"], ["Second performer", "Guest"]);
+        assert_eq!(rows[1].track.key.range, TrackRange::new(1241, Some(5678))?);
+        assert_eq!(
+            rows[1].index00.as_ref().unwrap().range,
+            TrackRange::new(1234, Some(1241))?
+        );
+        assert_eq!(tags["title"], ["Source title"]);
+        Ok(())
+    }
+
     #[test]
     fn native_offsets_are_not_rounded_to_cd_frames() {
         let mut data = vec![0; 395];
