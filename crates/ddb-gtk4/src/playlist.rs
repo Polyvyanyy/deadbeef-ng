@@ -1458,7 +1458,10 @@ impl Viewport {
             }
             glib::Propagation::Proceed
         });
-        scroll.add_controller(input);
+        // Observe scroll on an ancestor before the ScrolledWindow's own
+        // controller consumes it. The wrapper is dedicated to this view.
+        let input_scope = scroll.parent().unwrap_or_else(|| scroll.clone().upcast());
+        input_scope.add_controller(input);
         let weak = Rc::downgrade(live);
         scroll.vadjustment().connect_value_changed(move |_| {
             if let Some(live) = weak.upgrade() {
@@ -1611,27 +1614,52 @@ impl Projection {
     ) -> Option<PlaylistViewport> {
         let bound = self.imp().bound.borrow().as_ref()?.upgrade()?;
         let rows = bound.borrow();
-        rows.0
+        let realized: HashMap<_, _> = rows
+            .0
             .values()
             .filter_map(|(id, weak)| {
                 let row = weak.upgrade()?.parent()?.parent()?;
-                let bounds = row.compute_bounds(scroll)?;
-                let position = *data.positions.get(id)?;
-                let y = bounds.y();
-                let h = bounds.height();
-                (h > 0.0 && y + h > 0.0 && y < scroll.height() as f32).then(|| {
-                    let row_offset_per_mille = (-y * 1000.0 / h).clamp(0.0, 999.0) as u16;
-                    (
-                        position,
-                        PlaylistViewport {
-                            anchor: *id,
-                            row_offset_per_mille,
-                        },
-                    )
-                })
+                (row.is_mapped() && row.is_child_visible() && data.positions.contains_key(id))
+                    .then(|| (row.as_ptr() as usize, (*id, row)))
             })
-            .min_by_key(|(position, _)| *position)
-            .map(|(_, anchor)| anchor)
+            .collect();
+        if realized.is_empty() || scroll.width() <= 0 {
+            return None;
+        }
+
+        // GtkListView may keep an offscreen row bound (including the first
+        // row). Allocation alone cannot establish visibility. Use the same
+        // clipped hit testing as input, and look up only an exact bound row.
+        // Skip group headers and empty space without materializing more rows.
+        let width = f64::from(scroll.width());
+        let sample_columns = [width * 0.5, width * 0.125];
+        let limit = scroll.height().min(4096);
+        for y in 0..limit {
+            let y = f64::from(y) + 0.5;
+            for x in sample_columns {
+                let mut picked = scroll.pick(x, y, gtk::PickFlags::NON_TARGETABLE);
+                while let Some(widget) = picked {
+                    if widget == *scroll.upcast_ref::<gtk::Widget>() {
+                        break;
+                    }
+                    if let Some((anchor, row)) = realized.get(&(widget.as_ptr() as usize)) {
+                        let bounds = row.compute_bounds(scroll)?;
+                        let height = f64::from(bounds.height());
+                        if height > 0.0 {
+                            let inset =
+                                (-f64::from(bounds.y()) * 1000.0 / height).clamp(0.0, 999.0);
+                            return Some(PlaylistViewport {
+                                anchor: *anchor,
+                                row_offset_per_mille: inset as u16,
+                            });
+                        }
+                        break;
+                    }
+                    picked = widget.parent();
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1709,7 +1737,10 @@ impl PlaylistPane {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 4);
         widget.append(&search_bar);
         widget.append(&header);
-        widget.append(&scroll);
+        let scroll_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        scroll_frame.set_vexpand(true);
+        scroll_frame.append(&scroll);
+        widget.append(&scroll_frame);
         let live = Rc::new(Live {
             source: source.clone(),
             model: model.clone(),
