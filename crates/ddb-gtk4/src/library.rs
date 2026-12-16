@@ -14,6 +14,9 @@ use std::{
 };
 
 mod custom;
+mod expansion;
+#[cfg(test)]
+mod expansion_test;
 mod stock;
 
 const PAGE: usize = 512;
@@ -133,6 +136,13 @@ struct FolderNode {
 }
 
 impl FolderNode {
+    fn expansion_key(&self) -> expansion::Key {
+        expansion::Key::Folder {
+            root: self.data.root.clone(),
+            path: self.data.scope.clone(),
+        }
+    }
+
     fn branch(&self) -> &FolderBranch {
         self.branch.get_or_init(|| {
             let store = folder_store(&self.data);
@@ -253,6 +263,7 @@ enum FolderBinding {
 #[derive(Clone)]
 struct FolderQuery {
     panel: Weak<Panel>,
+    expansion: Rc<expansion::Memory>,
     scope: FolderBinding,
     generation: u64,
     revision: u64,
@@ -342,6 +353,45 @@ impl FolderQuery {
             branch.retry(&folder);
             panel.notice(&error);
         });
+    }
+
+    fn restore_children(
+        &self,
+        panel: &Panel,
+        model: &gtk::TreeListModel,
+        parent: Option<&gtk::TreeListRow>,
+        count: u32,
+        budget: &mut usize,
+    ) {
+        for index in 0..count {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let row = match parent {
+                Some(parent) => parent.child_row(index),
+                None => model.child_row(index),
+            };
+            let Some(row) = row else {
+                continue;
+            };
+            let Some(boxed) = row.item().and_downcast::<glib::BoxedAnyObject>() else {
+                continue;
+            };
+            let folder = match &*boxed.borrow::<FolderRow>() {
+                FolderRow::Folder(folder) => folder.clone(),
+                _ => continue,
+            };
+            if !self.expansion.retains(&folder.expansion_key()) {
+                continue;
+            }
+            panel.restore_branch(&row);
+            let branch = folder.branch();
+            if branch.page.get() == FolderPage::First {
+                self.request(folder.clone());
+            }
+            self.restore_children(panel, model, Some(&row), branch.folder_count, budget);
+        }
     }
 
     fn load_more(&self, row: glib::BoxedAnyObject) {
@@ -441,11 +491,18 @@ fn folder_view(
                 let owner = owner.clone();
                 let target = folder.clone();
                 let expanded = move |row: &gtk::TreeListRow| {
-                    if row.is_expanded() && target.branch().page.get() == FolderPage::First {
+                    if owner.current().is_none() {
+                        return;
+                    }
+                    let open = row.is_expanded();
+                    owner.expansion.record(target.expansion_key(), open);
+                    if open && target.branch().page.get() == FolderPage::First {
                         owner.request(target.clone());
                     }
                 };
-                expanded(&row);
+                if row.is_expanded() {
+                    expanded(&row);
+                }
                 let handler = row.connect_expanded_notify(expanded);
                 bound
                     .borrow_mut()
@@ -481,6 +538,17 @@ fn folder_view(
         }
     });
     let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    if !query.expansion.is_empty() {
+        let restore = query.clone();
+        let model = model.downgrade();
+        glib::idle_add_local_once(move || {
+            if let (Some(panel), Some(model)) = (restore.current(), model.upgrade()) {
+                let count = model.model().n_items();
+                let mut budget = expansion::MAX_FOLDER_ROWS;
+                restore.restore_children(&panel, &model, None, count, &mut budget);
+            }
+        });
+    }
     view.connect_activate(move |_, position| {
         if let Some(row) = row_item(model.item(position)) {
             query.load_more(row);
@@ -608,6 +676,7 @@ enum PresetRow {
 
 struct PresetBranch {
     parent: Option<LibraryPresetKey>,
+    row: glib::WeakRef<gtk::TreeListRow>,
     store: gio::ListStore,
     loaded: Cell<u32>,
     started: Cell<bool>,
@@ -619,6 +688,7 @@ impl PresetBranch {
     fn new(parent: Option<LibraryPresetKey>) -> Rc<Self> {
         let branch = Rc::new(Self {
             parent,
+            row: glib::WeakRef::new(),
             store: gio::ListStore::new::<glib::BoxedAnyObject>(),
             loaded: Cell::new(0),
             started: Cell::new(false),
@@ -710,6 +780,9 @@ fn child_of(
 
 struct PresetTree {
     root: Rc<PresetBranch>,
+    model: glib::WeakRef<gtk::TreeListModel>,
+    expansion: Rc<expansion::Memory>,
+    pending_restore: RefCell<Vec<expansion::Key>>,
     panel: Weak<Panel>,
     service: Arc<dyn FileControl>,
     generation: u64,
@@ -813,7 +886,10 @@ impl PresetTree {
                     }
                     tree.revision.set(Some(revision));
                     panel.rendered_revision.set(Some(revision));
+                    let first = branch.loaded.get();
+                    let count = nodes.len() as u32;
                     branch.add_page(nodes, tree.page_size());
+                    tree.restore_page(&branch, revision, first..first.saturating_add(count));
                     panel.notice("");
                 }
                 Ok(_) => {
@@ -823,6 +899,72 @@ impl PresetTree {
                 Err(error) => {
                     branch.fail();
                     panel.notice(&error);
+                }
+            }
+        });
+    }
+
+    fn restore_page(
+        self: &Rc<Self>,
+        branch: &Rc<PresetBranch>,
+        revision: u64,
+        added: std::ops::Range<u32>,
+    ) {
+        if self.pending_restore.borrow().is_empty() || added.is_empty() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let branch = Rc::downgrade(branch);
+        // Let GTK deliver its model change before restoring the real rows.
+        glib::idle_add_local_once(move || {
+            let (Some(tree), Some(branch)) = (weak.upgrade(), branch.upgrade()) else {
+                return;
+            };
+            let Some(panel) = tree
+                .current()
+                .filter(|_| tree.revision.get() == Some(revision))
+            else {
+                return;
+            };
+            let Some(model) = tree.model.upgrade() else {
+                return;
+            };
+            let parent = branch.row.upgrade().filter(gtk::TreeListRow::is_expanded);
+            if branch.parent.is_some() && parent.is_none() {
+                return;
+            }
+            for index in added {
+                let row = match &parent {
+                    Some(parent) => parent.child_row(index),
+                    None => model.child_row(index),
+                };
+                let Some(row) = row else {
+                    continue;
+                };
+                let Some(boxed) = row.item().and_downcast::<glib::BoxedAnyObject>() else {
+                    continue;
+                };
+                let (key, child) = match &*boxed.borrow::<PresetRow>() {
+                    PresetRow::Node(node, Some(child)) => (node.key.clone(), child.clone()),
+                    _ => continue,
+                };
+                let key = expansion::Key::Preset(key);
+                if !tree.expansion.retains(&key) {
+                    continue;
+                }
+                // At most one automatic reopen per exact key on this fresh
+                // tree, even if the same key is returned twice in later pages.
+                {
+                    let mut pending = tree.pending_restore.borrow_mut();
+                    let Some(index) = pending.iter().position(|wanted| wanted == &key) else {
+                        continue;
+                    };
+                    pending.remove(index);
+                }
+                child.row.set(Some(&row));
+                panel.restore_branch(&row);
+                if !child.started.get() {
+                    tree.request(&child);
                 }
             }
         });
@@ -854,9 +996,17 @@ impl PresetTree {
         }
     }
 
-    fn view(panel: &Rc<Panel>, generation: u64, filter: String) -> (gtk::ListView, Rc<Self>) {
+    fn view(
+        panel: &Rc<Panel>,
+        generation: u64,
+        filter: String,
+        expansion: Rc<expansion::Memory>,
+    ) -> (gtk::ListView, Rc<Self>) {
         let tree = Rc::new(Self {
             root: PresetBranch::new(None),
+            model: glib::WeakRef::new(),
+            pending_restore: RefCell::new(expansion.snapshot()),
+            expansion,
             panel: Rc::downgrade(panel),
             service: panel.service.clone(),
             generation,
@@ -875,6 +1025,7 @@ impl PresetTree {
                 _ => None,
             }
         });
+        tree.model.set(Some(&model));
         let selection = gtk::SingleSelection::builder()
             .autoselect(false)
             .can_unselect(true)
@@ -949,13 +1100,27 @@ impl PresetTree {
                         let owner = owner.clone();
                         let branch = branch.clone();
                         let expanded = move |row: &gtk::TreeListRow| {
-                            if row.is_expanded() && !branch.started.get() {
-                                if let Some(tree) = owner.upgrade() {
+                            let Some(tree) =
+                                owner.upgrade().filter(|tree| tree.current().is_some())
+                            else {
+                                return;
+                            };
+                            let Some(key) = branch.parent.as_ref() else {
+                                return;
+                            };
+                            let open = row.is_expanded();
+                            tree.expansion
+                                .record(expansion::Key::Preset(key.clone()), open);
+                            if open {
+                                branch.row.set(Some(row));
+                                if !branch.started.get() {
                                     tree.request(&branch);
                                 }
                             }
                         };
-                        expanded(&row);
+                        if row.is_expanded() {
+                            expanded(&row);
+                        }
                         let handler = row.connect_expanded_notify(expanded);
                         bound
                             .borrow_mut()
@@ -1022,6 +1187,8 @@ struct Panel {
     generation: Cell<u64>,
     rendered_revision: Cell<Option<u64>>,
     checking_revision: Cell<bool>,
+    expansion: RefCell<expansion::Session>,
+    restoring_branches: Cell<bool>,
     content: glib::WeakRef<gtk::ScrolledWindow>,
     notice: glib::WeakRef<gtk::Label>,
     preset_notice: glib::WeakRef<gtk::Label>,
@@ -1029,6 +1196,14 @@ struct Panel {
 }
 
 impl Panel {
+    fn restore_branch(&self, row: &gtk::TreeListRow) {
+        // Inserting visible children can move a selected index even when
+        // the item itself did not change. A model restore is not an action.
+        let previous = self.restoring_branches.replace(true);
+        row.set_expanded(true);
+        self.restoring_branches.set(previous);
+    }
+
     fn notice(&self, message: &str) {
         if let Some(label) = self.notice.upgrade() {
             label.set_label(message);
@@ -1061,7 +1236,8 @@ impl Panel {
         key: LibraryGroupKey,
         play: bool,
     ) {
-        if self.generation.get() != generation
+        if self.restoring_branches.get()
+            || self.generation.get() != generation
             || self.rendered_revision.get() != Some(revision)
             || self
                 .search
@@ -1493,6 +1669,28 @@ impl Panel {
         });
     }
 
+    fn expansion_scope(&self, filter: &str) -> Option<expansion::Scope> {
+        let view = self.preset.get();
+        if self.albums || !self.available(view) {
+            return None;
+        }
+        let tree = if self.uses_folders() {
+            expansion::Tree::Folders(self.folder_binding())
+        } else {
+            expansion::Tree::Preset {
+                native: self.native_view(view),
+                stock: self.stock_scope(view),
+                custom_shape: self.query_shape(view),
+            }
+        };
+        Some(expansion::Scope {
+            view,
+            filter: filter.to_owned(),
+            page: self.offset.get(),
+            tree,
+        })
+    }
+
     fn refresh(self: &Rc<Self>) {
         let this = self.clone();
         let generation = self.generation.get().wrapping_add(1);
@@ -1502,6 +1700,10 @@ impl Panel {
             .upgrade()
             .map(|entry| entry.text().into())
             .unwrap_or_default();
+        let expansion = self
+            .expansion
+            .borrow_mut()
+            .bind(self.expansion_scope(&filter));
         if !self.albums && !self.available(self.preset.get()) {
             self.rendered_revision.set(None);
             if let Some(content) = self.content.upgrade() {
@@ -1514,7 +1716,7 @@ impl Panel {
         if !self.albums && !self.uses_folders() {
             self.rendered_revision.set(None);
             if let Some(content) = self.content.upgrade() {
-                let (widget, tree) = PresetTree::view(self, generation, filter);
+                let (widget, tree) = PresetTree::view(self, generation, filter, expansion);
                 content.set_child(Some(&widget));
                 tree.request(&tree.root);
             }
@@ -1558,6 +1760,7 @@ impl Panel {
                             &selection,
                             FolderQuery {
                                 panel: Rc::downgrade(&this),
+                                expansion,
                                 generation,
                                 revision: page.revision,
                                 filter: filter.clone(),
@@ -1686,6 +1889,8 @@ pub fn panel(
         generation: Cell::new(0),
         rendered_revision: Cell::new(None),
         checking_revision: Cell::new(false),
+        expansion: RefCell::default(),
+        restoring_branches: Cell::new(false),
         content: view.downgrade(),
         notice: notice.downgrade(),
         preset_notice: preset_notice.downgrade(),
@@ -1777,6 +1982,7 @@ pub fn panel(
             };
             match ask(state.service.clone(), FileRequest::LibraryAdd(path)).await {
                 Ok(_) => {
+                    state.expansion.borrow_mut().clear();
                     state.offset.set(0);
                     state.refresh();
                 }
