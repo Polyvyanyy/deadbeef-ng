@@ -1064,21 +1064,23 @@ mod gtk_settings {
 
     pub(crate) enum SavedRack {
         NotChanged,
+        ClearPending,
         RestartRequired,
         Eligible(crate::dsp_live::Replacement),
     }
 
-    fn live_context(
-        prefs: &Preferences,
-    ) -> [Option<&std::collections::BTreeMap<String, serde_json::Value>>; 4] {
+    type LiveContext = [Option<std::collections::BTreeMap<String, serde_json::Value>>; 4];
+
+    fn live_context(prefs: &Preferences) -> LiveContext {
         ["output", "replaygain", "device_profiles", "dsd_pcm"]
-            .map(|component| prefs.components.get(component))
+            .map(|component| prefs.components.get(component).cloned())
     }
 
     pub struct Settings {
         path: PathBuf,
         current: Output,
         bookmarks_available: bool,
+        live_startup_context: Option<LiveContext>,
     }
 
     fn model(backend: Option<Output>) -> AudioBackend {
@@ -1168,7 +1170,17 @@ mod gtk_settings {
                 path,
                 current,
                 bookmarks_available: false,
+                live_startup_context: None,
             }
+        }
+
+        pub fn with_dsp_startup_context(
+            mut self,
+            prefs: &Preferences,
+            no_cli_output: bool,
+        ) -> Self {
+            self.live_startup_context = no_cli_output.then(|| live_context(prefs));
+            self
         }
 
         pub fn with_bookmarks_available(mut self, available: bool) -> Self {
@@ -1436,11 +1448,7 @@ mod gtk_settings {
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
             let before_rack = dsp_settings_snapshot(&prefs);
-            let prior_context = if permit_live_attempt {
-                live_context(&prefs).map(|value| value.cloned())
-            } else {
-                Default::default()
-            };
+            let prior_context = live_context(&prefs);
             store_pcm_rate_policy(&mut prefs, configured_pcm_rate(values.pcm_rate))?;
             store_pcm_precision_policy(&mut prefs, configured_pcm_precision(values.pcm_precision));
             crate::incoming::Settings::from(values.incoming_files.clone()).store(&mut prefs)?;
@@ -1702,17 +1710,21 @@ mod gtk_settings {
                     values.prevent_sleep_while_playing.into(),
                 );
             }
+            let saved_context = live_context(&prefs);
+            let matches_startup = self.live_startup_context.as_ref() == Some(&saved_context)
+                && prior_context == saved_context;
             let live_attempt = if before_rack.rack == values.dsp.rack
                 && before_rack.bs2b == values.dsp.bs2b
                 && before_rack.fir_wav == values.dsp.fir_wav
             {
-                SavedRack::NotChanged
-            } else if !permit_live_attempt
-                || prior_context
-                    .iter()
-                    .map(Option::as_ref)
-                    .ne(live_context(&prefs))
-            {
+                if matches_startup {
+                    SavedRack::NotChanged
+                } else {
+                    // A new incompatible profile must cancel queued live work
+                    // even if this particular Save did not edit the rack.
+                    SavedRack::ClearPending
+                }
+            } else if !permit_live_attempt || !matches_startup {
                 SavedRack::RestartRequired
             } else {
                 use crate::dsp_settings::{Rack, RackStage};
@@ -2231,8 +2243,6 @@ mod gtk_settings {
             Ok(())
         }
 
-        #[cfg(feature = "null-output")]
-        #[cfg(feature = "null-output")]
         #[test]
         fn dsp_rack_preferences_keep_order_and_refuse_missing_payload_or_duplicate(
         ) -> io::Result<()> {
@@ -2262,6 +2272,43 @@ mod gtk_settings {
             Ok(())
         }
 
+        #[cfg(feature = "null-output")]
+        #[test]
+        fn live_rack_save_cannot_reuse_a_pre_restart_audio_context() -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let file = scratch.path().join("preferences.json");
+            let bootstrap = Settings::new(file.clone(), Output::Null);
+            let mut values = bootstrap.load()?.values;
+            values.backend = AudioBackend::Null;
+            bootstrap.save(values)?;
+            let startup = Preferences::load(&file)?;
+            let settings =
+                Settings::new(file.clone(), Output::Null).with_dsp_startup_context(&startup, true);
+            let mut updated = settings.load()?.values;
+            updated.pcm_rate = PcmRateSetting::Fixed(96_000);
+            assert!(matches!(
+                settings.save_with_live_rack(updated, true)?,
+                SavedRack::ClearPending
+            ));
+            let mut later = settings.load()?.values;
+            later.dsp.rack = DspRackSetting::Custom(vec![DspRackStage::GraphicEq]);
+            assert!(matches!(
+                settings.save_with_live_rack(later, true)?,
+                SavedRack::RestartRequired
+            ));
+
+            let restarted = Settings::new(file.clone(), Output::Null)
+                .with_dsp_startup_context(&Preferences::load(&file)?, true);
+            let mut rack_only = restarted.load()?.values;
+            rack_only.dsp.rack = DspRackSetting::Custom(Vec::new());
+            assert!(matches!(
+                restarted.save_with_live_rack(rack_only, true)?,
+                SavedRack::Eligible(_)
+            ));
+            Ok(())
+        }
+
+        #[cfg(feature = "null-output")]
         #[test]
         fn dsp_gui_save_roundtrips_and_rejects_an_unrelated_non_wave_file() -> io::Result<()> {
             let temp = tempfile::tempdir()?;

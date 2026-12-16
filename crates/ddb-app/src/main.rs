@@ -379,7 +379,11 @@ fn run(
                     .with_active_layout(paths.active_layout())
                     .with_preferences(
                         preferences::Settings::new(paths.preferences.clone(), selected)
-                            .with_bookmarks_available(bookmark_available),
+                            .with_bookmarks_available(bookmark_available)
+                            .with_dsp_startup_context(
+                                &prefs,
+                                selection.is_none() && device.is_none(),
+                            ),
                     )
             } else {
                 front

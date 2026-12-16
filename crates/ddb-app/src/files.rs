@@ -593,6 +593,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     prefs.save_device_profile(backend, device, profile, dop_confirmed)?;
+                    if let Some(sender) = &self.live_dsp {
+                        sender.invalidate();
+                    }
                 }
                 FileRequest::DeviceProfileRemove { backend, device } => {
                     let prefs = self
@@ -600,6 +603,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     prefs.remove_device_profile(backend, device)?;
+                    if let Some(sender) = &self.live_dsp {
+                        sender.invalidate();
+                    }
                 }
                 FileRequest::DeviceProfileImportPeq { path } => {
                     let profile = crate::preferences::Settings::import_device_peq(&path)?;
@@ -647,9 +653,11 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
-                    return prefs
-                        .dsp_preset_apply(&name, generation)
-                        .map(FileReply::DspPresetApplied);
+                    let loaded = prefs.dsp_preset_apply(&name, generation)?;
+                    if let Some(sender) = &self.live_dsp {
+                        sender.invalidate();
+                    }
+                    return Ok(FileReply::DspPresetApplied(loaded));
                 }
                 FileRequest::DspPresetRemove { name, generation } => {
                     let prefs = self
@@ -743,7 +751,18 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     use crate::{dsp_live::Delivery, preferences::SavedRack};
                     let state = match saved_rack {
                         SavedRack::NotChanged => return Ok(FileReply::Done),
-                        SavedRack::RestartRequired => Delivery::RestartRequired,
+                        SavedRack::ClearPending => {
+                            if let Some(sender) = &self.live_dsp {
+                                sender.invalidate();
+                            }
+                            return Ok(FileReply::Done);
+                        }
+                        SavedRack::RestartRequired => {
+                            if let Some(sender) = &self.live_dsp {
+                                sender.invalidate();
+                            }
+                            Delivery::RestartRequired
+                        }
                         SavedRack::Eligible(replacement) => {
                             let tx = self.live_dsp.as_ref().expect("live context exists");
                             tx.submit(target.epoch, target.entry, replacement)
@@ -819,6 +838,11 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
                     let changed = wizard.apply_preferences(ticket, selected)?;
+                    if changed != 0 {
+                        if let Some(sender) = &self.live_dsp {
+                            sender.invalidate();
+                        }
+                    }
                     return Ok(FileReply::MigrationPreferencesApplied { changed });
                 }
                 FileRequest::MigrationApplyWindowTitles { ticket, selected } => {
