@@ -982,6 +982,27 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 FileRequest::OpenPlaylist(path) => {
                     open_playlist(p, &path)?;
                 }
+                FileRequest::OpenMedia {
+                    tab,
+                    revision,
+                    paths,
+                } => {
+                    let plan = p.plan_open_media(tab, revision)?;
+                    for path in &paths {
+                        if !path.is_absolute() || !std::fs::metadata(path)?.is_file() {
+                            return Err(io::Error::other("Open requires local music files"));
+                        }
+                        if path
+                            .to_str()
+                            .is_some_and(|name| ddb_playlist::Format::from_name(name).is_ok())
+                        {
+                            return Err(io::Error::other(
+                                "Use File → Open playlist for a playlist file",
+                            ));
+                        }
+                    }
+                    plan.commit(read_media_tracks(paths)?)?;
+                }
                 FileRequest::PlaylistPickerFolder => {
                     return Ok(FileReply::PlaylistPickerFolder(
                         self.preferences

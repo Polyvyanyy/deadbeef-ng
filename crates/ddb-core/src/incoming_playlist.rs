@@ -19,6 +19,8 @@ pub enum IncomingPlaylistMode {
     Append,
     /// Replace this reviewed destination, then start its first new row.
     ReplaceAndPlay,
+    /// Replace the reviewed in-window destination without starting playback.
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +117,28 @@ impl Player {
     }
 }
 
+impl Player {
+    /// Convert a chooser's captured tab/revision into a publication plan.
+    /// Both this check and commit are guarded; probing between them is read-only.
+    pub fn plan_open_media(
+        &self,
+        tab: PlaylistId,
+        revision: u64,
+    ) -> io::Result<IncomingPlaylist<'_>> {
+        let plan = self.plan_incoming_playlist(
+            IncomingPlaylistTarget::Active,
+            IncomingPlaylistMode::Replace,
+        )?;
+        if !matches!(
+            &plan.destination,
+            Destination::Active(observed) if observed.id == tab && observed.revision == revision
+        ) {
+            return Err(bad("the playlist changed while choosing files; open them again"));
+        }
+        Ok(plan)
+    }
+}
+
 impl IncomingPlaylist<'_> {
     /// Publish already validated playable rows. Never performs file I/O. An
     /// empty result, stale or ambiguous destination or failed preflight
@@ -129,7 +153,7 @@ impl IncomingPlaylist<'_> {
         let mut state = self.player.lock();
         Player::ensure_open(&state)?;
         let target = self.destination.resolve(&state)?;
-        let replace = self.mode == IncomingPlaylistMode::ReplaceAndPlay;
+        let replace = self.mode != IncomingPlaylistMode::Append;
         if let CommitTarget::Existing(id) = &target {
             let value = state.editable(*id)?;
             if value.duplicate_filter {
@@ -173,7 +197,24 @@ impl IncomingPlaylist<'_> {
 
         let tab = match target {
             CommitTarget::Existing(id) => {
+                // Match the in-window legacy clear+add queue scope, without
+                // affecting unrelated entries. Playlist Undo does not undo
+                // this independent playback-queue edit.
+                let removed = if self.mode == IncomingPlaylistMode::Replace
+                    && !state.queue.is_empty()
+                {
+                    state
+                        .editable(id)?
+                        .data
+                        .entries
+                        .iter()
+                        .map(|entry| entry.id)
+                        .collect::<HashSet<_>>()
+                } else {
+                    HashSet::new()
+                };
                 state.insert(id, None, tracks, replace)?;
+                state.queue.retain(|entry| !removed.contains(entry));
                 id
             }
             CommitTarget::Create(title) => {
@@ -188,7 +229,7 @@ impl IncomingPlaylist<'_> {
                 id
             }
         };
-        if replace {
+        if self.mode == IncomingPlaylistMode::ReplaceAndPlay {
             // There was at least one accepted row. Start the first row in
             // the resulting order, without using or consuming the queue.
             if let Some(first) = state
@@ -355,6 +396,54 @@ mod tests {
         player.apply(Command::Undo)?;
         assert_eq!(rows(&player, inbox).entries, appended.entries);
         assert_eq!(rows(&player, first), originals);
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_open_replaces_only_its_tab_without_play_and_guards_empty_or_stale() -> io::Result<()>
+    {
+        let player = Player::new();
+        let other = player.snapshot().active.unwrap();
+        add(&player, other, &["/test/control.flac"])?;
+        let control = rows(&player, other);
+        let tab = player.create_tab("Open here")?;
+        add(&player, tab, &["/test/old.flac", "/test/old.flac"])?;
+        let old = rows(&player, tab);
+        let queued = control.entries[0].id;
+        player.enqueue(&[old.entries[1].id, queued, old.entries[0].id])?;
+
+        let before = player.snapshot();
+        assert!(player.plan_open_media(other, control.revision).is_err());
+        assert!(player
+            .plan_open_media(tab, old.revision)?
+            .commit(Vec::new())
+            .is_err());
+        assert_eq!(player.snapshot(), before);
+
+        let stale = player.plan_open_media(tab, old.revision)?;
+        add(&player, tab, &["/test/during-probe.flac"])?;
+        let edited = rows(&player, tab);
+        let before = player.snapshot();
+        assert!(stale.commit(tracks(&["/test/replacement.dsf"])).is_err());
+        assert_eq!(player.snapshot(), before);
+
+        let applied = player
+            .plan_open_media(tab, edited.revision)?
+            .commit(tracks(&["/test/replacement.dsf", "/test/new.flac"]))?;
+        assert_eq!(applied.inserted, 2);
+        let opened = rows(&player, tab);
+        assert_eq!(opened.entries[0].track.key.uri, "/test/replacement.dsf");
+        assert_eq!(opened.entries[1].track.key.uri, "/test/new.flac");
+        let after = player.snapshot();
+        assert_eq!(after.playhead, before.playhead);
+        assert_eq!(after.playing, before.playing);
+        assert_eq!(after.queue, vec![queued]);
+        assert_eq!(rows(&player, other), control);
+        player.apply(Command::Undo)?;
+        assert_eq!(rows(&player, tab).entries, edited.entries);
+        player.apply(Command::Redo)?;
+        assert_eq!(rows(&player, tab).entries, opened.entries);
+        assert_eq!(player.snapshot().queue, vec![queued]);
         Ok(())
     }
 

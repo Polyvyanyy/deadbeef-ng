@@ -30,6 +30,12 @@ pub enum FileRequest {
         tab: PlaylistId,
     },
     OpenPlaylist(PathBuf),
+    /// Replace the ordinary active tab captured before showing the chooser.
+    OpenMedia {
+        tab: PlaylistId,
+        revision: u64,
+        paths: Vec<PathBuf>,
+    },
     PreviewMoveToTrash {
         target: TrackGainBatchTarget,
     },
@@ -1555,6 +1561,7 @@ fn active(control: &dyn Control) -> Option<TabSnapshot> {
 
 #[derive(Clone, Copy)]
 enum Operation {
+    OpenMedia,
     AddFiles,
     AddFolder,
     OpenPlaylist,
@@ -1696,6 +1703,36 @@ async fn operate(
     match operation {
         Operation::New => {
             ask(service, FileRequest::NewTab).await?;
+        }
+        Operation::OpenMedia => {
+            let tab = active(control.as_ref()).ok_or("No active playlist")?;
+            let dialog = gtk::FileDialog::builder()
+                .title("Open File(s)…")
+                .modal(true)
+                .build();
+            let Ok(list) = dialog.open_multiple_future(Some(&window)).await else {
+                return Ok(false);
+            };
+            let paths = (0..list.n_items())
+                .map(|i| {
+                    list.item(i)
+                        .and_then(|item| item.downcast::<gio::File>().ok())
+                        .and_then(|file| file.path())
+                        .ok_or("Open requires local music files")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if paths.is_empty() {
+                return Ok(false);
+            }
+            ask(
+                service,
+                FileRequest::OpenMedia {
+                    tab: tab.id,
+                    revision: tab.revision,
+                    paths,
+                },
+            )
+            .await?;
         }
         Operation::AddFiles => {
             let dialog = gtk::FileDialog::builder()
@@ -1899,7 +1936,8 @@ pub(crate) fn install(
 ) {
     let relative = Rc::new(Cell::new(false));
     for (action, operation, accelerator) in [
-        ("add-files", Operation::AddFiles, "<Control>o"),
+        ("open-media", Operation::OpenMedia, "<Control>o"),
+        ("add-files", Operation::AddFiles, ""),
         ("add-folder", Operation::AddFolder, "<Control><Shift>o"),
         ("open-playlist", Operation::OpenPlaylist, ""),
         ("new-playlist", Operation::New, "<Control>t"),
