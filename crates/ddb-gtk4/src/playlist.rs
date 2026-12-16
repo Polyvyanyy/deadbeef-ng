@@ -1,6 +1,6 @@
 //! Lazy playlist columns and cancellable search projections.
 use crate::{
-    appearance::palette::scope_has_custom_selection,
+    appearance::palette::scope_has_custom_text,
     model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
 };
 use ddb_core::{
@@ -789,10 +789,10 @@ impl Projection {
     }
 }
 
-fn render(label: &gtk::Label, formatted: Rendered, custom_selection: bool) {
+fn render(label: &gtk::Label, formatted: Rendered, custom_text: bool) {
     label.set_label(&formatted.text);
-    if custom_selection {
-        // Pango foreground/alpha spans otherwise override the selected-row
+    if custom_text {
+        // Pango foreground/alpha spans otherwise override the chosen row
         // CSS pair. Keep all Title Formatting text, not its colors, here.
         label.set_attributes(None);
         return;
@@ -828,7 +828,8 @@ fn paint_track_text(
     programs: &[Option<Program>],
 ) {
     let ctx = context(&row.source, index);
-    let custom_selection = item.is_selected() && scope_has_custom_selection(cells.upcast_ref());
+    let custom_text =
+        cells.is_sensitive() && scope_has_custom_text(cells.upcast_ref(), item.is_selected());
     let mut child = cells.first_child();
     for program in programs {
         let Some(widget) = child.take() else {
@@ -839,20 +840,21 @@ fn paint_track_text(
             render(
                 label,
                 program.render(&ctx).unwrap_or_default(),
-                custom_selection,
+                custom_text,
             );
         }
     }
 }
 
-fn repaint_custom_selection(item: &gtk::ListItem, programs: &[Option<Program>]) {
+fn repaint_palette_text(item: &gtk::ListItem, programs: &[Option<Program>]) {
     let Some(stack) = item.child().and_downcast::<gtk::Stack>() else {
         return;
     };
     let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() else {
         return;
     };
-    if !scope_has_custom_selection(cells.upcast_ref()) {
+    let widget = cells.upcast_ref();
+    if !scope_has_custom_text(widget, true) && !scope_has_custom_text(widget, false) {
         return;
     }
     let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
@@ -1255,13 +1257,13 @@ fn make_columns(
         cells.add_controller(click);
         stack.add_named(&cells, Some("track"));
         let programs = programs_for_setup.clone();
-        item.connect_selected_notify(move |item| repaint_custom_selection(item, &programs));
+        item.connect_selected_notify(move |item| repaint_palette_text(item, &programs));
         // A recycled item may be bound before its CSS ancestry is attached.
         let mapped_item = item.downgrade();
         let programs = programs_for_setup.clone();
         stack.connect_map(move |_| {
             if let Some(item) = mapped_item.upgrade() {
-                repaint_custom_selection(&item, &programs);
+                repaint_palette_text(&item, &programs);
             }
         });
         item.set_child(Some(&stack));

@@ -8,8 +8,8 @@ use gtk::prelude::*;
 #[path = "appearance_palette.rs"]
 pub(crate) mod palette;
 use palette::{
-    PaletteColor, PlaylistSelectionPalette, SelectionColors, SelectionPaletteError,
-    SelectionPaletteScope,
+    PaletteColor, PlaylistPaletteScope, PlaylistRowColors, PlaylistRowsPalette,
+    PlaylistSelectionPalette, SelectionColors, SelectionPaletteError,
 };
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
@@ -31,9 +31,11 @@ pub(crate) fn decorate(root: &gtk::Box, settings: AppearanceSettings) {
     if settings.alternating_rows {
         root.add_css_class("ddb-alternating");
     }
-    if let PlaylistSelectionPalette::Custom(_) = settings.selection_palette {
-        let scope = SelectionPaletteScope::new(root);
-        scope.apply(settings.selection_palette);
+    if matches!(settings.selection_palette, PlaylistSelectionPalette::Custom(_))
+        || matches!(settings.row_palette, PlaylistRowsPalette::Custom(_))
+    {
+        let scope = PlaylistPaletteScope::new(root);
+        scope.apply(settings.selection_palette, settings.row_palette);
         let owned_scope = RefCell::new(Some(scope));
         root.connect_destroy(move |_| {
             // Release the root-scoped provider without keeping the widget alive.
@@ -47,6 +49,7 @@ pub(crate) struct AppearancePage {
     density: gtk::DropDown,
     alternating_rows: gtk::CheckButton,
     selection_palette: SelectionPaletteEditor,
+    rows_palette: RowsPaletteEditor,
 }
 
 impl AppearancePage {
@@ -78,11 +81,15 @@ impl AppearancePage {
         let selection_palette = SelectionPaletteEditor::new(saved.selection_palette);
         widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         widget.append(&selection_palette.widget);
+        let rows_palette = RowsPaletteEditor::new(saved.row_palette);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        widget.append(&rows_palette.widget);
         Self {
             widget,
             density,
             alternating_rows,
             selection_palette,
+            rows_palette,
         }
     }
 
@@ -94,17 +101,32 @@ impl AppearancePage {
                 .unwrap_or_default(),
             alternating_rows: self.alternating_rows.is_active(),
             selection_palette: self.selection_palette.value()?,
+            row_palette: self.rows_palette.value()?,
         })
     }
 
-    pub(crate) fn acknowledge_selection_palette(&self, saved: PlaylistSelectionPalette) {
-        if saved != PlaylistSelectionPalette::InvalidSaved {
+    pub(crate) fn acknowledge_palettes(&self, saved: AppearanceSettings) {
+        if saved.selection_palette != PlaylistSelectionPalette::InvalidSaved {
             self.selection_palette.invalid_saved.set(false);
             self.selection_palette.warning.set_visible(false);
+        }
+        if saved.row_palette != PlaylistRowsPalette::InvalidSaved {
+            self.rows_palette.invalid_saved.set(false);
+            self.rows_palette.warning.set_visible(false);
         }
     }
 }
 
+
+fn color_picker(title: &str, initial: PaletteColor) -> gtk::ColorDialogButton {
+    let dialog = gtk::ColorDialog::new();
+    dialog.set_title(title);
+    dialog.set_modal(true);
+    dialog.set_with_alpha(false);
+    let button = gtk::ColorDialogButton::new(Some(dialog));
+    button.set_rgba(&initial.gdk());
+    button
+}
 
 /// Typed draft. Choosing a color never changes the running player.
 struct SelectionPaletteEditor {
@@ -155,17 +177,8 @@ impl SelectionPaletteEditor {
             }
         };
         custom.set_active(active);
-        let pick = |title: &str, initial: PaletteColor| {
-            let dialog = gtk::ColorDialog::new();
-            dialog.set_title(title);
-            dialog.set_modal(true);
-            dialog.set_with_alpha(false);
-            let button = gtk::ColorDialogButton::new(Some(dialog));
-            button.set_rgba(&initial.gdk());
-            button
-        };
-        let foreground = pick("Selected-row text color", foreground);
-        let background = pick("Selected-row background color", background);
+        let foreground = color_picker("Selected-row text color", foreground);
+        let background = color_picker("Selected-row background color", background);
         let choices = gtk::Grid::builder()
             .column_spacing(16)
             .row_spacing(8)
@@ -211,6 +224,134 @@ impl SelectionPaletteEditor {
         let foreground = PaletteColor::from_gdk(&self.foreground.rgba())?;
         let background = PaletteColor::from_gdk(&self.background.rgba())?;
         SelectionColors::new(foreground, background).map(PlaylistSelectionPalette::Custom)
+    }
+}
+
+
+struct RowsPaletteEditor {
+    widget: gtk::Box,
+    custom: gtk::CheckButton,
+    even: gtk::ColorDialogButton,
+    odd: gtk::ColorDialogButton,
+    foreground: gtk::ColorDialogButton,
+    use_playing: gtk::CheckButton,
+    playing: gtk::ColorDialogButton,
+    invalid_saved: Rc<Cell<bool>>,
+    warning: gtk::Label,
+}
+
+impl RowsPaletteEditor {
+    fn new(saved: PlaylistRowsPalette) -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        widget.append(&heading("Unselected playlist row colors"));
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let custom = gtk::CheckButton::with_label("Override unselected-row colors");
+        let reset = gtk::Button::with_label("Use GTK theme");
+        controls.append(&custom);
+        controls.append(&reset);
+        widget.append(&controls);
+
+        let invalid_saved = Rc::new(Cell::new(saved == PlaylistRowsPalette::InvalidSaved));
+        let warning = note("Saved unselected-row colors are invalid. Use GTK theme to clear them, or choose new colors.");
+        warning.remove_css_class("dim-label");
+        warning.add_css_class("warning");
+        warning.set_visible(invalid_saved.get());
+        widget.append(&warning);
+        let (active, even, odd, foreground, playing) = match saved {
+            PlaylistRowsPalette::ThemeDefault | PlaylistRowsPalette::InvalidSaved => (
+                false,
+                PaletteColor::rgb(24, 25, 28),
+                PaletteColor::rgb(37, 38, 42),
+                PaletteColor::rgb(244, 244, 244),
+                None,
+            ),
+            PlaylistRowsPalette::Custom(colors) => (
+                true,
+                colors.even_background(),
+                colors.odd_background(),
+                colors.foreground(),
+                colors.playing_foreground(),
+            ),
+        };
+        let even = color_picker("Even track row background", even);
+        let odd = color_picker("Odd track row background", odd);
+        let foreground = color_picker("Unselected track text", foreground);
+        let playing_color = color_picker(
+            "Current track text",
+            playing.unwrap_or(PaletteColor::rgb(255, 230, 110)),
+        );
+        let use_playing = gtk::CheckButton::with_label("Use a different current-track text color");
+        use_playing.set_active(playing.is_some());
+        playing_color.set_sensitive(playing.is_some());
+        let grid = gtk::Grid::builder().column_spacing(16).row_spacing(8).build();
+        for (row, text, button) in [
+            (0, "Even track row background", &even),
+            (1, "Odd track row background", &odd),
+            (2, "Unselected track text", &foreground),
+            (4, "Current track text", &playing_color),
+        ] {
+            let label = gtk::Label::builder().label(text).xalign(0.0).build();
+            label.set_mnemonic_widget(Some(button));
+            grid.attach(&label, 0, row, 1, 1);
+            grid.attach(button, 1, row, 1, 1);
+        }
+        grid.attach(&use_playing, 0, 3, 2, 1);
+        grid.set_sensitive(active);
+        custom.set_active(active);
+        widget.append(&grid);
+
+        let weak_grid = grid.downgrade();
+        custom.connect_toggled(move |toggle| {
+            if let Some(grid) = weak_grid.upgrade() {
+                grid.set_sensitive(toggle.is_active());
+            }
+        });
+        let weak_playing = playing_color.downgrade();
+        use_playing.connect_toggled(move |toggle| {
+            if let Some(picker) = weak_playing.upgrade() {
+                picker.set_sensitive(toggle.is_active());
+            }
+        });
+        let weak_custom = custom.downgrade();
+        let weak_warning = warning.downgrade();
+        let invalid_for_reset = invalid_saved.clone();
+        reset.connect_clicked(move |_| {
+            invalid_for_reset.set(false);
+            if let Some(custom) = weak_custom.upgrade() {
+                custom.set_active(false);
+            }
+            if let Some(warning) = weak_warning.upgrade() {
+                warning.set_visible(false);
+            }
+        });
+        widget.append(&note(
+            "Save and restart to apply. These colors affect only unselected track rows, not selection, group headers or tabs.",
+        ));
+        Self {
+            widget,
+            custom,
+            even,
+            odd,
+            foreground,
+            use_playing,
+            playing: playing_color,
+            invalid_saved,
+            warning,
+        }
+    }
+
+    fn value(&self) -> Result<PlaylistRowsPalette, SelectionPaletteError> {
+        if !self.custom.is_active() {
+            return Ok(if self.invalid_saved.get() {
+                PlaylistRowsPalette::InvalidSaved
+            } else {
+                PlaylistRowsPalette::ThemeDefault
+            });
+        }
+        let read = |picker: &gtk::ColorDialogButton| PaletteColor::from_gdk(&picker.rgba());
+        let playing = self.use_playing.is_active().then(|| read(&self.playing)).transpose()?;
+        PlaylistRowColors::new(read(&self.even)?, read(&self.odd)?, read(&self.foreground)?, playing)
+            .map(PlaylistRowsPalette::Custom)
     }
 }
 
@@ -355,13 +496,14 @@ mod tests {
 
         let styled_pair =
             PlaylistSelectionPalette::parse_pair("#ffe040", "#182a4d").unwrap();
-        let make_panel = |selection_palette| {
+        let make_panel = |selection_palette, row_palette| {
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
             root.set_hexpand(true);
             decorate(
                 &root,
                 AppearanceSettings {
                     selection_palette,
+                    row_palette,
                     ..Default::default()
                 },
             );
@@ -394,10 +536,18 @@ mod tests {
             let pane = PlaylistPane::new(&source, &layout, |_| {}).unwrap();
             root.append(&pane.widget);
             outer.append(&root);
-            (root, pane)
+            (root, pane, source)
         };
-        let (custom, custom_pane) = make_panel(styled_pair);
-        let (themed, themed_pane) = make_panel(PlaylistSelectionPalette::ThemeDefault);
+        let (custom, custom_pane, _) = make_panel(styled_pair, PlaylistRowsPalette::ThemeDefault);
+        let (themed, themed_pane, _) = make_panel(
+            PlaylistSelectionPalette::ThemeDefault,
+            PlaylistRowsPalette::ThemeDefault,
+        );
+        let (rows, rows_pane, rows_source) = make_panel(
+            PlaylistSelectionPalette::ThemeDefault,
+            PlaylistRowsPalette::parse_group("#161616", "#343434", "#eeeeee", "#ffeb35")
+                .unwrap(),
+        );
         window.present();
 
         fn title(root: &gtk::Widget, text: &str) -> Option<gtk::Label> {
@@ -418,13 +568,15 @@ mod tests {
 
         let ctx = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        let (selected, unselected, themed_selected) = loop {
-            if let (Some(selected), Some(unselected), Some(themed_selected)) = (
+        let (selected, unselected, themed_selected, normal, current) = loop {
+            if let (Some(selected), Some(unselected), Some(themed_selected), Some(normal), Some(current)) = (
                 title(custom.upcast_ref(), "Alpha"),
                 title(custom.upcast_ref(), "Beta"),
                 title(themed.upcast_ref(), "Alpha"),
+                title(rows.upcast_ref(), "Alpha"),
+                title(rows.upcast_ref(), "Beta"),
             ) {
-                break (selected, unselected, themed_selected);
+                break (selected, unselected, themed_selected, normal, current);
             }
             ctx.iteration(false);
             assert!(std::time::Instant::now() < deadline, "test titles did not map");
@@ -446,13 +598,35 @@ mod tests {
         assert!(!has_explicit_style(&selected));
         assert!(has_explicit_style(&unselected));
         assert!(has_explicit_style(&themed_selected));
-        let expected = PaletteColor::rgb(255, 224, 64).gdk();
-        let color = WidgetExt::color(&selected);
-        assert!((color.red() - expected.red()).abs() < 0.01);
-        assert!((color.green() - expected.green()).abs() < 0.01);
-        assert!((color.blue() - expected.blue()).abs() < 0.01);
+        let assert_color = |label: &gtk::Label, expected: PaletteColor| {
+            let expected = expected.gdk();
+            let color = WidgetExt::color(label);
+            assert!((color.red() - expected.red()).abs() < 0.01);
+            assert!((color.green() - expected.green()).abs() < 0.01);
+            assert!((color.blue() - expected.blue()).abs() < 0.01);
+        };
+        assert_color(&selected, PaletteColor::rgb(255, 224, 64));
         assert!(custom_model.unselect_item(0));
         assert!(has_explicit_style(&selected));
+
+        assert!(!has_explicit_style(&normal));
+        assert!(!has_explicit_style(&current));
+        assert_color(&normal, PaletteColor::rgb(238, 238, 238));
+        rows_source.reflect_playhead(&ddb_core::Playhead {
+            entry: Some(EntryId(2)),
+            status: ddb_core::PlaybackStatus::Playing,
+            ..Default::default()
+        });
+        assert_color(&current, PaletteColor::rgb(255, 235, 53));
+        assert_color(&normal, PaletteColor::rgb(238, 238, 238));
+        let rows_model = select(&rows_pane.view);
+        assert!(rows_model.select_item(1, true));
+        assert!(has_explicit_style(&current)); // No selected-row override in this panel.
+        assert!(rows_model.unselect_item(1));
+        assert!(!has_explicit_style(&current));
+        assert_color(&current, PaletteColor::rgb(255, 235, 53));
+        rows_source.reflect_playhead(&ddb_core::Playhead::default());
+        assert_color(&current, PaletteColor::rgb(238, 238, 238));
         window.close();
     }
 }

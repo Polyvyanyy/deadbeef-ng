@@ -1381,7 +1381,7 @@ fn build(
         let tabs = tabs.clone();
         let title_runtime = title_runtime.clone();
         let titles = values.window_titles.clone();
-        let selection_palette = values.appearance.selection_palette;
+        let saved_appearance = values.appearance;
         button.set_sensitive(false);
         tabs.set_sensitive(false);
         glib::MainContext::default().spawn_local(async move {
@@ -1389,7 +1389,7 @@ fn build(
                 Ok(FileReply::Done) => {
                     form.pcm_rate.clear_warning();
                     form.pcm_precision.clear_warning();
-                    form.appearance.acknowledge_selection_palette(selection_palette);
+                    form.appearance.acknowledge_palettes(saved_appearance);
                     form.playback.incoming.clear_warning();
                     title_runtime.saved(&titles);
                     let titles_changed = titles != form.original.window_titles;

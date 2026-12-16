@@ -5,7 +5,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const ACTIVE_CLASS: &str = "ddb-custom-selected-palette";
+const SELECTED_CLASS: &str = "ddb-custom-selected-palette";
+const ROWS_CLASS: &str = "ddb-custom-normal-palette";
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +105,9 @@ pub enum SelectionPaletteError {
     IncompletePair,
     TransparentPair,
     LowContrast,
+    IncompleteRows,
+    TransparentRows,
+    LowContrastRows,
 }
 
 impl fmt::Display for SelectionPaletteError {
@@ -113,6 +117,9 @@ impl fmt::Display for SelectionPaletteError {
             Self::IncompletePair => "Choose both selected-row colors, or use the GTK theme.",
             Self::TransparentPair => "Selected-row colors must be opaque.",
             Self::LowContrast => "Selected text and background need at least 4.5:1 contrast.",
+            Self::IncompleteRows => "Choose normal text and both row backgrounds, or use the GTK theme.",
+            Self::TransparentRows => "Playlist text and row backgrounds must be opaque.",
+            Self::LowContrastRows => "Normal and playing text must each have at least 4.5:1 contrast on both row backgrounds.",
         })
     }
 }
@@ -133,9 +140,7 @@ impl SelectionColors {
         if foreground.0[3] != u8::MAX || background.0[3] != u8::MAX {
             return Err(SelectionPaletteError::TransparentPair);
         }
-        let a = foreground.luminance();
-        let b = background.luminance();
-        if (a.max(b) + 0.05) / (a.min(b) + 0.05) < 4.5 {
+        if !readable_pair(foreground, background) {
             return Err(SelectionPaletteError::LowContrast);
         }
         Ok(Self {
@@ -180,8 +185,94 @@ impl PlaylistSelectionPalette {
     }
 }
 
+fn readable_pair(foreground: PaletteColor, background: PaletteColor) -> bool {
+    let a = foreground.luminance();
+    let b = background.luminance();
+    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaylistRowColors {
+    even_background: PaletteColor,
+    odd_background: PaletteColor,
+    foreground: PaletteColor,
+    playing_foreground: Option<PaletteColor>,
+}
+
+impl PlaylistRowColors {
+    pub fn new(
+        even_background: PaletteColor,
+        odd_background: PaletteColor,
+        foreground: PaletteColor,
+        playing_foreground: Option<PaletteColor>,
+    ) -> Result<Self, SelectionPaletteError> {
+        for background in [even_background, odd_background] {
+            for text in std::iter::once(foreground).chain(playing_foreground) {
+                if text.0[3] != u8::MAX || background.0[3] != u8::MAX {
+                    return Err(SelectionPaletteError::TransparentRows);
+                }
+                if !readable_pair(text, background) {
+                    return Err(SelectionPaletteError::LowContrastRows);
+                }
+            }
+        }
+        Ok(Self {
+            even_background,
+            odd_background,
+            foreground,
+            playing_foreground,
+        })
+    }
+
+    pub const fn even_background(self) -> PaletteColor {
+        self.even_background
+    }
+
+    pub const fn odd_background(self) -> PaletteColor {
+        self.odd_background
+    }
+
+    pub const fn foreground(self) -> PaletteColor {
+        self.foreground
+    }
+
+    pub const fn playing_foreground(self) -> Option<PaletteColor> {
+        self.playing_foreground
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaylistRowsPalette {
+    #[default]
+    ThemeDefault,
+    InvalidSaved,
+    Custom(PlaylistRowColors),
+}
+
+impl PlaylistRowsPalette {
+    pub fn parse_group(
+        even_background: &str,
+        odd_background: &str,
+        foreground: &str,
+        playing_foreground: &str,
+    ) -> Result<Self, SelectionPaletteError> {
+        match (
+            PaletteColor::parse_optional(even_background)?,
+            PaletteColor::parse_optional(odd_background)?,
+            PaletteColor::parse_optional(foreground)?,
+            PaletteColor::parse_optional(playing_foreground)?,
+        ) {
+            (None, None, None, None) => Ok(Self::ThemeDefault),
+            (Some(even), Some(odd), Some(text), playing) => {
+                PlaylistRowColors::new(even, odd, text, playing).map(Self::Custom)
+            }
+            _ => Err(SelectionPaletteError::IncompleteRows),
+        }
+    }
+}
+
 fn selector(scope: u64) -> String {
-    format!("ddb-selected-palette-{scope}")
+    format!("ddb-playlist-palette-{scope}")
 }
 
 fn stylesheet(scope: u64, palette: PlaylistSelectionPalette) -> String {
@@ -201,16 +292,41 @@ fn stylesheet(scope: u64, palette: PlaylistSelectionPalette) -> String {
     )
 }
 
+fn normal_rows_stylesheet(scope: u64, palette: PlaylistRowsPalette) -> String {
+    let PlaylistRowsPalette::Custom(colors) = palette else {
+        return String::new();
+    };
+    let root = selector(scope);
+    let cells = format!(".{root} .ddb-playlist row:not(:selected):not(:disabled) .ddb-track-cells");
+    let mut rules = format!(
+        "{cells} {{ color: {}; background-color: {}; background-image: none; }}\n\
+         {cells}.ddb-odd {{ background-color: {}; }}\n\
+         {cells} label {{ color: {}; }}\n",
+        colors.foreground().canonical_hex(),
+        colors.even_background().canonical_hex(),
+        colors.odd_background().canonical_hex(),
+        colors.foreground().canonical_hex(),
+    );
+    if let Some(playing) = colors.playing_foreground() {
+        let playing = playing.canonical_hex();
+        rules.push_str(&format!(
+            "{cells}.ddb-current-track {{ color: {playing}; }}\n\
+             {cells}.ddb-current-track label {{ color: {playing}; }}\n"
+        ));
+    }
+    rules
+}
+
 /// Own this for the lifetime of the player panel. Scope is unique even when
 /// another player panel shares the display, and dropped providers are removed.
-pub(crate) struct SelectionPaletteScope {
+pub(crate) struct PlaylistPaletteScope {
     scope: u64,
     root: glib::WeakRef<gtk::Box>,
     display: gdk::Display,
     provider: gtk::CssProvider,
 }
 
-impl SelectionPaletteScope {
+impl PlaylistPaletteScope {
     pub(crate) fn new(root: &gtk::Box) -> Self {
         let provider = gtk::CssProvider::new();
         let display = WidgetExt::display(root);
@@ -227,42 +343,52 @@ impl SelectionPaletteScope {
         }
     }
 
-    pub(crate) fn apply(&self, palette: PlaylistSelectionPalette) {
+    pub(crate) fn apply(
+        &self,
+        selection: PlaylistSelectionPalette,
+        rows: PlaylistRowsPalette,
+    ) {
         let Some(root) = self.root.upgrade() else {
             return;
         };
         let class = selector(self.scope);
-        self.provider.load_from_data(&stylesheet(self.scope, palette));
-        match palette {
-            PlaylistSelectionPalette::ThemeDefault | PlaylistSelectionPalette::InvalidSaved => {
-                root.remove_css_class(&class);
-                root.remove_css_class(ACTIVE_CLASS);
-            }
-            PlaylistSelectionPalette::Custom(_) => {
-                root.add_css_class(&class);
-                root.add_css_class(ACTIVE_CLASS);
+        let selected_is_custom = matches!(selection, PlaylistSelectionPalette::Custom(_));
+        let rows_are_custom = matches!(rows, PlaylistRowsPalette::Custom(_));
+        let mut css = stylesheet(self.scope, selection);
+        css.push_str(&normal_rows_stylesheet(self.scope, rows));
+        self.provider.load_from_data(&css);
+        for (class, enabled) in [
+            (class.as_str(), selected_is_custom || rows_are_custom),
+            (SELECTED_CLASS, selected_is_custom),
+            (ROWS_CLASS, rows_are_custom),
+        ] {
+            if enabled {
+                root.add_css_class(class);
+            } else {
+                root.remove_css_class(class);
             }
         }
     }
 }
 
-impl Drop for SelectionPaletteScope {
+impl Drop for PlaylistPaletteScope {
     fn drop(&mut self) {
         if let Some(root) = self.root.upgrade() {
             root.remove_css_class(&selector(self.scope));
-            root.remove_css_class(ACTIVE_CLASS);
+            root.remove_css_class(SELECTED_CLASS);
+            root.remove_css_class(ROWS_CLASS);
         }
         gtk::style_context_remove_provider_for_display(&self.display, &self.provider);
     }
 }
 
-/// For the ListItem binding: suppress only author-selected foreground Pango
-/// spans on a selected row when this palette is enabled. CSS cannot override
-/// a Pango foreground or foreground-alpha attribute on a title label.
-pub(crate) fn scope_has_custom_selection(widget: &gtk::Widget) -> bool {
+/// Pango foreground and alpha attributes outrank GTK CSS. Override them
+/// only when this row state has a matching, validated user palette.
+pub(crate) fn scope_has_custom_text(widget: &gtk::Widget, selected: bool) -> bool {
+    let class = if selected { SELECTED_CLASS } else { ROWS_CLASS };
     let mut node = Some(widget.clone());
     while let Some(ancestor) = node {
-        if ancestor.has_css_class(ACTIVE_CLASS) {
+        if ancestor.has_css_class(class) {
             return true;
         }
         node = ancestor.parent();
@@ -323,7 +449,7 @@ mod tests {
     fn selected_css_covers_title_descendants_without_touching_another_scope() {
         let palette = PlaylistSelectionPalette::parse_pair("#ffffff", "#182a4d").unwrap();
         let css = stylesheet(7, palette);
-        let scoped = ".ddb-selected-palette-7 .ddb-playlist row:selected:not(:disabled)";
+        let scoped = ".ddb-playlist-palette-7 .ddb-playlist row:selected:not(:disabled)";
         assert!(css.lines().all(|line| line.starts_with(scoped)));
         assert!(css.contains(&format!("{scoped} .ddb-track-cells label {{ color: #ffffff; }}")));
         assert!(css.contains("background-color: #182a4d"));
@@ -331,4 +457,35 @@ mod tests {
         assert!(stylesheet(7, PlaylistSelectionPalette::ThemeDefault).is_empty());
         assert!(stylesheet(7, PlaylistSelectionPalette::InvalidSaved).is_empty());
     }
+    #[test]
+    fn normal_rows_do_not_style_selected_or_other_groups() {
+        assert_eq!(
+            PlaylistRowsPalette::parse_group("", "", "", ""),
+            Ok(PlaylistRowsPalette::ThemeDefault)
+        );
+        for (even, odd, text, playing, error) in [
+            ("#161616", "", "#ffffff", "", SelectionPaletteError::IncompleteRows),
+            ("#16161688", "#343434", "#ffffff", "", SelectionPaletteError::TransparentRows),
+            ("#161616", "#ffffff", "#ffffff", "", SelectionPaletteError::LowContrastRows),
+            ("#161616", "#343434", "#ffffff", "#444444", SelectionPaletteError::LowContrastRows),
+        ] {
+            assert_eq!(
+                PlaylistRowsPalette::parse_group(even, odd, text, playing),
+                Err(error)
+            );
+        }
+        let colors =
+            PlaylistRowsPalette::parse_group("#161616", "#343434", "#ffffff", "#ffeb35")
+                .unwrap();
+        let prefix = ".ddb-playlist-palette-12 .ddb-playlist row:not(:selected):not(:disabled) .ddb-track-cells";
+        let css = normal_rows_stylesheet(12, colors);
+        assert!(css.lines().all(|line| line.starts_with(prefix)));
+        assert!(css.contains(&format!("{prefix}.ddb-odd {{ background-color: #343434; }}")));
+        assert!(css.contains(&format!("{prefix}.ddb-current-track label {{ color: #ffeb35; }}")));
+        assert!(!css.contains("row:selected"));
+        assert!(!css.contains("ddb-playlist-group"));
+        assert!(!css.contains("ddb-playlist-header"));
+        assert!(normal_rows_stylesheet(12, PlaylistRowsPalette::InvalidSaved).is_empty());
+    }
+
 }

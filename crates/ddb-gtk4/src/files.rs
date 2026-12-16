@@ -1,5 +1,6 @@
 pub use crate::appearance::palette::{
-    PaletteColor, PlaylistSelectionPalette, SelectionColors, SelectionPaletteError,
+    PaletteColor, PlaylistRowColors, PlaylistRowsPalette, PlaylistSelectionPalette, SelectionColors,
+    SelectionPaletteError,
 };
 use crate::hotkeys::{HotkeyBinding, HotkeysSnapshot};
 use ddb_core::{
@@ -648,6 +649,7 @@ pub struct AppearanceSettings {
     pub playlist_density: PlaylistDensity,
     pub alternating_rows: bool,
     pub selection_palette: PlaylistSelectionPalette,
+    pub row_palette: PlaylistRowsPalette,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
