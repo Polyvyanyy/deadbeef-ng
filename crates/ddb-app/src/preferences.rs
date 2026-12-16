@@ -2463,8 +2463,8 @@ mod gtk_settings {
             if tabs_appearance != bars_appearance {
                 effects.immediate.push("playlist tab colors");
             }
-            if tabs_appearance != after.appearance {
-                effects.restart.push("visualization colors");
+            if tabs_appearance.visualization_palette != after.appearance.visualization_palette {
+                effects.immediate.push("visualization colors");
             }
             if (
                 before.bookmark_autosave,
