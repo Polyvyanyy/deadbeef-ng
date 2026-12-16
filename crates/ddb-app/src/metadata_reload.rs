@@ -125,11 +125,6 @@ fn rows(player: &Player, target: &TrackMetadataReloadTarget) -> io::Result<Vec<R
         .collect()
 }
 
-/// Lightweight check for the context menu; no file is opened until activation.
-pub(crate) fn can_reload(player: &Player, target: &TrackMetadataReloadTarget) -> bool {
-    rows(player, target).is_ok()
-}
-
 struct Source {
     parent_id: (u64, u64),
     handle: File,
@@ -227,10 +222,12 @@ fn track_tags(track: &Track, source: &Source) -> io::Result<TagMap> {
     }
     let mut tags = source.tags.clone();
     // Importers also store source duration as display facts on playlist rows.
-    // Do not let the metadata reload erase them with an absent on-disk field.
+    // Reserve those slots: arbitrary on-disk comments must not erase or
+    // substitute the previously observed technical values.
     for key in ["duration", "duration_ms"] {
+        tags.remove(key);
         if let Some(values) = track.tags.get(key) {
-            tags.entry(key.into()).or_insert_with(|| values.clone());
+            tags.insert(key.into(), values.clone());
         }
     }
     Ok(tags)
@@ -290,11 +287,13 @@ mod tests {
             text.extend(value);
         };
         put(b"Synthetic metadata");
-        text.extend(3_u32.to_le_bytes());
+        text.extend(5_u32.to_le_bytes());
         for value in [
             b"TITLE=Updated".as_slice(),
             b"ARTIST=First",
             b"ARTIST=Second",
+            b"DURATION=99",
+            b"DURATION_MS=99999",
         ] {
             text.extend((value.len() as u32).to_le_bytes());
             text.extend(value);
@@ -386,29 +385,30 @@ mod tests {
         let player = Player::new();
         let target = mark(&player, vec![a.clone(), a.clone(), b, a], &[0, 1, 2])?;
         let before = player.snapshot();
-        assert!(can_reload(&player, &target));
+        assert!(rows(&player, &target).is_ok());
         assert_eq!(reload(&player, &target)?, 3);
         let after = player.snapshot();
         assert_eq!(before.playhead, after.playhead);
         assert_eq!(before.queue, after.queue);
         assert_eq!(before.tabs[0].selected, after.tabs[0].selected);
-        let rows = &after.tabs[0].entries;
-        for index in 0..2 {
-            let actual = &rows[index].track;
+        let updated = &after.tabs[0].entries;
+        for current in &updated[..2] {
+            let actual = &current.track;
             assert_eq!(actual.tags["title"], ["Updated"]);
             assert_eq!(actual.tags["artist"], ["First", "Second"]);
             assert!(!actual.tags.contains_key("comment"));
             assert_eq!(actual.tags["duration"], ["3"]);
+            assert_eq!(actual.tags["duration_ms"], ["3456"]);
             assert_eq!(actual.sample_rate, Some(44_100));
         }
         assert_eq!(
-            rows[2].track.tags,
+            updated[2].track.tags,
             TagMap::from([
                 ("duration".into(), vec!["3".into()]),
                 ("duration_ms".into(), vec!["3456".into()])
             ])
         );
-        assert_eq!(rows[3], before.tabs[0].entries[3]);
+        assert_eq!(updated[3], before.tabs[0].entries[3]);
         assert_eq!(fs::read(&flac_path)?, flac);
         assert_eq!(fs::read(&dsf_path)?, dsf);
         for (path, stamp) in [&flac_path, &dsf_path].into_iter().zip(stamps) {
