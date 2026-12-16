@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Stamp {
     dev: u64,
     inode: u64,
@@ -129,11 +129,11 @@ impl LocalAudio {
         self.verify_name()
     }
 
-    pub fn replace_metadata_checked(
+    pub fn replace_metadata_checked<G>(
         mut self,
         original: &[u8],
         replacement: &[u8],
-        recheck: impl FnOnce() -> io::Result<()>,
+        recheck: impl FnOnce() -> io::Result<G>,
     ) -> io::Result<()> {
         self.verify_metadata(original)?;
         self.ensure_writable()?;
@@ -163,7 +163,9 @@ impl LocalAudio {
         }
         temp.as_file().sync_all()?;
         self.verify_metadata(original)?;
-        recheck()?;
+        // A caller may return a scope guard to keep its authorization valid
+        // through the final name check and publication, not during the copy.
+        let _authorization = recheck()?;
         self.verify_name()?;
         temp.persist(self.name_in_directory())?;
         Ok(())

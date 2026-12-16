@@ -33,7 +33,7 @@ impl ReplayGainValue {
 
 /// Capture from the actual open FLAC descriptor used by the analysis, not a
 /// separate path lookup. Preview then verifies this stamp on its own held file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlacSourceStamp(Stamp);
 
 impl FlacSourceStamp {
@@ -64,20 +64,45 @@ impl FlacReplayGainPlan {
         self.replacement.is_some()
     }
 
-    /// Call only after explicit file-write approval. The caller's final check
-    /// runs after staging and before the rename; neither it nor the native file
-    /// checks provide an atomic compare-and-swap against a concurrent writer.
+    /// Recheck an entire reviewed batch before staging or replacing any file.
+    pub fn verify_current(&mut self) -> io::Result<()> {
+        self.source.ensure_writable()?;
+        self.source.verify_metadata(&self.original)
+    }
+
+    /// Total metadata held by this preview, excluding media payload.
+    pub fn retained_metadata_bytes(&self) -> usize {
+        self.original.len() + self.replacement.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Call only after explicit file-write approval.
     pub fn commit_checked(
         mut self,
         recheck: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<FlacReplayGainCommit> {
-        if let Some(replacement) = self.replacement {
+        if self.replacement.is_none() {
+            recheck()?;
+            self.source.verify_metadata(&self.original)?;
+            return Ok(FlacReplayGainCommit::Unchanged);
+        }
+        self.commit_guarded(recheck)
+    }
+
+    /// Like commit_checked, but holds the scope guard returned by the caller
+    /// from the final recheck through rename. Not an atomic compare-and-swap
+    /// against external writers.
+    pub fn commit_guarded<G>(
+        mut self,
+        recheck: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<FlacReplayGainCommit> {
+        if let Some(replacement) = self.replacement.take() {
             self.source
                 .replace_metadata_checked(&self.original, &replacement, recheck)?;
             Ok(FlacReplayGainCommit::Written)
         } else {
-            recheck()?;
-            self.source.verify_metadata(&self.original)?;
+            // No publication. Avoid verifying the metadata under the lock.
+            self.verify_current()?;
+            let _authorization = recheck()?;
             Ok(FlacReplayGainCommit::Unchanged)
         }
     }
