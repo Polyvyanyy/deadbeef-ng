@@ -1684,24 +1684,21 @@ impl State {
         let Some((tab, _)) = interrupted.and_then(|id| self.entry(id)) else {
             return;
         };
-        let Some(start) = first.and_then(|id| self.order.iter().position(|held| *held == id))
-        else {
-            return;
-        };
-        let wrap = if self.loop_mode == LoopMode::Playlist {
-            start
-        } else {
-            0
-        };
         let mut successors = Vec::new();
-        if successors
-            .try_reserve_exact(self.order.len() - start - 1 + wrap)
-            .is_err()
-        {
-            return;
+        if let Some(start) = first.and_then(|id| self.order.iter().position(|held| *held == id)) {
+            let wrap = if self.loop_mode == LoopMode::Playlist {
+                start
+            } else {
+                0
+            };
+            if successors
+                .try_reserve_exact(self.order.len() - start - 1 + wrap)
+                .is_ok()
+            {
+                successors.extend_from_slice(&self.order[start + 1..]);
+                successors.extend_from_slice(&self.order[..wrap]);
+            }
         }
-        successors.extend_from_slice(&self.order[start + 1..]);
-        successors.extend_from_slice(&self.order[..wrap]);
         self.queue_continuation = Some(QueuedContinuation {
             tab,
             repeat: self.loop_mode,
@@ -1709,17 +1706,21 @@ impl State {
         });
     }
 
+    fn ordinary_queue_scope(&self) -> Option<&QueuedContinuation> {
+        self.queue_continuation.as_ref().filter(|scope| {
+            self.shuffle == ShuffleMode::None && !self.all_tabs && scope.repeat == self.loop_mode
+        })
+    }
+
     fn original_queue_successor(&self) -> Option<EntryId> {
-        if let Some(first) = self
-            .queue_return
-            .filter(|id| !self.failed.contains(id) && self.entry(*id).is_some())
-        {
+        let first = self.queue_return.filter(|id| !self.failed.contains(id));
+        let Some(scope) = self.ordinary_queue_scope() else {
+            return first.filter(|id| self.entry(*id).is_some());
+        };
+        let rows = &self.tabs.get(&scope.tab)?.data.entries;
+        if let Some(first) = first.filter(|id| rows.iter().any(|row| row.id == *id)) {
             return Some(first);
         }
-        let scope = self.queue_continuation.as_ref().filter(|scope| {
-            self.shuffle == ShuffleMode::None && !self.all_tabs && scope.repeat == self.loop_mode
-        })?;
-        let rows = &self.tabs.get(&scope.tab)?.data.entries;
         let mut remaining: HashSet<_> = scope
             .successors
             .iter()
@@ -1736,7 +1737,7 @@ impl State {
         scope
             .successors
             .iter()
-            .find(|id| matching.contains(id))
+            .find(|&&id| matching.contains(&id))
             .copied()
     }
 
@@ -1831,7 +1832,7 @@ impl State {
                 .indices
                 .iter()
                 .zip(queue.entries.iter())
-                .find(|(_, id)| !self.failed.contains(id))
+                .find(|(_, id)| !self.failed.contains(*id))
                 .map(|(&raw, &entry)| (raw, entry))
         });
         if let Some((raw, (_, entry))) =
@@ -1849,7 +1850,7 @@ impl State {
         self.queue.clear();
         if self.from_queue {
             let next = self.original_queue_successor();
-            let had_ordinary_scope = self.queue_continuation.is_some();
+            let had_ordinary_scope = self.ordinary_queue_scope().is_some();
             self.from_queue = false;
             self.clear_queue_continuation();
             if let Some((_, entry)) = next.and_then(|id| self.entry(id)) {
@@ -5447,6 +5448,38 @@ mod tests {
         let done = player.snapshot();
         assert_eq!(done.playhead.status, PlaybackStatus::Stopped);
         assert!(done.playhead.entry.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queue_resume_stays_in_the_origin_after_move_and_obeys_a_new_random_policy() -> io::Result<()>
+    {
+        for random_now in [false, true] {
+            let player = Player::new();
+            let original = player.snapshot().active.unwrap();
+            let ids = insert_named(&player, original, &["first", "moved", "last"]);
+            let other = player.create_tab("Queue")?;
+            let q = insert_named(&player, other, &["queued", "other next"]);
+            player.apply(Command::PlayEntry(ids[0]))?;
+            player.enqueue(&[q[0]])?;
+            finish(&player, ids[0]);
+            player.apply(Command::Move {
+                src: original,
+                dst: other,
+                entries: vec![ids[1]],
+                before: None,
+            })?;
+            if random_now {
+                player.remove_entries(other, &[ids[1]])?;
+                player.apply(Command::SetShuffle(ShuffleMode::RandomTracks))?;
+                let head = player.snapshot().playhead;
+                assert!(player.report_error(head.epoch, "synthetic bad media"));
+                assert_eq!(player.snapshot().playhead.entry, Some(q[1]));
+            } else {
+                finish(&player, q[0]);
+                assert_eq!(player.snapshot().playhead.entry, Some(ids[2]));
+            }
+        }
         Ok(())
     }
 
