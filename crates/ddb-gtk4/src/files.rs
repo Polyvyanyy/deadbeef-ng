@@ -568,6 +568,21 @@ pub struct AppearanceSettings {
     pub alternating_rows: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum IncomingFilesTarget {
+    #[default]
+    Active,
+    Named(String),
+    New,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IncomingFilesSettings {
+    pub target: IncomingFilesTarget,
+    /// Append to the destination playlist without starting playback.
+    pub enqueue_by_default: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesValues {
     pub window_titles: crate::window_title::TitleFormats,
@@ -583,6 +598,7 @@ pub struct PreferencesValues {
     pub resume_previous: bool,
     pub resume_paused: bool,
     pub bookmark_autosave: bool,
+    pub incoming_files: IncomingFilesSettings,
     pub dsp: DspSettings,
     pub bookmark_min_duration_seconds: u64,
     pub stop_after_policy: StopAfterPolicy,
@@ -615,6 +631,7 @@ pub struct PreferencesSnapshot {
     pub values: PreferencesValues,
     /// A persisted PCM policy that must be repaired via an explicit Save.
     pub pcm_rate_warning: Option<String>,
+    pub incoming_files_warning: Option<String>,
     pub backends: Vec<AudioBackend>,
     pub current_backend: AudioBackend,
     pub bookmarks_available: bool,

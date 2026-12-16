@@ -5,9 +5,10 @@ use crate::{
     dsp_preferences::DspPage,
     files::{
         ask, AudioBackend, DeviceChoice, DsdSetting, FileControl, FileReply, FileRequest,
-        PcmRateSetting, PluginSettingsPage, PreferencesSnapshot, PreferencesValues,
-        ReplayGainProcessingSetting, ReplayGainSourceSetting,
+        IncomingFilesSettings, PcmRateSetting, PluginSettingsPage, PreferencesSnapshot,
+        PreferencesValues, ReplayGainProcessingSetting, ReplayGainSourceSetting,
     },
+    incoming_files_preferences::IncomingEditor,
     pcm_rate_preferences::RateEditor,
     plugins,
 };
@@ -238,6 +239,7 @@ impl BookmarkPrefs {
 }
 
 struct PlaybackPage {
+    incoming: IncomingEditor,
     resume: gtk::CheckButton,
     pause: gtk::CheckButton,
     bookmarks: Option<BookmarkPrefs>,
@@ -251,7 +253,11 @@ struct PlaybackPage {
 }
 
 impl PlaybackPage {
-    fn new(values: &PreferencesValues, bookmarks_available: bool) -> (gtk::Box, Self) {
+    fn new(
+        values: &PreferencesValues,
+        bookmarks_available: bool,
+        incoming_warning: Option<&str>,
+    ) -> (gtk::Box, Self) {
         let playback = page();
         playback.append(&heading("ReplayGain"));
         let grid = gtk::Grid::builder()
@@ -285,6 +291,9 @@ impl PlaybackPage {
         playback.append(&pause);
         let bookmarks = bookmarks_available.then(|| BookmarkPrefs::append(&playback, values));
         playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let incoming = IncomingEditor::new(&values.incoming_files, incoming_warning);
+        playback.append(&incoming.widget);
+        playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         playback.append(&heading("Stop After"));
         let track_once = gtk::CheckButton::with_label("Reset after stopping at the current track");
         let album_once = gtk::CheckButton::with_label("Reset after stopping at the current album");
@@ -299,6 +308,7 @@ impl PlaybackPage {
         (
             playback,
             Self {
+                incoming,
                 resume,
                 pause,
                 bookmarks,
@@ -810,7 +820,11 @@ impl Form {
         });
     }
 
-    fn values(&self, pcm_rate: PcmRateSetting) -> PreferencesValues {
+    fn values(
+        &self,
+        pcm_rate: PcmRateSetting,
+        incoming_files: IncomingFilesSettings,
+    ) -> PreferencesValues {
         let value = self.device.text();
         let value = value.trim();
         let dsd = self.dsd_mode();
@@ -841,6 +855,7 @@ impl Form {
             resume_previous: self.playback.resume.is_active(),
             resume_paused: self.playback.pause.is_active(),
             bookmark_autosave,
+            incoming_files,
             dsp: self.dsp.values(),
             bookmark_min_duration_seconds,
             stop_after_policy: self.playback.stop_after_policy(),
@@ -1070,8 +1085,11 @@ fn build(
     audio.append(&profile_button);
     module_settings.append(&tabs, PluginSettingsPage::Sound, &audio);
 
-    let (playback_page, playback) =
-        PlaybackPage::new(&snapshot.values, snapshot.bookmarks_available);
+    let (playback_page, playback) = PlaybackPage::new(
+        &snapshot.values,
+        snapshot.bookmarks_available,
+        snapshot.incoming_files_warning.as_deref(),
+    );
     let cue_settings = gtk::Button::with_label("CUE Import Settings…");
     cue_settings.set_halign(gtk::Align::Start);
     let prefs_window = window.downgrade();
@@ -1285,7 +1303,17 @@ fn build(
                 return;
             }
         };
-        let values = form.values(pcm_rate);
+        let incoming_files = match form.playback.incoming.value() {
+            Ok(value) => value,
+            Err(invalid) => {
+                tabs.set_current_page(Some(1));
+                form.status.set_label(invalid.reveal());
+                return;
+            }
+        };
+        let incoming_changed = incoming_files != form.original.incoming_files
+            || form.playback.incoming.has_warning();
+        let values = form.values(pcm_rate, incoming_files);
         if let Some(fields) = &form.notification_templates {
             if let Err(message) = values.notification_templates.preview() {
                 fields.reveal();
@@ -1335,11 +1363,14 @@ fn build(
             match ask(form.service.clone(), FileRequest::PreferencesSave(values)).await {
                 Ok(FileReply::Done) => {
                     form.pcm_rate.clear_warning();
+                    form.playback.incoming.clear_warning();
                     title_runtime.saved(&titles);
-                    form.status.set_label(if titles == form.original.window_titles {
-                        "Saved. Restart DeaDBeeF to apply changes."
-                    } else {
-                        "Saved. Window titles apply now. Other changes may require restarting DeaDBeeF."
+                    let titles_changed = titles != form.original.window_titles;
+                    form.status.set_label(match (titles_changed, incoming_changed) {
+                        (false, false) => "Saved. Restart DeaDBeeF to apply changes.",
+                        (true, false) => "Saved. Window titles apply now. Other changes may require restarting DeaDBeeF.",
+                        (false, true) => "Saved. Incoming files settings apply to future opens. Audio changes require a restart.",
+                        (true, true) => "Saved. Window titles and incoming files settings apply now. Audio changes require a restart.",
                     });
                 }
                 Ok(_) => form
@@ -1532,6 +1563,7 @@ mod tests {
             resume_previous: false,
             resume_paused: true,
             bookmark_autosave: false,
+            incoming_files: IncomingFilesSettings::default(),
             dsp: crate::files::DspSettings::default(),
             bookmark_min_duration_seconds: 600,
             stop_after_policy: ddb_core::StopAfterPolicy::default(),
@@ -1557,6 +1589,7 @@ mod tests {
             PreferencesSnapshot {
                 values: seed.clone(),
                 pcm_rate_warning: None,
+                incoming_files_warning: None,
                 backends: vec![
                     AudioBackend::Auto,
                     AudioBackend::PipeWire,
@@ -1761,6 +1794,41 @@ mod tests {
         family_48.set_text("44100"); // 48 kHz sources may target another family.
 
         let playback = notebook.nth_page(Some(1)).unwrap();
+        let incoming_panel = descendants::<gtk::Box>(&playback)
+            .into_iter()
+            .find(|panel| panel.widget_name() == "incoming-files-settings")
+            .unwrap();
+        let incoming_grid = descendants::<gtk::Grid>(incoming_panel.upcast_ref()).remove(0);
+        let destination = incoming_grid
+            .child_at(1, 0)
+            .and_downcast::<gtk::DropDown>()
+            .unwrap();
+        let name = incoming_grid
+            .child_at(1, 1)
+            .and_downcast::<gtk::Entry>()
+            .unwrap();
+        let append = check_button(
+            incoming_panel.upcast_ref(),
+            "Append incoming media without starting playback",
+        );
+        assert_eq!(destination.selected(), 0);
+        assert!(!name.is_sensitive() && !append.is_active());
+        assert_eq!(name.text(), "Default");
+        destination.set_selected(1);
+        assert!(name.is_sensitive());
+        name.set_text(" ");
+        button(window.upcast_ref(), "Save").emit_clicked();
+        assert!(service.saved.lock().unwrap().is_none());
+        assert!(name.has_css_class("error"));
+        assert_eq!(notebook.current_page(), Some(1));
+        name.set_text("  Incoming μ  ");
+        assert!(!name.has_css_class("error"));
+        append.set_active(true);
+        destination.set_selected(2);
+        assert!(!name.is_sensitive() && append.is_active());
+        destination.set_selected(1);
+        assert_eq!(name.text(), "  Incoming μ  ");
+
         let pause = check_button(&playback, "Always resume in a paused state");
         assert!(!pause.is_sensitive());
         assert!(pause.is_active());
@@ -1917,6 +1985,10 @@ mod tests {
             resume_paused: false,
             bookmark_autosave: true,
             bookmark_min_duration_seconds: 1200,
+            incoming_files: IncomingFilesSettings {
+                target: crate::files::IncomingFilesTarget::Named("  Incoming μ  ".into()),
+                enqueue_by_default: true,
+            },
             dsp: crate::files::DspSettings {
                 bs2b: crate::files::Bs2bSetting::JanMeier,
                 dither: crate::files::DitherSetting::NoiseShaped,
@@ -1966,6 +2038,19 @@ mod tests {
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);
         assert_eq!(reloaded.value().ok(), Some(expected.pcm_rate));
+        let incoming = IncomingEditor::new(&saved.incoming_files, None);
+        assert_eq!(incoming.value().ok(), Some(expected.incoming_files));
+        let new_playlist = IncomingFilesSettings {
+            target: crate::files::IncomingFilesTarget::New,
+            enqueue_by_default: true,
+        };
+        let warning = "Stored incoming files settings are invalid. Choose a destination and save.";
+        let incoming_repair = IncomingEditor::new(&new_playlist, Some(warning));
+        assert!(incoming_repair.has_warning());
+        assert_eq!(incoming_repair.value().ok(), Some(new_playlist));
+        incoming_repair.clear_warning();
+        assert!(!incoming_repair.has_warning());
+
         let mock_warning =
             "Stored PCM sample rate is invalid. Choose a policy and save to repair it.";
         let repair = RateEditor::new(PcmRateSetting::Original, Some(mock_warning));

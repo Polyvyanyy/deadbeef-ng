@@ -22,6 +22,7 @@ mod header_sort;
 mod history;
 mod hotkey_preferences;
 pub mod hotkeys;
+mod incoming_files_preferences;
 pub mod layout;
 mod library;
 mod live_visual;
