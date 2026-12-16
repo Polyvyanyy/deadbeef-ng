@@ -1,6 +1,9 @@
 //! Scanning and querying a local media index independent of GTK.
 #![forbid(unsafe_code)]
 
+mod tree_presets;
+pub use tree_presets::{PresetAlbumKey, PresetKey, PresetQuery, TreePreset};
+
 use ddb_plugin_api::{CueRef, Encoding, Format, TagMap, Track, TrackKey, TrackRange};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -224,16 +227,20 @@ impl File {
         }
     }
 
+    fn key(&self) -> TrackKey {
+        TrackKey {
+            uri: self.uri.clone(),
+            stream: self.stream,
+            range: TrackRange {
+                start: self.start,
+                end: self.end,
+            },
+        }
+    }
+
     fn track(&self) -> Track {
         Track {
-            key: TrackKey {
-                uri: self.uri.clone(),
-                stream: self.stream,
-                range: TrackRange {
-                    start: self.start,
-                    end: self.end,
-                },
-            },
+            key: self.key(),
             sample_rate: self.rate,
             tags: self.tags.clone(),
             cue: self
@@ -366,16 +373,22 @@ impl Library {
         entries
     }
 
-    pub fn query(&self, group: Group, words: &str) -> Query {
+    fn matching_files(&self, words: &str) -> impl Iterator<Item = &File> {
+        let terms: Vec<_> = words
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
         let mut seen = HashSet::new();
-        let mut entries = BTreeMap::<GroupKey, Vec<Arc<Track>>>::new();
-        let words = words.to_lowercase();
-        let terms: Vec<_> = words.split_whitespace().collect();
-        for root in self.files.values() {
-            for file in root.files() {
-                let track = file.track();
-                if !seen.insert(track.key.clone()) {
-                    continue;
+        self.files
+            .values()
+            .flat_map(RootIndex::files)
+            .filter(move |file| {
+                if !seen.insert(file.key()) {
+                    return false;
+                }
+                if terms.is_empty() {
+                    return true;
                 }
                 let searchable = format!(
                     "{} {}",
@@ -385,46 +398,49 @@ impl Library {
                         .flatten()
                         .map(String::as_str)
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(" "),
                 )
                 .to_lowercase();
-                if !terms.iter().all(|term| searchable.contains(term)) {
-                    continue;
-                }
-                let track = Arc::new(track);
-                let keys = match group {
-                    Group::Folder => vec![GroupKey::Folder(
-                        file.path
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_default(),
-                    )],
-                    Group::Artist => tags(&file.tags, "artist")
-                        .into_iter()
-                        .map(GroupKey::Name)
-                        .collect(),
-                    Group::Genre => tags(&file.tags, "genre")
-                        .into_iter()
-                        .map(GroupKey::Name)
-                        .collect(),
-                    Group::Album => vec![GroupKey::Album(AlbumKey {
-                        artist: first_tag(
-                            &file.tags,
-                            &[
-                                "album artist",
-                                "albumartist",
-                                "band",
-                                "artist",
-                                "composer",
-                                "performer",
-                            ],
-                        ),
-                        title: first_tag(&file.tags, &["album", "venue"]),
-                    })],
-                };
-                for key in keys {
-                    entries.entry(key).or_default().push(track.clone());
-                }
+                terms.iter().all(|term| searchable.contains(term.as_str()))
+            })
+    }
+
+    pub fn query(&self, group: Group, words: &str) -> Query {
+        let mut entries = BTreeMap::<GroupKey, Vec<Arc<Track>>>::new();
+        for file in self.matching_files(words) {
+            let track = Arc::new(file.track());
+            let keys = match group {
+                Group::Folder => vec![GroupKey::Folder(
+                    file.path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default(),
+                )],
+                Group::Artist => tags(&file.tags, "artist")
+                    .into_iter()
+                    .map(GroupKey::Name)
+                    .collect(),
+                Group::Genre => tags(&file.tags, "genre")
+                    .into_iter()
+                    .map(GroupKey::Name)
+                    .collect(),
+                Group::Album => vec![GroupKey::Album(AlbumKey {
+                    artist: first_tag(
+                        &file.tags,
+                        &[
+                            "album artist",
+                            "albumartist",
+                            "band",
+                            "artist",
+                            "composer",
+                            "performer",
+                        ],
+                    ),
+                    title: first_tag(&file.tags, &["album", "venue"]),
+                })],
+            };
+            for key in keys {
+                entries.entry(key).or_default().push(track.clone());
             }
         }
         Query { entries }
@@ -773,6 +789,148 @@ mod tests {
                 .len(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_artist_tree_uses_album_artist_disc_and_exact_filtered_track() -> io::Result<()> {
+        let scratch = Scratch::new("artist-tree")?;
+        let source = Root {
+            path: scratch.0.clone(),
+            follow_links: false,
+        };
+        // Index order is not track order. Distinct guests on a compilation
+        // still belong to the album artist; equal album names do not merge.
+        let fixtures = [
+            ("first.flac", "Guest", "Aster", "1", "10/12", "Ten"),
+            ("second.flac", "Other Guest", "ASTER", "1", "2/12", "Two"),
+            ("third.flac", "Guest", "Aster", "2", "1", "Disc Two"),
+            ("fourth.flac", "Birch", "", "1", "1", "Birch"),
+        ];
+        for (file, ..) in fixtures {
+            fs::write(source.path.join(file), [])?;
+        }
+        let mut library = Library::default();
+        library.refresh(&[source], &|path| {
+            let (_, artist, album_artist, disc, track, title) = fixtures
+                .into_iter()
+                .find(|(file, ..)| path.file_name().is_some_and(|name| name == *file))
+                .unwrap();
+            let mut rows = probe(path)?;
+            rows[0].tags = [
+                ("artist", artist),
+                ("ALBUMARTIST", album_artist),
+                ("album", "Shared"),
+                ("disc", disc),
+                ("track", track),
+                ("title", title),
+            ]
+            .into_iter()
+            .map(|(name, text)| (name.into(), vec![text.into()]))
+            .collect();
+            Ok(rows)
+        });
+
+        let query = library.query_preset(TreePreset::Artists, "");
+        let aster = Some("Aster".into());
+        let birch = Some("Birch".into());
+        assert_eq!(query.revision(), library.revision());
+        assert_eq!(
+            query.categories(0, 10).collect::<Vec<_>>(),
+            [(&aster, 3), (&birch, 1)]
+        );
+        assert_eq!(query.categories(1, 1).collect::<Vec<_>>(), [(&birch, 1)]);
+        let albums = query.albums(&aster, 0, 10).collect::<Vec<_>>();
+        assert_eq!(albums.len(), 2);
+        let (disc_one, count) = albums[0];
+        assert_eq!(count, 2);
+        assert_eq!(disc_one.disc.as_deref(), Some("1"));
+        assert_eq!(albums[1].0.disc.as_deref(), Some("2"));
+        let rows = query.tracks(&aster, disc_one, 0, 10).collect::<Vec<_>>();
+        assert_eq!(rows[0].tags["title"], ["Two"]);
+        assert_eq!(rows[1].tags["title"], ["Ten"]);
+        let selected = PresetKey::Track {
+            category: aster.clone(),
+            album: disc_one.clone(),
+            track: rows[1].key.clone(),
+        };
+        assert_eq!(query.selection(&selected), [Arc::clone(rows[1])]);
+        assert!(query
+            .selection(&PresetKey::Track {
+                category: birch,
+                album: disc_one.clone(),
+                track: rows[1].key.clone(),
+            })
+            .is_empty());
+
+        let filtered = library.query_preset(TreePreset::Artists, "other guest");
+        assert_eq!(
+            filtered.categories(0, 10).collect::<Vec<_>>(),
+            [(&aster, 1)]
+        );
+        assert!(filtered.selection(&selected).is_empty());
+        assert_eq!(
+            filtered.selection(&PresetKey::Category(aster))[0].tags["title"],
+            ["Two"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_genre_tree_joins_genre_tags_and_keeps_missing_identity() -> io::Result<()> {
+        let scratch = Scratch::new("genre-tree")?;
+        let source = Root {
+            path: scratch.0.clone(),
+            follow_links: false,
+        };
+        for file in [
+            "joint.flac",
+            "mixed-case.flac",
+            "literal.flac",
+            "missing.flac",
+        ] {
+            fs::write(source.path.join(file), [])?;
+        }
+        let mut library = Library::default();
+        library.refresh(&[source], &|path| {
+            let mut rows = probe(path)?;
+            let values: &[&str] = match path.file_name().and_then(|name| name.to_str()) {
+                Some("joint.flac") => &["Jazz", "Fusion"],
+                Some("mixed-case.flac") => &["JAZZ", "FUSION"],
+                Some("literal.flac") => &["<?>"],
+                _ => &[],
+            };
+            if !values.is_empty() {
+                rows[0]
+                    .tags
+                    .insert("Genre".into(), values.iter().map(|v| (*v).into()).collect());
+            }
+            Ok(rows)
+        });
+
+        let query = library.query_preset(TreePreset::Genres, "");
+        let keys = query.categories(0, 10).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], (&None, 1));
+        assert_eq!(keys[1], (&Some("<?>".into()), 1));
+        assert_eq!(keys[2], (&Some("Jazz, Fusion".into()), 2));
+        assert!(query
+            .selection(&PresetKey::Category(Some("Jazz".into())))
+            .is_empty());
+        assert_eq!(
+            query
+                .selection(&PresetKey::Category(Some("jazz, fusion".into())))
+                .len(),
+            2,
+        );
+        assert!(query.selection(&PresetKey::Category(None))[0]
+            .key
+            .uri
+            .ends_with("missing.flac"));
+        assert!(query.selection(&PresetKey::Category(Some("<?>".into())))[0]
+            .key
+            .uri
+            .ends_with("literal.flac"));
         Ok(())
     }
 
