@@ -700,8 +700,11 @@ mod tests {
 
     #[test]
     fn custom_editor_keeps_order_and_bounds_without_changing_failed_edits() -> io::Result<()> {
+        fn named(name: &str) -> io::Result<CustomPreset> {
+            CustomPreset::new(name, expressions(&["%title%"]))
+        }
+
         let mut presets = CustomPresets::default();
-        let named = |name| CustomPreset::new(name, expressions(&["%title%"]));
         presets.add(named("First")?)?;
         presets.copy("First", "Copy")?;
         presets.replace("First", named("Renamed")?)?;
