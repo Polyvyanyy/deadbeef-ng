@@ -157,6 +157,9 @@ impl SelectionColors {
 pub enum PlaylistSelectionPalette {
     #[default]
     ThemeDefault,
+    /// The store has an invalid existing pair. Render the theme, but do not
+    /// treat an unrelated Settings save as permission to erase the bad pair.
+    InvalidSaved,
     Custom(SelectionColors),
 }
 
@@ -231,7 +234,7 @@ impl SelectionPaletteScope {
         let class = selector(self.scope);
         self.provider.load_from_data(&stylesheet(self.scope, palette));
         match palette {
-            PlaylistSelectionPalette::ThemeDefault => {
+            PlaylistSelectionPalette::ThemeDefault | PlaylistSelectionPalette::InvalidSaved => {
                 root.remove_css_class(&class);
                 root.remove_css_class(ACTIVE_CLASS);
             }
@@ -326,5 +329,6 @@ mod tests {
         assert!(css.contains("background-color: #182a4d"));
         assert_ne!(css, stylesheet(8, palette));
         assert!(stylesheet(7, PlaylistSelectionPalette::ThemeDefault).is_empty());
+        assert!(stylesheet(7, PlaylistSelectionPalette::InvalidSaved).is_empty());
     }
 }

@@ -11,7 +11,7 @@ use palette::{
     PaletteColor, PlaylistSelectionPalette, SelectionColors, SelectionPaletteError,
     SelectionPaletteScope,
 };
-use std::cell::RefCell;
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 const DENSITIES: [PlaylistDensity; 3] = [
     PlaylistDensity::Compact,
@@ -96,6 +96,13 @@ impl AppearancePage {
             selection_palette: self.selection_palette.value()?,
         })
     }
+
+    pub(crate) fn acknowledge_selection_palette(&self, saved: PlaylistSelectionPalette) {
+        if saved != PlaylistSelectionPalette::InvalidSaved {
+            self.selection_palette.invalid_saved.set(false);
+            self.selection_palette.warning.set_visible(false);
+        }
+    }
 }
 
 
@@ -105,6 +112,8 @@ struct SelectionPaletteEditor {
     custom: gtk::CheckButton,
     foreground: gtk::ColorDialogButton,
     background: gtk::ColorDialogButton,
+    invalid_saved: Rc<Cell<bool>>,
+    warning: gtk::Label,
 }
 
 impl SelectionPaletteEditor {
@@ -114,17 +123,29 @@ impl SelectionPaletteEditor {
         let custom = gtk::CheckButton::with_label("Override selected-row colors");
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let reset = gtk::Button::with_label("Use GTK theme");
+        let invalid_saved = Rc::new(Cell::new(saved == PlaylistSelectionPalette::InvalidSaved));
+        let warning = note("Saved selected-row colors are invalid. Use GTK theme to clear them, or choose a new pair.");
+        warning.remove_css_class("dim-label");
+        warning.add_css_class("warning");
+        warning.set_visible(invalid_saved.get());
         let weak_custom = custom.downgrade();
+        let weak_warning = warning.downgrade();
+        let invalid_for_reset = invalid_saved.clone();
         reset.connect_clicked(move |_| {
+            invalid_for_reset.set(false);
             if let Some(custom) = weak_custom.upgrade() {
                 custom.set_active(false);
+            }
+            if let Some(warning) = weak_warning.upgrade() {
+                warning.set_visible(false);
             }
         });
         controls.append(&custom);
         controls.append(&reset);
         widget.append(&controls);
+        widget.append(&warning);
         let (active, foreground, background) = match saved {
-            PlaylistSelectionPalette::ThemeDefault => (
+            PlaylistSelectionPalette::ThemeDefault | PlaylistSelectionPalette::InvalidSaved => (
                 false,
                 PaletteColor::rgb(255, 255, 255),
                 PaletteColor::rgb(24, 42, 77),
@@ -174,12 +195,18 @@ impl SelectionPaletteEditor {
             custom,
             foreground,
             background,
+            invalid_saved,
+            warning,
         }
     }
 
     fn value(&self) -> Result<PlaylistSelectionPalette, SelectionPaletteError> {
         if !self.custom.is_active() {
-            return Ok(PlaylistSelectionPalette::ThemeDefault);
+            return Ok(if self.invalid_saved.get() {
+                PlaylistSelectionPalette::InvalidSaved
+            } else {
+                PlaylistSelectionPalette::ThemeDefault
+            });
         }
         let foreground = PaletteColor::from_gdk(&self.foreground.rgba())?;
         let background = PaletteColor::from_gdk(&self.background.rgba())?;
@@ -301,6 +328,22 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
+        let invalid = SelectionPaletteEditor::new(PlaylistSelectionPalette::InvalidSaved);
+        assert_eq!(invalid.value(), Ok(PlaylistSelectionPalette::InvalidSaved));
+        assert!(invalid.warning.is_visible());
+        invalid.custom.set_active(true);
+        assert!(matches!(invalid.value(), Ok(PlaylistSelectionPalette::Custom(_))));
+        invalid.custom.set_active(false);
+        assert_eq!(invalid.value(), Ok(PlaylistSelectionPalette::InvalidSaved));
+        // Click the real explicit reset route, which is distinct from
+        // merely opening Preferences and saving other settings.
+        let controls = invalid.widget.first_child().unwrap().next_sibling().unwrap();
+        let reset = controls.last_child().unwrap().downcast::<gtk::Button>().unwrap();
+        assert_eq!(reset.label().as_deref(), Some("Use GTK theme"));
+        reset.emit_clicked();
+        assert_eq!(invalid.value(), Ok(PlaylistSelectionPalette::ThemeDefault));
+        assert!(!invalid.warning.is_visible());
+
         let window = gtk::ApplicationWindow::builder()
             .application(&app)
             .default_width(1000)
