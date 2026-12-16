@@ -9,8 +9,6 @@ pub(crate) const SEEK_BAR_CLASS: &str = "ddb-transport-seek";
 pub(crate) const VOLUME_BAR_CLASS: &str = "ddb-transport-volume";
 pub(crate) const EQ_BAR_CLASS: &str = "ddb-graphic-eq-gain";
 
-const SELECTED_CLASS: &str = "ddb-custom-selected-palette";
-const ROWS_CLASS: &str = "ddb-custom-normal-palette";
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -478,21 +476,13 @@ impl PlaylistPaletteScope {
             return;
         };
         let class = selector(self.scope);
-        let selected_is_custom = matches!(selection, PlaylistSelectionPalette::Custom(_));
-        let rows_are_custom = matches!(rows, PlaylistRowsPalette::Custom(_));
         let mut css = stylesheet(self.scope, selection);
         css.push_str(&normal_rows_stylesheet(self.scope, rows));
         self.provider.load_from_data(&css);
-        for (class, enabled) in [
-            (class.as_str(), selected_is_custom || rows_are_custom),
-            (SELECTED_CLASS, selected_is_custom),
-            (ROWS_CLASS, rows_are_custom),
-        ] {
-            if enabled {
-                root.add_css_class(class);
-            } else {
-                root.remove_css_class(class);
-            }
+        if css.is_empty() {
+            root.remove_css_class(&class);
+        } else {
+            root.add_css_class(&class);
         }
     }
 }
@@ -501,25 +491,9 @@ impl Drop for PlaylistPaletteScope {
     fn drop(&mut self) {
         if let Some(root) = self.root.upgrade() {
             root.remove_css_class(&selector(self.scope));
-            root.remove_css_class(SELECTED_CLASS);
-            root.remove_css_class(ROWS_CLASS);
         }
         gtk::style_context_remove_provider_for_display(&self.display, &self.provider);
     }
-}
-
-/// Pango foreground and alpha attributes outrank GTK CSS. Override them
-/// only when this row state has a matching, validated user palette.
-pub(crate) fn scope_has_custom_text(widget: &gtk::Widget, selected: bool) -> bool {
-    let class = if selected { SELECTED_CLASS } else { ROWS_CLASS };
-    let mut node = Some(widget.clone());
-    while let Some(ancestor) = node {
-        if ancestor.has_css_class(class) {
-            return true;
-        }
-        node = ancestor.parent();
-    }
-    false
 }
 
 #[cfg(test)]

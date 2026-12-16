@@ -186,6 +186,7 @@ pub fn run_with_desktop_settings(
             control.clone(),
             files.clone(),
             &notice,
+            appearance.into(),
         ));
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         status_bar.add_css_class("ddb-status");

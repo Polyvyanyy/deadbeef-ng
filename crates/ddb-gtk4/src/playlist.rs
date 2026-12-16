@@ -1,6 +1,6 @@
 //! Lazy playlist columns and cancellable search projections.
 use crate::{
-    appearance::palette::scope_has_custom_text,
+    files::{AppearanceSettings, PlaylistRowsPalette, PlaylistSelectionPalette},
     model::{PlaybackMarker, PlaylistModel, PlaylistSnapshot},
 };
 use ddb_core::{
@@ -820,16 +820,45 @@ fn render(label: &gtk::Label, formatted: Rendered, custom_text: bool) {
     label.set_attributes(Some(&spans));
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PlaybackTextPalette {
+    selected: bool,
+    unselected: bool,
+}
+
+impl From<AppearanceSettings> for PlaybackTextPalette {
+    fn from(settings: AppearanceSettings) -> Self {
+        Self {
+            selected: matches!(settings.selection_palette, PlaylistSelectionPalette::Custom(_)),
+            unselected: matches!(settings.row_palette, PlaylistRowsPalette::Custom(_)),
+        }
+    }
+}
+
+impl PlaybackTextPalette {
+    fn enabled(self) -> bool {
+        self.selected || self.unselected
+    }
+
+    fn custom_for(self, selected: bool) -> bool {
+        if selected { self.selected } else { self.unselected }
+    }
+}
+
+type BoundPaletteItems = Rc<RefCell<BTreeMap<usize, glib::WeakRef<gtk::ListItem>>>>;
+
 fn paint_track_text(
     item: &gtk::ListItem,
     row: &CellRow,
     index: usize,
     cells: &gtk::Box,
     programs: &[Option<Program>],
+    palette: PlaybackTextPalette,
 ) {
     let ctx = context(&row.source, index);
-    let custom_text =
-        cells.is_sensitive() && scope_has_custom_text(cells.upcast_ref(), item.is_selected());
+    let custom_text = palette.enabled()
+        && palette.custom_for(item.is_selected())
+        && cells.is_sensitive();
     let mut child = cells.first_child();
     for program in programs {
         let Some(widget) = child.take() else {
@@ -846,15 +875,18 @@ fn paint_track_text(
     }
 }
 
-fn repaint_palette_text(item: &gtk::ListItem, programs: &[Option<Program>]) {
+fn repaint_palette_text(
+    item: &gtk::ListItem,
+    programs: &[Option<Program>],
+    palette: PlaybackTextPalette,
+) {
     let Some(stack) = item.child().and_downcast::<gtk::Stack>() else {
         return;
     };
     let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() else {
         return;
     };
-    let widget = cells.upcast_ref();
-    if !scope_has_custom_text(widget, true) && !scope_has_custom_text(widget, false) {
+    if item.position() == gtk::INVALID_LIST_POSITION {
         return;
     }
     let Some(object) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
@@ -862,7 +894,7 @@ fn repaint_palette_text(item: &gtk::ListItem, programs: &[Option<Program>]) {
     };
     let row = object.borrow::<CellRow>();
     if let Row::Track(index) = &row.row {
-        paint_track_text(item, &row, *index, &cells, programs);
+        paint_track_text(item, &row, *index, &cells, programs, palette);
     }
 }
 
@@ -1139,6 +1171,7 @@ fn paint_row_parity(cells: &gtk::Box, position: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_columns(
     columns: &[Column],
     selection: &gtk::MultiSelection,
@@ -1147,6 +1180,7 @@ fn make_columns(
     bookmarks: Option<Rc<crate::bookmarks::Actions>>,
     abx: Option<Rc<crate::abx::Actions>>,
     gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
+    palette: PlaybackTextPalette,
 ) -> Result<(gtk::Box, gtk::ListView), &'static str> {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("ddb-playlist-header");
@@ -1169,7 +1203,7 @@ fn make_columns(
         })
         .collect::<Result<_, _>>()?;
     let compiled = Rc::new(compiled);
-    let programs_for_setup = compiled.clone();
+    let palette_items: Option<BoundPaletteItems> = palette.enabled().then(Default::default);
     let columns = columns.to_vec();
     let factory = gtk::SignalListItemFactory::new();
     let select_for_context = selection.downgrade();
@@ -1256,20 +1290,12 @@ fn make_columns(
         });
         cells.add_controller(click);
         stack.add_named(&cells, Some("track"));
-        let programs = programs_for_setup.clone();
-        item.connect_selected_notify(move |item| repaint_palette_text(item, &programs));
-        // A recycled item may be bound before its CSS ancestry is attached.
-        let mapped_item = item.downgrade();
-        let programs = programs_for_setup.clone();
-        stack.connect_map(move |_| {
-            if let Some(item) = mapped_item.upgrade() {
-                repaint_palette_text(&item, &programs);
-            }
-        });
         item.set_child(Some(&stack));
     });
     let visible = bound.clone();
     let source = source.clone();
+    let programs_for_bind = compiled.clone();
+    let palette_for_bind = palette_items.clone();
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -1313,17 +1339,25 @@ fn make_columns(
                         .filter(|(id, _)| *id == entry.id)
                         .map(|(_, marker)| marker),
                 );
-                paint_track_text(item, &row, *index, &cells, &compiled);
+                if let Some(palette_items) = &palette_for_bind {
+                    palette_items.borrow_mut().insert(stack.as_ptr() as usize, item.downgrade());
+                }
+                paint_track_text(item, &row, *index, &cells, &programs_for_bind, palette);
             }
         }
     });
+    let palette_for_unbind = palette_items.clone();
     factory.connect_unbind(move |_, item| {
         if let Some(stack) = item
             .downcast_ref::<gtk::ListItem>()
             .and_then(|item| item.child())
             .and_downcast::<gtk::Stack>()
         {
-            bound.borrow_mut().0.remove(&(stack.as_ptr() as usize));
+            let key = stack.as_ptr() as usize;
+            bound.borrow_mut().0.remove(&key);
+            if let Some(palette_items) = &palette_for_unbind {
+                palette_items.borrow_mut().remove(&key);
+            }
             if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
                 BoundRows::paint(&cells, None);
                 if let Some(popup) = cells.last_child().and_downcast::<gtk::Popover>() {
@@ -1333,6 +1367,35 @@ fn make_columns(
         }
     });
     let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    if let Some(palette_items) = palette_items {
+        // Factory setup/bind, map and per-item notify are part of GTK's row
+        // lifecycle. Do not recurse into GTK there. After a selection event,
+        // wait for GTK to finish and consult only still-bound weak items.
+        let palette_items = Rc::downgrade(&palette_items);
+        let pending = Rc::new(Cell::new(false));
+        selection.connect_selection_changed(move |_, _, _| {
+            if pending.replace(true) {
+                return;
+            }
+            let pending = pending.clone();
+            let palette_items = palette_items.clone();
+            let compiled = compiled.clone();
+            glib::idle_add_local_once(move || {
+                pending.set(false);
+                let Some(palette_items) = palette_items.upgrade() else {
+                    return;
+                };
+                let items = palette_items
+                    .borrow()
+                    .values()
+                    .filter_map(glib::WeakRef::upgrade)
+                    .collect::<Vec<_>>();
+                for item in items {
+                    repaint_palette_text(&item, &compiled, palette);
+                }
+            });
+        });
+    }
     view.add_css_class("ddb-playlist");
     Ok((header, view))
 }
@@ -1875,9 +1938,19 @@ impl PlaylistPane {
         settings: &PlaylistSettings,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
-        Self::with_bookmarks(source, settings, None, None, None, None, activate)
+        Self::with_bookmarks(
+            source,
+            settings,
+            None,
+            None,
+            None,
+            None,
+            PlaybackTextPalette::default(),
+            activate,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_bookmarks(
         source: &PlaylistModel,
         settings: &PlaylistSettings,
@@ -1885,6 +1958,7 @@ impl PlaylistPane {
         abx: Option<Rc<crate::abx::Actions>>,
         gain_batch: Option<Rc<crate::track_gain_batch::Actions>>,
         notice: Option<&gtk::Label>,
+        palette: PlaybackTextPalette,
         activate: impl FnMut(Entry) + 'static,
     ) -> Result<Self, &'static str> {
         settings.validate()?;
@@ -1901,6 +1975,7 @@ impl PlaylistPane {
             bookmarks,
             abx,
             gain_batch,
+            palette,
         )?;
         let status = gtk::Label::builder()
             .xalign(0.0)

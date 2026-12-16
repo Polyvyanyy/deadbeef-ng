@@ -5,7 +5,7 @@ use crate::{
     layout::{Editor, Kind, Layout, Node, Preset},
     live_visual::{Hub, PanelKind},
     model::PlaylistModel,
-    playlist::{PlaylistPane, PlaylistSettings, StartupSelection},
+    playlist::{PlaybackTextPalette, PlaylistPane, PlaylistSettings, StartupSelection},
     playlist_clipboard,
 };
 use ddb_core::{Command, Control};
@@ -31,6 +31,7 @@ struct View {
     player: Arc<dyn Control>,
     files: Option<Arc<dyn crate::files::FileControl>>,
     live_visual: Option<Rc<Hub>>,
+    text_palette: PlaybackTextPalette,
     history: Rc<History>,
     bookmarks: Option<Rc<bookmarks::Actions>>,
     clipboard: Option<Rc<playlist_clipboard::Actions>>,
@@ -464,6 +465,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 view.abx.clone(),
                 view.gain_batch.clone(),
                 view.notice.upgrade().as_ref(),
+                view.text_palette,
                 move |entry| {
                     let _ = player.try_command(Command::PlayEntry(entry.id));
                 },
@@ -653,12 +655,13 @@ fn button(row: &gtk::Box, title: &str, f: impl Fn() + 'static) {
     row.append(&button);
 }
 
-pub fn surface(
+pub(crate) fn surface(
     window: &gtk::ApplicationWindow,
     model: &PlaylistModel,
     player: Arc<dyn Control>,
     files: Option<Arc<dyn crate::files::FileControl>>,
     notice: &gtk::Label,
+    text_palette: PlaybackTextPalette,
 ) -> gtk::Box {
     let surface = gtk::Box::new(gtk::Orientation::Vertical, 4);
     surface.set_vexpand(true);
@@ -760,6 +763,7 @@ pub fn surface(
             .and_then(|service| service.live_visual())
             .map(Hub::new),
         files,
+        text_palette,
         window: window.downgrade(),
         model: model.clone(),
         content: content.downgrade(),

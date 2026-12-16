@@ -767,7 +767,16 @@ mod tests {
             };
             layout.columns.retain(|column| column.title == "Title");
             layout.columns[0].format = "$rgb(230,20,40)%title%".into();
-            let pane = PlaylistPane::new(&source, &layout, |_| {}).unwrap();
+            let pane = PlaylistPane::with_bookmarks(
+                &source,
+                &layout,
+                None,
+                None,
+                None,
+                None,
+                AppearanceSettings { selection_palette, row_palette, ..Default::default() }.into(),
+                |_| {},
+            ).unwrap();
             root.append(&pane.widget);
             outer.append(&root);
             (root, pane, source)
