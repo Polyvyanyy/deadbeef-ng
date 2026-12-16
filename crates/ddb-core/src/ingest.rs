@@ -277,8 +277,16 @@ impl<'a> Importer<'a> {
         candidates.sort();
         candidates.into_iter().next()
     }
-    fn audio(&mut self, path: &Path, result: &mut ImportResult) -> io::Result<()> {
+    fn audio(
+        &mut self,
+        path: &Path,
+        covered: &mut BTreeSet<String>,
+        result: &mut ImportResult,
+    ) -> io::Result<()> {
         let uri = display_path(path)?;
+        if covered.contains(&uri) {
+            return Ok(());
+        }
         let sibling = self.sibling(path);
         let order: &[bool] = match self.options.cue {
             CuePreference::ExternalFirst => &[false, true],
@@ -297,8 +305,13 @@ impl<'a> Importer<'a> {
             } {
                 Ok(Some(tracks)) => {
                     if *embedded || tracks.iter().any(|t| t.track.key.uri == uri) {
-                        add_cue(result, tracks);
-                        return Ok(());
+                        if claim_cue_sources(covered, &tracks) {
+                            add_cue(result, tracks);
+                            return Ok(());
+                        }
+                        result.warnings.push(format!(
+                            "{uri}: skipped an inferred CUE with sources already claimed"
+                        ));
                     }
                 }
                 Ok(None) => (),
@@ -306,6 +319,7 @@ impl<'a> Importer<'a> {
             }
         }
         result.tracks.push(self.whole(&uri)?);
+        covered.insert(uri);
         Ok(())
     }
     fn zip_cue(
@@ -372,8 +386,13 @@ impl<'a> Importer<'a> {
                                 }
                             }
                         }
-                        paired.extend(tracks.iter().map(|t| t.track.key.uri.clone()));
-                        add_cue(result, tracks);
+                        if claim_cue_sources(&mut paired, &tracks) {
+                            add_cue(result, tracks);
+                        } else {
+                            result.warnings.push(format!(
+                                "{name}: skipped an inferred CUE with sources already claimed"
+                            ));
+                        }
                     }
                     Err(error) => result.warnings.push(format!("{name}: {error}")),
                 }
@@ -413,25 +432,92 @@ fn add_cue(result: &mut ImportResult, tracks: Vec<CueTrack>) {
     result.cue_plans.extend(tracks);
 }
 
-fn paths_in_directory(path: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    let mut dirs = vec![path.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                dirs.push(entry.path());
-            } else if kind.is_file() {
-                paths.push(entry.path());
+fn cue_sources(tracks: &[CueTrack]) -> impl Iterator<Item = &str> {
+    tracks.iter().flat_map(|row| {
+        std::iter::once(row.track.key.uri.as_str())
+            .chain(row.index00.iter().map(|index| index.uri.as_str()))
+    })
+}
+
+fn claim_cue_sources(covered: &mut BTreeSet<String>, tracks: &[CueTrack]) -> bool {
+    if cue_sources(tracks).any(|uri| covered.contains(uri)) {
+        return false;
+    }
+    covered.extend(cue_sources(tracks).map(str::to_owned));
+    true
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Folder,
+    Direct,
+    Discovered,
+}
+
+/// Visit each selected root in caller order. Each folder's own CUE sheets
+/// precede its other entries; a descendant's sheets do not jump ahead of
+/// ordinary media in an earlier part of the parent folder.
+fn ordered_local_paths(paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, bool)>> {
+    if paths.len() > IMPORT_LIMIT {
+        return Err(invalid("import exceeds file limit"));
+    }
+    let mut pending = Vec::new();
+    let mut direct = BTreeSet::new();
+    for path in paths {
+        let path = fs::canonicalize(path)?;
+        let kind = if path.is_dir() {
+            Input::Folder
+        } else {
+            direct.insert(path.clone());
+            Input::Direct
+        };
+        pending.push((path, kind));
+    }
+    pending.reverse();
+
+    let mut directories = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    let mut result = Vec::new();
+    while let Some((path, kind)) = pending.pop() {
+        if matches!(kind, Input::Folder) {
+            if !directories.insert(path.clone()) {
+                continue;
             }
-            if dirs.len().saturating_add(paths.len()) > IMPORT_LIMIT {
-                return Err(invalid("import exceeds file limit"));
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                let path = entry.path();
+                if kind.is_dir() {
+                    entries.push((false, path, Input::Folder));
+                } else if kind.is_file() && !direct.contains(&path) {
+                    entries.push((cue_file(&path), path, Input::Discovered));
+                }
+                if entries
+                    .len()
+                    .saturating_add(pending.len())
+                    .saturating_add(result.len())
+                    .saturating_add(directories.len())
+                    > IMPORT_LIMIT
+                {
+                    return Err(invalid("import exceeds file limit"));
+                }
             }
+            entries.sort_unstable_by(|a, b| (!a.0, &a.1).cmp(&(!b.0, &b.1)));
+            pending.extend(
+                entries
+                    .into_iter()
+                    .rev()
+                    .map(|(_, path, kind)| (path, kind)),
+            );
+        } else if emitted.insert(path.clone()) {
+            result.push((path, matches!(kind, Input::Direct)));
         }
     }
-    paths.sort();
-    Ok(paths)
+    Ok(result)
 }
 
 pub fn import_paths(
@@ -454,55 +540,60 @@ pub fn import_media_paths(
 ) -> io::Result<ImportResult> {
     let mut importer = Importer::new(options, probe);
     let mut result = ImportResult::default();
-    let mut all = BTreeMap::new();
-    for path in paths {
-        let path = fs::canonicalize(path)?;
-        if path.is_dir() {
-            for candidate in paths_in_directory(&path)? {
-                all.entry(candidate).or_insert(false);
-            }
-        } else {
-            all.insert(path, true);
-        }
-    }
+    let all = ordered_local_paths(paths)?;
     let mut covered = BTreeSet::new();
+    let mut explicit_sheets = BTreeMap::new();
+    // Explicit sheets reserve their sources against automatic pairing,
+    // without jumping ahead of earlier unrelated inputs in output order.
+    for (path, _) in all
+        .iter()
+        .filter(|(path, explicit)| *explicit && cue_file(path))
+    {
+        let tracks = importer.external_local(path, None, false)?;
+        covered.extend(cue_sources(&tracks).map(str::to_owned));
+        explicit_sheets.insert(path.clone(), tracks);
+    }
+
     let external_allowed = matches!(
         options.cue,
         CuePreference::ExternalFirst | CuePreference::EmbeddedFirst | CuePreference::ExternalOnly
     );
-    for (path, explicit) in all.iter().filter(|(p, _)| cue_file(p)) {
-        if !*explicit && (!external_allowed || !options.auto_pair || !options.permits(path)) {
-            continue;
-        }
-        match importer.external_local(path, None, !explicit) {
-            Ok(mut tracks) => {
-                if !explicit && options.cue == CuePreference::EmbeddedFirst {
-                    let uris = tracks
-                        .iter()
-                        .map(|t| t.track.key.uri.clone())
-                        .collect::<BTreeSet<_>>();
-                    for uri in uris {
-                        if let Ok(Some(embedded)) = importer.embedded(&uri) {
-                            tracks.retain(|t| t.track.key.uri != uri);
-                            tracks.extend(embedded);
+    for (path, explicit) in all {
+        if cue_file(&path) {
+            if let Some(tracks) = explicit_sheets.remove(&path) {
+                add_cue(&mut result, tracks);
+                continue;
+            }
+            if !external_allowed || !options.auto_pair || !options.permits(&path) {
+                continue;
+            }
+            match importer.external_local(&path, None, true) {
+                Ok(mut tracks) => {
+                    if options.cue == CuePreference::EmbeddedFirst {
+                        let uris = tracks
+                            .iter()
+                            .map(|t| t.track.key.uri.clone())
+                            .collect::<BTreeSet<_>>();
+                        for uri in uris {
+                            if let Ok(Some(embedded)) = importer.embedded(&uri) {
+                                tracks.retain(|t| t.track.key.uri != uri);
+                                tracks.extend(embedded);
+                            }
                         }
                     }
+                    if claim_cue_sources(&mut covered, &tracks) {
+                        add_cue(&mut result, tracks);
+                    } else {
+                        result.warnings.push(format!(
+                            "{}: skipped an inferred CUE with sources already claimed",
+                            path.display()
+                        ));
+                    }
                 }
-                if tracks
-                    .iter()
-                    .all(|track| covered.contains(&track.track.key.uri))
-                    && !explicit
-                {
-                    continue;
-                }
-                covered.extend(tracks.iter().map(|track| track.track.key.uri.clone()));
-                add_cue(&mut result, tracks);
+                Err(error) => result.warnings.push(format!("{}: {error}", path.display())),
             }
-            Err(error) if !explicit => result.warnings.push(format!("{}: {error}", path.display())),
-            Err(error) => return Err(error),
+            continue;
         }
-    }
-    for (path, explicit) in all.into_iter().filter(|(p, _)| !cue_file(p)) {
         let uri = display_path(&path)?;
         if covered.contains(&uri) {
             continue;
@@ -516,7 +607,7 @@ pub fn import_media_paths(
                 Ok(())
             }
         } else {
-            importer.audio(&path, &mut result)
+            importer.audio(&path, &mut covered, &mut result)
         };
         if let Err(error) = incoming {
             if explicit {
@@ -622,6 +713,96 @@ pub fn write_cue_replaygain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn synthetic_probe(_: &str) -> io::Result<ProbedSource> {
+        Ok(ProbedSource {
+            sample_rate: 48_000,
+            total_frames: Some(144_000),
+        })
+    }
+
+    #[test]
+    fn folder_loads_its_own_cues_before_sorted_files_not_all_descendant_cues() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        let child = root.join("20-child");
+        fs::create_dir(&child)?;
+        for file in ["10-middle.wav", "30-end.wav", "parent.wav", ".hidden.wav"] {
+            fs::write(root.join(file), b"synthetic audio")?;
+        }
+        fs::write(child.join("child.wav"), b"synthetic audio")?;
+        fs::write(
+            root.join("90-parent.cue"),
+            b"FILE parent.wav WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\n",
+        )?;
+        fs::write(
+            child.join("40-child.cue"),
+            b"FILE child.wav WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\n",
+        )?;
+        let result = import_media_paths(&[root], &ImportOptions::default(), &synthetic_probe)?;
+        let names: Vec<_> = result
+            .tracks
+            .iter()
+            .map(|row| {
+                Path::new(&row.key.uri)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["parent.wav", "10-middle.wav", "child.wav", "30-end.wav"]
+        );
+        assert_eq!(result.cue_plans.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn folder_never_adds_a_truncated_or_overlapping_inferred_sheet() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        for file in ["a.wav", "z.wav"] {
+            fs::write(root.join(file), b"synthetic audio")?;
+        }
+        fs::write(
+            root.join("a.cue"),
+            b"FILE a.wav WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\n",
+        )?;
+        // The inferred z.cue also resolves as a sibling of z.wav. Neither
+        // route can repeat the already claimed a.wav or import half this CUE.
+        fs::write(
+            root.join("z.cue"),
+            b"FILE a.wav WAVE\nTRACK 01 AUDIO\n INDEX 01 00:00:00\nFILE z.wav WAVE\nTRACK 02 AUDIO\n INDEX 01 00:00:50\n",
+        )?;
+        let result = import_media_paths(
+            std::slice::from_ref(&root),
+            &ImportOptions::default(),
+            &synthetic_probe,
+        )?;
+        assert_eq!(result.cue_plans.len(), 1);
+        assert_eq!(result.tracks.len(), 2);
+        assert_eq!(result.tracks[0].key.uri, display_path(&root.join("a.wav"))?);
+        assert_eq!(result.tracks[1].key.uri, display_path(&root.join("z.wav"))?);
+        assert!(result.tracks[1].cue.is_none());
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("sources already claimed")));
+
+        let result = import_media_paths(
+            &[root.join("z.wav"), root.join("a.cue"), root.join("a.wav")],
+            &ImportOptions::default(),
+            &synthetic_probe,
+        )?;
+        assert_eq!(result.tracks.len(), 2);
+        assert_eq!(result.tracks[0].key.uri, display_path(&root.join("z.wav"))?);
+        assert_eq!(result.tracks[1].key.uri, display_path(&root.join("a.wav"))?);
+        assert!(result.tracks[0].cue.is_none());
+        assert_eq!(result.cue_plans.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn folder_recovers_each_missing_file_and_reload_checks_the_same_mapping() -> io::Result<()> {
         use ddb_plugin_api::{Entry, EntryId, TrackRange};
