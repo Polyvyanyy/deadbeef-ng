@@ -298,10 +298,10 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
     source.replace_named(rows.into(), "Large");
     await_gtk(|| model.n_items() == 100_000 && pane.materialized_rows() > before);
     let viewport = pane
-        .widget
-        .last_child()
+        .view
+        .ancestor(gtk::ScrolledWindow::static_type())
         .and_downcast::<gtk::ScrolledWindow>()
-        .unwrap();
+        .expect("the playlist list view must be inside a scrolling viewport");
     let adjustment = viewport.vadjustment();
     await_gtk(|| adjustment.upper() > 10_000.0);
     let initial_viewport = pane.materialized_rows();
