@@ -22,7 +22,11 @@ use std::{
     time::Duration,
 };
 
-const SIMPLE_FIELDS: [&str; 8] = [
+#[cfg(target_os = "linux")]
+#[path = "track_properties/release.rs"]
+mod release;
+
+const SIMPLE_FIELDS: [&str; 15] = [
     "title",
     "artist",
     "album",
@@ -31,7 +35,51 @@ const SIMPLE_FIELDS: [&str; 8] = [
     "date",
     "genre",
     "comment",
+    "lyrics",
+    "titlesort",
+    "artistsort",
+    "albumsort",
+    "albumartistsort",
+    "encoder",
+    "rating",
 ];
+
+/// The tags component controls MP3 source order without changing how other
+/// containers select their native metadata.
+pub(crate) fn configured_tag_options(prefs: &ddb_core::config::Preferences) -> io::Result<Options> {
+    let mut options = Options::default();
+    let Some(tags) = prefs.components.get("tags") else {
+        return Ok(options);
+    };
+    if let Some(order) = tags.get("mp3_priority") {
+        let order = order
+            .as_array()
+            .ok_or_else(|| io::Error::other("MP3 tag priority must be an array"))?;
+        let mut priority = Vec::new();
+        for value in order {
+            let source = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("id3v2") => ddb_tags::TagSource::Id3v2,
+                Some("apev2" | "ape") => ddb_tags::TagSource::Ape,
+                Some("id3v1") => ddb_tags::TagSource::Id3v1,
+                _ => return Err(io::Error::other("Unrecognized MP3 tag source")),
+            };
+            if priority.contains(&source) {
+                return Err(io::Error::other("Repeated MP3 tag source"));
+            }
+            priority.push(source);
+        }
+        if priority.len() != 3 {
+            return Err(io::Error::other("List all three MP3 tag sources"));
+        }
+        options.priority = priority;
+    }
+    if let Some(first) = tags.get("first_tag_only") {
+        options.first_tag_only = first
+            .as_bool()
+            .ok_or_else(|| io::Error::other("MP3 first_tag_only must be true or false"))?;
+    }
+    Ok(options)
+}
 
 pub(crate) fn selected(player: &Player, ids: &[EntryId]) -> io::Result<Vec<Arc<Track>>> {
     selected_in(&player.snapshot(), ids)
@@ -222,7 +270,9 @@ fn properties_snapshot(
     };
     let can_verify_flac = flac_capability(rows);
     let artwork_track = match (entries.as_slice(), rows) {
-        ([entry], [row]) if cfg!(target_os = "linux") && can_verify_flac => {
+        ([entry], [row])
+            if cfg!(target_os = "linux") && info.is_some() && whole_local(row).is_some() =>
+        {
             Some(ddb_gtk4::files::TrackActionTarget {
                 entry: *entry,
                 key: row.key.clone(),
@@ -257,6 +307,8 @@ pub(crate) struct TagSaveReport {
 pub(crate) struct TagEditor {
     #[cfg(target_os = "linux")]
     reviews: Mutex<TagReviews>,
+    #[cfg(target_os = "linux")]
+    release: Mutex<release::State>,
 }
 
 #[cfg(target_os = "linux")]
@@ -374,6 +426,15 @@ impl TagEditor {
         player: &Player,
         entries: Vec<EntryId>,
     ) -> io::Result<(TrackPropertiesSnapshot, Option<u64>)> {
+        self.load_with_options(player, entries, &Options::default())
+    }
+
+    pub(crate) fn load_with_options(
+        &self,
+        player: &Player,
+        entries: Vec<EntryId>,
+        options: &Options,
+    ) -> io::Result<(TrackPropertiesSnapshot, Option<u64>)> {
         let snapshot = player.snapshot();
         let rows = selected_in(&snapshot, &entries)?;
         #[cfg(not(target_os = "linux"))]
@@ -401,7 +462,7 @@ impl TagEditor {
                 let value = if let Some(path) = &path {
                     inspected
                         .entry(path.clone())
-                        .or_insert_with(|| reviewed_tags::inspect(path, &Options::default()).ok())
+                        .or_insert_with(|| reviewed_tags::inspect(path, options).ok())
                         .as_ref()
                 } else {
                     None

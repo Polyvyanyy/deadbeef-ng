@@ -4,15 +4,25 @@ pkgrel=1
 pkgdesc='Modular audio player for Linux'
 arch=('x86_64')
 license=('Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND CDLA-Permissive-2.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0 AND Unlicense')
-depends=('gtk4' 'libpipewire' 'alsa-lib' 'hicolor-icon-theme')
+depends=('gtk4' 'libpipewire' 'alsa-lib' 'opus' 'wavpack' 'hicolor-icon-theme')
+optdepends=('ffmpeg: additional decoders and AAC/ALAC conversion' 'flac: FLAC conversion' 'lame: MP3 conversion' 'opus-tools: Opus conversion' 'vorbis-tools: Vorbis conversion')
 makedepends=('rust' 'clang' 'pkgconf' 'python')
 checkdepends=('appstream-glib' 'desktop-file-utils')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP') # Replace with updpkgsums for the local archive before building.
 
-_ffmpeg="${DEADBEEF_RS_FFMPEG:-0}"
-if [[ $_ffmpeg == 1 ]]; then
-    depends+=('ffmpeg')
+_retro_codecs="${DEADBEEF_RS_RETRO_CODECS:-0}"
+_remote_api="${DEADBEEF_RS_REMOTE_API:-0}"
+_release_features=()
+_release_notices=()
+if [[ $_retro_codecs == 1 ]]; then
+    depends+=('libopenmpt' 'libgme')
+    _release_features+=(--features retro-codecs)
+    _release_notices+=(--feature retro-codecs)
+fi
+if [[ $_remote_api == 1 ]]; then
+    _release_features+=(--features remote-api)
+    _release_notices+=(--feature remote-api)
 fi
 
 prepare() {
@@ -34,11 +44,7 @@ build() {
     cd "$srcdir/$pkgname-$pkgver"
     unset RUSTUP_TOOLCHAIN
     export CARGO_INCREMENTAL=0
-    local features=()
-    if [[ $_ffmpeg == 1 ]]; then
-        features=(--features ffmpeg-extra)
-    fi
-    cargo build --package ddb-app --frozen --release "${features[@]}"
+    cargo build --package ddb-app --frozen --release "${_release_features[@]}"
 }
 
 check() {
@@ -49,9 +55,6 @@ check() {
     "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --help
     python scripts/check-msrv.py --offline
     env -u DISPLAY -u WAYLAND_DISPLAY cargo test --release --frozen --workspace -- --skip live_pipewire
-    if [[ $_ffmpeg == 1 ]]; then
-        cargo test --release --frozen -p ddb-app --features ffmpeg-extra -- --skip live_pipewire
-    fi
     desktop-file-validate assets/deadbeef-rs.desktop assets/deadbeef-rs-enqueue.desktop
     appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 }
@@ -60,13 +63,9 @@ package() {
     cd "$srcdir/$pkgname-$pkgver"
     unset RUSTUP_TOOLCHAIN
     install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" "$pkgdir/usr/bin/deadbeef-rs"
-    local notices=()
-    if [[ $_ffmpeg == 1 ]]; then
-        notices=(--feature ffmpeg-extra)
-    fi
     install -Dm0644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm0644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
-    python packaging/collect-licenses.py --rust-notices arch --project-notices "${notices[@]}" \
+    python packaging/collect-licenses.py --rust-notices arch --project-notices "${_release_notices[@]}" \
         "$pkgdir/usr/share/licenses/$pkgname/third-party"
     install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm0644 assets/deadbeef-rs.desktop "$pkgdir/usr/share/applications/deadbeef-rs.desktop"

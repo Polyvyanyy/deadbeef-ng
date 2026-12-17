@@ -30,7 +30,13 @@ struct State {
 }
 
 #[derive(Default)]
-pub(crate) struct Editor(Mutex<State>);
+pub(crate) struct Editor(Mutex<State>, Mutex<release::State>);
+
+#[path = "track_gain_batch/release.rs"]
+mod release;
+
+#[path = "track_gain_batch/cue_updates.rs"]
+mod cue_updates;
 
 struct Input {
     track: Arc<Track>,

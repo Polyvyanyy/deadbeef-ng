@@ -27,6 +27,12 @@ pub(crate) struct Stamp {
     links: u64,
 }
 
+impl Stamp {
+    pub(crate) fn is_inode(self, dev: u64, inode: u64) -> bool {
+        self.dev == dev && self.inode == inode
+    }
+}
+
 impl From<&Metadata> for Stamp {
     fn from(value: &Metadata) -> Self {
         Self {
@@ -300,12 +306,12 @@ fn fd_path(file: &File) -> PathBuf {
     Path::new("/proc/self/fd").join(file.as_raw_fd().to_string())
 }
 
-fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
     let info = file.metadata()?;
     Ok((info.dev(), info.ino()))
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return Err(invalid(
