@@ -305,9 +305,51 @@ fn field_name(text: &str) -> Option<String> {
     .then(|| name.to_lowercase())
 }
 
+// Prioritize real metadata, not the alphabetical position of prefilled
+// optional fields. A mixed value still carries information about the tracks.
+fn field_priority(name: &str, values: &TrackPropertyValues) -> (u8, usize) {
+    let preferred = [
+        "artist",
+        "title",
+        "album",
+        "track",
+        "date",
+        "genre",
+        "album artist",
+    ];
+    let name = if name.eq_ignore_ascii_case("tracknumber") {
+        "track"
+    } else if name.eq_ignore_ascii_case("albumartist") || name.eq_ignore_ascii_case("album_artist")
+    {
+        "album artist"
+    } else {
+        name
+    };
+    let order = preferred
+        .iter()
+        .position(|field| name.eq_ignore_ascii_case(field));
+    let populated = match values {
+        TrackPropertyValues::Common(values) => values.iter().any(|value| !value.trim().is_empty()),
+        TrackPropertyValues::Mixed => true,
+        TrackPropertyValues::Absent => false,
+    };
+    let group = match (populated, order.is_some()) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    };
+    (group, order.unwrap_or(usize::MAX))
+}
+
 type Fields = Rc<RefCell<Vec<Rc<Field>>>>;
 
-fn metadata(editable: bool, fields: Vec<(String, TrackPropertyValues)>) -> (gtk::Box, Fields) {
+fn metadata(editable: bool, mut fields: Vec<(String, TrackPropertyValues)>) -> (gtk::Box, Fields) {
+    fields.sort_by(|(left, a), (right, b)| {
+        field_priority(left, a)
+            .cmp(&field_priority(right, b))
+            .then_with(|| left.cmp(right))
+    });
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
     inset(&panel, 12);
     if editable {
@@ -316,6 +358,7 @@ fn metadata(editable: bool, fields: Vec<(String, TrackPropertyValues)>) -> (gtk:
         ));
     }
     let list = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    list.set_margin_bottom(6);
     let editors = Rc::new(RefCell::new(Vec::new()));
     for (name, values) in fields {
         let (row, field) = Field::new(name, values, editable);
@@ -329,6 +372,7 @@ fn metadata(editable: bool, fields: Vec<(String, TrackPropertyValues)>) -> (gtk:
         .build();
     panel.append(&scroll);
     if editable {
+        panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let new = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let input = gtk::Entry::builder()
             .placeholder_text("Custom tag name")
@@ -616,6 +660,119 @@ fn write_feedback(result: Result<FileReply, String>, selected: usize) -> WriteFe
     }
 }
 
+fn artwork_tab(
+    window: &gtk::Window,
+    service: Arc<dyn FileControl>,
+    target: crate::files::TrackActionTarget,
+    flac: Option<&crate::artwork::CoverPane>,
+) -> gtk::ScrolledWindow {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    inset(&page, 12);
+    let preview = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let picture = gtk::Picture::builder()
+        .alternative_text("Album artwork preview")
+        .width_request(160)
+        .height_request(152)
+        .valign(gtk::Align::Start)
+        .can_shrink(true)
+        .build();
+    preview.append(&picture);
+    let caption = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    caption.set_hexpand(true);
+    caption.append(&crate::preferences::heading("Album cover"));
+    let status = note("");
+    caption.append(&status);
+    let reload = gtk::Button::with_label("Reload Preview");
+    reload.set_halign(gtk::Align::Start);
+    caption.append(&reload);
+    preview.append(&caption);
+    page.append(&preview);
+    page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    page.append(&crate::release_ui::artwork(
+        window,
+        service.clone(),
+        target.clone(),
+    ));
+
+    // The original FLAC picture inventory and its guarded detailed editor
+    // remain available without creating a second, near-identical main page.
+    if let Some(flac) = flac {
+        let gallery = gtk::Expander::new(Some("FLAC picture gallery and detailed review"));
+        gallery.set_child(Some(&flac.widget));
+        page.append(&gallery);
+    }
+
+    let generation = Rc::new(Cell::new(0u64));
+    let load = Rc::new({
+        let image = picture.downgrade();
+        let status = status.downgrade();
+        move || {
+            use crate::files::{BatchThreeReply, BatchThreeRequest};
+            let (Some(picture), Some(label)) = (image.upgrade(), status.upgrade()) else {
+                return;
+            };
+            let serial = generation.get().wrapping_add(1);
+            generation.set(serial);
+            let size = (256 * picture.scale_factor().max(1)).min(1024);
+            picture.set_paintable(None::<&gtk::gdk::Texture>);
+            label.set_label("Loading album artwork…");
+            let (service, target, image, status, generation) = (
+                service.clone(),
+                target.clone(),
+                image.clone(),
+                status.clone(),
+                generation.clone(),
+            );
+            glib::spawn_future_local(async move {
+                let (texture, detail) = match crate::batch_three_ui::ask(
+                    service,
+                    BatchThreeRequest::ResolveAlbumArtwork { target },
+                )
+                .await
+                {
+                    Ok(BatchThreeReply::AlbumArtwork(Some(bytes))) => {
+                        let result = gio::spawn_blocking(move || {
+                            let stream =
+                                gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+                            gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+                                &stream,
+                                size,
+                                size,
+                                true,
+                                None::<&gio::Cancellable>,
+                            )
+                            .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf))
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(texture)) => (Some(texture), String::new()),
+                            _ => (None, "The album artwork could not be decoded.".into()),
+                        }
+                    }
+                    Ok(BatchThreeReply::AlbumArtwork(None)) => {
+                        (None, "No album artwork was found.".into())
+                    }
+                    Err(error) => (None, error),
+                    _ => (None, "The player did not return album artwork.".into()),
+                };
+                if generation.get() == serial {
+                    if let (Some(picture), Some(label)) = (image.upgrade(), status.upgrade()) {
+                        picture.set_paintable(texture.as_ref());
+                        label.set_label(&detail);
+                    }
+                }
+            });
+        }
+    });
+    let on_show = load.clone();
+    page.connect_map(move |_| on_show());
+    reload.connect_clicked(move |_| load());
+    gtk::ScrolledWindow::builder()
+        .child(&page)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build()
+}
+
 fn dialog(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
@@ -706,13 +863,11 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
-    let release_artwork = snapshot
-        .artwork_track
-        .clone()
-        .map(|target| crate::release_ui::artwork(&window, service.clone(), target));
-    let artwork = snapshot
-        .artwork_track
-        .map(|target| crate::artwork::CoverPane::new(&window, service.clone(), target));
+    let artwork_target = snapshot.artwork_track;
+    let artwork = artwork_target
+        .as_ref()
+        .filter(|_| snapshot.can_verify_flac)
+        .map(|target| crate::artwork::CoverPane::new(&window, service.clone(), target.clone()));
     if let Some(artwork) = artwork.clone() {
         window.connect_close_request(move |_| {
             artwork.close();
@@ -788,19 +943,9 @@ fn dialog(
         ),
         Some(&gtk::Label::new(Some("Properties / Statistics"))),
     );
-    if let Some(release_artwork) = release_artwork {
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&release_artwork)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .build();
-        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Artwork"))));
-    }
-    if let Some(artwork) = artwork {
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&artwork.widget)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .build();
-        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Artwork Preview"))));
+    if let Some(target) = artwork_target {
+        let page = artwork_tab(&window, service.clone(), target, artwork.as_deref());
+        tabs.append_page(&page, Some(&gtk::Label::new(Some("Artwork"))));
     }
     if let Some(cue_reload) = cue_reload {
         let scroll = gtk::ScrolledWindow::builder()
@@ -1071,6 +1216,21 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn populated_track_tags_precede_empty_sort_fields() {
+        let present = TrackPropertyValues::Common(vec!["A value".into()]);
+        let absent = TrackPropertyValues::Absent;
+        let mixed = TrackPropertyValues::Mixed;
+        assert!(field_priority("artist", &present) < field_priority("title", &present));
+        assert!(field_priority("title", &present) < field_priority("album sort", &absent));
+        assert!(field_priority("genre", &mixed) < field_priority("title sort", &absent));
+        assert!(field_priority("Comment", &present) < field_priority("genre", &absent));
+        assert_eq!(
+            field_priority("album_artist", &present),
+            field_priority("album artist", &present)
+        );
+    }
 
     #[test]
     fn only_a_reviewed_edit_can_dispatch_a_single_ticket_without_ids() {

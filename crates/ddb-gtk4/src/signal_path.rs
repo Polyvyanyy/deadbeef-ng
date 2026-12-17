@@ -438,13 +438,22 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn new(owner: &gtk::ApplicationWindow) -> (gtk::Window, Self) {
+    fn new(owner: &gtk::ApplicationWindow, path: &Readout) -> (gtk::Window, Self) {
         let (width, height) = crate::preferences::preference_size(owner);
+        let compact = !path.active
+            && path.last_failure.is_none()
+            && path.warnings.is_empty()
+            && path.suggested_carrier_rate.is_none();
+        let (width, height) = if compact {
+            (width.min(440), height.min(205))
+        } else {
+            (width.min(660), height.min(470))
+        };
         let window = gtk::Window::builder()
             .title("Signal Path")
             .transient_for(owner)
-            .default_width(width.min(660))
-            .default_height(height.min(470))
+            .default_width(width)
+            .default_height(height)
             .build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -453,9 +462,15 @@ impl Dialog {
         body.set_margin_start(15);
         body.set_margin_end(15);
         let current = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        let inactive = value_label();
-        inactive.set_label("No active playback path.");
+        let inactive = gtk::Label::builder()
+            .label("No active playback path. Start playback to see the signal path.")
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .justify(gtk::Justification::Center)
+            .wrap(true)
+            .build();
         inactive.add_css_class("dim-label");
+        body.set_vexpand(true);
         body.append(&inactive);
         body.append(&current);
         let source = section(&current, "Source reported by decoder");
@@ -559,6 +574,11 @@ impl Dialog {
     fn show(&self, path: &Readout) {
         self.current.set_visible(path.active);
         self.inactive.set_visible(!path.active);
+        let only_idle = !path.active
+            && path.last_failure.is_none()
+            && path.warnings.is_empty()
+            && path.suggested_carrier_rate.is_none();
+        self.inactive.set_vexpand(only_idle);
         self.source.set_label(
             &path
                 .source
@@ -622,7 +642,7 @@ impl SignalPathView {
             {
                 existing.present();
             } else if let Some(owner) = weak_owner.upgrade() {
-                let (window, dialog) = Dialog::new(&owner);
+                let (window, dialog) = Dialog::new(&owner, &state.readout);
                 dialog.show(&state.readout);
                 state.dialog = Some(dialog);
                 window.present();
@@ -808,7 +828,11 @@ mod tests {
             .build();
         app.register(gtk::gio::Cancellable::NONE).unwrap();
         let owner = gtk::ApplicationWindow::new(&app);
-        let (window, dialog) = Dialog::new(&owner);
+        let initial = Readout {
+            active: true,
+            ..Readout::default()
+        };
+        let (window, dialog) = Dialog::new(&owner, &initial);
         window.present();
         if std::env::var("DDB_TEST_SIGNAL_DSP_HIDPI").as_deref() == Ok("1") {
             // This case uses a 1600×900 Xvfb screen at GDK_SCALE=2.

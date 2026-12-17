@@ -1024,13 +1024,14 @@ fn layout_setup(view: &Rc<View>, reset: bool) {
         area.set_margin_top(12);
         area.set_margin_start(12);
         area.set_margin_end(12);
-        area.append(&crate::release_ui::selected_label(
+        area.append(&crate::preferences::note(
             "This replaces the panel arrangement and column layout. Your tracks and playlists are not changed. Design Mode → Undo restores the previous layout.",
         ));
         let picker = gtk::DropDown::from_strings(&choices.map(|(name, _, _)| name));
         if !reset {
             area.append(&picker);
-            let details = crate::release_ui::selected_label(choices[0].1);
+            let details = crate::preferences::note(choices[0].1);
+            gtk::prelude::GtkWindowExt::set_focus(&dialog.window(), Some(&picker));
             let update = details.clone();
             picker.connect_selected_notify(move |picker| {
                 if let Some((_, description, _)) = choices.get(picker.selected() as usize) {

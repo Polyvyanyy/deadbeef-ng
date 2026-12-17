@@ -81,6 +81,7 @@ pub(crate) fn page() -> gtk::Box {
 }
 
 pub(crate) fn scroll_page(content: &gtk::Box) -> gtk::ScrolledWindow {
+    content.set_margin_bottom(content.margin_bottom().max(24));
     gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -98,7 +99,7 @@ fn fit_preference_size(width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-pub(crate) fn preference_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
+fn monitor_size(parent: &impl IsA<gtk::Window>) -> Option<(i32, i32)> {
     let parent: &gtk::Window = parent.as_ref();
     let display = gtk::prelude::WidgetExt::display(parent);
     parent
@@ -112,9 +113,24 @@ pub(crate) fn preference_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
         })
         .map(|monitor| {
             let bounds = monitor.geometry();
-            fit_preference_size(bounds.width(), bounds.height())
+            (bounds.width(), bounds.height())
         })
+}
+
+pub(crate) fn preference_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
+    monitor_size(parent)
+        .map(|(width, height)| fit_preference_size(width, height))
         .unwrap_or((690, 550))
+}
+
+fn settings_window_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
+    match monitor_size(parent) {
+        Some((width, height)) => (
+            width.saturating_sub(32).clamp(1, 890),
+            height.saturating_sub(56).clamp(1, 575),
+        ),
+        None => (890, 575),
+    }
 }
 
 pub(crate) fn heading(title: &str) -> gtk::Label {
@@ -1112,10 +1128,15 @@ impl SavedOutput {
     }
 
     fn reflect(&self, status: OutputApplyStatus) {
-        self.current.set_label(&format!(
-            "Current output: {}",
-            output_description(status.current_backend, status.current_device.as_deref()),
-        ));
+        if status.current_backend == AudioBackend::Auto {
+            self.current
+                .set_label("No running output could be confirmed.");
+        } else {
+            self.current.set_label(&format!(
+                "Current output: {}",
+                output_description(status.current_backend, status.current_device.as_deref()),
+            ));
+        }
         if let Some(offer) = &status.pending {
             let description = output_description(offer.backend, Some(&offer.device));
             let hint = if offer.can_apply {
@@ -1149,11 +1170,14 @@ impl SavedOutput {
             }) else {
                 return;
             };
-            if let Ok(FileReply::PreferencesOutputStatus(status)) = reply {
-                view.reflect(status);
-            } else {
-                view.current
-                    .set_label("The current output and live apply status could not be confirmed.");
+            match reply {
+                Ok(FileReply::PreferencesOutputStatus(status)) => view.reflect(status),
+                Err(reason) => view
+                    .current
+                    .set_label(&format!("Output unavailable: {reason}")),
+                Ok(_) => view
+                    .current
+                    .set_label("The current output could not be confirmed."),
             }
         });
     }
@@ -1246,7 +1270,7 @@ fn build(
     equalizer: crate::equalizer::Launcher,
     appearance_runtime: crate::appearance::Runtime,
 ) -> gtk::Window {
-    let (width, height) = preference_size(parent);
+    let (width, height) = settings_window_size(parent);
     let window = gtk::Window::builder()
         .title("DeaDBeeF Preferences")
         .transient_for(parent)
@@ -1255,9 +1279,11 @@ fn build(
         .default_height(height)
         .build();
     let tabs = gtk::Notebook::new();
-    // Extra settings tabs should scroll rather than widening the entire dialog.
-    tabs.set_scrollable(true);
+    // Keep every category visible at normal window widths without the
+    // horizontal tab strip swallowing a category behind scroll arrows.
+    tabs.set_tab_pos(gtk::PositionType::Left);
     tabs.set_vexpand(true);
+    tabs.set_margin_bottom(8);
     let mut module_settings = plugins::SettingsLinks::default();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&tabs);
@@ -1405,8 +1431,9 @@ fn build(
     });
     dsp.widget.prepend(&equalizer_button);
     module_settings.append(&tabs, PluginSettingsPage::Dsp, &dsp.widget);
+    let desktop = crate::release_preferences::panel(&window, service.clone());
     tabs.append_page(
-        &crate::release_preferences::panel(&window, service.clone()),
+        &scroll_page(&desktop),
         Some(&gtk::Label::new(Some("Desktop & Files"))),
     );
 

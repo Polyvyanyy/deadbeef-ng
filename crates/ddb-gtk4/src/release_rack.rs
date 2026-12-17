@@ -700,8 +700,13 @@ async fn named_dialog(
     decorate(&area);
     let names = gtk::StringList::new(&[]);
     let inventory = gtk::DropDown::new(Some(names.clone()), None::<gtk::Expression>);
-    area.append(&selected_label("Saved PCM DSP racks"));
+    let heading = gtk::Label::builder()
+        .label("Saved PCM DSP racks")
+        .xalign(0.0)
+        .build();
+    area.append(&heading);
     area.append(&inventory);
+    gtk::prelude::GtkWindowExt::set_focus(&child, Some(&inventory));
     let status = selected_label("");
     area.append(&status);
     let apply = dialog.downgrade();

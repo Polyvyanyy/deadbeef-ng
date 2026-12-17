@@ -161,7 +161,11 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Multiple)
         .build();
-    list.set_placeholder(Some(&selected_label("The playback queue is empty.")));
+    let empty = gtk::Label::new(Some("Queue is empty"));
+    empty.add_css_class("dim-label");
+    empty.set_margin_top(18);
+    empty.set_margin_bottom(18);
+    list.set_placeholder(Some(&empty));
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .min_content_height(160)
@@ -263,6 +267,16 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, player: Arc<dyn Control>)
             .default_height(390)
             .child(&contents)
             .build();
+        let close = gtk::Button::with_label("Close");
+        close.set_halign(gtk::Align::End);
+        contents.append(&close);
+        let dialog = window.downgrade();
+        close.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        });
+        gtk::prelude::GtkWindowExt::set_focus(&window, Some(&close));
         let key = gtk::EventControllerKey::new();
         let weak = window.downgrade();
         key.connect_key_pressed(move |_, key, _, _| {
