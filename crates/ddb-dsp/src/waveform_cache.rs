@@ -17,14 +17,19 @@ const MAX_ENTRY: u64 = 512 * 1024;
 const MAGIC: &str = "ddb-waveform-v1";
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+/// Descriptor identity supplied by the local source opener.
+pub struct WaveformCacheSource<'a> {
+    pub canonical_path: &'a Path,
+    pub metadata: &'a Metadata,
+    pub stream: Option<u32>,
+}
+
 /// A cache key describes the exact descriptor bytes, stream, PCM format,
 /// range and scan budget. Only a caller that can supply a current descriptor
 /// and verify the local identity should use the cache.
 pub fn analyze_waveform_cached(
     directory: &Path,
-    canonical_source: &Path,
-    metadata: &Metadata,
-    stream: Option<u32>,
+    source: WaveformCacheSource<'_>,
     decoder: &mut dyn Decoder,
     range: TrackRange,
     options: WaveformOptions,
@@ -36,6 +41,11 @@ pub fn analyze_waveform_cached(
             "waveform scan cancelled",
         ));
     }
+    let WaveformCacheSource {
+        canonical_path: canonical_source,
+        metadata,
+        stream,
+    } = source;
     let format = decoder.format();
     let end = range.end.or_else(|| decoder.total_frames());
     let Some(identity) = identity(canonical_source, metadata) else {

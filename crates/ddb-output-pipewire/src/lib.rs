@@ -438,15 +438,20 @@ fn fade_pcm(data: &mut [u8], format: WireFormat, left: &mut u32) {
     }
 }
 
+#[derive(Default)]
+struct ProcessHistory {
+    had_output: bool,
+    fade_left: u32,
+}
+
 fn process(
     stream: &Stream,
     render: Option<&mut dyn Render>,
     format: WireFormat,
     error: &AtomicBool,
     submitted_tail: &drain::TailSignal,
-    had_output: &mut bool,
+    history: &mut ProcessHistory,
     safe_pcm_silence: bool,
-    fade_left: &mut u32,
 ) {
     // SAFETY: dequeue on the stream's process callback, queue exactly once in
     // the same callback, and use the mapping only between these two operations.
@@ -481,11 +486,11 @@ fn process(
                                 if report.output_frames <= frames
                                     && report.media_frames <= report.output_frames
                                 {
-                                    if safe_pcm_silence && *fade_left != 0 {
+                                    if safe_pcm_silence && history.fade_left != 0 {
                                         fade_pcm(
                                             &mut dst[..report.output_frames * frame_bytes],
                                             format,
-                                            fade_left,
+                                            &mut history.fade_left,
                                         );
                                     }
                                     chunk.size = (report.output_frames * frame_bytes) as u32;
@@ -496,7 +501,7 @@ fn process(
                                 }
                             }
                         } else if safe_pcm_silence && !d.data.is_null() {
-                            *fade_left = (format.rate / 200).max(1);
+                            history.fade_left = (format.rate / 200).max(1);
                             // A broken negotiation or graph never republishes
                             // stale bytes from a previously mapped buffer.
                             let capacity = d.maxsize as usize / frame_bytes;
@@ -523,9 +528,9 @@ fn process(
         if pw::sys::pw_stream_queue_buffer(stream.as_raw_ptr(), pw_buffer.as_ptr()) < 0 {
             error.store(true, Ordering::Release);
         } else {
-            *had_output |= has_output;
+            history.had_output |= has_output;
             if eof {
-                submitted_tail.submitted(*had_output);
+                submitted_tail.submitted(history.had_output);
             }
         }
     }
@@ -747,8 +752,8 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     let submitted_tail = Arc::new(drain::TailSignal::default());
     let submitted_in_callback = submitted_tail.clone();
     let _process = stream
-        .add_local_listener_with_user_data((None::<Box<dyn Render>>, false, 0_u32))
-        .process(move |stream, (source, had_output, fade_left)| {
+        .add_local_listener_with_user_data((None::<Box<dyn Render>>, ProcessHistory::default()))
+        .process(move |stream, (source, history)| {
             if source.is_none() {
                 *source = render.pop().ok();
             }
@@ -767,9 +772,8 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                 format,
                 &failed,
                 &submitted_in_callback,
-                had_output,
+                history,
                 !format.is_passthrough() && !strict_pcm,
-                fade_left,
             );
         })
         .register()
