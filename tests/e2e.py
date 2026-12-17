@@ -21,12 +21,12 @@ def assert_equal(actual, expected):
         raise AssertionError(f"expected {expected!r}; got {actual!r}")
 
 
-def make_audio(path):
+def make_audio(path, amplitude=2000):
     """Write slowly repeating 440 Hz stereo PCM with known frame counts."""
     rate = 44100
     second = bytearray()
     for frame in range(rate):
-        sample = int(2000 * math.sin(math.tau * 440 * frame / rate))
+        sample = int(amplitude * math.sin(math.tau * 440 * frame / rate))
         second.extend(struct.pack("<hh", sample, -sample))
     with wave.open(str(path), "wb") as wav:
         wav.setnchannels(2)
@@ -189,7 +189,7 @@ def make_color_png(path, color):
     )
 
 
-def capture_swatches(ffmpeg, colors):
+def capture_pixels(ffmpeg):
     display = os.environ["DISPLAY"]
     # The private Xvfb display has only this one cover-pane window. No
     # accessibility or in-process renderer hook can substitute for pixels.
@@ -203,6 +203,11 @@ def capture_swatches(ffmpeg, colors):
         raise RuntimeError(f"Could not capture the Xvfb screen: {result.stderr.decode(errors='replace')}")
     frame = result.stdout
     assert_equal(len(frame), 640 * 480 * 3)
+    return frame
+
+
+def capture_swatches(ffmpeg, colors):
+    frame = capture_pixels(ffmpeg)
     histogram = dict.fromkeys(colors, 0)
     for index in range(0, len(frame), 3):
         red, green, blue = frame[index:index + 3]
@@ -302,21 +307,86 @@ def run_album_artwork(binary):
                 session.cleanup()
 
 
+def waveform_changes(first, second):
+    """Count richly differing pixels in the canvas, not text or chrome."""
+    count = 0
+    for y in range(135, 370):
+        for x in range(48, 590):
+            pos = (y * 640 + x) * 3
+            if sum(abs(first[pos + i] - second[pos + i]) for i in range(3)) > 65:
+                count += 1
+    return count
+
+
+def run_waveform(binary):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("the waveform smoke requires FFmpeg with x11grab")
+    with tempfile.TemporaryDirectory(prefix="ddb-waveform-e2e-") as tempdir:
+        root = Path(tempdir)
+        audio = root / "Wide waveform.wav"
+        make_audio(audio, amplitude=26000)
+        session = Session(binary, root, False)
+        config = Path(session.environment["XDG_CONFIG_HOME"]) / "deadbeef-rs"
+        config.mkdir()
+        (config / "active-layout.json").write_text(
+            json.dumps({"version": 1, "root": {"id": 1, "kind": {"type": "waveform_seekbar"}}}),
+            encoding="utf-8",
+        )
+        cache = Path(session.environment["XDG_CACHE_HOME"]) / "deadbeef-rs" / "waveform-peaks"
+        try:
+            session.start()
+            assert_equal(session.status(), "stopped")
+            # Wait for the actual window and initial empty drawing.
+            time.sleep(0.5)
+            empty = capture_pixels(ffmpeg)
+            session.call("--queue", "--", str(audio))
+            session.call("--play")
+            deadline = time.monotonic() + 7
+            observed = 0
+            while time.monotonic() < deadline:
+                observed = waveform_changes(empty, capture_pixels(ffmpeg))
+                if observed > 4000 and any(p.stat().st_size > 1000 for p in cache.glob("*.peaks")):
+                    break
+            else:
+                raise AssertionError(f"no rendered cached waveform overview: {observed} changed pixels")
+            session.call("--stop")
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                if waveform_changes(empty, capture_pixels(ffmpeg)) < 1200:
+                    break
+            else:
+                raise AssertionError("old waveform was still visible after stopping")
+            session.call("--quit")
+            session.wait_clean()
+            print(f"Waveform Seekbar: painted {observed} changed pixels, cached peaks, then cleared")
+        except Exception:
+            if session.log.exists():
+                print(session.log.read_text(encoding="utf-8", errors="replace"))
+            raise
+        finally:
+            session.cleanup()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--album-artwork", action="store_true",
                         help="also test the actual inline Cover pane using private Xvfb")
+    parser.add_argument("--waveform", action="store_true",
+                        help="also verify painted and disk-cached waveform overview")
     args = parser.parse_args()
-    if args.headless and args.album_artwork:
-        parser.error("--album-artwork requires the graphical player")
+    if args.headless and (args.album_artwork or args.waveform):
+        parser.error("artwork and waveform tests require the graphical player")
     if not args.headless and not os.environ.get("DISPLAY"):
         parser.error("run the graphical test under xvfb-run")
     run(args.binary, args.headless)
     print("playback, seek, SIGTERM, SIGINT, restart and --quit passed")
     if args.album_artwork:
         run_album_artwork(args.binary)
+    if args.waveform:
+        run_waveform(args.binary)
 
 
 if __name__ == "__main__":
