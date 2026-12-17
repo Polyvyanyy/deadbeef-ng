@@ -1,10 +1,11 @@
 //! The process's explicit settings for opening HTTP media.
 use ddb_core::config::Preferences;
-use ddb_plugin_api::Media;
-use ddb_vfs::{open_local_or_zip, LocalMediaError, Vfs};
+use ddb_plugin_api::{Media, RadioPreferences, TagMap, Track};
+use ddb_vfs::{open_local_or_zip, LocalMediaError, StreamInfo, StreamMetadata, Vfs};
 use std::{
+    collections::VecDeque,
     io,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -163,6 +164,16 @@ impl Network {
 
     fn open(&self, uri: &str) -> io::Result<Box<dyn Media>> {
         match self {
+            Self::Ready(vfs) if is_radio_uri(uri) => {
+                let (media, info) = vfs.stream(uri)?;
+                let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+                streams.retain(|(_, info)| info.media_is_open());
+                if streams.len() == 8 {
+                    streams.pop_front();
+                }
+                streams.push_back((uri.to_owned(), info));
+                Ok(media)
+            }
             Self::Ready(vfs) => vfs.open(uri),
             Self::Unavailable(reason) => match open_local_or_zip(uri) {
                 Ok(media) => Ok(media),
@@ -185,10 +196,195 @@ pub fn open(uri: &str) -> io::Result<Box<dyn Media>> {
     current().snapshot().open(uri)
 }
 
+const STATION: &str = "station";
+const STATION_DISPLAY: &str = "station_display";
+const STATION_OVERRIDE: &str = "radio_station_override";
+const STATION_SWAP: &str = "radio_swap_artist_title";
+const STREAM_TITLE: &str = "radio_stream_title";
+
+static STREAMS: Mutex<VecDeque<(String, StreamInfo)>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn is_radio_uri(uri: &str) -> bool {
+    uri.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+fn stream_snapshot(uri: &str) -> Option<StreamMetadata> {
+    let streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    streams
+        .iter()
+        .rev()
+        .find(|(key, info)| key == uri && info.media_is_open())
+        .map(|(_, info)| info.snapshot())
+}
+
+fn first<'a>(tags: &'a TagMap, key: &str) -> Option<&'a str> {
+    tags.get(key)?
+        .first()
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+}
+
+fn field(tags: &mut TagMap, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        tags.insert(key.into(), vec![value.to_owned()]);
+    } else {
+        tags.remove(key);
+    }
+}
+
+pub(crate) fn radio_preferences(track: &Track) -> io::Result<RadioPreferences> {
+    if !is_radio_uri(&track.key.uri) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Select an HTTP(S) radio stream",
+        ));
+    }
+    Ok(RadioPreferences {
+        station_override: first(&track.tags, STATION_OVERRIDE).map(str::to_owned),
+        swap_artist_and_title: first(&track.tags, STATION_SWAP) == Some("1"),
+    })
+}
+
+fn radio_tags(
+    track: &Track,
+    metadata: Option<&StreamMetadata>,
+    preferences: &RadioPreferences,
+) -> TagMap {
+    let mut tags = track.tags.clone();
+    let original = first(&track.tags, STATION)
+        .or_else(|| metadata.and_then(|m| m.station.as_deref()))
+        .or_else(|| first(&track.tags, "title"))
+        .filter(|name| !is_radio_uri(name));
+    field(&mut tags, STATION, original);
+    let display = preferences
+        .station_override
+        .as_deref()
+        .or(original)
+        .or(Some(&track.key.uri));
+    field(&mut tags, STATION_DISPLAY, display);
+    field(
+        &mut tags,
+        STATION_OVERRIDE,
+        preferences.station_override.as_deref(),
+    );
+    field(
+        &mut tags,
+        STATION_SWAP,
+        preferences.swap_artist_and_title.then_some("1"),
+    );
+    let raw = match metadata {
+        Some(data) if data.title_received => data.stream_title.as_deref(),
+        _ => first(&track.tags, STREAM_TITLE),
+    };
+    field(&mut tags, STREAM_TITLE, raw);
+    let (artist, title) = match raw {
+        Some(raw) => {
+            let (artist, title) = raw.split_once(" - ").map_or((None, Some(raw)), |(a, t)| {
+                let (a, t) = (a.trim(), t.trim());
+                if a.is_empty() || t.is_empty() {
+                    (None, Some(raw))
+                } else {
+                    (Some(a), Some(t))
+                }
+            });
+            if preferences.swap_artist_and_title && artist.is_some() {
+                (title, artist)
+            } else {
+                (artist, title)
+            }
+        }
+        None => (None, display),
+    };
+    field(&mut tags, "artist", artist);
+    field(&mut tags, "title", title);
+    tags
+}
+
+/// Build the new session tags without creating any connection or replacing
+/// the original station identity. The caller commits to the exact row.
+pub(crate) fn radio_save_tags(track: &Track, mut prefs: RadioPreferences) -> io::Result<TagMap> {
+    radio_preferences(track)?;
+    if let Some(name) = prefs.station_override.take() {
+        let name = name.trim();
+        if name.chars().count() > 128 || name.chars().any(char::is_control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Radio name must contain at most 128 printable characters",
+            ));
+        }
+        prefs.station_override = (!name.is_empty()).then(|| name.to_owned());
+    }
+    let metadata = stream_snapshot(&track.key.uri);
+    Ok(radio_tags(track, metadata.as_ref(), &prefs))
+}
+
+/// Refresh from the active stream or from a bounded independent metadata
+/// probe for a nonplaying row. Does not stop or restart the current decoder.
+pub(crate) fn radio_refresh_tags(track: &Track) -> io::Result<TagMap> {
+    let prefs = radio_preferences(track)?;
+    let metadata = match stream_snapshot(&track.key.uri) {
+        Some(meta) => meta,
+        None => match current().snapshot().as_ref() {
+            Network::Ready(vfs) => vfs.refresh_stream_metadata(&track.key.uri)?,
+            Network::Unavailable(reason) => {
+                return Err(io::Error::other(format!(
+                    "Network media is disabled: {reason}"
+                )))
+            }
+        },
+    };
+    Ok(radio_tags(track, Some(&metadata), &prefs))
+}
+
+/// Check the current stream on an existing app control timer (never on
+/// the audio callback). No network or filesystem I/O is done here.
+pub(crate) fn poll_radio_metadata(player: &ddb_core::Player) {
+    use ddb_core::Control;
+    let state = player.snapshot();
+    let (Some(id), Some(track)) = (state.playhead.entry, state.playing.as_ref()) else {
+        return;
+    };
+    let Some(metadata) = stream_snapshot(&track.key.uri) else {
+        return;
+    };
+    if !metadata.title_received && metadata.station.is_none() {
+        return;
+    }
+    let Ok(prefs) = radio_preferences(track) else {
+        return;
+    };
+    let tags = radio_tags(track, Some(&metadata), &prefs);
+    if tags != track.tags && player.snapshot().playhead.epoch == state.playhead.epoch {
+        player.refresh_tags_for_entries(&[(id, tags)]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn radio_rename_does_not_replace_station_and_swap_only_changes_song_fields() {
+        let track = ddb_playlist::uri_track("http://example.invalid/music");
+        let metadata = StreamMetadata {
+            station: Some("Server station".into()),
+            stream_title: Some("Artist - Song".into()),
+            title_received: true,
+            ..StreamMetadata::default()
+        };
+        let prefs = RadioPreferences {
+            station_override: Some("My station".into()),
+            swap_artist_and_title: true,
+        };
+        let tags = radio_tags(&track, Some(&metadata), &prefs);
+        assert_eq!(first(&tags, STATION), Some("Server station"));
+        assert_eq!(first(&tags, STATION_DISPLAY), Some("My station"));
+        assert_eq!(first(&tags, "artist"), Some("Song"));
+        assert_eq!(first(&tags, "title"), Some("Artist"));
+    }
 
     #[test]
     fn an_invalid_proxy_never_turns_into_a_direct_network_connection() -> io::Result<()> {

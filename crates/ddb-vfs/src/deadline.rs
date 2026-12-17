@@ -54,21 +54,30 @@ fn run<T: Send + 'static>(
         .as_ref()
         .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let job = Box::new(move || {
+    let mut job: Job = Box::new(move || {
         if start.elapsed() < timeout {
             let result = operation();
             let _ = tx.send(result);
         }
     });
-    pool.0.try_send(job).map_err(|e| match e {
-        TrySendError::Full(_) => io::Error::new(
-            ErrorKind::WouldBlock,
-            format!("{name} is busy; another media request is still waiting on I/O"),
-        ),
-        TrySendError::Disconnected(_) => {
-            io::Error::other(format!("{name} workers are unavailable"))
+    loop {
+        match pool.0.try_send(job) {
+            Ok(()) => break,
+            Err(TrySendError::Full(waiting)) => {
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(timeout_error());
+                }
+                job = waiting;
+                // Short bursts of parallel imports should not be rejected
+                // just because all four slots were momentarily occupied.
+                thread::sleep(left.min(Duration::from_millis(5)));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::other(format!("{name} workers are unavailable")));
+            }
         }
-    })?;
+    }
     rx.recv_timeout(timeout.saturating_sub(start.elapsed()))
         .map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => timeout_error(),

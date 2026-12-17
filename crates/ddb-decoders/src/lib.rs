@@ -440,7 +440,7 @@ impl PcmFactory {
         }
         // Metadata alone cannot restore the decoder's perceptual noise
         // substitution state at a cold AAC packet boundary.
-        if require_verified_chapter_seek && params.codec == CODEC_TYPE_AAC {
+        if require_verified_chapter_seek && params.codec == CODEC_TYPE_AAC && !matroska {
             return Err(err(
                 ErrorKind::Unsupported,
                 "AAC chapters require a verified PCM timeline from the beginning",
@@ -474,10 +474,15 @@ impl PcmFactory {
                 }
                 return Ok(OpenedPcm::unreported(Box::new(pcm)));
             }
-            if require_verified_chapter_seek && params.codec != CODEC_TYPE_FLAC {
+            if require_verified_chapter_seek
+                && !matches!(
+                    params.codec,
+                    CODEC_TYPE_FLAC | CODEC_TYPE_AAC | CODEC_TYPE_VORBIS
+                )
+            {
                 return Err(err(
                     ErrorKind::Unsupported,
-                    "exact Matroska chapter seek requires FLAC or verified signed PCM",
+                    "codec has no verified Matroska chapter timeline",
                 ));
             }
         }
@@ -495,8 +500,10 @@ impl PcmFactory {
                 MatroskaFlac::new(params.extra_data.as_deref().unwrap_or_default(), budget)
             })
             .transpose()?;
+        let replay_seek = matroska && matches!(params.codec, CODEC_TYPE_AAC | CODEC_TYPE_VORBIS);
         let mut result = Pcm {
             reader: Some(reader),
+            replay_seek,
             mkv_flac,
             codec,
             track_id,
@@ -520,11 +527,13 @@ impl PcmFactory {
             return Err(err(ErrorKind::UnexpectedEof, "no audio packets"));
         }
         let source_rate = result.format.rate;
-        result.total = params
-            .n_frames
-            .filter(|&n| n != 0)
-            .map(|n| timestamp_to_frame(params.time_base, n, source_rate))
-            .transpose()?;
+        if !replay_seek {
+            result.total = params
+                .n_frames
+                .filter(|&n| n != 0)
+                .map(|n| timestamp_to_frame(params.time_base, n, source_rate))
+                .transpose()?;
+        }
         if let Some((kind, end)) = ogg_link {
             let matching_codec = match kind {
                 ogg_chapters::Codec::Vorbis => params.codec == CODEC_TYPE_VORBIS,
@@ -699,6 +708,7 @@ impl PcmBlock {
 
 struct Pcm {
     reader: Option<Box<dyn FormatReader>>,
+    replay_seek: bool,
     mkv_flac: Option<MatroskaFlac>,
     codec: Box<dyn Codec>,
     track_id: u32,
@@ -828,6 +838,34 @@ impl Pcm {
         }
     }
 
+    fn reset_replay_state(&mut self) -> io::Result<()> {
+        let reader = self
+            .reader
+            .take()
+            .ok_or_else(|| err(ErrorKind::InvalidData, "missing reader for chapter seek"))?;
+        let mut media = reader.into_inner();
+        media.seek(SeekFrom::Start(0))?;
+        let reader = probe(media)?;
+        let track = reader
+            .tracks()
+            .iter()
+            .find(|track| track.id == self.track_id)
+            .ok_or_else(|| {
+                err(
+                    ErrorKind::InvalidData,
+                    "chapter stream disappeared during seek",
+                )
+            })?;
+        self.codec = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .map_err(audio_error)?;
+        self.reader = Some(reader);
+        self.block = PcmBlock::Empty;
+        self.offset = 0;
+        self.pos = 0;
+        Ok(())
+    }
+
     fn discard_until(&mut self, at: u64) -> io::Result<()> {
         let ch = usize::from(self.format.channels);
         while self.pos < at {
@@ -865,6 +903,14 @@ impl Decoder for Pcm {
         }
         if self.mkv_flac.is_some() {
             return self.seek_matroska_flac(absolute);
+        }
+        // Matroska packet clock ticks may round PCM sample positions, and
+        // Vorbis overlap/AAC PNS state can't be recreated at a cold packet.
+        if self.replay_seek {
+            if absolute < self.pos {
+                self.reset_replay_state()?;
+            }
+            return self.discard_until(absolute);
         }
         if self.total == Some(absolute) {
             self.pos = absolute;

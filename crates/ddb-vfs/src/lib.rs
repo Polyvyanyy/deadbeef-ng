@@ -79,6 +79,37 @@ pub fn canonicalize_local_path(path: &Path) -> io::Result<PathBuf> {
         .map_err(|error| path_error(path, error))
 }
 
+#[derive(Debug)]
+pub struct LocalDirectoryEntry {
+    pub path: PathBuf,
+    pub name: std::ffi::OsString,
+    pub file_type: std::fs::FileType,
+}
+
+/// Read up to `limit` entries with descriptor-side file types. This never
+/// follows a directory entry symlink and never runs an unbounded dir scan
+/// on the caller. Ordering and presentation are the caller's responsibility.
+pub fn read_local_directory(path: &Path, limit: usize) -> io::Result<Vec<LocalDirectoryEntry>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let directory = path.to_path_buf();
+    deadline::file(LOCAL_TIMEOUT, move || {
+        std::fs::read_dir(directory)?
+            .take(limit.min(100_000))
+            .map(|entry| {
+                let entry = entry?;
+                Ok(LocalDirectoryEntry {
+                    path: entry.path(),
+                    name: entry.file_name(),
+                    file_type: entry.file_type()?,
+                })
+            })
+            .collect()
+    })
+    .map_err(|error| path_error(path, error))
+}
+
 fn open_zip_with_deadline(uri: &str, timeout: Duration) -> io::Result<Box<dyn Media>> {
     let (path, name) = zip_parts(uri)?;
     let diagnostic = path.clone();

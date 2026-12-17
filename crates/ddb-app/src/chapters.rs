@@ -1,8 +1,13 @@
 //! Map confirmed embedded chapters to normal lossless local playlist ranges.
 
+use ddb_core::CuePreference;
 use ddb_decoders::{read_chapters, resolve_chapter_ranges, ChapterRange};
 use ddb_plugin_api::{Track, TrackRange};
-use std::{io, path::Path};
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+};
 
 const MAX_AUTOMATIC_FILES: usize = 4096;
 const MAX_AUTOMATIC_ROWS: usize = 16384;
@@ -47,9 +52,6 @@ fn from_track(
     }
     let mut media = ddb_vfs::Vfs::default().open(&track.key.uri)?;
     let serial = ddb_decoders::ogg_opus_serial(media.as_mut())?;
-    if serial.is_none() && !supported_filename(&path) {
-        return Ok(Vec::new());
-    }
     let definitions = read_chapters(media.as_mut(), track.key.stream)?;
     if definitions.is_empty() {
         return Ok(Vec::new());
@@ -146,27 +148,75 @@ fn rows(original: &Track, ranges: Vec<ChapterRange>, rate: u32, length: Option<u
 /// Do not omit a playable original if its chapter tags are unsupported,
 /// malformed, or the automatic expansion bounds have been reached.
 pub fn expand(tracks: Vec<Track>) -> Vec<Track> {
+    expand_inner(tracks, None)
+}
+
+/// Apply the same priority setting used by CUE discovery to embedded
+/// container chapters. Explicitly opened sheets always keep their rows.
+pub fn expand_with_cue_priority(
+    tracks: Vec<Track>,
+    preference: CuePreference,
+    paths: &[PathBuf],
+) -> Vec<Track> {
+    match preference {
+        CuePreference::ExternalFirst => expand(tracks),
+        CuePreference::ExternalOnly | CuePreference::Never => tracks,
+        CuePreference::EmbeddedOnly => expand(tracks),
+        CuePreference::EmbeddedFirst => {
+            let explicit: HashSet<_> = paths
+                .iter()
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+                })
+                .map(|p| ddb_vfs::canonicalize_local_path(p).unwrap_or_else(|_| p.to_owned()))
+                .collect();
+            expand_inner(tracks, Some(&explicit))
+        }
+    }
+}
+
+fn expand_inner(tracks: Vec<Track>, preserve_explicit: Option<&HashSet<PathBuf>>) -> Vec<Track> {
     let mut output = Vec::with_capacity(tracks.len());
     let mut files = 0;
     let mut new_rows = 0;
     let mut warnings = 0;
+    let mut replaced = HashSet::new();
     // The optional path performs an actual cold decode. A large folder import
     // must not launch thousands of such proof processes in one request.
     #[cfg(feature = "ffmpeg-extra")]
     let mut opus_budget = 32;
     for track in tracks {
-        if files < MAX_AUTOMATIC_FILES
-            && new_rows < MAX_AUTOMATIC_ROWS
-            && ddb_vfs::local_path(&track.key.uri).is_ok_and(|path| supported_filename(&path))
-        {
+        let external = track.cue.as_ref().filter(|cue| !cue.embedded);
+        let identity = (track.key.uri.clone(), track.key.stream);
+        let can_replace = external.is_some_and(|cue| {
+            preserve_explicit.is_some_and(|explicit| {
+                ddb_vfs::local_path(&cue.sheet_uri).is_ok_and(|sheet| !explicit.contains(&sheet))
+            })
+        });
+        if can_replace && replaced.contains(&identity) {
+            continue;
+        }
+        let eligible = (track.cue.is_none() || can_replace)
+            && ddb_vfs::local_path(&track.key.uri)
+                .is_ok_and(|path| supported_filename(&path) || path.extension().is_none());
+        if files < MAX_AUTOMATIC_FILES && new_rows < MAX_AUTOMATIC_ROWS && eligible {
             files += 1;
+            let candidate = can_replace.then(|| {
+                let mut source = ddb_playlist::uri_track(&track.key.uri);
+                source.key.stream = track.key.stream;
+                source
+            });
             match from_track(
-                &track,
+                candidate.as_ref().unwrap_or(&track),
                 #[cfg(feature = "ffmpeg-extra")]
                 &mut opus_budget,
             ) {
                 Ok(rows) if !rows.is_empty() && new_rows + rows.len() <= MAX_AUTOMATIC_ROWS => {
                     new_rows += rows.len();
+                    if can_replace {
+                        replaced.insert(identity);
+                    }
                     output.extend(rows);
                     continue;
                 }
