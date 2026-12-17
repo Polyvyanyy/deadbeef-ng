@@ -116,10 +116,14 @@ impl State {
         if range.epoch != epoch || range.b.is_none_or(|b| frame < b) {
             return false;
         }
+        if let Some(b) = range.b {
+            self.record_listen_progress(self.playhead.position_frames, b);
+        }
         self.seek_to(epoch, range.a).is_ok()
     }
 
     pub(super) fn sleep_now(&mut self, action: SleepTimerAction) {
+        self.transport_revision = self.transport_revision.wrapping_add(1);
         match action {
             SleepTimerAction::Pause
                 if matches!(

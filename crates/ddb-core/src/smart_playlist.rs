@@ -1,4 +1,5 @@
 //! Bounded, metadata-only predicates for smart playlists.
+use crate::TrackStatistics;
 use ddb_plugin_api::{Encoding, Format, TagMap, Track};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::io;
@@ -45,7 +46,53 @@ enum Predicate {
 
 /// A conjunction of validated predicates. It does not open, probe or guess any source.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Query(Vec<Predicate>);
+pub struct Query(Vec<Predicate>, Option<Autoplaylist>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Autoplaylist {
+    AllMusic,
+    RecentlyAdded,
+    RecentlyPlayed,
+    MostPlayed,
+}
+
+impl Autoplaylist {
+    pub const ALL: [Self; 4] = [
+        Self::AllMusic,
+        Self::RecentlyAdded,
+        Self::RecentlyPlayed,
+        Self::MostPlayed,
+    ];
+
+    pub const fn expression(self) -> &'static str {
+        match self {
+            Self::AllMusic => "AUTOPLAYLIST ALL_MUSIC",
+            Self::RecentlyAdded => "AUTOPLAYLIST RECENTLY_ADDED",
+            Self::RecentlyPlayed => "AUTOPLAYLIST RECENTLY_PLAYED",
+            Self::MostPlayed => "AUTOPLAYLIST MOST_PLAYED",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AllMusic => "All Music",
+            Self::RecentlyAdded => "Recently Added",
+            Self::RecentlyPlayed => "Recently Played",
+            Self::MostPlayed => "Most Played",
+        }
+    }
+
+    /// Higher values appear first, ties retain scan order.
+    pub fn rank(self, stats: TrackStatistics, now_unix_secs: u64) -> Option<u64> {
+        let cutoff = now_unix_secs.saturating_sub(30 * 24 * 60 * 60);
+        match self {
+            Self::AllMusic => Some(0),
+            Self::RecentlyAdded => stats.added_unix_secs.filter(|time| *time >= cutoff),
+            Self::RecentlyPlayed => stats.last_played_unix_secs.filter(|time| *time >= cutoff),
+            Self::MostPlayed => (stats.play_count != 0).then_some(stats.play_count),
+        }
+    }
+}
 
 /// A named expression with its validated predicate. Only the source text is
 /// serialized; reopening a definition always validates it against this parser.
@@ -83,6 +130,14 @@ impl Definition {
             expression,
             query,
         })
+    }
+
+    pub fn builtin(kind: Autoplaylist) -> Self {
+        Self {
+            name: kind.name().into(),
+            expression: kind.expression().into(),
+            query: Query(Vec::new(), Some(kind)),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -123,6 +178,16 @@ impl Query {
     /// Quoted strings support only escaped quotes and backslashes. No shell,
     /// regular expressions, filename matching or implicit grouping is supported.
     pub fn compile(source: &str) -> io::Result<Self> {
+        if let Some(kind) = Autoplaylist::ALL.into_iter().find(|kind| {
+            let mut supplied = source.split_ascii_whitespace();
+            kind.expression().split_ascii_whitespace().all(|word| {
+                supplied
+                    .next()
+                    .is_some_and(|token| token.eq_ignore_ascii_case(word))
+            }) && supplied.next().is_none()
+        }) {
+            return Ok(Self(Vec::new(), Some(kind)));
+        }
         if source.len() > MAX_QUERY_BYTES {
             return Err(invalid("smart playlist expression exceeds its size limit"));
         }
@@ -135,10 +200,14 @@ impl Query {
             predicates.push(input.predicate()?);
             input.space();
             if input.0.is_empty() {
-                return Ok(Self(predicates));
+                return Ok(Self(predicates, None));
             }
             input.expect_word("AND", "expected AND between smart playlist predicates")?;
         }
+    }
+
+    pub fn autoplaylist(&self) -> Option<Autoplaylist> {
+        self.1
     }
 
     /// Evaluate existing metadata only. Supply a decoder-confirmed source format
@@ -161,18 +230,21 @@ impl Query {
             .or(sample_rate)
             .filter(|rate| *rate != 0);
 
-        self.0.iter().all(|predicate| match predicate {
-            Predicate::Format(signal) => format.is_some_and(|format| {
-                (format.encoding == Encoding::DsdMsb) == (*signal == Signal::Dsd)
-            }),
-            Predicate::SampleRate(compare, threshold) => {
-                rate.is_some_and(|rate| compare.matches(rate, *threshold))
-            }
-            Predicate::Genre(wanted) => values(tags, "genre").any(|genre| fold(genre) == *wanted),
-            Predicate::Rating(compare, threshold) => values(tags, "rating")
-                .filter_map(|value| value.trim().parse::<u32>().ok())
-                .any(|stars| stars <= 5 && compare.matches(stars, *threshold)),
-        })
+        self.1.is_none()
+            && self.0.iter().all(|predicate| match predicate {
+                Predicate::Format(signal) => format.is_some_and(|format| {
+                    (format.encoding == Encoding::DsdMsb) == (*signal == Signal::Dsd)
+                }),
+                Predicate::SampleRate(compare, threshold) => {
+                    rate.is_some_and(|rate| compare.matches(rate, *threshold))
+                }
+                Predicate::Genre(wanted) => {
+                    values(tags, "genre").any(|genre| fold(genre) == *wanted)
+                }
+                Predicate::Rating(compare, threshold) => values(tags, "rating")
+                    .filter_map(|value| value.trim().parse::<u32>().ok())
+                    .any(|stars| stars <= 5 && compare.matches(stars, *threshold)),
+            })
     }
 }
 

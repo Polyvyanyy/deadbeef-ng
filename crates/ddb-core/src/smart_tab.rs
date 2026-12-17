@@ -182,7 +182,34 @@ impl Player {
     ) -> io::Result<bool> {
         let mut state = self.lock();
         state.check_smart_edit()?;
-        let changed = state.refresh_smart(token, index_revision, matches)?;
+        let changed = state.refresh_smart(token, index_revision, matches, false)?;
+        if changed {
+            state.changed();
+        }
+        Ok(changed)
+    }
+
+    /// Statistics-based definitions must accept a re-ranked result even
+    /// when the immutable library index itself has not changed.
+    pub fn refresh_autoplaylist_tab(
+        &self,
+        token: &SmartTabToken,
+        index_revision: u64,
+        matches: &[Arc<Track>],
+    ) -> io::Result<bool> {
+        let mut state = self.lock();
+        state.check_smart_edit()?;
+        let autoplaylist = state
+            .tabs
+            .get(&token.tab)
+            .and_then(|tab| tab.smart.as_ref())
+            .is_some_and(|smart| {
+                smart.accepts(token) && smart.definition.query().autoplaylist().is_some()
+            });
+        if !autoplaylist {
+            return Ok(false);
+        }
+        let changed = state.refresh_smart(token, index_revision, matches, true)?;
         if changed {
             state.changed();
         }
@@ -206,6 +233,7 @@ impl State {
         token: &SmartTabToken,
         index_revision: u64,
         matches: &[Arc<Track>],
+        rerank: bool,
     ) -> io::Result<bool> {
         let id = token.tab;
         let Some(tab) = self.tabs.get(&id) else {
@@ -225,7 +253,7 @@ impl State {
             if previous > index_revision {
                 return Ok(false);
             }
-            if previous == index_revision && !smart.needs_refresh {
+            if previous == index_revision && !smart.needs_refresh && !rerank {
                 let Some(held) = smart.held.filter(|held| Some(*held) != current) else {
                     return Ok(false);
                 };
@@ -330,7 +358,7 @@ impl State {
             self.queue.retain(|id| !removed.contains(id));
             self.queue_return = self.queue_return.filter(|id| !removed.contains(id));
         }
-        self.order.clear();
+        self.order_dirty = true;
         Ok(true)
     }
 }

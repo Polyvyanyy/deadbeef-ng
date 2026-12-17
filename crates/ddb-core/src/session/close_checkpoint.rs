@@ -28,6 +28,8 @@ pub(super) struct SessionCapture {
     shuffle: ShuffleMode,
     repeat: LoopMode,
     all_tabs: bool,
+    per_playlist_modes: bool,
+    recent_playlists: VecDeque<PathBuf>,
     recent: VecDeque<HistoryEntry>,
 }
 
@@ -44,6 +46,8 @@ impl SessionCapture {
             shuffle: state.shuffle,
             repeat: state.loop_mode,
             all_tabs: state.all_tabs,
+            per_playlist_modes: state.per_playlist_modes,
+            recent_playlists: state.recent_playlists.clone(),
             recent: state.recent.clone(),
         }
     }
@@ -72,6 +76,8 @@ impl SessionCapture {
             && self.shuffle == state.shuffle
             && self.repeat == state.loop_mode
             && self.all_tabs == state.all_tabs
+            && self.per_playlist_modes == state.per_playlist_modes
+            && self.recent_playlists == state.recent_playlists
             && self.playhead.linear_gain.to_bits() == state.playhead.linear_gain.to_bits()
             && self.playhead.epoch == state.playhead.epoch
             && self.playhead.entry == state.playhead.entry
@@ -122,6 +128,9 @@ impl SessionCapture {
                     locked: tab.locked,
                     duplicate_filter: tab.duplicate_filter,
                     sort: tab.sort.as_ref().map(|s| (s.raw.clone(), s.ascending)),
+                    playback_modes: tab
+                        .playback_modes
+                        .map(|(shuffle, repeat)| (shuffle as u8, repeat as u8)),
                     smart: tab.smart.as_ref().map(|smart| smart.definition.clone()),
                     origin: tab.origin.as_ref().map(|origin| SaveOrigin {
                         path: origin.path.clone(),
@@ -174,6 +183,8 @@ impl SessionCapture {
             shuffle: self.shuffle as u8,
             repeat: self.repeat as u8,
             all_tabs: self.all_tabs,
+            per_playlist_modes: self.per_playlist_modes,
+            recent_playlists: self.recent_playlists.iter().cloned().collect(),
             history,
         })
     }
@@ -198,6 +209,7 @@ fn same_tab(a: &Tab, b: &Tab) -> bool {
         && a.manual == b.manual
         && a.locked == b.locked
         && a.duplicate_filter == b.duplicate_filter
+        && a.playback_modes == b.playback_modes
         && a.sort.as_ref().map(|sort| (&sort.raw, sort.ascending))
             == b.sort.as_ref().map(|sort| (&sort.raw, sort.ascending))
         && a.smart.as_ref().map(|smart| &smart.definition)

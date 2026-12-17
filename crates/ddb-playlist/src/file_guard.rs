@@ -1,9 +1,13 @@
 //! Optimistic pathname checks for local playlists; the final rename is not
 //! a filesystem compare-and-swap against an independent external writer.
-use super::{decode_file, invalid, PlaylistFileIdentity, PlaylistFileVersion, Track, MAX_BYTES};
+use super::{
+    decode_file_with_drive_roots, invalid, PlaylistFileIdentity, PlaylistFileVersion, Track,
+    MAX_BYTES,
+};
 use ddb_vfs::GuardedLocalDirectory;
 use ring::digest::{digest, SHA256};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, File, Metadata},
     io::{self, Read, Write},
@@ -126,12 +130,19 @@ impl Slot {
 
 /// Parse exactly the bytes whose origin version will be recorded by Core.
 pub fn load_guarded(canonical_path: &Path) -> io::Result<(Vec<Track>, PlaylistFileVersion)> {
+    load_guarded_with_drive_roots(canonical_path, &BTreeMap::new())
+}
+
+pub fn load_guarded_with_drive_roots(
+    canonical_path: &Path,
+    drive_roots: &BTreeMap<char, PathBuf>,
+) -> io::Result<(Vec<Track>, PlaylistFileVersion)> {
     let slot = Slot::open(canonical_path)?;
     let source = slot
         .file()?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let (version, bytes) = slot.read(source)?;
-    let tracks = decode_file(canonical_path, &bytes)?;
+    let tracks = decode_file_with_drive_roots(canonical_path, &bytes, drive_roots)?;
     Ok((tracks, version))
 }
 

@@ -82,6 +82,8 @@ struct SaveTab {
     duplicate_filter: bool,
     sort: Option<(String, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    playback_modes: Option<(u8, u8)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     smart: Option<Definition>,
 }
 #[derive(Serialize, Deserialize)]
@@ -104,7 +106,31 @@ struct Session {
     shuffle: u8,
     repeat: u8,
     all_tabs: bool,
+    #[serde(default)]
+    per_playlist_modes: bool,
+    #[serde(default)]
+    recent_playlists: Vec<PathBuf>,
     history: Vec<(u64, u64, serde_json::Value)>,
+}
+
+fn decode_shuffle(value: u8) -> ShuffleMode {
+    match value {
+        1 => ShuffleMode::Tracks,
+        2 => ShuffleMode::Albums,
+        3 => ShuffleMode::Folders,
+        4 => ShuffleMode::RandomTracks,
+        5 => ShuffleMode::AllPlaylists,
+        _ => ShuffleMode::None,
+    }
+}
+
+fn decode_repeat(value: u8) -> LoopMode {
+    match value {
+        1 => LoopMode::Track,
+        2 => LoopMode::Album,
+        3 => LoopMode::Playlist,
+        _ => LoopMode::None,
+    }
 }
 
 fn pack_tracks(tracks: &[Track]) -> io::Result<serde_json::Value> {
@@ -282,6 +308,9 @@ impl Player {
                 .transpose()?;
             tab.locked = row.locked;
             tab.duplicate_filter = row.duplicate_filter;
+            tab.playback_modes = row
+                .playback_modes
+                .map(|(shuffle, repeat)| (decode_shuffle(shuffle), decode_repeat(repeat)));
             tab.sort = row
                 .sort
                 .map(|(raw, ascending)| -> io::Result<_> {
@@ -308,21 +337,17 @@ impl Player {
             .filter(|id| ids.contains(id))
             .map(EntryId)
             .collect();
-        state.shuffle = match session.shuffle {
-            1 => ShuffleMode::Tracks,
-            2 => ShuffleMode::Albums,
-            3 => ShuffleMode::Folders,
-            4 => ShuffleMode::RandomTracks,
-            5 => ShuffleMode::AllPlaylists,
-            _ => ShuffleMode::None,
-        };
-        state.loop_mode = match session.repeat {
-            1 => LoopMode::Track,
-            2 => LoopMode::Album,
-            3 => LoopMode::Playlist,
-            _ => LoopMode::None,
-        };
+        state.shuffle = decode_shuffle(session.shuffle);
+        state.loop_mode = decode_repeat(session.repeat);
         state.all_tabs = session.all_tabs;
+        state.per_playlist_modes = session.per_playlist_modes;
+        let mut recent_set = BTreeSet::new();
+        state.recent_playlists = session
+            .recent_playlists
+            .into_iter()
+            .filter(|path| path.is_absolute() && recent_set.insert(path.clone()))
+            .take(super::playlist_organization::MAX_RECENT_PLAYLISTS)
+            .collect();
         state.playhead.linear_gain = session.gain.clamp(0.0, 4.0);
         if let Some((id, offset)) = session.current.filter(|(id, _)| ids.contains(id)) {
             let hint = session.current_playback;
