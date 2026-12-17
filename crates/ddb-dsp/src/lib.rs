@@ -371,3 +371,6 @@ pub use live_meter::{LiveChannelLevel, LiveLevels, LiveMeter};
 
 mod waveform;
 pub use waveform::{analyze_waveform, WaveformColumn, WaveformOptions, WaveformOverview};
+
+mod waveform_cache;
+pub use waveform_cache::analyze_waveform_cached;

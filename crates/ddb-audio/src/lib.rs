@@ -44,10 +44,11 @@ pub use visual::{VisualRead, VisualWindow};
 mod playback;
 pub use playback::EqOverrideRemoval;
 pub use playback::{
-    DsdMode, GlobalEqualizerUpdate, LivePcmDspPreparation, OutgoingPcmTail, PcmProcessingSnapshot,
-    PcmStages, Playback, PlaybackError, PlaybackOptions, PlaybackPosition, PlaybackSegment,
-    PlaybackStartError, PlaybackStatus, PreparedLivePcmDspChange, PreparedPlayback,
-    PreparedPlaybackSettings, ReleasedPlayback, ReplayGainEvidence, RetiredPlayback,
+    DsdMode, GlobalEqualizerUpdate, LivePcmDspPreparation, LivePlaybackSwap, OutgoingPcmTail,
+    PcmBoundaryKind, PcmExtendedSignal, PcmProcessingSnapshot, PcmStages, Playback, PlaybackError,
+    PlaybackOptions, PlaybackPosition, PlaybackSegment, PlaybackStartError, PlaybackStatus,
+    PreparedLivePcmDspChange, PreparedPcmRepeat, PreparedPlayback, PreparedPlaybackSettings,
+    ReleasedPlayback, ReplayGainEvidence, ReplayGainProtection, RetiredPlayback,
 };
 
 mod fallback;

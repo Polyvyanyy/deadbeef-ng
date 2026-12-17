@@ -312,44 +312,15 @@ impl OutputHandoff {
         })
     }
 
-    /// Route a freshly saved Sound selection in-process when the playback
-    /// owner is idle. Calling code must be on the file/control worker and
-    /// must not hold the preferences writer lock while waiting for the owner.
-    pub(crate) fn apply_saved_when_stopped(
-        &self,
-        player: &Player,
-        path: &Path,
-        prefs: &Preferences,
-    ) -> io::Result<bool> {
-        if !self.offer_saved(prefs)? {
-            return Ok(false);
-        }
-        let head = player.snapshot().playhead;
-        if head.status != PlaybackStatus::Stopped || head.entry.is_some() {
-            return Ok(false);
-        }
-        let Some(ticket) = self.status(true)?.pending.map(|offer| offer.ticket) else {
-            return Ok(false);
-        };
-        self.apply(player, path, ticket)?;
-        Ok(true)
-    }
-
-    /// A CLI selector can use the same exact-device/DoP policy and stopped
-    /// route receipt without overwriting the saved desktop selection.
-    pub(crate) fn select_explicit_when_stopped(
+    /// Explicit CLI endpoint selection without changing the saved route.
+    #[allow(dead_code)] // Available to the CLI dispatcher when requested.
+    pub(crate) fn select_explicit(
         &self,
         player: &Player,
         prefs: &Preferences,
         backend: Output,
         device: &str,
     ) -> io::Result<()> {
-        let head = player.snapshot().playhead;
-        if head.status != PlaybackStatus::Stopped || head.entry.is_some() {
-            return Err(unavailable(
-                "Stop playback before changing the output device.",
-            ));
-        }
         let (backend, options, profile, binding) =
             preferences::runtime_audio_setup(Some(backend), Some(device), prefs)?;
         let dsp = dsp_settings::prepare_output_route(prefs, &profile)?;
@@ -374,7 +345,7 @@ impl OutputHandoff {
         )?;
         let current = self
             .publisher
-            .request(&revision, head.epoch, prepared)?
+            .request_current(&revision, player, prepared)?
             .recv()
             .map_err(|_| unavailable("The player did not confirm the selected output."))?
             .map_err(io::Error::other)?;
@@ -407,12 +378,6 @@ impl OutputHandoff {
         path: &Path,
         ticket: u64,
     ) -> io::Result<OutputApplyStatus> {
-        let head = player.snapshot().playhead;
-        if head.status != PlaybackStatus::Stopped || head.entry.is_some() {
-            return Err(unavailable(
-                "Stop playback before applying the saved output.",
-            ));
-        }
         let pending = self
             .offers()?
             .pending
@@ -462,7 +427,7 @@ impl OutputHandoff {
         }
         let reply = self
             .publisher
-            .request(&pending.revision, head.epoch, prepared)?;
+            .request_current(&pending.revision, player, prepared)?;
         // FileControl invokes this route without holding its preferences mutex.
         let current = reply
             .recv()
@@ -489,6 +454,13 @@ impl OutputHandoff {
             }
         }
         let stopped = player.snapshot().playhead;
-        self.status(stopped.status == PlaybackStatus::Stopped && stopped.entry.is_none())
+        self.status(
+            (stopped.status == PlaybackStatus::Stopped && stopped.entry.is_none())
+                || (stopped.seekable
+                    && matches!(
+                        stopped.status,
+                        PlaybackStatus::Playing | PlaybackStatus::Paused
+                    )),
+        )
     }
 }

@@ -154,11 +154,36 @@ impl Source {
     }
 }
 
+pub(crate) fn peq_presets(
+    prefs: &ddb_core::config::Preferences,
+    active: Option<&PeqPreset>,
+) -> io::Result<Vec<(String, PeqPreset)>> {
+    use ddb_core::device_profiles::DeviceProfiles;
+    let mut rows = vec![("Bypass".into(), PeqPreset::default())];
+    if let Some(active) = active {
+        rows.push(("Active output".into(), active.clone()));
+    }
+    rows.extend(
+        DeviceProfiles::from_preferences(prefs)?
+            .iter()
+            .filter_map(|(key, profile)| {
+                profile.peq.as_ref().map(|filter| {
+                    (
+                        format!("{:?}: {}", key.backend(), key.id()),
+                        crate::playback::peq_preset(filter),
+                    )
+                })
+            }),
+    );
+    Ok(rows)
+}
+
 pub fn prepare(
     snapshot: &Snapshot,
     comparison: AbxSource,
     request: AbxExcerptRequest,
     current_peq: Option<&PeqPreset>,
+    preferences: Option<&ddb_core::config::Preferences>,
     cancel: &AtomicBool,
 ) -> io::Result<Prepared> {
     if !stopped(snapshot) {
@@ -213,6 +238,64 @@ pub fn prepare(
             a.verify(cancel)?;
             b.verify(cancel)?;
             (pair, vec![a.entry, b.entry])
+        }
+        AbxSource::PeqPresets { target, presets } => {
+            if presets[0] == presets[1] {
+                return Err(io::Error::other("Choose two different PEQ presets"));
+            }
+            let empty = ddb_core::config::Preferences::default();
+            let choices = peq_presets(preferences.unwrap_or(&empty), current_peq)?;
+            let lookup = |name: &str| {
+                choices
+                    .iter()
+                    .find(|(label, _)| label == name)
+                    .map(|(_, filters)| filters)
+                    .ok_or_else(|| io::Error::other("The selected PEQ preset no longer exists"))
+            };
+            let mut source = Source::open(snapshot, target, cancel)?;
+            let range = source.range(&request)?;
+            let rate = u64::from(source.decoder.format().rate);
+            if range.end - range.start < rate {
+                return Err(io::Error::other(
+                    "The ABX excerpt must contain at least one second",
+                ));
+            }
+            let warmup = (range.start - source.entry.track.key.range.start)
+                .min(rate * u64::from(MAX_ABX_PEQ_WARMUP_SECONDS));
+            let pair = AbxPcmPair::from_peq_range(
+                &mut *source.decoder,
+                TrackRange::new(range.start, Some(range.end))?,
+                warmup as u32,
+                lookup(&presets[0])?,
+                lookup(&presets[1])?,
+                cancelled,
+            )?;
+            source.verify(cancel)?;
+            (pair, vec![source.entry])
+        }
+        AbxSource::DspRacks { target, presets } => {
+            use crate::dsp_settings::{prepare_pcm_rack, rack_presets::load_rack_preset};
+            if presets[0] == presets[1] {
+                return Err(io::Error::other("Choose two different DSP rack presets"));
+            }
+            let prefs = preferences
+                .ok_or_else(|| io::Error::other("No saved DSP preset catalog is available"))?;
+            let a = prepare_pcm_rack(&load_rack_preset(prefs, &presets[0])?.rack, current_peq)?;
+            let b = prepare_pcm_rack(&load_rack_preset(prefs, &presets[1])?.rack, current_peq)?;
+            let mut source = Source::open(snapshot, target, cancel)?;
+            let range = source.range(&request)?;
+            let eq = ddb_core::track_eq::GlobalSuperEq::from_preferences(prefs)?
+                .active_preset()
+                .map(crate::dsp_settings::eq_preset);
+            let pair = AbxPcmPair::from_rack_range(
+                &mut *source.decoder,
+                TrackRange::new(range.start, Some(range.end))?,
+                [&a, &b],
+                eq,
+                cancelled,
+            )?;
+            source.verify(cancel)?;
+            (pair, vec![source.entry])
         }
         AbxSource::Peq(target) => {
             let preset = current_peq

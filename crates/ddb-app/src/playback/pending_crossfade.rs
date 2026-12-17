@@ -1,7 +1,7 @@
 //! Control-side crossfade admission. Never speculate on a radio or CUE source.
 use ddb_audio::{Playback, ReplayGain};
 use ddb_core::{Control, CueSourceStamp, Player};
-use ddb_plugin_api::{EntryId, Track, TrackRange};
+use ddb_plugin_api::{EntryId, Format, SourceCodec, Track, TrackRange};
 use std::{fs::Metadata, sync::Arc};
 
 pub(crate) struct Transition {
@@ -9,15 +9,15 @@ pub(crate) struct Transition {
     outgoing: EntryId,
     incoming: EntryId,
     track: Arc<Track>,
-    stamp: CueSourceStamp,
+    pub source: SourceInfo,
 }
 
-pub(crate) struct Consumed {
-    epoch: u64,
-    incoming: EntryId,
-    track: Arc<Track>,
-    stamp: CueSourceStamp,
-    frames: u64,
+pub(crate) struct SourceInfo {
+    pub format: Format,
+    pub codec: Option<SourceCodec>,
+    pub file_kbps: Option<u32>,
+    pub metadata: Metadata,
+    pub total: Option<u64>,
 }
 
 fn tag<'a>(track: &'a Track, name: &str) -> Option<&'a str> {
@@ -75,17 +75,25 @@ impl Transition {
         {
             return None;
         }
-        let mut incoming = super::open_observed(&next.track, true, false).ok()?;
+        let incoming = super::open_observed(&next.track, true, false).ok()?;
         if !incoming.seekable {
             return None;
         }
-        let stamp = CueSourceStamp::from_open_metadata(incoming.metadata.as_ref()?).ok()?;
+        let metadata = incoming.metadata?;
+        let _ = CueSourceStamp::from_open_metadata(&metadata).ok()?;
+        let source = SourceInfo {
+            format: incoming.decoder.format(),
+            codec: incoming.codec,
+            file_kbps: incoming.file_kbps,
+            total: incoming.decoder.total_frames(),
+            metadata,
+        };
         let transition = Self {
             epoch,
             outgoing,
             incoming: next.id,
             track: next.track,
-            stamp,
+            source,
         };
         if !transition.still_valid(player) {
             return None;
@@ -94,9 +102,9 @@ impl Transition {
             .map(|setting| setting.resolve(&transition.track.tags))
             .unwrap_or_default();
         if !audio
-            .arm_pcm_crossfade(
+            .arm_pcm_crossfade_continuation(
                 next.id,
-                incoming.decoder.as_mut(),
+                incoming.decoder,
                 transition.track.key.range,
                 replaygain,
             )
@@ -107,6 +115,10 @@ impl Transition {
         Some(transition)
     }
 
+    pub(crate) fn next_entry(&self) -> EntryId {
+        self.incoming
+    }
+
     pub(crate) fn still_valid(&self, player: &Player) -> bool {
         let head = player.snapshot().playhead;
         head.epoch == self.epoch
@@ -115,43 +127,5 @@ impl Transition {
             && player.continuous_next(self.outgoing).is_some_and(|entry| {
                 entry.id == self.incoming && Arc::ptr_eq(&entry.track, &self.track)
             })
-    }
-
-    pub(crate) fn consumed(
-        self,
-        audio: &Playback,
-        transport_epoch: u64,
-        next_epoch: u64,
-        next: Option<EntryId>,
-    ) -> Option<Consumed> {
-        if next != Some(self.incoming) || next_epoch != self.epoch.wrapping_add(1) {
-            return None;
-        }
-        let frames = audio.drained_pcm_crossfade(transport_epoch, self.incoming)?;
-        Some(Consumed {
-            epoch: next_epoch,
-            incoming: self.incoming,
-            track: self.track,
-            stamp: self.stamp,
-            frames,
-        })
-    }
-}
-
-impl Consumed {
-    pub(crate) fn frames(
-        self,
-        epoch: u64,
-        entry: EntryId,
-        track: &Arc<Track>,
-        metadata: Option<&Metadata>,
-    ) -> Option<u64> {
-        (epoch == self.epoch
-            && entry == self.incoming
-            && Arc::ptr_eq(track, &self.track)
-            && metadata
-                .and_then(|value| CueSourceStamp::from_open_metadata(value).ok())
-                .is_some_and(|stamp| stamp == self.stamp))
-        .then_some(self.frames)
     }
 }

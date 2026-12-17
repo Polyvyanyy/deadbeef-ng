@@ -13,14 +13,15 @@ use crate::{
     preferences::ReplayPreferences,
 };
 use ddb_audio::{
-    DitherMode, DsdMode, EqPreset, PcmDspChain, PcmPrecisionPolicy, PcmRatePolicy, PcmStageSpec,
-    PeqPreset, Playback, PlaybackOptions, PreparedPlayback, PreparedPlaybackSettings,
+    DitherMode, DsdMode, EqPreset, LivePlaybackSwap, PcmDspChain, PcmPrecisionPolicy,
+    PcmRatePolicy, PcmStageSpec, PeqPreset, Playback, PlaybackOptions, PreparedPlayback,
+    PreparedPlaybackSettings, ReleasedPlayback,
 };
 use ddb_cli::Output;
 use ddb_core::{
     device_profiles::{DsdOutputMode, ResolvedProfile},
     track_eq::TrackEqOverrides,
-    Player,
+    CueSourceStamp, LiveRouteIntent, Player,
 };
 use std::{
     io, mem,
@@ -111,7 +112,7 @@ pub(crate) struct Facts {
 /// A validated unopened library owner and its matching App resources.
 pub(crate) struct PreparedRoute {
     saved_revision: Arc<()>,
-    audio: PreparedPlayback,
+    audio: Option<PreparedPlayback>,
     abx: abx::PreparedRoute,
     dsp_peq: Option<PeqPreset>,
     signal: SignalReporter,
@@ -246,7 +247,7 @@ impl PreparedRoute {
         let current_profile = profile.clone();
         Ok(Self {
             saved_revision: saved.revision.clone(),
-            audio,
+            audio: Some(audio),
             abx,
             dsp_peq: peq,
             signal,
@@ -276,11 +277,27 @@ impl PreparedRoute {
 
 pub(crate) type ApplyReply = Result<Arc<CurrentRoute>, String>;
 
+enum ApplyIntent {
+    Stopped(u64),
+    Live {
+        receipt: LiveRouteIntent,
+        decoder: Box<dyn ddb_plugin_api::Decoder>,
+        stamp: CueSourceStamp,
+        replaygain: Option<ddb_dsp::ReplayGainAdjustment>,
+        graphic_eq: Option<EqPreset>,
+    },
+}
+
+enum StagedOwner<'a> {
+    Stopped(ReleasedPlayback<'a>),
+    Live(LivePlaybackSwap<'a>),
+}
+
 struct Proposal {
     saved: Arc<()>,
     owner: Arc<CurrentRoute>,
     attempt: Arc<()>,
-    stopped_epoch: u64,
+    intent: ApplyIntent,
     prepared: PreparedRoute,
 }
 
@@ -456,6 +473,70 @@ impl Publisher {
         stopped_epoch: u64,
         prepared: PreparedRoute,
     ) -> io::Result<mpsc::Receiver<ApplyReply>> {
+        self.request_with_intent(saved, ApplyIntent::Stopped(stopped_epoch), prepared)
+    }
+
+    /// Capture and open the held occurrence on the file/control worker, not
+    /// on the audio producer. The route worker validates against its exact
+    /// currently opened file descriptor before relinquishing the sink.
+    pub(crate) fn request_current(
+        &self,
+        saved: &SavedRevision,
+        player: &Player,
+        prepared: PreparedRoute,
+    ) -> io::Result<mpsc::Receiver<ApplyReply>> {
+        let snapshot = player.snapshot();
+        if snapshot.playing.is_none() {
+            return self.request(saved, snapshot.playhead.epoch, prepared);
+        }
+        let receipt = player
+            .capture_live_route_intent()
+            .ok_or_else(|| error("This playback state cannot switch outputs safely."))?;
+        let track = snapshot
+            .playing
+            .as_ref()
+            .filter(|track| {
+                snapshot.playhead.epoch == receipt.epoch()
+                    && snapshot.playhead.entry == Some(receipt.entry())
+                    && &track.key == receipt.key()
+            })
+            .ok_or_else(|| error("The playing occurrence changed before route preparation."))?;
+        let (decoder, seekable, metadata) = super::open_with_metadata(track, true)?;
+        let metadata = metadata
+            .filter(|metadata| seekable && metadata.is_file())
+            .ok_or_else(|| error("Active output switching requires a seekable local file."))?;
+        let stamp = CueSourceStamp::from_open_metadata(&metadata)?;
+        let replaygain = ReplayPreferences::from(prepared.profile.profile().replaygain)
+            .for_playback(snapshot.shuffle)
+            .map(|setting| setting.resolve(&track.tags));
+        let graphic_eq = prepared.graphic_eq.get(&track.key).map(|over| match over {
+            ddb_core::track_eq::TrackEqOverride::Off => EqPreset::default(),
+            ddb_core::track_eq::TrackEqOverride::Preset(preset) => {
+                crate::dsp_settings::eq_preset(preset)
+            }
+        });
+        if !player.validate_live_route_intent(&receipt) {
+            return Err(error("Playback changed while preparing the new output."));
+        }
+        self.request_with_intent(
+            saved,
+            ApplyIntent::Live {
+                receipt,
+                decoder,
+                stamp,
+                replaygain,
+                graphic_eq,
+            },
+            prepared,
+        )
+    }
+
+    fn request_with_intent(
+        &self,
+        saved: &SavedRevision,
+        intent: ApplyIntent,
+        prepared: PreparedRoute,
+    ) -> io::Result<mpsc::Receiver<ApplyReply>> {
         let (reply, received) = mpsc::sync_channel(1);
         let replaced = {
             let mut shared = self
@@ -480,7 +561,7 @@ impl Publisher {
                     saved: saved.revision.clone(),
                     owner: saved.owner.clone(),
                     attempt,
-                    stopped_epoch,
+                    intent,
                     prepared,
                 },
                 reply,
@@ -493,6 +574,7 @@ impl Publisher {
 
 pub(super) struct Running<'a> {
     pub audio: &'a mut Playback,
+    pub source_metadata: Option<&'a std::fs::Metadata>,
     pub signal: &'a mut SignalReporter,
     pub profile: &'a mut ResolvedProfile,
     pub replaygain: &'a mut ReplayPreferences,
@@ -538,8 +620,8 @@ impl Worker {
             saved,
             owner,
             attempt,
-            stopped_epoch,
-            prepared,
+            intent,
+            mut prepared,
         } = proposal;
         {
             let shared = self
@@ -550,7 +632,6 @@ impl Worker {
                 return Err(error("A newer output request superseded this Apply."));
             }
         }
-        let intent = player.capture_stopped_output_intent(stopped_epoch)?;
         // This preflight cannot cancel an ABX comparison or any queued work.
         let (abx, abx_revision) = match running.abx.as_mut() {
             Some(worker) => {
@@ -568,81 +649,133 @@ impl Worker {
                 ))
             }
         };
-        let released = running
-            .audio
-            .confirm_stopped_release()
-            .map_err(io::Error::other)?;
-        // Final lock order is route mailbox -> ABX -> DSP -> Core. No
-        // persistence, callback, factory, open/stop or Drop in this section.
-        let mut shared = self
-            .0
-            .lock()
-            .map_err(|_| error("Audio route state is unavailable."))?;
-        if !shared.allows(&saved, &owner, &attempt) {
-            return Err(error("A newer output request superseded this Apply."));
-        }
-        let abx_edit = abx
-            .confirm_idle_route(&abx_revision)
-            .map_err(io::Error::other)?;
-        let dsp_edit = running
-            .dsp
-            .as_mut()
-            .map(dsp_live::Worker::lock_route_edit)
-            .transpose()?;
-        let mut prepared = Some(prepared);
-        // Only borrow the prepared slot into the closure; on Core rejection
-        // its owner is still outside any mutex and remains unopened.
-        let retired = intent.commit(|| {
-            let next = prepared.take()?;
-            let audio = released.install(next.audio);
-            let replaygain = ReplayPreferences::from(next.profile.profile().replaygain);
-            *running.replaygain = replaygain;
-            *running.global_eq = next.global_eq;
-            let view = next.view.clone();
-            let prior_view = mem::replace(&mut shared.owner, next.view);
-            let (dsp, unused_peq) = match dsp_edit {
-                Some(permit) => (
-                    Some(permit.install(
-                        next.dsp_peq,
-                        next.profile.profile().bit_perfect || next.signal.mode != DsdMode::Auto,
-                    )),
-                    None,
-                ),
-                None => (None, next.dsp_peq),
-            };
-            #[cfg(feature = "dsd")]
-            let fir = (
-                mem::replace(running.fir_setting, Ok(next.fir_setting)),
-                mem::replace(running.fir_control, next.fir_control),
-            );
-            #[cfg(not(feature = "dsd"))]
-            let fir = ();
-            let retired = (
-                audio,
-                next.saved_revision,
-                prior_view,
-                mem::replace(running.signal, next.signal),
-                mem::replace(running.profile, next.profile),
-                mem::replace(running.graphic_eq, next.graphic_eq),
-                running.pcm_error.take(),
-                running.dsp_error.take(),
-                running.legacy_width.take(),
-                mem::replace(running.pcm_control, next.pcm_control),
-                fir,
-                unused_peq,
-                dsp,
-                // A new route owns new desired/admitted state, even when
-                // its logical backend and device name match the old route.
-                mem::replace(running.replaygain_control, next.replaygain_control),
-                mem::replace(running.dither_control, next.dither_control),
-                // ABX capabilities update last; its previous slot is moved out.
-                abx_edit.install(next.abx),
-            );
-            Some((view, retired))
+        let mut stopped_intent = None;
+        let mut live_intent = None;
+        let mut staged = Some(match intent {
+            ApplyIntent::Stopped(epoch) => {
+                stopped_intent = Some(player.capture_stopped_output_intent(epoch)?);
+                StagedOwner::Stopped(
+                    running
+                        .audio
+                        .confirm_stopped_release()
+                        .map_err(io::Error::other)?,
+                )
+            }
+            ApplyIntent::Live {
+                receipt,
+                decoder,
+                stamp,
+                replaygain,
+                graphic_eq,
+            } => {
+                if !player.validate_live_route_intent(&receipt)
+                    || running
+                        .source_metadata
+                        .and_then(|value| CueSourceStamp::from_open_metadata(value).ok())
+                        .as_ref()
+                        != Some(&stamp)
+                {
+                    return Err(error(
+                        "The active source or playback intent changed before the output switch.",
+                    ));
+                }
+                let candidate = prepared
+                    .audio
+                    .take()
+                    .ok_or_else(|| error("Missing prepared output."))?;
+                let live = running
+                    .audio
+                    .stage_live_output(candidate, decoder, replaygain, graphic_eq)
+                    .map_err(io::Error::other)?;
+                live_intent = Some(receipt);
+                StagedOwner::Live(live)
+            }
         });
-        drop(shared);
+        let mut prepared = Some(prepared);
+        // Locks are acquired only after staging; if any receipt fails, drop
+        // them before rolling the old device back at its retained cursor.
+        let result = (|| {
+            let mut shared = self
+                .0
+                .lock()
+                .map_err(|_| error("Audio route state is unavailable."))?;
+            if !shared.allows(&saved, &owner, &attempt) {
+                return Err(error("A newer output request superseded this Apply."));
+            }
+            let abx_edit = abx
+                .confirm_idle_route(&abx_revision)
+                .map_err(io::Error::other)?;
+            let dsp_edit = running
+                .dsp
+                .as_mut()
+                .map(dsp_live::Worker::lock_route_edit)
+                .transpose()?;
+            let install = || {
+                let mut next = prepared.take()?;
+                let audio = match staged.take()? {
+                    StagedOwner::Stopped(released) => released.install(next.audio.take()?),
+                    StagedOwner::Live(live) => live.install(),
+                };
+                let replaygain = ReplayPreferences::from(next.profile.profile().replaygain);
+                *running.replaygain = replaygain;
+                *running.global_eq = next.global_eq;
+                let view = next.view.clone();
+                let prior_view = mem::replace(&mut shared.owner, next.view);
+                let (dsp, unused_peq) = match dsp_edit {
+                    Some(permit) => (
+                        Some(permit.install(
+                            next.dsp_peq,
+                            next.profile.profile().bit_perfect || next.signal.mode != DsdMode::Auto,
+                        )),
+                        None,
+                    ),
+                    None => (None, next.dsp_peq),
+                };
+                #[cfg(feature = "dsd")]
+                let fir = (
+                    mem::replace(running.fir_setting, Ok(next.fir_setting)),
+                    mem::replace(running.fir_control, next.fir_control),
+                );
+                #[cfg(not(feature = "dsd"))]
+                let fir = ();
+                let retired = (
+                    audio,
+                    next.saved_revision,
+                    prior_view,
+                    mem::replace(running.signal, next.signal),
+                    mem::replace(running.profile, next.profile),
+                    mem::replace(running.graphic_eq, next.graphic_eq),
+                    running.pcm_error.take(),
+                    running.dsp_error.take(),
+                    running.legacy_width.take(),
+                    mem::replace(running.pcm_control, next.pcm_control),
+                    fir,
+                    unused_peq,
+                    dsp,
+                    // A new route owns new desired/admitted state, even when
+                    // its logical backend and device name match the old route.
+                    mem::replace(running.replaygain_control, next.replaygain_control),
+                    mem::replace(running.dither_control, next.dither_control),
+                    // ABX capabilities update last; its previous slot is moved out.
+                    abx_edit.install(next.abx),
+                );
+                Some((view, retired))
+            };
+            if let Some(intent) = stopped_intent {
+                intent.commit(install)
+            } else if let Some(intent) = &live_intent {
+                Ok(player.with_live_route_intent(intent, install).flatten())
+            } else {
+                Err(error(
+                    "The output switch was not authorized by the current playback intent.",
+                ))
+            }
+        })();
+        if let Some(StagedOwner::Live(swap)) = staged.take() {
+            swap.rollback().map_err(io::Error::other)?;
+        }
         let (view, retired) =
-            retired?.ok_or_else(|| error("The prepared output is unavailable."))?;
+            result?.ok_or_else(|| error("The prepared output is unavailable."))?;
         drop(retired);
         Ok(view)
     }
@@ -860,6 +993,7 @@ mod tests {
                 &player,
                 Running {
                     audio: &mut audio,
+                    source_metadata: None,
                     signal: &mut signal,
                     profile: &mut resolved,
                     replaygain: &mut replaygain,

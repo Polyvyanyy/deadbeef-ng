@@ -48,6 +48,12 @@ struct State {
     desired: ReplayPreferences,
     admitted: ReplayPreferences,
     opening: Option<Admission>,
+    last_live: Option<(
+        u64,
+        ddb_plugin_api::EntryId,
+        ddb_core::ShuffleMode,
+        ddb_audio::ReplayGainProtection,
+    )>,
 }
 
 pub(super) fn global_fallback(profile: &ResolvedProfile) -> (Option<Publisher>, Option<Control>) {
@@ -66,6 +72,7 @@ pub(super) fn channel(initial: ReplayPreferences) -> (Publisher, Control) {
         desired: initial,
         admitted: initial,
         opening: None,
+        last_live: None,
     }));
     (Publisher(state.clone()), Control(state))
 }
@@ -97,6 +104,36 @@ impl Publisher {
 }
 
 impl Control {
+    pub(super) fn apply_live(
+        &self,
+        audio: &mut ddb_audio::Playback,
+        entry: ddb_plugin_api::EntryId,
+        tags: &ddb_plugin_api::TagMap,
+        shuffle: ddb_core::ShuffleMode,
+        protection: ddb_audio::ReplayGainProtection,
+    ) -> io::Result<Option<ReplayPreferences>> {
+        let mut state = lock(&self.0)?;
+        let epoch = audio.transport_epoch();
+        let stamp = (epoch, entry, shuffle, protection);
+        if state.opening.is_some()
+            || (state.desired == state.admitted && state.last_live == Some(stamp))
+        {
+            return Ok(None);
+        }
+        if !audio.set_live_replaygain(
+            epoch,
+            entry,
+            state.desired.for_playback(shuffle),
+            tags,
+            protection,
+        ) {
+            return Ok(None);
+        }
+        state.admitted = state.desired;
+        state.last_live = Some(stamp);
+        Ok(Some(state.admitted))
+    }
+
     pub(super) fn prepare(&self) -> io::Result<Admission> {
         let mut state = lock(&self.0)?;
         state.attempt = state

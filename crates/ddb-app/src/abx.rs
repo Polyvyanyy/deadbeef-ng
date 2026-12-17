@@ -12,10 +12,11 @@ use ddb_gtk4::abx_control::{
 };
 use std::{
     io, mem,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
     },
     thread,
     time::Duration,
@@ -190,6 +191,7 @@ pub struct Bridge {
     player: Arc<Player>,
     shutdown: Arc<AtomicBool>,
     tx: SyncSender<Request>,
+    preferences: OnceLock<PathBuf>,
     published: Shared,
 }
 
@@ -305,6 +307,7 @@ pub fn connect(
             player,
             shutdown,
             tx,
+            preferences: OnceLock::new(),
             published: published.clone(),
         }),
         Worker {
@@ -336,6 +339,17 @@ fn stopped() -> String {
 }
 
 impl Bridge {
+    pub(crate) fn set_preset_preferences(&self, path: PathBuf) {
+        let _ = self.preferences.set(path);
+    }
+
+    fn load_preset_preferences(&self) -> io::Result<Option<ddb_core::config::Preferences>> {
+        self.preferences
+            .get()
+            .map(|path| ddb_core::config::Preferences::load(path))
+            .transpose()
+    }
+
     fn claim(&self, token: &Token) -> Result<(RouteRevision, Arc<Route>), String> {
         let mut state = self.published.lock().map_err(|_| inactive())?;
         if token.load(Ordering::Acquire) || state.is_owner(token) {
@@ -392,14 +406,49 @@ impl AbxControl for Bridge {
         })
     }
 
+    fn preset_names(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        let route = self
+            .published
+            .lock()
+            .map_err(|_| inactive())?
+            .route
+            .route
+            .clone()?;
+        let preferences = self
+            .load_preset_preferences()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let peq = abx_source::peq_presets(&preferences, route.peq.as_ref())
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let racks = crate::dsp_settings::rack_presets::list_rack_presets(&preferences)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|preset| preset.name)
+            .collect();
+        Ok((peq, racks))
+    }
+
     fn start(&self, source: AbxSource, excerpt: AbxExcerptRequest, cancel: Token) -> ResultView {
         let (revision, route) = self.claim(&cancel)?;
         let result = (|| {
+            let preferences = if matches!(
+                &source,
+                AbxSource::PeqPresets { .. } | AbxSource::DspRacks { .. }
+            ) {
+                self.load_preset_preferences()
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
             let prepared = abx_source::prepare(
                 &self.player.snapshot(),
                 source,
                 excerpt,
                 route.peq.as_ref(),
+                preferences.as_ref(),
                 &cancel,
             )
             .map_err(|error| error.to_string())?;

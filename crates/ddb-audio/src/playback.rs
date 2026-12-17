@@ -20,8 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod continuity;
+use continuity::{CrossfadeClock, RepeatPcm};
+pub use continuity::{PcmBoundaryKind, PreparedPcmRepeat};
 mod release;
-pub use release::{PreparedPlayback, PreparedPlaybackSettings, ReleasedPlayback, RetiredPlayback};
+pub use release::{
+    LivePlaybackSwap, PreparedPlayback, PreparedPlaybackSettings, ReleasedPlayback, RetiredPlayback,
+};
 
 const BLOCK: usize = 4096;
 // DSD positions are bit frames, but its decoder fills bytes. A PCM-sized
@@ -91,6 +96,21 @@ pub struct PcmStages {
     pub resampler: bool,
     /// The integer quantizer's mode, never an inferred property of the sink.
     pub dither: Option<DitherMode>,
+}
+
+/// Extended rack signal-path facts, independent of the legacy four-slot list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PcmExtendedSignal {
+    pub limiter: bool,
+    pub channel_matrix: bool,
+    pub crossfade: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReplayGainProtection {
+    #[default]
+    Peak,
+    Limiter,
 }
 
 /// Evidence of a non-unity ReplayGain multiplier in submitted PCM.
@@ -581,6 +601,7 @@ struct PcmOverlap {
     curve: CrossfadeCurve,
     replaygain: ReplayGainAdjustment,
     mixed: usize,
+    continuation: Option<(Box<dyn Decoder>, TrackRange)>,
 }
 
 impl PcmOverlap {
@@ -617,6 +638,13 @@ struct Session {
     paused_pregap: Option<AuthoredPregap>,
     outgoing_tail: Option<OutgoingTail>,
     overlap: Option<PcmOverlap>,
+    repeat_pcm: Option<RepeatPcm>,
+    repeat_wrap_count: u64,
+    crossfade_clock: Option<CrossfadeClock>,
+    crossfade_started: Option<EntryId>,
+    incoming_replaygain: Option<(EntryId, ReplayGainAdjustment)>,
+    pcm_media_in: u64,
+    pcm_media_base: u64,
     paused_tail: Option<TailCheckpoint>,
     gap_seen: Option<usize>,
     gap_pending: u64,
@@ -803,6 +831,13 @@ impl Session {
             paused_pregap: None,
             outgoing_tail: None,
             overlap: None,
+            repeat_pcm: None,
+            repeat_wrap_count: 0,
+            crossfade_clock: None,
+            crossfade_started: None,
+            incoming_replaygain: None,
+            pcm_media_in: 0,
+            pcm_media_base: 0,
             paused_tail: None,
             gap_seen: None,
             gap_pending: 0,
@@ -973,6 +1008,7 @@ impl Session {
             || self.pregaps.iter().any(|&frames| frames != 0)
             || self.outgoing_tail.is_some()
             || self.overlap.is_some()
+            || self.repeat_pcm.is_some()
             || self.finalized
             || self.tempo.is_some()
             || self.resampler.is_some()
@@ -1093,6 +1129,20 @@ impl Session {
     }
 
     fn source_position(&self, heard: u64) -> (u64, Option<AuthoredPregap>) {
+        if let Some((source, _)) = self.repeat_pcm.as_ref().and_then(|pcm| pcm.audible(heard)) {
+            return (source, None);
+        }
+        if let Some(clock) = self
+            .crossfade_clock
+            .as_ref()
+            .filter(|clock| heard < clock.at)
+        {
+            return (
+                clock.previous_base + heard.saturating_sub(clock.previous_media),
+                None,
+            );
+        }
+        let heard = heard.saturating_sub(self.pcm_media_base);
         let offset = u128::from(heard) * u128::from(self.source.rate) / u128::from(self.wire.rate);
         let offset = if self.tempo_ratio == 1.0 {
             u64::try_from(offset).unwrap_or(u64::MAX)
@@ -1185,12 +1235,50 @@ impl Session {
         Ok(())
     }
 
+    fn switch_prepared_crossfade(
+        &mut self,
+        allow: &mut impl FnMut(PcmBoundaryKind) -> bool,
+    ) -> bool {
+        let Some(overlap) = self
+            .overlap
+            .as_mut()
+            .filter(|fade| fade.continuation.is_some() && fade.mixed == fade.frames)
+        else {
+            return false;
+        };
+        if !allow(PcmBoundaryKind::Crossfade { next: overlap.next }) {
+            return false;
+        }
+        let Some((decoder, range)) = overlap.continuation.take() else {
+            return false;
+        };
+        let next = overlap.next;
+        let start = range.start + overlap.frames as u64;
+        self.crossfade_clock = Some(CrossfadeClock {
+            previous_entry: self.segments[0].0,
+            previous_range: self.segments[0].1,
+            previous_base: self.baseline,
+            previous_media: self.pcm_media_base,
+            at: self.pcm_media_in,
+        });
+        self.crossfade_started = None;
+        self.incoming_replaygain = Some((next, overlap.replaygain));
+        self.decoder = decoder;
+        self.segments[0] = (next, range);
+        self.baseline = start;
+        self.pcm_media_base = self.pcm_media_in;
+        self.next = start;
+        self.overlap = None;
+        true
+    }
+
     fn decode(
         &mut self,
         gain: &mut f64,
         requested_gain: f64,
         effects: &Effects,
         allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
+        allow_pcm: &mut impl FnMut(PcmBoundaryKind) -> bool,
     ) -> Result<(), PlaybackError> {
         // Never seek or restart at an adjacent segment in the same image.
         let end = loop {
@@ -1209,7 +1297,46 @@ impl Session {
                 }
                 return Ok(());
             }
-            let program_end = self.range().end;
+            if let Some(pcm) = self.repeat_pcm.as_mut().filter(|pcm| pcm.exit.is_none()) {
+                if self.next == pcm.end {
+                    if pcm.cancelled
+                        || !allow_pcm(PcmBoundaryKind::RepeatAb {
+                            start: pcm.start,
+                            end: pcm.end,
+                        })
+                    {
+                        if pcm.first_wrap.is_some() {
+                            pcm.exit = Some(self.pcm_media_in);
+                        } else {
+                            self.repeat_pcm = None;
+                        }
+                    } else {
+                        pcm.first_wrap.get_or_insert(self.pcm_media_in);
+                        self.next = pcm.start;
+                        break Some(pcm.end);
+                    }
+                } else {
+                    break Some(pcm.end);
+                }
+            }
+            if let Some(fade) = self
+                .overlap
+                .as_ref()
+                .filter(|fade| fade.continuation.is_some() && fade.mixed == 0)
+            {
+                if self.next < fade.start {
+                    break Some(fade.start);
+                }
+                if !allow_pcm(PcmBoundaryKind::Crossfade { next: fade.next }) {
+                    self.overlap = None;
+                    continue;
+                }
+            }
+            let program_end = self.range().end.or_else(|| {
+                self.overlap
+                    .as_ref()
+                    .and_then(|_| self.decoder.total_frames())
+            });
             if self.active_segment + 1 == self.segments.len() {
                 if program_end.is_none_or(|end| self.next < end) {
                     break program_end;
@@ -1230,6 +1357,9 @@ impl Session {
                         break tail.plan.range.end;
                     }
                 }
+                if self.switch_prepared_crossfade(allow_pcm) {
+                    continue;
+                }
                 self.finish()?;
                 return Ok(());
             }
@@ -1248,18 +1378,31 @@ impl Session {
         });
         let channels = usize::from(self.source.channels);
         let samples = units * channels;
-        let count = match self.source.encoding {
-            Encoding::S32 { .. } => self
-                .decoder
-                .read(AudioMut::S32(&mut self.decoded_i32[..samples]))?,
-            Encoding::F32 => self
-                .decoder
-                .read(AudioMut::F32(&mut self.decoded_f32[..samples]))?,
-            Encoding::DsdMsb => {
-                let want = units.div_ceil(8) * channels;
-                self.decoder
-                    .read(AudioMut::Dsd(&mut self.decoded_dsd[..want]))?
-                    .min(units)
+        let cached_repeat = self
+            .repeat_pcm
+            .as_ref()
+            .filter(|pcm| pcm.first_wrap.is_some() && pcm.exit.is_none());
+        let count = if let Some(pcm) = cached_repeat {
+            pcm.fill(
+                self.next,
+                &mut self.decoded_i32,
+                &mut self.decoded_f32,
+                units,
+            )
+        } else {
+            match self.source.encoding {
+                Encoding::S32 { .. } => self
+                    .decoder
+                    .read(AudioMut::S32(&mut self.decoded_i32[..samples]))?,
+                Encoding::F32 => self
+                    .decoder
+                    .read(AudioMut::F32(&mut self.decoded_f32[..samples]))?,
+                Encoding::DsdMsb => {
+                    let want = units.div_ceil(8) * channels;
+                    self.decoder
+                        .read(AudioMut::Dsd(&mut self.decoded_dsd[..want]))?
+                        .min(units)
+                }
             }
         };
         if count > units {
@@ -1283,7 +1426,11 @@ impl Session {
         let replay = if effects.bit_perfect || self.wire.is_passthrough() {
             ReplayGainAdjustment::default()
         } else {
-            effects.replaygain.get(&entry).copied().unwrap_or_default()
+            self.incoming_replaygain
+                .filter(|(id, _)| *id == entry)
+                .map(|(_, gain)| gain)
+                .or_else(|| effects.replaygain.get(&entry).copied())
+                .unwrap_or_default()
         };
         let ramp = 1.0 / (f64::from(self.source.rate) * 0.012).max(1.0);
         let volume_adjusted = !effects.bit_perfect && (*gain != 1.0 || requested_gain != 1.0);
@@ -1435,6 +1582,7 @@ impl Session {
             self.process_float()?;
         }
         self.next = self.next.saturating_add(count as u64);
+        self.pcm_media_in = self.pcm_media_in.saturating_add(count as u64);
         if let Some(overlap) = &mut self.overlap {
             overlap.mixed = self
                 .next
@@ -1443,7 +1591,12 @@ impl Session {
         }
         // The decoder contract returns source bits; if an unaligned request
         // at a track boundary read ahead, restore the exact starting bit.
-        if self.decoder.position() != self.next {
+        if !self
+            .repeat_pcm
+            .as_ref()
+            .is_some_and(|pcm| pcm.first_wrap.is_some() && pcm.exit.is_none())
+            && self.decoder.position() != self.next
+        {
             if self.outgoing_tail.is_some() {
                 return Err(invalid(
                     "outgoing PCM decoder did not keep its exact cursor",
@@ -1622,6 +1775,7 @@ impl Session {
         requested: f64,
         effects: &Effects,
         allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
+        allow_pcm: &mut impl FnMut(PcmBoundaryKind) -> bool,
     ) -> Result<(), PlaybackError> {
         // Supply equivalent wall-clock audio at high source rates, rather
         // than assuming a 4096-frame read lasts as long as at 48 kHz.
@@ -1666,7 +1820,7 @@ impl Session {
             if self.producer.free_frames() == 0 {
                 break;
             }
-            self.decode(gain, requested, effects, allow_tail)?;
+            self.decode(gain, requested, effects, allow_tail, allow_pcm)?;
         }
         Ok(())
     }
@@ -1715,6 +1869,14 @@ impl Effects {
     }
 }
 
+struct Replug {
+    cursor: u64,
+    wire: WireFormat,
+    deadline: Instant,
+    next_try: Instant,
+    original: OutputError,
+}
+
 /// Control-side playback session. Drive it regularly from a player service
 /// thread; decoding and format negotiation may perform blocking I/O.
 pub struct Playback {
@@ -1733,12 +1895,14 @@ pub struct Playback {
     last_started_wire: Option<WireFormat>,
     drained_outgoing_tail_epoch: Option<u64>,
     drained_crossfade: Option<(u64, EntryId, u64)>,
+    audible_crossfade: Option<EntryId>,
     effects: Effects,
     pending_full_chain: Option<PcmDspChain>,
     pending_buffering: Option<PcmBufferPreferences>,
     output_recovery: Option<crate::OutputRecoveryControl>,
     alsa_resampling_applied: Option<bool>,
     alsa_resampling_refused: Option<bool>,
+    replug: Option<Replug>,
     visualization_enabled: bool,
 }
 
@@ -1760,12 +1924,14 @@ impl Playback {
             last_started_wire: None,
             drained_outgoing_tail_epoch: None,
             drained_crossfade: None,
+            audible_crossfade: None,
             effects: Effects::default(),
             pending_full_chain: None,
             pending_buffering: None,
             output_recovery: None,
             alsa_resampling_applied: None,
             alsa_resampling_refused: None,
+            replug: None,
             visualization_enabled: false,
         }
     }
@@ -1832,7 +1998,7 @@ impl Playback {
         }
         let target = self.current.absolute_frames;
         self.gain = 0.0;
-        self.seek_inner_reconfigure(target, None, None, Some((control, prior)))?;
+        self.seek_inner_reconfigure(target, None, None, Some((control, prior)), None)?;
         Ok(())
     }
 
@@ -1946,6 +2112,35 @@ impl Playback {
         }
         let session = self.session.as_ref().filter(|s| !s.wire.is_passthrough())?;
         Some(session.pcm_dsp_snapshot(self.current.epoch))
+    }
+
+    /// Prepared processor observations and whether this stream has submitted
+    /// an ordinary PCM overlap. This does not infer device DSP.
+    pub fn pcm_extended_signal(&self) -> Option<(PcmExtendedSignal, PcmExtendedSignal)> {
+        let session = self.session.as_ref().filter(|session| {
+            !self.released && !self.effects.bit_perfect && !session.wire.is_passthrough()
+        })?;
+        let prepared = PcmExtendedSignal {
+            limiter: session.full_has(PcmStageKind::Limiter),
+            channel_matrix: session.full_has(PcmStageKind::ChannelMatrix),
+            crossfade: session.overlap.is_some() || session.crossfade_clock.is_some(),
+        };
+        let heard_overlap = session.crossfade_started.is_some()
+            || session.overlap.as_ref().is_some_and(|overlap| {
+                let first = session
+                    .pcm_media_base
+                    .saturating_add(overlap.start.saturating_sub(session.baseline));
+                overlap.mixed != 0 && session.submitted_frames > first
+            });
+        let submitted = if session.submitted_frames == 0 {
+            PcmExtendedSignal::default()
+        } else {
+            PcmExtendedSignal {
+                crossfade: heard_overlap,
+                ..prepared
+            }
+        };
+        Some((prepared, submitted))
     }
 
     pub fn active_pcm_rack_stages(&self) -> Option<impl Iterator<Item = PcmStageKind> + '_> {
@@ -2460,8 +2655,124 @@ impl Playback {
             curve,
             replaygain,
             mixed: 0,
+            continuation: None,
         });
         Ok(true)
+    }
+
+    /// The incoming prefix and decoder belong to the same sink epoch.
+    /// Ineligible routes do not initiate a stop/reopen crossfade fallback.
+    pub fn arm_pcm_crossfade_continuation(
+        &mut self,
+        next: EntryId,
+        mut incoming: Box<dyn Decoder>,
+        range: TrackRange,
+        replaygain: ReplayGainAdjustment,
+    ) -> io::Result<bool> {
+        if !self.session.as_ref().is_some_and(|session| {
+            session.source.rate == session.wire.rate
+                && session.tempo_ratio == 1.0
+                && session.resampler.is_none()
+                && session.repeat_pcm.is_none()
+                && session.crossfade_clock.is_none()
+        }) || !self.arm_pcm_crossfade(next, incoming.as_mut(), range, replaygain)?
+        {
+            return Ok(false);
+        }
+        let Some(fade) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.overlap.as_mut())
+        else {
+            return Ok(false);
+        };
+        if incoming.position() != range.start + fade.frames as u64 {
+            self.cancel_uncommitted_pcm_crossfade();
+            return Ok(false);
+        }
+        fade.continuation = Some((incoming, range));
+        Ok(true)
+    }
+
+    pub fn pcm_crossfade_started(&self) -> Option<EntryId> {
+        self.audible_crossfade.or_else(|| {
+            self.session
+                .as_ref()
+                .and_then(|session| session.crossfade_started)
+        })
+    }
+
+    pub fn acknowledge_pcm_crossfade(&mut self, next: EntryId) {
+        if self.audible_crossfade == Some(next) {
+            self.audible_crossfade = None;
+        }
+        if let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|session| session.crossfade_started == Some(next))
+        {
+            session.crossfade_clock = None;
+            session.crossfade_started = None;
+        }
+    }
+
+    /// Prepare complete original PCM samples on the control/prefetch side.
+    /// Only exact 1:1 media/transport clocks and a still-unsubmitted B qualify.
+    pub fn arm_pcm_repeat_ab(
+        &mut self,
+        decoder: &mut dyn Decoder,
+        start: u64,
+        end: u64,
+    ) -> io::Result<bool> {
+        Ok(PreparedPcmRepeat::prepare(decoder, start, end)?
+            .is_some_and(|prepared| self.install_pcm_repeat_ab(prepared)))
+    }
+
+    pub fn install_pcm_repeat_ab(&mut self, prepared: PreparedPcmRepeat) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let range = session.range();
+        let (start, end) = (prepared.repeat.start, prepared.repeat.end);
+        if session.wire.is_passthrough()
+            || session.source.encoding == Encoding::DsdMsb
+            || session.source != prepared.format
+            || session.source.rate != session.wire.rate
+            || session.tempo_ratio != 1.0
+            || session.resampler.is_some()
+            || session.tempo.is_some()
+            || session.segments.len() != 1
+            || session.pregaps[0] != 0
+            || session.finalized
+            || session.overlap.is_some()
+            || session.outgoing_tail.is_some()
+            || session.repeat_pcm.is_some()
+            || session.crossfade_clock.is_some()
+            || start < range.start
+            || session.next > end
+            || range.end.is_some_and(|limit| end > limit)
+        {
+            return false;
+        }
+        session.repeat_wrap_count = 0;
+        session.repeat_pcm = Some(prepared.repeat);
+        true
+    }
+
+    pub fn clear_pcm_repeat_ab(&mut self) {
+        if let Some(pcm) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.repeat_pcm.as_mut())
+        {
+            pcm.cancelled = true;
+        }
+    }
+
+    pub fn repeat_ab_wrap_count(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.repeat_wrap_count)
     }
 
     /// Cancel an uncommitted overlap if the Core successor changed.
@@ -2517,10 +2828,56 @@ impl Playback {
     /// epoch for only the not-yet-played part; ordinary cork/resume does not.
     pub fn poll_with_outgoing_pcm_tail(
         &mut self,
-        mut allow: impl FnMut(u64, OutgoingPcmTail) -> bool,
+        allow: impl FnMut(u64, OutgoingPcmTail) -> bool,
+    ) -> Result<PlaybackPosition, PlaybackError> {
+        self.poll_with_pcm_boundaries(allow, |_| true)
+    }
+
+    fn retry_same_output(&mut self) -> Result<PlaybackPosition, PlaybackError> {
+        let Some(mut retry) = self.replug.take() else {
+            return Ok(self.current);
+        };
+        let now = Instant::now();
+        if now >= retry.deadline {
+            return Err(retry.original.into());
+        }
+        if now < retry.next_try {
+            self.replug = Some(retry);
+            return Ok(self.current);
+        }
+        if let Some(control) = &self.output_recovery {
+            control.set_exact_pcm(true);
+        }
+        let result = self.output.open(self.options.device.as_deref(), retry.wire);
+        if let Some(control) = &self.output_recovery {
+            control.set_exact_pcm(self.effects.bit_perfect);
+        }
+        match result {
+            Ok(()) => {
+                self.gain = 0.0;
+                self.seek_inner_reconfigure(retry.cursor, None, None, None, Some(retry.wire))?;
+            }
+            Err(OutputError::Busy(_) | OutputError::Unavailable(_)) => {
+                retry.next_try = Instant::now() + Duration::from_millis(250);
+                self.replug = Some(retry);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(self.current)
+    }
+
+    pub fn poll_with_pcm_boundaries(
+        &mut self,
+        mut allow_tail: impl FnMut(u64, OutgoingPcmTail) -> bool,
+        mut allow_pcm: impl FnMut(PcmBoundaryKind) -> bool,
     ) -> Result<PlaybackPosition, PlaybackError> {
         let epoch = self.current.epoch;
-        let mut result = self.poll_inner(&mut |tail| allow(epoch, tail));
+        let retrying = self.replug.is_some();
+        let mut result = if retrying {
+            self.retry_same_output()
+        } else {
+            self.poll_inner(&mut |tail| allow_tail(epoch, tail), &mut allow_pcm)
+        };
         if result.is_err()
             && self.can_rebuild_ordinary_pcm()
             && self.paused_at.is_none()
@@ -2532,7 +2889,36 @@ impl Playback {
             let absolute = self.current.absolute_frames;
             self.gain = 0.0;
             result = self.seek_inner(absolute, None, None).map(|()| self.current);
-        } else if result.is_ok() {
+        } else if !retrying
+            && self.output_recovery.is_some()
+            && self.can_rebuild_ordinary_pcm()
+            && self.current.status == PlaybackStatus::Playing
+            && matches!(
+                &result,
+                Err(PlaybackError::Output(OutputError::Unavailable(_)))
+            )
+        {
+            // No alternate was admitted. Keep the exact selected route and
+            // audible cursor while giving a briefly disconnected DAC time
+            // to reappear. Raw/exact paths are never redirected.
+            if let (Some(wire), Err(PlaybackError::Output(fault))) =
+                (self.negotiated_format(), &result)
+            {
+                let original = fault.clone();
+                if self.output.stop().is_ok() {
+                    let now = Instant::now();
+                    self.replug = Some(Replug {
+                        cursor: self.current.absolute_frames,
+                        wire,
+                        deadline: now + Duration::from_secs(4),
+                        next_try: now + Duration::from_millis(250),
+                        original,
+                    });
+                    self.current.status = PlaybackStatus::Buffering;
+                    result = Ok(self.current);
+                }
+            }
+        } else if result.is_ok() && !retrying {
             result = self.service_alsa_resampling().map(|()| self.current);
         }
         if result.is_err() {
@@ -2546,6 +2932,7 @@ impl Playback {
     fn poll_inner(
         &mut self,
         allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
+        allow_pcm: &mut impl FnMut(PcmBoundaryKind) -> bool,
     ) -> Result<PlaybackPosition, PlaybackError> {
         if let Some(error) = self.output.poll_error() {
             return Err(error.into());
@@ -2565,6 +2952,7 @@ impl Playback {
             self.requested_gain,
             &self.effects,
             allow_tail,
+            allow_pcm,
         )?;
         if session.render.is_some()
             && (session.finalized
@@ -2589,20 +2977,49 @@ impl Playback {
         } else {
             session.source_position(heard).0
         };
-        let &(_, last) = session
-            .segments
-            .last()
-            .ok_or_else(|| invalid("empty playback plan"))?;
-        let absolute = last
-            .end
-            .map_or(absolute, |end| end.min(absolute))
-            .max(self.current.absolute_frames);
-        let &(entry, range) = session
-            .segments
-            .iter()
-            .rev()
-            .find(|(_, range)| range.start <= absolute)
-            .ok_or_else(|| invalid("invalid playback coordinate"))?;
+        let repeat = session
+            .repeat_pcm
+            .as_ref()
+            .and_then(|pcm| pcm.audible(heard));
+        let repeat_crossed = repeat.is_some_and(|(_, wraps)| wraps > session.repeat_wrap_count);
+        if let Some((_, wraps)) = repeat {
+            session.repeat_wrap_count = session.repeat_wrap_count.max(wraps);
+        }
+        if let Some(exit) = session
+            .repeat_pcm
+            .as_ref()
+            .and_then(|pcm| pcm.exit)
+            .filter(|exit| heard >= *exit)
+        {
+            if let Some(pcm) = session.repeat_pcm.take() {
+                session.baseline = pcm.end;
+                session.pcm_media_base = exit;
+            }
+        }
+        let previous = session
+            .crossfade_clock
+            .as_ref()
+            .filter(|clock| heard < clock.at && !stats.complete);
+        if session.crossfade_clock.is_some() && previous.is_none() {
+            session.crossfade_started = Some(session.segments[0].0);
+            self.audible_crossfade = session.crossfade_started;
+        }
+        let &(entry, range) = &if let Some(clock) = previous {
+            (clock.previous_entry, clock.previous_range)
+        } else {
+            *session
+                .segments
+                .iter()
+                .rev()
+                .find(|(_, range)| range.start <= absolute)
+                .ok_or_else(|| invalid("invalid playback coordinate"))?
+        };
+        let absolute = range.end.map_or(absolute, |end| absolute.min(end));
+        let absolute = if self.current.entry == Some(entry) && !repeat_crossed {
+            absolute.max(self.current.absolute_frames)
+        } else {
+            absolute
+        };
         self.current.entry = Some(entry);
         self.current.absolute_frames = absolute;
         self.current.position_frames = absolute.saturating_sub(range.start);
@@ -2629,6 +3046,7 @@ impl Playback {
     }
 
     pub fn pause(&mut self) -> Result<(), PlaybackError> {
+        self.replug = None;
         let Some(session) = &mut self.session else {
             return Ok(());
         };
@@ -2677,6 +3095,7 @@ impl Playback {
     }
 
     pub fn seek(&mut self, absolute: u64) -> Result<(), PlaybackError> {
+        self.replug = None;
         self.seek_inner(absolute, None, None)
     }
 
@@ -2686,7 +3105,7 @@ impl Playback {
         resume_pregap: Option<AuthoredPregap>,
         resume_tail: Option<TailCheckpoint>,
     ) -> Result<(), PlaybackError> {
-        self.seek_inner_reconfigure(absolute, resume_pregap, resume_tail, None)
+        self.seek_inner_reconfigure(absolute, resume_pregap, resume_tail, None, None)
     }
 
     fn seek_inner_reconfigure(
@@ -2695,6 +3114,7 @@ impl Playback {
         resume_pregap: Option<AuthoredPregap>,
         resume_tail: Option<TailCheckpoint>,
         rollback: Option<(crate::OutputRecoveryControl, bool)>,
+        preopened: Option<WireFormat>,
     ) -> Result<(), PlaybackError> {
         let Some(old) = self.session.take() else {
             return Err(invalid("no track loaded"));
@@ -2712,9 +3132,11 @@ impl Playback {
             self.session = Some(old);
             return Err(invalid("seek outside playback plan"));
         };
-        if let Err(error) = self.output.stop() {
-            self.session = Some(old);
-            return Err(error.into());
+        if preopened.is_none() {
+            if let Err(error) = self.output.stop() {
+                self.session = Some(old);
+                return Err(error.into());
+            }
         }
         let mut decoder = old.decoder;
         let was_paused = self.paused_at.take();
@@ -2722,10 +3144,13 @@ impl Playback {
         self.current.status = PlaybackStatus::Stopped;
         self.drained_outgoing_tail_epoch = None;
         self.drained_crossfade = None;
+        self.audible_crossfade = None;
         if resume_tail.is_none() || decoder.position() != absolute {
             decoder.seek(absolute)?;
         }
-        let reopened = if old.pin_pcm_wire || rollback.is_some() {
+        let reopened = if let Some(wire) = preopened {
+            Ok(wire)
+        } else if old.pin_pcm_wire || rollback.is_some() {
             if decoder.format() != old.source {
                 return Err(invalid("the PCM decoder format changed during seek"));
             }
@@ -2816,10 +3241,12 @@ impl Playback {
     }
 
     pub fn stop(&mut self) -> Result<(), PlaybackError> {
+        self.replug = None;
         let epoch = self.current.epoch.wrapping_add(1);
         self.session = None;
         self.drained_outgoing_tail_epoch = None;
         self.drained_crossfade = None;
+        self.audible_crossfade = None;
         self.last_output_failure = OutputDiagnostics::default();
         if let Some(control) = &self.output_recovery {
             control.clear_retry();
@@ -3506,6 +3933,61 @@ impl Playback {
 
     /// Register settings before the first poll for every entry in a play
     /// plan. Changes do not rewrite PCM already queued to the sink.
+    /// Apply a saved track/album/order policy to subsequent PCM producer
+    /// blocks, never reopening or clearing buffered audio. When no limiter is
+    /// actually prepared, selecting it retains peak-based clipping protection.
+    pub fn set_live_replaygain(
+        &mut self,
+        epoch: u64,
+        entry: EntryId,
+        settings: Option<ReplayGain>,
+        tags: &TagMap,
+        protection: ReplayGainProtection,
+    ) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if self.current.epoch != epoch
+            || self.current.entry != Some(entry)
+            || self.effects.bit_perfect
+            || session.wire.is_passthrough()
+            || session.finalized
+            || session.segments[session.active_segment].0 != entry
+        {
+            return false;
+        }
+        let limiter =
+            protection == ReplayGainProtection::Limiter && session.full_has(PcmStageKind::Limiter);
+        let adjustment = settings
+            .map(|mut settings| {
+                if limiter {
+                    settings.processing = match settings.processing {
+                        ddb_dsp::ReplayGainProcessing::GainAndPreventClipping => {
+                            ddb_dsp::ReplayGainProcessing::Gain
+                        }
+                        ddb_dsp::ReplayGainProcessing::PreventClipping => {
+                            return ReplayGainAdjustment::default()
+                        }
+                        other => other,
+                    };
+                }
+                settings.resolve(tags)
+            })
+            .unwrap_or_default();
+        if adjustment.is_identity() {
+            self.effects.replaygain.remove(&entry);
+        } else {
+            self.effects.replaygain.insert(entry, adjustment);
+        }
+        if session
+            .incoming_replaygain
+            .is_some_and(|(id, _)| id == entry)
+        {
+            session.incoming_replaygain = None;
+        }
+        true
+    }
+
     pub fn set_replaygain(&mut self, entry: EntryId, settings: ReplayGain, tags: &TagMap) {
         let adjustment = settings.resolve(tags);
         if adjustment.is_identity() {
@@ -3793,6 +4275,103 @@ mod tests {
             }
             None
         }
+    }
+
+    fn trace_f32(trace: &Trace) -> Vec<f32> {
+        trace
+            .wire
+            .chunks_exact(4)
+            .map(|sample| f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn repeat_ab_queues_exact_half_open_pcm_without_reopening() -> Result<(), PlaybackError> {
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let mut audio = Playback::new(
+            Box::new(Harness {
+                trace: trace.clone(),
+                ..Harness::default()
+            }),
+            PlaybackOptions::default(),
+        );
+        let samples: Vec<f32> = (0..256).map(|n| n as f32 / 256.0).collect();
+        let decoder = || FloatPcm {
+            rate: 8_000,
+            channels: 1,
+            samples: samples.clone(),
+            at: 0,
+        };
+        audio.play(EntryId(81), Box::new(decoder()), TrackRange::default())?;
+        let before = trace.lock().unwrap().stops;
+        assert!(audio.arm_pcm_repeat_ab(&mut decoder(), 3, 9)?);
+        for _ in 0..12 {
+            audio.poll_with_pcm_boundaries(
+                |_, _| false,
+                |marker| marker == PcmBoundaryKind::RepeatAb { start: 3, end: 9 },
+            )?;
+        }
+        assert!(audio.repeat_ab_wrap_count() > 0);
+        let observed = trace.lock().unwrap();
+        let expected = samples[..9]
+            .iter()
+            .copied()
+            .chain(samples[3..9].iter().copied().cycle());
+        assert!(trace_f32(&observed)
+            .iter()
+            .copied()
+            .zip(expected)
+            .all(|(got, want)| got == want));
+        assert!(observed.wire.len() >= 48);
+        assert_eq!((observed.opens, observed.stops), (1, before));
+        Ok(())
+    }
+
+    #[test]
+    fn compatible_crossfade_retags_with_same_open_sink() -> Result<(), PlaybackError> {
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let mut audio = Playback::new(
+            Box::new(Harness {
+                trace: trace.clone(),
+                ..Harness::default()
+            }),
+            PlaybackOptions::default(),
+        );
+        audio.configure_pcm_dsp_chain(PcmDspChain::new_full(vec![PcmStageSpec::Crossfade {
+            duration_ms: 10,
+            curve: CrossfadeCurve::Linear,
+        }])?)?;
+        let decoder = |value| FloatPcm {
+            rate: 8_000,
+            channels: 1,
+            samples: vec![value; 640],
+            at: 0,
+        };
+        audio.play(EntryId(82), Box::new(decoder(0.25)), TrackRange::default())?;
+        let before = trace.lock().unwrap().stops;
+        assert!(audio.arm_pcm_crossfade_continuation(
+            EntryId(83),
+            Box::new(decoder(-0.25)),
+            TrackRange::default(),
+            ReplayGainAdjustment::default()
+        )?);
+        for _ in 0..110 {
+            audio.poll_with_pcm_boundaries(
+                |_, _| false,
+                |marker| marker == PcmBoundaryKind::Crossfade { next: EntryId(83) },
+            )?;
+            if audio.pcm_crossfade_started() == Some(EntryId(83)) {
+                break;
+            }
+        }
+        assert_eq!(audio.pcm_crossfade_started(), Some(EntryId(83)));
+        let observed = trace.lock().unwrap();
+        assert_eq!((observed.opens, observed.stops), (1, before));
+        let samples = trace_f32(&observed);
+        assert_eq!(samples[560], 0.25);
+        assert_eq!(samples[639], -0.25);
+        assert!(samples[600].abs() < 0.01);
+        Ok(())
     }
 
     fn wait_eof(playback: &mut Playback) -> Vec<EntryId> {
