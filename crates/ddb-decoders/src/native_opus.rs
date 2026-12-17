@@ -25,6 +25,14 @@ fn matroska_frame(ticks: u64, clock: TimeBase) -> Option<u64> {
     u64::try_from((samples + grid / 2) / grid * 120).ok()
 }
 
+pub(super) struct OpenOptions {
+    pub matroska: bool,
+    pub matroska_padding: Vec<(u64, i32)>,
+    pub seekable: bool,
+    pub verified_total: Option<u64>,
+    pub seek_bytes: Option<Arc<AtomicUsize>>,
+}
+
 pub(super) struct OpusPcm {
     reader: Option<Box<dyn FormatReader>>,
     track: u32,
@@ -55,12 +63,15 @@ impl OpusPcm {
         mut reader: Box<dyn FormatReader>,
         track: u32,
         params: CodecParameters,
-        matroska: bool,
-        matroska_padding: Vec<(u64, i32)>,
-        seekable: bool,
-        verified_total: Option<u64>,
-        seek_bytes: Option<Arc<AtomicUsize>>,
+        options: OpenOptions,
     ) -> io::Result<Self> {
+        let OpenOptions {
+            matroska,
+            matroska_padding,
+            seekable,
+            verified_total,
+            seek_bytes,
+        } = options;
         let invalid = || err(ErrorKind::InvalidData, "invalid Opus identification packet");
         let header = params
             .extra_data

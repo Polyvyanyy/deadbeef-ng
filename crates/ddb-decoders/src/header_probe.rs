@@ -138,10 +138,10 @@ fn mp4(r: &mut dyn Media, len: u64, stream: Option<u32>) -> io::Result<Option<Pc
     let Some(movie) = mp4_trim::children(r, 0, len)?.into_iter().find(|a| &a.id == b"moov") else { return Ok(None); };
     if movie.end - movie.begin > 16 * 1024 * 1024 { return Ok(None); }
     let trims = mp4_trim::inspect(r).unwrap_or_default();
-    let mut ordinal = 0u32;
-    for track in mp4_trim::children(r, movie.begin, movie.end)?.into_iter().filter(|a| &a.id == b"trak") {
-        let id = ordinal;
-        ordinal += 1;
+    for (ordinal, track) in mp4_trim::children(r, movie.begin, movie.end)?
+        .into_iter().filter(|a| &a.id == b"trak").enumerate()
+    {
+        let id = ordinal as u32; // the atom reader bounds this list to 65,536 entries
         if stream.is_some_and(|wanted| wanted != id) { continue; }
         let Some(mdia) = find(r, track, b"mdia")? else { continue; };
         let Some(hdlr) = find(r, mdia, b"hdlr")? else { continue; };
