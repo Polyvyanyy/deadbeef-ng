@@ -3,6 +3,11 @@
 pub mod front_cover_write;
 #[path = "incoming_playlist.rs"]
 mod incoming_playlist;
+#[path = "transport_receipts.rs"]
+mod transport_receipts;
+pub use transport_receipts::{
+    LiveRouteIntent, PlaybackBoundaryCommit, PlaybackBoundaryKind, PlaybackBoundaryReceipt,
+};
 #[path = "playlist_organization.rs"]
 mod playlist_organization;
 use playlist_organization::date_order;
@@ -597,6 +602,8 @@ struct State {
     started_follow: Option<StartedPlaybackFollow>,
     playhead: Playhead,
     transport_revision: u64,
+    route_revision: u64,
+    boundary_revision: u64,
     statistics: Statistics,
     failed_http_attempts: u8,
     // Last accepted (generation, relative position) within this epoch.
@@ -660,6 +667,8 @@ impl State {
             started_follow: None,
             latest_seek: None,
             transport_revision: 0,
+            route_revision: 0,
+            boundary_revision: 0,
             statistics: Statistics::default(),
             failed_http_attempts: 0,
             playhead: Playhead {
@@ -1064,6 +1073,7 @@ impl State {
         relocates_media: bool,
     ) {
         self.note_view_intent();
+        self.invalidate_boundary();
         let before: BTreeMap<_, _> = before.into_iter().collect();
         let after = before
             .keys()
@@ -1113,6 +1123,7 @@ impl State {
             return Ok(());
         };
         self.note_view_intent();
+        self.invalidate_boundary();
         let changes = if redo {
             &transaction.after
         } else {
@@ -2182,6 +2193,23 @@ impl State {
     fn apply(&mut self, command: Command) -> io::Result<bool> {
         if matches!(
             command,
+            Command::SetLoop(_)
+                | Command::SetShuffle(_)
+                | Command::EditPlaybackQueue { .. }
+                | Command::SetStopAfter(_)
+                | Command::SetStopAfterAdvance(_)
+                | Command::SetPlaybackFollowsCursor(_)
+                | Command::SetRepeatA { .. }
+                | Command::SetRepeatB { .. }
+                | Command::ClearRepeatAB { .. }
+                | Command::StartSleepTimer(_)
+                | Command::CancelSleepTimer
+        ) {
+            self.invalidate_boundary();
+        }
+
+        if matches!(
+            command,
             Command::Play
                 | Command::Toggle
                 | Command::Pause
@@ -2913,10 +2941,12 @@ impl Player {
         if !all_queue_entries_exist(entries, visible) {
             return Err(bad("unknown queue entry"));
         }
-        if !entries.is_empty() {
-            state.prune_expired_queue_rows();
+        if entries.is_empty() {
+            return Ok(());
         }
+        state.prune_expired_queue_rows();
         state.queue.extend(entries.iter().copied());
+        state.invalidate_boundary();
         state.changed();
         Ok(())
     }
@@ -2929,6 +2959,7 @@ impl Player {
         let raw = state.with_live_queue(|queue| queue.indices.get(position).copied());
         let changed = raw.and_then(|index| state.queue.remove(index)).is_some();
         if changed {
+            state.invalidate_boundary();
             state.changed();
         }
         changed
@@ -2939,6 +2970,7 @@ impl Player {
         let mut state = self.lock();
         if !state.closed && state.stop_after != mode {
             state.stop_after = mode;
+            state.invalidate_boundary();
             state.changed();
         }
     }
@@ -2949,6 +2981,7 @@ impl Player {
         let mut state = self.lock();
         if !state.closed && state.stop_after_policy != policy {
             state.stop_after_policy = policy;
+            state.invalidate_boundary();
             state.changed();
         }
     }
@@ -2958,6 +2991,7 @@ impl Player {
         if state.closed || state.all_tabs == enabled {
             return;
         }
+        state.invalidate_boundary();
         state.all_tabs = enabled;
         state.order.clear();
         state.changed();
@@ -4352,9 +4386,14 @@ impl Control for Player {
             }
         };
         if changed != 0 {
+            state.invalidate_boundary();
             state.changed();
         }
         Ok(changed)
+    }
+
+    fn is_playlist_locked(&self, tab: PlaylistId) -> Option<bool> {
+        self.playlist_locked(tab)
     }
 
     fn rename_playlist_matching(

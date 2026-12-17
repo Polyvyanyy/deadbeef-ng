@@ -43,7 +43,10 @@ mod release_controls;
 pub use release_controls::*;
 mod batch_two;
 pub use batch_two::*;
-pub use player::{ScreenLockPause, TrackStatisticsIndex};
+pub use player::{
+    LiveRouteIntent, PlaybackBoundaryCommit, PlaybackBoundaryKind, PlaybackBoundaryReceipt,
+    ScreenLockPause, TrackStatisticsIndex,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Playhead {
@@ -581,6 +584,10 @@ pub trait Control: Send + Sync {
     /// Rename exactly this writable playlist revision, even when inactive.
     /// The title is trimmed, nonempty, control-free, and at most 256 UTF-8
     /// bytes. A matching no-op does not make an Undo entry or publish a change.
+    fn is_playlist_locked(&self, _tab: PlaylistId) -> Option<bool> {
+        None
+    }
+
     fn rename_playlist_matching(
         &self,
         _tab: PlaylistId,
