@@ -1,8 +1,9 @@
 use crate::files::{
-    ask, FileControl, FileReply, FileRequest, LegacyConfigSource, MigrationInputs, MigrationPreview,
+    ask, BatchThreeReply, BatchThreeRequest, FileControl, FileReply, FileRequest,
+    LegacyConfigSource, MigrationInputs, MigrationPreview, ReleaseReply, ReleaseRequest,
 };
 use crate::window_title::{Runtime, WindowTitleMode};
-use ddb_core::migration::PreferenceField;
+use ddb_core::migration::{MigrationExtra, PreferenceField};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -39,6 +40,8 @@ struct Wizard {
     preferences: RefCell<Vec<(PreferenceField, gtk::CheckButton)>>,
     reviewed_titles: RefCell<Vec<(WindowTitleMode, gtk::CheckButton)>>,
     titles_applied: Cell<bool>,
+    extra_buttons: RefCell<Vec<(MigrationExtra, gtk::Button)>>,
+    extras_applied: RefCell<Vec<MigrationExtra>>,
 }
 
 fn note(label: &str) -> gtk::Label {
@@ -59,6 +62,15 @@ fn preference(field: PreferenceField) -> &'static str {
         StopAfterQueueOnce => "Reset Stop After Queue after it is used",
         StopAfterAlbumOnce => "Reset Stop After Album after it is used",
         DesktopNotifications => "Desktop notifications",
+    }
+}
+
+fn extra_name(extra: MigrationExtra) -> &'static str {
+    match extra {
+        MigrationExtra::PlaylistColumns => "playlist columns",
+        MigrationExtra::PlaylistGrouping => "playlist grouping",
+        MigrationExtra::EqualizerPreset => "SuperEQ preset",
+        MigrationExtra::PlaybackModes => "shuffle and repeat modes",
     }
 }
 
@@ -102,6 +114,9 @@ impl Wizard {
                     || inputs.equalizer_preset.is_some()),
         );
         let previewed = !busy && self.ticket.get().is_some();
+        for (extra, button) in self.extra_buttons.borrow().iter() {
+            button.set_sensitive(previewed && !self.extras_applied.borrow().contains(extra));
+        }
         self.import.set_sensitive(
             previewed
                 && self
@@ -130,6 +145,8 @@ impl Wizard {
         self.playlists.borrow_mut().clear();
         self.preferences.borrow_mut().clear();
         self.reviewed_titles.borrow_mut().clear();
+        self.extra_buttons.borrow_mut().clear();
+        self.extras_applied.borrow_mut().clear();
         self.titles_applied.set(false);
         self.report_titles("");
         while let Some(child) = self.details.first_child() {
@@ -340,13 +357,32 @@ impl Wizard {
             disclosure.set_child(Some(&list));
             self.details.append(&disclosure);
         }
+        if !preview.applicable_extras.is_empty() {
+            self.details.append(&note("Other reviewed settings (applied individually)"));
+            for extra in preview.applicable_extras {
+                let button = gtk::Button::with_label(&format!("Apply {}", extra_name(extra)));
+                button.set_halign(gtk::Align::Start);
+                let weak = Rc::downgrade(self);
+                button.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        if let Some(ticket) = this.ticket.get() {
+                            this.request(FileRequest::Release(ReleaseRequest::BatchThree(
+                                BatchThreeRequest::MigrationApplyExtra { ticket, extra },
+                            )));
+                        }
+                    }
+                });
+                self.details.append(&button);
+                self.extra_buttons.borrow_mut().push((extra, button));
+            }
+        }
         if !preview.review_only.is_empty() {
             let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
             for item in preview.review_only {
                 list.append(&note(&item));
             }
             let disclosure = gtk::Expander::new(Some(
-                "Review only: columns, grouping, EQ, and playback modes",
+                "Source details and settings that could not be applied",
             ));
             disclosure.set_child(Some(&list));
             self.details.append(&disclosure);
@@ -363,6 +399,12 @@ impl Wizard {
         }
         self.buttons();
         let applying_titles = matches!(request, FileRequest::MigrationApplyWindowTitles { .. });
+        let applying_extra = match &request {
+            FileRequest::Release(ReleaseRequest::BatchThree(
+                BatchThreeRequest::MigrationApplyExtra { extra, .. },
+            )) => Some(*extra),
+            _ => None,
+        };
         if applying_titles {
             self.report_titles("Saving the checked window titles…");
         } else {
@@ -397,6 +439,19 @@ impl Wizard {
                         this.report_titles(&format!(
                             "Saved: {names}. Effective now; no restart needed."
                         ));
+                    }
+                }
+                Ok(FileReply::Release(ReleaseReply::BatchThree(BatchThreeReply::Done)))
+                    if applying_extra.is_some() =>
+                {
+                    if let Some(extra) = applying_extra {
+                        this.extras_applied.borrow_mut().push(extra);
+                        let when = if extra == MigrationExtra::PlaybackModes {
+                            "Effective now."
+                        } else {
+                            "Takes effect when the player restarts."
+                        };
+                        this.report.set_label(&format!("Saved {}. {when}", extra_name(extra)));
                     }
                 }
                 Err(error) if applying_titles => this.report_titles(&error),
@@ -435,7 +490,7 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>, titles:
     let profile = gtk::Button::with_label("Profile Folder…");
     let config = gtk::Button::with_label("Config File…");
     let playlists = gtk::Button::with_label("Add DBPL Files…");
-    let equalizer = gtk::Button::with_label("EQ Preset for Review…");
+    let equalizer = gtk::Button::with_label("Choose EQ Preset…");
     let reset = gtk::Button::with_label("Clear Files");
     for row in [
         vec![&profile, &config, &reset],
@@ -516,6 +571,8 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>, titles:
         preferences: RefCell::default(),
         reviewed_titles: RefCell::default(),
         titles_applied: Cell::default(),
+        extra_buttons: RefCell::default(),
+        extras_applied: RefCell::default(),
     });
     for (button, mode) in [
         (&profile, Pick::Profile),

@@ -1595,6 +1595,7 @@ pub struct MigrationPreview {
     pub window_titles: Vec<MigrationWindowTitle>,
     pub warnings: Vec<String>,
     pub review_only: Vec<String>,
+    pub applicable_extras: Vec<ddb_core::migration::MigrationExtra>,
 }
 
 pub trait FileControl: Send + Sync {

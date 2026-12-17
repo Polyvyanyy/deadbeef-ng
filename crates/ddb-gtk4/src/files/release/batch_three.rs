@@ -7,6 +7,10 @@ use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum BatchThreeRequest {
+    MigrationApplyExtra {
+        ticket: u64,
+        extra: ddb_core::migration::MigrationExtra,
+    },
     ResolveAlbumArtwork {
         target: TrackActionTarget,
     },

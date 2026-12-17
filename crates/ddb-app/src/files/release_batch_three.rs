@@ -15,6 +15,17 @@ impl GtkFiles {
         request: BatchThreeRequest,
     ) -> io::Result<BatchThreeReply> {
         match request {
+            BatchThreeRequest::MigrationApplyExtra { ticket, extra } => {
+                let wizard = self.migration.as_ref()
+                    .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
+                wizard.apply_reviewed_extra(
+                    &self.player,
+                    ticket,
+                    extra,
+                    self.active_layout.as_deref(),
+                )?;
+                Ok(BatchThreeReply::Done)
+            }
             BatchThreeRequest::ResolveAlbumArtwork { target } => {
                 #[cfg(target_os = "linux")]
                 {
