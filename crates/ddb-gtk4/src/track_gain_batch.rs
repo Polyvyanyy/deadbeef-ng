@@ -49,6 +49,24 @@ impl Actions {
         })
     }
 
+    pub(crate) fn open_release(
+        &self,
+        target: Result<TrackGainBatchTarget, String>,
+        mode: crate::files::ReplayGainScanMode,
+    ) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let service = self.service.clone();
+        let window = window.upcast::<gtk::Window>();
+        glib::spawn_future_local(async move {
+            match target {
+                Ok(target) => crate::release_ui::replay_gain(window, service, target, mode).await,
+                Err(error) => crate::release_ui::report(&window, "ReplayGain", error).await,
+            }
+        });
+    }
+
     pub(crate) fn has_legacy(&self) -> bool {
         self.service.can_edit_legacy_replaygain()
     }

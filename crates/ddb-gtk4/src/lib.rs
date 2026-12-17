@@ -28,6 +28,7 @@ pub mod layout;
 mod library;
 mod live_visual;
 mod migration;
+mod modal;
 pub mod model;
 mod notification_preferences;
 mod pcm_precision_preferences;
@@ -38,6 +39,8 @@ mod playlist_clipboard;
 mod playlist_edit;
 mod plugins;
 mod preferences;
+mod release_rack;
+mod release_ui;
 mod relocate;
 mod runtime_notice;
 mod signal_path;
@@ -256,6 +259,10 @@ pub fn run_with_session_notice(
         status_bar.append(&status);
         status_bar.append(&gtk::Label::new(Some("|")));
         status_bar.append(&totals);
+        let playback_flags = gtk::Label::new(None);
+        playback_flags.add_css_class("accent");
+        playback_flags.set_visible(false);
+        status_bar.append(&playback_flags);
         let signal_path = signal_path::SignalPathView::new(&window);
         status_bar.append(&signal_path.button);
         status_bar.append(&notice);
@@ -360,6 +367,11 @@ pub fn run_with_session_notice(
             let text = chrome::playback_status(&state.playhead);
             if status.label() != text {
                 status.set_label(&text);
+            }
+            let flags = chrome::playback_flags(&state);
+            playback_flags.set_visible(!flags.is_empty());
+            if playback_flags.text() != flags {
+                playback_flags.set_text(&flags);
             }
             signal_path.update(signal_path::Readout::from_snapshot(&state));
             chrome::reflect_modes(&window, &state);

@@ -1219,6 +1219,26 @@ pub(crate) fn install(
     if !service.can_convert() {
         return;
     }
+    let selected = Rc::new(selected);
+    let classic_selected = selected.clone();
+    let classic_window = owner.downgrade();
+    let classic_service = service.clone();
+    let classic_notice = notice.downgrade();
+    chrome::action(owner, "convert-wav-classic", move || {
+        let Some(owner) = classic_window.upgrade() else {
+            return;
+        };
+        match classic_selected() {
+            Ok(entries) => {
+                open_dialog(&owner, classic_service.clone(), entries);
+            }
+            Err(message) => {
+                if let Some(notice) = classic_notice.upgrade() {
+                    notice.set_text(&message);
+                }
+            }
+        }
+    });
     let window = owner.downgrade();
     let active = RefCell::new(None::<glib::WeakRef<gtk::Window>>);
     let notice = notice.downgrade();
@@ -1245,7 +1265,7 @@ pub(crate) fn install(
             return;
         }
         active.replace(Some(
-            open_dialog(&owner, service.clone(), entries).downgrade(),
+            crate::release_ui::converter(&owner, service.clone(), entries).downgrade(),
         ));
     });
     let by_marks = open.clone();

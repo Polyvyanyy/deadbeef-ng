@@ -1,0 +1,637 @@
+//! The ordered PCM DSP rack is edited as a versioned draft.
+use crate::{
+    equalizer::Launcher,
+    files::{ask, FileControl, FileReply, FileRequest, ReleaseReply, ReleaseRequest},
+    modal::Modal,
+    release_ui::{report, request, selected_label},
+};
+use ddb_plugin_api::{CrossfadeCurve, PcmRackDither, PcmRackPreferences, PcmRackStage as Stage};
+use gtk::{glib, prelude::*};
+use std::{path::PathBuf, sync::Arc};
+
+const STAGES: [&str; 10] = [
+    "SuperEQ",
+    "Parametric EQ / AutoEq",
+    "BS2B Crossfeed",
+    "FIR Convolver",
+    "Limiter",
+    "Mono / Channel Remap",
+    "SoundTouch Tempo / Pitch / Rate",
+    "Resampler",
+    "Dither",
+    "Crossfade",
+];
+
+fn slot(stage: &Stage) -> usize {
+    match stage {
+        Stage::GraphicEq => 0,
+        Stage::ParametricEq => 1,
+        Stage::Bs2b { .. } => 2,
+        Stage::Fir { .. } => 3,
+        Stage::Limiter { .. } => 4,
+        Stage::ChannelMatrix { .. } => 5,
+        Stage::Tempo { .. } => 6,
+        Stage::Resampler { .. } => 7,
+        Stage::Dither(_) => 8,
+        Stage::Crossfade { .. } => 9,
+    }
+}
+
+fn default_stage(slot: usize) -> Stage {
+    match slot {
+        0 => Stage::GraphicEq,
+        1 => Stage::ParametricEq,
+        2 => Stage::Bs2b {
+            cutoff_hz: 700.0,
+            feed_db: 4.5,
+        },
+        3 => Stage::Fir {
+            impulse_wav: PathBuf::new(),
+            wet: 1.0,
+        },
+        4 => Stage::Limiter {
+            threshold_dbfs: -1.0,
+            release_ms: 100.0,
+        },
+        5 => Stage::ChannelMatrix {
+            input_channels: 2,
+            output_channels: 1,
+            coefficients: vec![0.5, 0.5],
+        },
+        6 => Stage::Tempo {
+            tempo_percent: 100.0,
+            pitch_semitones: 0.0,
+            rate_percent: 100.0,
+        },
+        7 => Stage::Resampler { rate_hz: 48_000 },
+        8 => Stage::Dither(PcmRackDither::Tpdf),
+        _ => Stage::Crossfade {
+            duration_ms: 3000,
+            curve: CrossfadeCurve::EqualPower,
+        },
+    }
+}
+
+fn descriptor(stage: &Stage) -> String {
+    match stage {
+        Stage::GraphicEq | Stage::ParametricEq => String::new(),
+        Stage::Bs2b { cutoff_hz, feed_db } => format!("{cutoff_hz:.0} Hz / {feed_db:.1} dB"),
+        Stage::Fir { impulse_wav, wet } => {
+            format!("{} / {:.0}% wet", impulse_wav.display(), wet * 100.0)
+        }
+        Stage::Limiter {
+            threshold_dbfs,
+            release_ms,
+        } => format!("{threshold_dbfs:.1} dBFS / {release_ms:.0} ms release"),
+        Stage::ChannelMatrix {
+            input_channels,
+            output_channels,
+            ..
+        } => format!("{input_channels} → {output_channels} channels"),
+        Stage::Tempo {
+            tempo_percent,
+            pitch_semitones,
+            rate_percent,
+        } => format!(
+            "tempo {tempo_percent:.0}%, pitch {pitch_semitones:+.1}, rate {rate_percent:.0}%"
+        ),
+        Stage::Resampler { rate_hz } => format!("{rate_hz} Hz"),
+        Stage::Dither(mode) => if *mode == PcmRackDither::Tpdf {
+            "TPDF"
+        } else {
+            "Noise-shaped"
+        }
+        .to_owned(),
+        Stage::Crossfade { duration_ms, curve } => format!(
+            "{:.1} s / {}",
+            *duration_ms as f64 / 1000.0,
+            if *curve == CrossfadeCurve::Linear {
+                "linear"
+            } else {
+                "equal power"
+            }
+        ),
+    }
+}
+
+fn spin(
+    area: &gtk::Box,
+    label: &str,
+    value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> gtk::SpinButton {
+    let field = gtk::SpinButton::with_range(min, max, step);
+    field.set_value(value);
+    field.set_hexpand(true);
+    field.update_property(&[gtk::accessible::Property::Label(label)]);
+    area.append(&selected_label(label));
+    area.append(&field);
+    field
+}
+
+fn selector(area: &gtk::Box, label: &str, options: &[&str], active: u32) -> gtk::DropDown {
+    let selection = gtk::DropDown::from_strings(options);
+    selection.set_selected(active);
+    selection.update_property(&[gtk::accessible::Property::Label(label)]);
+    area.append(&selected_label(label));
+    area.append(&selection);
+    selection
+}
+
+async fn peq(parent: &gtk::Window, service: Arc<dyn FileControl>) {
+    let result = ask(service.clone(), FileRequest::PreferencesOutputStatus).await;
+    let (backend, device) = match result {
+        Ok(FileReply::PreferencesOutputStatus(status)) => {
+            let Some(device) = status.current_device else {
+                report(
+                    parent,
+                    "Parametric EQ / AutoEq",
+                    "Select a concrete output device in Sound Preferences first.".into(),
+                )
+                .await;
+                return;
+            };
+            (status.current_backend, device)
+        }
+        Err(error) => {
+            report(parent, "Parametric EQ / AutoEq", error).await;
+            return;
+        }
+        _ => {
+            report(
+                parent,
+                "Parametric EQ / AutoEq",
+                "The output device could not be identified.".into(),
+            )
+            .await;
+            return;
+        }
+    };
+    match ask(
+        service.clone(),
+        FileRequest::DeviceProfileLoad {
+            backend,
+            device: device.clone(),
+        },
+    )
+    .await
+    {
+        Ok(FileReply::DeviceProfile {
+            profile,
+            dop_confirmed,
+            exists,
+        }) => {
+            crate::device_profile::dialog(
+                parent,
+                service,
+                (backend, device),
+                profile,
+                dop_confirmed,
+                exists,
+                || {},
+            )
+            .present();
+        }
+        Err(error) => report(parent, "Parametric EQ / AutoEq", error).await,
+        _ => {
+            report(
+                parent,
+                "Parametric EQ / AutoEq",
+                "The output device profile was not returned.".into(),
+            )
+            .await
+        }
+    }
+}
+
+fn decorate(area: &gtk::Box) {
+    area.set_spacing(8);
+    area.set_margin_start(12);
+    area.set_margin_end(12);
+    area.set_margin_top(12);
+    area.set_margin_bottom(12);
+}
+
+async fn edit(parent: &gtk::Window, stage: Stage) -> Option<Stage> {
+    if matches!(stage, Stage::GraphicEq | Stage::ParametricEq) {
+        return Some(stage);
+    }
+    let dialog = Modal::new(parent, STAGES[slot(&stage)], 440, 260);
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Use Settings", gtk::ResponseType::Accept);
+    let area = dialog.content_area();
+    decorate(&area);
+    let error = selected_label("");
+    let collect: Box<dyn Fn() -> Result<Stage, &'static str>> = match stage {
+        Stage::Bs2b { cutoff_hz, feed_db } => {
+            let preset = selector(&area, "Preset", &["Custom", "Default", "CMoy", "Jmeier"], 0);
+            let cutoff = spin(&area, "Cutoff (Hz)", cutoff_hz.into(), 300.0, 2000.0, 1.0);
+            let feed = spin(&area, "Feed (dB)", feed_db.into(), 1.0, 15.0, 0.1);
+            let (c, f) = (cutoff.clone(), feed.clone());
+            preset.connect_selected_notify(move |preset| {
+                if let Some((hz, db)) = [(700.0, 4.5), (700.0, 6.0), (650.0, 9.5)]
+                    .get(preset.selected().wrapping_sub(1) as usize)
+                {
+                    c.set_value(*hz);
+                    f.set_value(*db);
+                }
+            });
+            Box::new(move || {
+                Ok(Stage::Bs2b {
+                    cutoff_hz: cutoff.value() as f32,
+                    feed_db: feed.value() as f32,
+                })
+            })
+        }
+        Stage::Fir { impulse_wav, wet } => {
+            let path = gtk::Entry::builder()
+                .text(impulse_wav.to_string_lossy())
+                .hexpand(true)
+                .build();
+            let pick = gtk::Button::with_label("Choose WAV Impulse…");
+            area.append(&selected_label("Impulse response WAV"));
+            area.append(&path);
+            area.append(&pick);
+            let weak = dialog.window().downgrade();
+            let path_edit = path.clone();
+            pick.connect_clicked(move |_| {
+                let Some(window) = weak.upgrade() else { return };
+                let path = path_edit.clone();
+                glib::spawn_future_local(async move {
+                    let chooser = gtk::FileDialog::builder()
+                        .title("Choose WAV Impulse")
+                        .modal(true)
+                        .build();
+                    if let Ok(file) = chooser.open_future(Some(&window)).await {
+                        if let Some(file) = file.path() {
+                            path.set_text(&file.to_string_lossy());
+                        }
+                    }
+                });
+            });
+            let wet = spin(&area, "Wet mix (%)", (wet * 100.0).into(), 0.0, 100.0, 1.0);
+            Box::new(move || {
+                let impulse_wav = PathBuf::from(path.text().trim());
+                if !impulse_wav.is_absolute() {
+                    return Err("Choose a local WAV impulse response.");
+                }
+                Ok(Stage::Fir {
+                    impulse_wav,
+                    wet: wet.value() as f32 / 100.0,
+                })
+            })
+        }
+        Stage::Limiter {
+            threshold_dbfs,
+            release_ms,
+        } => {
+            let threshold = spin(
+                &area,
+                "Threshold (dBFS)",
+                threshold_dbfs.into(),
+                -60.0,
+                0.0,
+                0.1,
+            );
+            let release = spin(&area, "Release (ms)", release_ms.into(), 1.0, 2000.0, 1.0);
+            Box::new(move || {
+                Ok(Stage::Limiter {
+                    threshold_dbfs: threshold.value() as f32,
+                    release_ms: release.value() as f32,
+                })
+            })
+        }
+        Stage::ChannelMatrix {
+            input_channels,
+            output_channels,
+            coefficients,
+        } => {
+            let preset = selector(
+                &area,
+                "Preset",
+                &[
+                    "Custom",
+                    "Stereo to Mono",
+                    "Left Only",
+                    "Right Only",
+                    "Swap L/R",
+                    "Mono to Stereo",
+                    "Mute Left",
+                    "Mute Right",
+                ],
+                0,
+            );
+            let input = spin(&area, "Inputs", input_channels.into(), 1.0, 32.0, 1.0);
+            let output = spin(&area, "Outputs", output_channels.into(), 1.0, 32.0, 1.0);
+            let coefficients = gtk::Entry::builder()
+                .text(
+                    coefficients
+                        .iter()
+                        .map(f32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+                .build();
+            area.append(&selected_label(
+                "Matrix gains (space-separated; one row per output, one gain per input)",
+            ));
+            area.append(&coefficients);
+            let (i, o, c) = (input.clone(), output.clone(), coefficients.clone());
+            preset.connect_selected_notify(move |preset| {
+                let choices = [
+                    (2.0, 1.0, "0.5 0.5"),
+                    (2.0, 1.0, "1 0"),
+                    (2.0, 1.0, "0 1"),
+                    (2.0, 2.0, "0 1 1 0"),
+                    (1.0, 2.0, "1 1"),
+                    (2.0, 2.0, "0 0 0 1"),
+                    (2.0, 2.0, "1 0 0 0"),
+                ];
+                if let Some((inputs, outputs, coeffs)) =
+                    choices.get(preset.selected().wrapping_sub(1) as usize)
+                {
+                    i.set_value(*inputs);
+                    o.set_value(*outputs);
+                    c.set_text(coeffs);
+                }
+            });
+            Box::new(move || {
+                let input_channels = input.value_as_int() as u16;
+                let output_channels = output.value_as_int() as u16;
+                let coefficients = coefficients
+                    .text()
+                    .split_whitespace()
+                    .map(str::parse::<f32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "Enter a number for each matrix gain.")?;
+                if coefficients.len() != usize::from(input_channels) * usize::from(output_channels)
+                    || coefficients.iter().any(|v| !v.is_finite())
+                {
+                    return Err("Enter one finite gain per input/output pair.");
+                }
+                Ok(Stage::ChannelMatrix {
+                    input_channels,
+                    output_channels,
+                    coefficients,
+                })
+            })
+        }
+        Stage::Tempo {
+            tempo_percent,
+            pitch_semitones,
+            rate_percent,
+        } => {
+            let tempo = spin(&area, "Tempo (%)", tempo_percent.into(), 25.0, 400.0, 0.1);
+            let pitch = spin(
+                &area,
+                "Pitch (semitones)",
+                pitch_semitones.into(),
+                -24.0,
+                24.0,
+                0.1,
+            );
+            let rate = spin(&area, "Rate (%)", rate_percent.into(), 25.0, 400.0, 0.1);
+            Box::new(move || {
+                Ok(Stage::Tempo {
+                    tempo_percent: tempo.value() as f32,
+                    pitch_semitones: pitch.value() as f32,
+                    rate_percent: rate.value() as f32,
+                })
+            })
+        }
+        Stage::Resampler { rate_hz } => {
+            let rate = spin(
+                &area,
+                "Sample rate (Hz)",
+                rate_hz.into(),
+                8000.0,
+                768000.0,
+                1.0,
+            );
+            Box::new(move || {
+                Ok(Stage::Resampler {
+                    rate_hz: rate.value_as_int() as u32,
+                })
+            })
+        }
+        Stage::Dither(mode) => {
+            let mode = selector(
+                &area,
+                "Dither algorithm",
+                &["TPDF", "Noise-shaped"],
+                u32::from(mode == PcmRackDither::NoiseShaped),
+            );
+            Box::new(move || {
+                Ok(Stage::Dither(if mode.selected() == 0 {
+                    PcmRackDither::Tpdf
+                } else {
+                    PcmRackDither::NoiseShaped
+                }))
+            })
+        }
+        Stage::Crossfade { duration_ms, curve } => {
+            let length = spin(
+                &area,
+                "Duration (seconds)",
+                f64::from(duration_ms) / 1000.0,
+                0.0,
+                10.0,
+                0.1,
+            );
+            let curve = selector(
+                &area,
+                "Curve",
+                &["Equal power", "Linear"],
+                u32::from(curve == CrossfadeCurve::Linear),
+            );
+            Box::new(move || {
+                Ok(Stage::Crossfade {
+                    duration_ms: (length.value() * 1000.0).round() as u32,
+                    curve: if curve.selected() == 0 {
+                        CrossfadeCurve::EqualPower
+                    } else {
+                        CrossfadeCurve::Linear
+                    },
+                })
+            })
+        }
+        Stage::GraphicEq | Stage::ParametricEq => unreachable!(),
+    };
+    area.append(&error);
+    let result = loop {
+        if dialog.run_future().await != gtk::ResponseType::Accept {
+            break None;
+        }
+        match collect() {
+            Ok(stage) => break Some(stage),
+            Err(message) => error.set_text(message),
+        }
+    };
+    dialog.destroy();
+    result
+}
+
+pub(crate) fn launcher(
+    parent: &gtk::Window,
+    service: Arc<dyn FileControl>,
+    equalizer: Launcher,
+) -> gtk::Button {
+    let button = gtk::Button::with_label("Edit Live PCM DSP Rack…");
+    button.set_halign(gtk::Align::Start);
+    let parent = parent.downgrade();
+    button.connect_clicked(move |button| {
+        let Some(parent) = parent.upgrade() else {
+            return;
+        };
+        let service = service.clone();
+        let equalizer = equalizer.clone();
+        let button = button.clone();
+        button.set_sensitive(false);
+        glib::spawn_future_local(async move {
+            match request(service.clone(), ReleaseRequest::DspRackLoad).await {
+                Ok(ReleaseReply::DspRack(rack)) => dialog(parent, service, equalizer, rack).await,
+                Err(error) => report(&parent, "PCM DSP Rack", error).await,
+                _ => {
+                    report(
+                        &parent,
+                        "PCM DSP Rack",
+                        "The file service did not return the rack.".into(),
+                    )
+                    .await
+                }
+            }
+            button.set_sensitive(true);
+        });
+    });
+    button
+}
+
+async fn dialog(
+    parent: gtk::Window,
+    service: Arc<dyn FileControl>,
+    equalizer: Launcher,
+    mut rack: PcmRackPreferences,
+) {
+    let dialog = Modal::new(&parent, "Live PCM DSP Rack", 560, 420);
+    let owner = dialog.window();
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog.add_button("Apply Rack", gtk::ResponseType::Apply);
+    let area = dialog.content_area();
+    decorate(&area);
+    area.append(&selected_label(
+        "Stages run from top to bottom. Native DSD and DoP bypass all PCM effects.",
+    ));
+    let inventory = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&inventory)
+        .build();
+    area.append(&scroll);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    area.append(&buttons);
+    let choice = gtk::DropDown::from_strings(&STAGES);
+    buttons.append(&choice);
+    for (label, id) in [
+        ("Add", 1),
+        ("Configure", 2),
+        ("Remove", 3),
+        ("Move Up", 4),
+        ("Move Down", 5),
+    ] {
+        let button = gtk::Button::with_label(label);
+        let weak = dialog.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.response(gtk::ResponseType::Other(id));
+            }
+        });
+        buttons.append(&button);
+    }
+    let status = selected_label("");
+    area.append(&status);
+    let mut selected = 0;
+    loop {
+        while let Some(child) = inventory.first_child() {
+            inventory.remove(&child);
+        }
+        for stage in &rack.stages {
+            let name = STAGES[slot(stage)];
+            let details = descriptor(stage);
+            inventory.append(&selected_label(&if details.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}: {details}")
+            }));
+        }
+        inventory.select_row(inventory.row_at_index(selected).as_ref());
+        let answer = dialog.run_future().await;
+        selected = inventory.selected_row().map_or(-1, |row| row.index());
+        let index = usize::try_from(selected)
+            .ok()
+            .filter(|i| *i < rack.stages.len());
+        match answer {
+            gtk::ResponseType::Other(1) => {
+                let chosen = choice.selected() as usize;
+                if rack.stages.iter().any(|stage| slot(stage) == chosen) {
+                    status.set_text("That stage is already in the rack.");
+                } else if let Some(stage) = edit(&owner, default_stage(chosen)).await {
+                    selected = rack.stages.len() as i32;
+                    rack.stages.push(stage);
+                    status.set_text("Changes not yet applied.");
+                }
+            }
+            gtk::ResponseType::Other(2) => {
+                if let Some(index) = index {
+                    match &rack.stages[index] {
+                        Stage::GraphicEq => equalizer.show(&owner),
+                        Stage::ParametricEq => peq(&owner, service.clone()).await,
+                        stage => {
+                            if let Some(stage) = edit(&owner, stage.clone()).await {
+                                rack.stages[index] = stage;
+                                status.set_text("Changes not yet applied.");
+                            }
+                        }
+                    }
+                }
+            }
+            gtk::ResponseType::Other(3) => {
+                if let Some(index) = index {
+                    rack.stages.remove(index);
+                    selected = index.min(rack.stages.len().saturating_sub(1)) as i32;
+                    status.set_text("Changes not yet applied.");
+                }
+            }
+            gtk::ResponseType::Other(4) => {
+                if let Some(index) = index.filter(|i| *i > 0) {
+                    rack.stages.swap(index - 1, index);
+                    selected -= 1;
+                    status.set_text("Changes not yet applied.");
+                }
+            }
+            gtk::ResponseType::Other(5) => {
+                if let Some(index) = index.filter(|i| *i + 1 < rack.stages.len()) {
+                    rack.stages.swap(index, index + 1);
+                    selected += 1;
+                    status.set_text("Changes not yet applied.");
+                }
+            }
+            gtk::ResponseType::Apply => {
+                status.set_text("Applying rack…");
+                match request(service.clone(), ReleaseRequest::DspRackSave(rack.clone())).await {
+                    Ok(ReleaseReply::DspRack(updated)) => {
+                        rack = updated;
+                        status.set_text("Rack settings saved.");
+                    }
+                    Err(error) => status.set_text(&error),
+                    _ => status.set_text("The file service did not confirm the updated rack."),
+                }
+            }
+            _ => break,
+        }
+    }
+    dialog.destroy();
+}

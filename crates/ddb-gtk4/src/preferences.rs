@@ -1360,6 +1360,11 @@ fn build(
             sound.refresh();
         }
     });
+    dsp.widget.prepend(&crate::release_rack::launcher(
+        &window,
+        service.clone(),
+        equalizer.clone(),
+    ));
     let equalizer_button = gtk::Button::with_label("Open Graphic Equalizer…");
     equalizer_button.set_halign(gtk::Align::Start);
     let dsp_window = window.downgrade();

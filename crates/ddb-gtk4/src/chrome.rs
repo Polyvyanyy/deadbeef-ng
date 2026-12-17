@@ -1,12 +1,12 @@
 //! Menu, transport, tabs, and status around the configurable central layout.
 use crate::{playlist::TrackLength, DISPLAY_NAME};
 use ddb_core::{
-    Command, Control, LoopMode, PlaybackStatus, Playhead, SeekTarget, ShuffleMode, Snapshot,
-    StopAfter,
+    Command, Control, LoopMode, PlaybackStatus, Playhead, SeekTarget, ShuffleMode,
+    SleepTimerAction, SleepTimerLimit, SleepTimerRemaining, SleepTimerSpec, Snapshot, StopAfter,
 };
 use ddb_plugin_api::{Encoding, Entry};
 use gtk::{gio, glib, prelude::*};
-use std::{cell::Cell, fmt::Write, rc::Rc, sync::Arc};
+use std::{cell::Cell, fmt::Write, num::NonZeroU32, rc::Rc, sync::Arc};
 
 const CSS: &str = "
 .ddb-menu { padding: 0 2px; border-bottom: 1px solid alpha(currentColor, 0.12); }
@@ -93,6 +93,126 @@ fn stop_after_key(mode: StopAfter) -> &'static str {
         StopAfter::Queue => "queue",
         StopAfter::Entry(_) => "entry",
     }
+}
+
+const REPEAT_OPTIONS: &[(&str, &str)] = &[
+    ("Off", "none"),
+    ("Track", "track"),
+    ("Album", "album"),
+    ("Playlist", "playlist"),
+];
+const SHUFFLE_OPTIONS: &[(&str, &str)] = &[
+    ("Off", "none"),
+    ("Tracks", "tracks"),
+    ("Albums", "albums"),
+    ("Folders", "folders"),
+    ("Random Tracks", "random-tracks"),
+    ("All Playlists", "all-playlists"),
+];
+
+fn mode_menu(action: &str, options: &[(&str, &str)]) -> gio::Menu {
+    let menu = gio::Menu::new();
+    for &(label, value) in options {
+        choose(&menu, label, action, value);
+    }
+    menu
+}
+
+fn stop_after_text(mode: StopAfter) -> Option<&'static str> {
+    match mode {
+        StopAfter::Off => None,
+        StopAfter::Track => Some("Stop After Track"),
+        StopAfter::Album => Some("Stop After Album"),
+        StopAfter::Queue => Some("Stop After Queue"),
+        StopAfter::Entry(_) => Some("Stop After Selected Track"),
+    }
+}
+
+fn repeat_ab_command(player: &dyn Control, marker: char) {
+    let snapshot = player.snapshot();
+    let head = snapshot.playhead;
+    if !head.seekable {
+        return;
+    }
+    let command = match marker {
+        'A' => Command::SetRepeatA {
+            epoch: head.epoch,
+            frame: head.position_frames,
+        },
+        'B' => Command::SetRepeatB {
+            epoch: head.epoch,
+            frame: head.position_frames,
+        },
+        _ => Command::ClearRepeatAB { epoch: head.epoch },
+    };
+    let _ = player.try_command(command);
+}
+
+fn sleep_dialog(parent: &gtk::ApplicationWindow, player: Arc<dyn Control>) {
+    let dialog = crate::modal::Modal::new(parent, "Sleep Timer", 340, 250);
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog.add_button("Start Timer", gtk::ResponseType::Accept);
+    let state = player.snapshot().playback_controls.sleep_timer;
+    if state.is_some() {
+        dialog.add_button("Cancel Active Timer", gtk::ResponseType::Other(1));
+    }
+    let area = dialog.content_area();
+    area.set_spacing(8);
+    area.set_margin_start(12);
+    area.set_margin_end(12);
+    area.set_margin_top(12);
+    area.set_margin_bottom(12);
+    if let Some(timer) = state {
+        let remaining = match timer.remaining {
+            SleepTimerRemaining::Seconds(seconds) => clock_text(seconds),
+            SleepTimerRemaining::Tracks(tracks) => format!("{tracks} track(s)"),
+        };
+        area.append(&gtk::Label::new(Some(&format!(
+            "Timer remaining: {remaining}"
+        ))));
+    }
+    let count = gtk::SpinButton::with_range(1.0, 1440.0, 1.0);
+    count.set_value(30.0);
+    count.update_property(&[gtk::accessible::Property::Label("Timer amount")]);
+    let unit = gtk::DropDown::from_strings(&["Minutes", "Tracks"]);
+    unit.update_property(&[gtk::accessible::Property::Label("Timer unit")]);
+    let behavior = gtk::DropDown::from_strings(&["Stop playback", "Pause playback"]);
+    behavior.update_property(&[gtk::accessible::Property::Label("Timer action")]);
+    area.append(&count);
+    area.append(&unit);
+    area.append(&behavior);
+    let status = gtk::Label::new(None);
+    area.append(&status);
+    glib::spawn_future_local(async move {
+        loop {
+            let command = match dialog.run_future().await {
+                gtk::ResponseType::Accept => {
+                    let Some(count) = NonZeroU32::new(count.value_as_int() as u32) else {
+                        continue;
+                    };
+                    Command::StartSleepTimer(SleepTimerSpec {
+                        limit: if unit.selected() == 0 {
+                            SleepTimerLimit::Minutes(count)
+                        } else {
+                            SleepTimerLimit::Tracks(count)
+                        },
+                        action: if behavior.selected() == 0 {
+                            SleepTimerAction::Stop
+                        } else {
+                            SleepTimerAction::Pause
+                        },
+                    })
+                }
+                gtk::ResponseType::Other(1) => Command::CancelSleepTimer,
+                _ => break,
+            };
+            if player.try_command(command).is_ok() {
+                break;
+            }
+            status.set_label("The player is busy. Try again.");
+        }
+        dialog.destroy();
+    });
 }
 
 pub fn menu(
@@ -193,6 +313,45 @@ pub fn menu(
         }
     });
     window.add_action(&choose_stop);
+    let follows =
+        gio::SimpleAction::new_stateful("playback-follows-cursor", None, &false.to_variant());
+    let player = control.clone();
+    follows.connect_activate(move |_, _| {
+        let follows = player.snapshot().playback_controls.follows_cursor;
+        let _ = player.try_command(Command::SetPlaybackFollowsCursor(!follows));
+    });
+    window.add_action(&follows);
+    let player = control.clone();
+    action(window, "stop-after-selected", move || {
+        let state = player.snapshot();
+        if let Some(entry) = state
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == state.active)
+            .filter(|tab| tab.selected.len() == 1)
+            .and_then(|tab| tab.selected.first())
+            .copied()
+        {
+            let _ = player.try_command(Command::SetStopAfter(StopAfter::Entry(entry)));
+        }
+    });
+    for (name, marker) in [
+        ("repeat-set-a", 'A'),
+        ("repeat-set-b", 'B'),
+        ("repeat-clear-ab", 'C'),
+    ] {
+        let player = control.clone();
+        action(window, name, move || {
+            repeat_ab_command(player.as_ref(), marker)
+        });
+    }
+    let parent = window.downgrade();
+    let player = control.clone();
+    action(window, "sleep-timer", move || {
+        if let Some(parent) = parent.upgrade() {
+            sleep_dialog(&parent, player.clone());
+        }
+    });
     let weak = window.downgrade();
     action(window, "about-player", move || {
         let Some(window) = weak.upgrade() else {
@@ -284,12 +443,27 @@ pub fn menu(
         );
         edit.append_submenu(Some("ReplayGain"), &replaygain);
     }
+    if files.is_some() {
+        let replaygain = gio::Menu::new();
+        for (name, label, _) in crate::release_ui::RG_ACTIONS {
+            replaygain.append(Some(label), Some(&format!("win.{name}")));
+        }
+        edit.append_submenu(Some("ReplayGain Scanner"), &replaygain);
+        section(
+            &edit,
+            &[
+                ("Fill Tags from Filename…", "win.fill-tags"),
+                ("Rename / Move Files…", "win.rename-move"),
+            ],
+        );
+    }
     let mut track_actions = vec![
         ("Track Properties…", "win.track-properties"),
         ("Track Spectrogram…", "win.track-spectrogram"),
     ];
     if can_convert {
-        track_actions.push(("Convert to WAV…", "win.convert-selection"));
+        track_actions.push(("Convert…", "win.convert-selection"));
+        track_actions.push(("Convert to WAV (classic)…", "win.convert-wav-classic"));
     }
     if blind_comparison {
         track_actions.push(("Blind Comparison…", "win.blind-comparison"));
@@ -342,32 +516,25 @@ pub fn menu(
             ("Next", "win.next"),
         ],
     );
-    let repeat = gio::Menu::new();
-    for (label, value) in [
-        ("Off", "none"),
-        ("Track", "track"),
-        ("Album", "album"),
-        ("Playlist", "playlist"),
-    ] {
-        choose(&repeat, label, "win.repeat", value);
-    }
-    playback.append_submenu(Some("Repeat"), &repeat);
-    let shuffle = gio::Menu::new();
-    for (label, value) in [
-        ("Off", "none"),
-        ("Tracks", "tracks"),
-        ("Albums", "albums"),
-        ("Folders", "folders"),
-        ("Random Tracks", "random-tracks"),
-    ] {
-        choose(&shuffle, label, "win.shuffle", value);
-    }
-    playback.append_submenu(Some("Shuffle"), &shuffle);
+    playback.append_submenu(Some("Repeat"), &mode_menu("win.repeat", REPEAT_OPTIONS));
+    playback.append_submenu(Some("Shuffle"), &mode_menu("win.shuffle", SHUFFLE_OPTIONS));
+    let repeat_ab = gio::Menu::new();
+    section(
+        &repeat_ab,
+        &[
+            ("Set Point A", "win.repeat-set-a"),
+            ("Set Point B", "win.repeat-set-b"),
+            ("Clear A–B", "win.repeat-clear-ab"),
+        ],
+    );
+    playback.append_submenu(Some("A–B Repeat"), &repeat_ab);
     section(
         &playback,
         &[
             ("Scroll follows playback", "win.scroll-follows-playback"),
             ("Cursor follows playback", "win.cursor-follows-playback"),
+            ("Playback Follows Cursor", "win.playback-follows-cursor"),
+            ("Sleep Timer…", "win.sleep-timer"),
         ],
     );
     let stop_after = gio::Menu::new();
@@ -379,6 +546,7 @@ pub fn menu(
     ] {
         choose(&stop_after, label, "win.stop-after", value);
     }
+    stop_after.append(Some("Selected track"), Some("win.stop-after-selected"));
     playback.append_submenu(Some("Stop After"), &stop_after);
     section(
         &playback,
@@ -446,6 +614,9 @@ pub fn playback_buttons(player: &Arc<dyn Control>, bar: &gtk::Box) {
 pub struct Transport {
     pub widget: gtk::Box,
     seek: gtk::Scale,
+    markers: Cell<Option<(u64, u64, Option<u64>)>>,
+    repeat: gtk::MenuButton,
+    shuffle: gtk::MenuButton,
     volume: gtk::Scale,
     time: gtk::Label,
     updating: Rc<Cell<bool>>,
@@ -456,6 +627,31 @@ impl Transport {
         let widget = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         widget.add_css_class("ddb-transport");
         playback_buttons(&player, &widget);
+        let repeat = gtk::MenuButton::builder()
+            .icon_name("media-playlist-repeat-symbolic")
+            .tooltip_text("Repeat")
+            .menu_model(&mode_menu("win.repeat", REPEAT_OPTIONS))
+            .build();
+        let shuffle = gtk::MenuButton::builder()
+            .icon_name("media-playlist-shuffle-symbolic")
+            .tooltip_text("Shuffle")
+            .menu_model(&mode_menu("win.shuffle", SHUFFLE_OPTIONS))
+            .build();
+        widget.append(&repeat);
+        widget.append(&shuffle);
+        for (label, action, tip) in [
+            ("A", "win.repeat-set-a", "Set A–B start"),
+            ("B", "win.repeat-set-b", "Set A–B end"),
+            ("×", "win.repeat-clear-ab", "Clear A–B repeat"),
+        ] {
+            let button = gtk::Button::builder()
+                .label(label)
+                .action_name(action)
+                .tooltip_text(tip)
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(tip)]);
+            widget.append(&button);
+        }
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.001);
         seek.add_css_class(crate::appearance::palette::SEEK_BAR_CLASS);
         seek.update_property(&[gtk::accessible::Property::Label("Seek position")]);
@@ -505,6 +701,9 @@ impl Transport {
         Self {
             widget,
             seek,
+            markers: Cell::new(None),
+            repeat,
+            shuffle,
             volume,
             time,
             updating,
@@ -512,7 +711,45 @@ impl Transport {
     }
 
     pub fn refresh(&self, state: &Snapshot) {
-        let head = state.playhead;
+        let playback = crate::model::PlaybackControlsView::from(state);
+        let head = playback.playhead;
+        let markers = head
+            .length_frames
+            .filter(|length| *length > 0)
+            .and_then(|length| {
+                let range = playback
+                    .controls
+                    .repeat_ab
+                    .filter(|range| range.epoch == head.epoch)?;
+                Some((length, range.a, range.b))
+            });
+        if self.markers.replace(markers) != markers {
+            self.seek.clear_marks();
+            if let Some((length, a, b)) = markers {
+                self.seek.add_mark(
+                    a as f64 / length as f64,
+                    gtk::PositionType::Bottom,
+                    Some("A"),
+                );
+                if let Some(b) = b {
+                    self.seek.add_mark(
+                        b as f64 / length as f64,
+                        gtk::PositionType::Bottom,
+                        Some("B"),
+                    );
+                }
+            }
+        }
+        for (button, active) in [
+            (&self.repeat, playback.repeat != LoopMode::None),
+            (&self.shuffle, playback.shuffle != ShuffleMode::None),
+        ] {
+            if active {
+                button.add_css_class("suggested-action");
+            } else {
+                button.remove_css_class("suggested-action");
+            }
+        }
         self.updating.set(true);
         self.seek.set_sensitive(head.seekable);
         self.seek.set_value(
@@ -540,6 +777,38 @@ impl Transport {
 }
 
 pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
+    let playback = crate::model::PlaybackControlsView::from(snapshot);
+    if let Some(action) = window
+        .lookup_action("playback-follows-cursor")
+        .and_downcast::<gio::SimpleAction>()
+    {
+        action.set_state(&playback.controls.follows_cursor.to_variant());
+    }
+    let range = playback
+        .controls
+        .repeat_ab
+        .filter(|r| r.epoch == playback.playhead.epoch);
+    let single_selected = snapshot
+        .tabs
+        .iter()
+        .any(|tab| Some(tab.id) == snapshot.active && tab.selected.len() == 1);
+    for (name, enabled) in [
+        ("repeat-set-a", playback.playhead.seekable),
+        (
+            "repeat-set-b",
+            playback.playhead.seekable
+                && range.is_some_and(|r| playback.playhead.position_frames > r.a),
+        ),
+        ("repeat-clear-ab", range.is_some()),
+        ("stop-after-selected", single_selected),
+    ] {
+        if let Some(action) = window
+            .lookup_action(name)
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(enabled);
+        }
+    }
     for (name, value) in [
         (
             "repeat",
@@ -599,6 +868,22 @@ pub(crate) fn tabs(context: &Rc<crate::tab_context::TabContext>) -> (gtk::Box, g
     context.attach(&add, None, true);
     bar.append(&add);
     (bar, tabs)
+}
+
+pub(crate) fn playback_flags(snapshot: &Snapshot) -> String {
+    let playback = crate::model::PlaybackControlsView::from(snapshot);
+    let mut statuses = Vec::new();
+    if let Some(status) = stop_after_text(playback.stop_after) {
+        statuses.push(status.to_owned());
+    }
+    if let Some(timer) = playback.controls.sleep_timer {
+        let remaining = match timer.remaining {
+            SleepTimerRemaining::Seconds(seconds) => clock_text(seconds),
+            SleepTimerRemaining::Tracks(tracks) => format!("{tracks} track(s)"),
+        };
+        statuses.push(format!("Sleep: {remaining}"));
+    }
+    statuses.join(" | ")
 }
 
 pub fn status_name(status: PlaybackStatus) -> &'static str {

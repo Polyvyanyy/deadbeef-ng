@@ -7,7 +7,7 @@ use crate::{
     flac_verification,
 };
 use ddb_plugin_api::{EntryId, TagMap};
-use gtk::{glib, prelude::*};
+use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -193,7 +193,21 @@ impl Field {
         let buffer = view.buffer();
         buffer.set_text(text);
         let frame = gtk::Frame::new(None);
-        frame.set_child(Some(&view));
+        if self.name.eq_ignore_ascii_case("comment")
+            || self.name.eq_ignore_ascii_case("comments")
+            || self.name.to_ascii_lowercase().contains("lyrics")
+        {
+            let scroll = gtk::ScrolledWindow::builder()
+                .min_content_height(82)
+                .max_content_height(140)
+                .propagate_natural_height(true)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .child(&view)
+                .build();
+            frame.set_child(Some(&scroll));
+        } else {
+            frame.set_child(Some(&view));
+        }
         frame.set_hexpand(true);
         holder.append(&frame);
         if self.editable {
@@ -367,6 +381,7 @@ fn metadata(editable: bool, fields: Vec<(String, TrackPropertyValues)>) -> (gtk:
 fn technical(
     details: Vec<(String, String)>,
     check: Option<&flac_verification::Checker>,
+    analysis: Option<&crate::track_analysis::AnalysisPane>,
 ) -> gtk::ScrolledWindow {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     inset(&content, 12);
@@ -400,6 +415,9 @@ fn technical(
     content.append(&grid);
     if let Some(check) = check {
         content.append(&check.widget);
+    }
+    if let Some(analysis) = analysis {
+        content.append(&analysis.widget);
     }
     gtk::ScrolledWindow::builder()
         .child(&content)
@@ -478,9 +496,15 @@ fn dialog(
     service: Arc<dyn FileControl>,
     snapshot: TrackPropertiesSnapshot,
     notice: glib::WeakRef<gtk::Label>,
+    navigation: &Navigation,
 ) -> gtk::Window {
+    let source = navigation.source(&snapshot.entries);
+    let title = source.as_ref().map_or_else(
+        || "Track Properties".to_owned(),
+        |source| format!("Track Properties: {source}"),
+    );
     let window = gtk::Window::builder()
-        .title("Track Properties")
+        .title(title)
         .modal(true)
         .transient_for(parent)
         .default_width(710)
@@ -506,6 +530,10 @@ fn dialog(
         "Selected tracks"
     });
     inset(&heading, 8);
+    heading.set_selectable(true);
+    if let Some(path) = source {
+        heading.set_text(&path);
+    }
     root.append(&heading);
     let tabs = gtk::Notebook::new();
     tabs.set_vexpand(true);
@@ -536,6 +564,10 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
+    let release_artwork = snapshot
+        .artwork_track
+        .clone()
+        .map(|target| crate::release_ui::artwork(&window, service.clone(), target));
     let artwork = snapshot
         .artwork_track
         .map(|target| crate::artwork::CoverPane::new(&window, service.clone(), target));
@@ -545,18 +577,67 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
+    let mut statistics = snapshot.technical;
+    if let [entry] = snapshot.entries.as_slice() {
+        for (label, names) in [
+            ("Encoder", &["encoder", "encoded by", "tenc"][..]),
+            ("Play count", &["playcount", "play count", "play_count"][..]),
+        ] {
+            if !statistics
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(label))
+            {
+                let value = snapshot
+                    .fields
+                    .iter()
+                    .find_map(|(key, values)| match values {
+                        TrackPropertyValues::Common(values)
+                            if names.iter().any(|name| key.eq_ignore_ascii_case(name))
+                                && !values.is_empty() =>
+                        {
+                            Some(values.join("; "))
+                        }
+                        _ => None,
+                    });
+                statistics.push((label.into(), value.unwrap_or_else(|| "Not reported".into())));
+            }
+        }
+        let head = navigation.player.snapshot().playhead;
+        if head.entry == Some(*entry) {
+            if !statistics.iter().any(|(name, _)| name == "Source format") {
+                if let Some(codec) = head.source_codec {
+                    statistics.push(("Source format".into(), codec.label().into()));
+                }
+            }
+            if !statistics
+                .iter()
+                .any(|(name, _)| name.to_ascii_lowercase().contains("bitrate"))
+            {
+                if let Some(kbps) = head.source_file_kbps {
+                    statistics.push(("Average whole-file bitrate".into(), format!("{kbps} kb/s")));
+                }
+            }
+        }
+    }
     let (metadata, fields) = metadata(editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
-        &technical(snapshot.technical, flac.as_deref()),
-        Some(&gtk::Label::new(Some("Technical"))),
+        &technical(statistics, flac.as_deref(), analysis.as_deref()),
+        Some(&gtk::Label::new(Some("Properties / Statistics"))),
     );
+    if let Some(release_artwork) = release_artwork {
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&release_artwork)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Artwork"))));
+    }
     if let Some(artwork) = artwork {
         let scroll = gtk::ScrolledWindow::builder()
             .child(&artwork.widget)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
-        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Artwork"))));
+        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Artwork Preview"))));
     }
     if let Some(cue_reload) = cue_reload {
         let scroll = gtk::ScrolledWindow::builder()
@@ -564,13 +645,6 @@ fn dialog(
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
         tabs.append_page(&scroll, Some(&gtk::Label::new(Some("CUE Sheet"))));
-    }
-    if let Some(analysis) = analysis {
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&analysis.widget)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .build();
-        tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Audio Analysis"))));
     }
     root.append(&tabs);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -589,6 +663,36 @@ fn dialog(
     });
     feedback.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
+    for (label, offset) in [("Previous Track", -1), ("Next Track", 1)] {
+        let button = gtk::Button::with_label(label);
+        let next = navigation.neighbor(&snapshot.entries, offset);
+        button.set_sensitive(next.is_some());
+        let navigator = navigation.clone();
+        let current = window.downgrade();
+        let fields = fields.clone();
+        let editing = write_in_flight.clone();
+        let status = feedback.clone();
+        button.connect_clicked(move |_| {
+            let (Some(id), Some(current)) = (next, current.upgrade()) else {
+                return;
+            };
+            if editing.get() {
+                return;
+            }
+            if fields
+                .borrow()
+                .iter()
+                .any(|field| !matches!(field.change(), Ok(None)))
+            {
+                status.set_text(
+                    "Save your changes or close this dialog before moving to another track.",
+                );
+                return;
+            }
+            navigator.open(vec![id], Some(current));
+        });
+        footer.append(&button);
+    }
     footer.append(&feedback);
     footer.append(&close);
     let weak = window.downgrade();
@@ -676,67 +780,125 @@ fn dialog(
     window
 }
 
-pub(crate) fn install(
-    window: &gtk::ApplicationWindow,
+#[derive(Clone)]
+struct Navigation {
+    parent: glib::WeakRef<gtk::ApplicationWindow>,
+    notice: glib::WeakRef<gtk::Label>,
     service: Arc<dyn FileControl>,
-    notice: &gtk::Label,
-    selected: impl Fn() -> Result<Vec<EntryId>, String> + 'static,
-) {
-    let parent = window.downgrade();
-    let notice = notice.downgrade();
-    let pending = Rc::new(Cell::new(false));
-    let opened = Rc::new(RefCell::new(glib::WeakRef::<gtk::Window>::new()));
-    chrome::action(window, "track-properties", move || {
-        if let Some(window) = opened.borrow().upgrade() {
-            window.present();
+    player: Arc<dyn ddb_core::Control>,
+    pending: Rc<Cell<bool>>,
+    opened: Rc<RefCell<glib::WeakRef<gtk::Window>>>,
+}
+
+impl Navigation {
+    fn source(&self, ids: &[EntryId]) -> Option<String> {
+        let [id] = ids else { return None };
+        let state = self.player.snapshot();
+        let entry = state
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.entries.iter())
+            .find(|entry| &entry.id == id)?;
+        let uri = &entry.track.key.uri;
+        Some(
+            gio::File::for_uri(uri)
+                .path()
+                .map_or_else(|| uri.clone(), |path| path.display().to_string()),
+        )
+    }
+
+    fn neighbor(&self, ids: &[EntryId], offset: isize) -> Option<EntryId> {
+        let [id] = ids else { return None };
+        let state = self.player.snapshot();
+        let tab = state.tabs.iter().find(|tab| {
+            Some(tab.id) == state.active && tab.entries.iter().any(|entry| &entry.id == id)
+        })?;
+        let at = tab.entries.iter().position(|entry| &entry.id == id)?;
+        tab.entries
+            .get(at.checked_add_signed(offset)?)
+            .map(|entry| entry.id)
+    }
+
+    fn open(&self, entries: Vec<EntryId>, previous: Option<gtk::Window>) {
+        if self.pending.replace(true) {
             return;
         }
-        let entries = match selected() {
-            Ok(entries) => entries,
-            Err(reason) => {
-                if let Some(notice) = notice.upgrade() {
-                    notice.set_label(&reason);
-                }
-                return;
-            }
-        };
-        if pending.replace(true) {
-            return;
-        }
-        let service = service.clone();
-        let parent = parent.clone();
-        let notice = notice.clone();
-        let opened = opened.clone();
-        let pending = pending.clone();
-        glib::MainContext::default().spawn_local(async move {
+        let navigator = self.clone();
+        glib::spawn_future_local(async move {
             let reply = ask(
-                service.clone(),
+                navigator.service.clone(),
                 FileRequest::TrackPropertiesLoad {
                     entries: entries.clone(),
                 },
             )
             .await;
-            pending.set(false);
+            navigator.pending.set(false);
             match reply {
                 Ok(FileReply::TrackProperties(snapshot)) if snapshot.entries == entries => {
-                    if let Some(parent) = parent.upgrade() {
-                        if let Some(notice) = notice.upgrade() {
+                    if let Some(parent) = navigator.parent.upgrade() {
+                        if previous.as_ref().is_some_and(|window| !window.is_visible()) {
+                            return;
+                        }
+                        if let Some(notice) = navigator.notice.upgrade() {
                             notice.set_label("");
                         }
-                        let properties = dialog(&parent, service, snapshot, notice);
-                        opened.replace(properties.downgrade());
+                        if let Some(previous) = previous {
+                            previous.close();
+                        }
+                        let properties = dialog(
+                            &parent,
+                            navigator.service.clone(),
+                            snapshot,
+                            navigator.notice.clone(),
+                            &navigator,
+                        );
+                        navigator.opened.replace(properties.downgrade());
                         properties.present();
                     }
                 }
                 other => {
-                    if let Some(notice) = notice.upgrade() {
-                        notice.set_label(&other.err().unwrap_or_else(|| {
-                            "The player did not return properties for the selected tracks.".into()
-                        }));
+                    let message = other.err().unwrap_or_else(|| {
+                        "The player did not return properties for the selected tracks.".into()
+                    });
+                    if let Some(previous) = previous {
+                        crate::release_ui::report(&previous, "Track Properties", message).await;
+                    } else if let Some(notice) = navigator.notice.upgrade() {
+                        notice.set_label(&message);
                     }
                 }
             }
         });
+    }
+}
+
+pub(crate) fn install(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    player: Arc<dyn ddb_core::Control>,
+    notice: &gtk::Label,
+    selected: impl Fn() -> Result<Vec<EntryId>, String> + 'static,
+) {
+    let navigation = Navigation {
+        parent: window.downgrade(),
+        notice: notice.downgrade(),
+        service,
+        player,
+        pending: Rc::new(Cell::new(false)),
+        opened: Rc::new(RefCell::new(glib::WeakRef::new())),
+    };
+    chrome::action(window, "track-properties", move || {
+        if let Some(window) = navigation.opened.borrow().upgrade() {
+            window.present();
+            return;
+        }
+        match selected() {
+            Ok(entries) => navigation.open(entries, None),
+            Err(reason) => {
+                if let Some(notice) = navigation.notice.upgrade() {
+                    notice.set_label(&reason);
+                }
+            }
+        }
     });
     if let Some(app) = window.application() {
         app.set_accels_for_action("win.track-properties", &["<Alt>Return", "<Alt>KP_Enter"]);
