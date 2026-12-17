@@ -43,3 +43,28 @@ checks remain due in Batch 3.
   crossfade. External encoder presence is not proof of encoder capability.
 - **GTK statistics:** Track Properties shows measured values when available;
   persistent Play Count is a Batch 2 feature, not inferred from history.
+
+### Batch 3 additional acceptance criteria
+
+These supplement Batch 3 features #61–90. They do not replace existing
+features or relax their acceptance tests.
+
+1. **Fast, sample-exact seek for long Opus and FFmpeg inputs (W1; #62/#65).**
+   Native Opus must use a seek index and the container granule or timestamp,
+   rather than decoding from the beginning. The FFmpeg bridge must use a
+   coarse input-side `-ss` seek followed by exact sample trimming. Preserve
+   pre-skip, the stream time base, and half-open CUE/chapter boundaries.
+   Regression coverage must compare cold distant seeks against linear PCM
+   and check that they do not decode the file from its start.
+2. **Continuous compatible-PCM A–B repeat and crossfade (W2/W3 and app;
+   #62/#67/#70).** Prepare the next samples ahead, loop at the exact B-to-A
+   frame without a pause, and keep the already open sink through a
+   compatible crossfade. Do not introduce PCM processing on Native DSD,
+   DoP, or an incompatible/strict format. Use deterministic frame and
+   output-lifecycle tests that require no audio hardware.
+3. **Native WavPack PCM through VFS readers (W1; #64).** Use the reader API
+   to decode ZIP and HTTP sources without requiring a regular local
+   filename. Apply an available related `.wvc` correction through the
+   source's VFS scope, and accurately report lossy or unsupported cases
+   when correction or seek is unavailable. Add ZIP and loopback HTTP
+   tests that exercise decode and seek; include a non-seekable source.
