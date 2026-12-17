@@ -663,8 +663,13 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
         return Err(error("no input files"));
     }
     if !enqueue && paths.len() == 1 && playlist(Path::new(&paths[0])) {
-        files::open_playlist(player, Path::new(&paths[0]))?;
-        player.apply(Command::Play)?;
+        let autoplay = files::incoming_policy()?
+            .autoplay_playlist_on_open
+            .unwrap_or(true);
+        let tab = files::open_playlist(player, Path::new(&paths[0]))?;
+        if autoplay {
+            player.play_first_entry_of_playlist(tab)?;
+        }
         return Ok(());
     }
     let policy = files::incoming_policy()?;

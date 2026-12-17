@@ -929,6 +929,9 @@ pub struct IncomingFilesSettings {
     pub target: IncomingFilesTarget,
     /// Append to the destination playlist without starting playback.
     pub enqueue_by_default: bool,
+    pub add_in_new_playlist: bool,
+    /// None preserves external-open playback and in-window load-only defaults.
+    pub autoplay_playlist_on_open: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

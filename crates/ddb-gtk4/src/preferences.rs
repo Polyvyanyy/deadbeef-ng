@@ -2606,6 +2606,8 @@ mod tests {
             incoming_files: IncomingFilesSettings {
                 target: crate::files::IncomingFilesTarget::Named("  Incoming μ  ".into()),
                 enqueue_by_default: true,
+                add_in_new_playlist: true,
+                autoplay_playlist_on_open: Some(true),
             },
             dsp: crate::files::DspSettings {
                 rack: crate::files::DspRackSetting::Custom(vec![
@@ -2762,6 +2764,7 @@ mod tests {
         let new_playlist = IncomingFilesSettings {
             target: crate::files::IncomingFilesTarget::New,
             enqueue_by_default: true,
+            ..Default::default()
         };
         let warning = "Stored incoming files settings are invalid. Choose a destination and save.";
         let incoming_repair = IncomingEditor::new(&new_playlist, Some(warning));

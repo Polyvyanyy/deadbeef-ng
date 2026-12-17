@@ -8,6 +8,8 @@ const COMPONENT: &str = "incoming_files";
 pub(crate) struct Settings {
     pub target: IncomingPlaylistTarget,
     pub enqueue_by_default: bool,
+    pub add_in_new_playlist: bool,
+    pub autoplay_playlist_on_open: Option<bool>,
 }
 
 impl Default for Settings {
@@ -15,6 +17,8 @@ impl Default for Settings {
         Self {
             target: IncomingPlaylistTarget::Active,
             enqueue_by_default: false,
+            add_in_new_playlist: false,
+            autoplay_playlist_on_open: None,
         }
     }
 }
@@ -52,9 +56,17 @@ impl Settings {
             Some(value) => value.as_bool().ok_or_else(invalid)?,
             None => false,
         };
+        let optional_bool = |key| {
+            saved
+                .get(key)
+                .map(|value| value.as_bool().ok_or_else(invalid))
+                .transpose()
+        };
         Ok(Self {
             target,
             enqueue_by_default,
+            add_in_new_playlist: optional_bool("add_in_new_playlist")?.unwrap_or(false),
+            autoplay_playlist_on_open: optional_bool("autoplay_playlist_on_open")?,
         })
     }
 
@@ -94,6 +106,18 @@ impl Settings {
             "append_without_playing",
             self.enqueue_by_default.into(),
         );
+        prefs.set(
+            Some(COMPONENT),
+            "add_in_new_playlist",
+            self.add_in_new_playlist.into(),
+        );
+        if let Some(autoplay) = self.autoplay_playlist_on_open {
+            prefs.set(
+                Some(COMPONENT),
+                "autoplay_playlist_on_open",
+                autoplay.into(),
+            );
+        }
         Ok(())
     }
 
@@ -107,6 +131,8 @@ impl Settings {
                 IncomingPlaylistTarget::Named(name) => ViewTarget::Named(name),
             },
             enqueue_by_default: self.enqueue_by_default,
+            add_in_new_playlist: self.add_in_new_playlist,
+            autoplay_playlist_on_open: self.autoplay_playlist_on_open,
         }
     }
 }
@@ -122,6 +148,8 @@ impl From<ddb_gtk4::files::IncomingFilesSettings> for Settings {
                 ViewTarget::Named(name) => IncomingPlaylistTarget::Named(name),
             },
             enqueue_by_default: settings.enqueue_by_default,
+            add_in_new_playlist: settings.add_in_new_playlist,
+            autoplay_playlist_on_open: settings.autoplay_playlist_on_open,
         }
     }
 }
@@ -141,6 +169,8 @@ mod tests {
         let append = Settings {
             target: IncomingPlaylistTarget::New,
             enqueue_by_default: true,
+            add_in_new_playlist: true,
+            autoplay_playlist_on_open: Some(false),
         };
         assert_eq!(append.mode(false), IncomingPlaylistMode::Append);
         Ok(())
@@ -153,6 +183,8 @@ mod tests {
         let named = Settings {
             target: IncomingPlaylistTarget::Named("Import review".into()),
             enqueue_by_default: true,
+            add_in_new_playlist: true,
+            autoplay_playlist_on_open: Some(false),
         };
         named.store(&mut prefs)?;
         assert_eq!(Settings::load(&prefs)?, named);
@@ -160,6 +192,8 @@ mod tests {
         let invalid = Settings {
             target: IncomingPlaylistTarget::Named("\n".into()),
             enqueue_by_default: false,
+            add_in_new_playlist: false,
+            autoplay_playlist_on_open: None,
         };
         assert!(invalid.store(&mut prefs).is_err());
         assert_eq!(prefs, previous);

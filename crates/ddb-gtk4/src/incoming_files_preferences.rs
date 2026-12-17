@@ -49,6 +49,8 @@ pub(crate) struct IncomingEditor {
     destination: gtk::DropDown,
     name: gtk::Entry,
     append: gtk::CheckButton,
+    add_in_new_playlist: gtk::CheckButton,
+    autoplay: gtk::DropDown,
     warning: gtk::Label,
 }
 
@@ -108,8 +110,23 @@ impl IncomingEditor {
         });
 
         widget.append(&note(
-            "Applies after Save to external media opens and command-line media requests. Explicit --queue always appends without starting playback. This adds tracks to a playlist, not to the play queue. In-window Add and ordinary playlist-file opens are unchanged.",
+            "The destination and append settings apply to external media opens. Explicit --queue always appends without starting playback, not to the play queue.",
         ));
+        let add_in_new_playlist =
+            gtk::CheckButton::with_label("Add files and folders to a new playlist");
+        add_in_new_playlist.set_active(initial.add_in_new_playlist);
+        widget.append(&add_in_new_playlist);
+        let autoplay = gtk::DropDown::from_strings(&[
+            "Default behavior",
+            "Start playback",
+            "Only open the playlist",
+        ]);
+        autoplay.set_selected(match initial.autoplay_playlist_on_open {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        });
+        row(&grid, 2, "When opening a playlist", &autoplay);
 
         let warning_label = note(warning.unwrap_or_default());
         warning_label.remove_css_class("dim-label");
@@ -122,6 +139,8 @@ impl IncomingEditor {
             destination,
             name,
             append,
+            add_in_new_playlist,
+            autoplay,
             warning: warning_label,
         }
     }
@@ -149,6 +168,12 @@ impl IncomingEditor {
         Ok(IncomingFilesSettings {
             target,
             enqueue_by_default: self.append.is_active(),
+            add_in_new_playlist: self.add_in_new_playlist.is_active(),
+            autoplay_playlist_on_open: match self.autoplay.selected() {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
         })
     }
 }

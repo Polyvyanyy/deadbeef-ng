@@ -2598,6 +2598,21 @@ fn open_observed_with(
         })
         .flatten();
     let seekable = source.is_seekable();
+    if seekable
+        && track.cue.is_none()
+        && track.key.range != ddb_plugin_api::TrackRange::default()
+        && ddb_decoders::ogg_opus_serial(source.as_mut())?.is_some()
+    {
+        let decoder =
+            ddb_decoders::open_verified_opus_chapter(source, track.key.stream, track.key.range)?;
+        return Ok(ObservedDecoder {
+            decoder,
+            seekable,
+            metadata,
+            codec: Some(SourceCodec::Opus),
+            file_kbps: None,
+        });
+    }
     #[cfg(feature = "dsd")]
     if seekable
         && track

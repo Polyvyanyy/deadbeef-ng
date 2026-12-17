@@ -37,12 +37,15 @@ pub(crate) fn incoming_policy() -> io::Result<crate::incoming::Settings> {
     }
 }
 
-pub(crate) fn open_playlist(player: &Player, path: &Path) -> io::Result<()> {
+pub(crate) fn open_playlist(
+    player: &Player,
+    path: &Path,
+) -> io::Result<ddb_plugin_api::PlaylistId> {
     #[cfg(all(feature = "gtk4", target_os = "linux"))]
-    player.open_playlist_with_metadata(path, crate::metadata_reload::hydrate_playlist_metadata)?;
+    return player
+        .open_playlist_with_metadata(path, crate::metadata_reload::hydrate_playlist_metadata);
     #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
-    player.open_playlist(path)?;
-    Ok(())
+    player.open_playlist(path)
 }
 
 pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
@@ -254,6 +257,14 @@ impl GtkFiles {
     ) -> Self {
         self.notification_control = control;
         self
+    }
+
+    fn incoming_preferences(&self) -> io::Result<crate::incoming::Settings> {
+        self.preferences
+            .as_ref()
+            .map(|settings| crate::incoming::Settings::load(&settings.load_profile()?))
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     fn decoder_preferences(&self) -> io::Result<ddb_gtk4::files::DecoderPreferences> {
@@ -658,7 +669,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     ));
                 }
                 FileRequest::TrackPropertiesLoad { entries } => {
-                    let (mut snapshot, ticket) = self.tag_editor.load(p, entries)?;
+                    let (mut snapshot, ticket) = if let Some(profile) = &self.preferences {
+                        let options = crate::track_properties::configured_tag_options(
+                            &profile.load_profile()?,
+                        )?;
+                        self.tag_editor.load_with_options(p, entries, &options)?
+                    } else {
+                        self.tag_editor.load(p, entries)?
+                    };
                     snapshot.write_ticket = ticket;
                     return Ok(FileReply::TrackProperties(snapshot));
                 }
@@ -1247,7 +1265,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     });
                 }
                 FileRequest::OpenPlaylist(path) => {
-                    open_playlist(p, &path)?;
+                    let autoplay = self
+                        .incoming_preferences()?
+                        .autoplay_playlist_on_open
+                        .unwrap_or(false);
+                    let tab = open_playlist(p, &path)?;
+                    if autoplay {
+                        p.play_first_entry_of_playlist(tab)?;
+                    }
                 }
                 FileRequest::OpenMedia {
                     tab,
@@ -1285,12 +1310,16 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     }
                 }
                 FileRequest::Add(paths) => {
-                    // In-window Add always appends to the exact invoking active tab;
-                    // the external routing preference does not affect this command.
-                    let plan = p.plan_incoming_playlist(
-                        ddb_core::IncomingPlaylistTarget::Active,
-                        ddb_core::IncomingPlaylistMode::Append,
-                    )?;
+                    // In-window Add uses its own opt-in, distinct from
+                    // incoming external media and explicit play requests.
+                    let target = if self.incoming_preferences()?.add_in_new_playlist {
+                        ddb_core::IncomingPlaylistTarget::New
+                    } else {
+                        ddb_core::IncomingPlaylistTarget::Active
+                    };
+                    let plan = p
+                        .plan_incoming_playlist(target, ddb_core::IncomingPlaylistMode::Append)?
+                        .with_derived_name();
                     plan.commit(read_media_tracks(paths)?)?;
                 }
                 FileRequest::MigrationPreview(inputs) => {
