@@ -1,10 +1,12 @@
 //! Rust interfaces for compiled-in player modules. This crate has no system dependencies.
 #![forbid(unsafe_code)]
 
+mod dsp;
 mod media;
 mod output;
 mod track;
 
+pub use dsp::*;
 pub use media::*;
 pub use output::*;
 pub use track::*;

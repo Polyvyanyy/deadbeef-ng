@@ -379,6 +379,12 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 return Err(io::Error::other("The playback session is closing."));
             }
             match request {
+                FileRequest::Release(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "This file operation is not available in this build.",
+                    ));
+                }
                 FileRequest::BeginSessionExit { .. }
                 | FileRequest::RetrySessionExit { .. }
                 | FileRequest::StayAfterSessionExitFailure { .. }

@@ -996,6 +996,7 @@ impl State {
             shuffle: self.shuffle,
             stop_after: self.stop_after,
             stop_after_policy: self.stop_after_policy,
+            playback_controls: PlaybackControls::default(),
             signal_path: self.signal_path.clone(),
             signal_path_failure: self.signal_path_failure.clone(),
         }
@@ -1516,12 +1517,14 @@ impl State {
         let entries: Vec<_> = self
             .tabs
             .iter()
-            .filter(|(id, _)| self.all_tabs || **id == playing_tab)
+            .filter(|(id, _)| {
+                self.all_tabs || self.shuffle == ShuffleMode::AllPlaylists || **id == playing_tab
+            })
             .flat_map(|(_, tab)| tab.data.entries.iter().cloned())
             .collect();
         self.order = match self.shuffle {
             ShuffleMode::None => entries.iter().map(|e| e.id).collect(),
-            ShuffleMode::Tracks => self
+            ShuffleMode::Tracks | ShuffleMode::AllPlaylists => self
                 .shuffle_indices(entries.len())
                 .into_iter()
                 .map(|i| entries[i].id)
@@ -1574,7 +1577,9 @@ impl State {
     ) -> impl Iterator<Item = EntryId> + 'a {
         self.tabs
             .iter()
-            .filter(move |(id, _)| self.all_tabs || **id == playing_tab)
+            .filter(move |(id, _)| {
+                self.all_tabs || self.shuffle == ShuffleMode::AllPlaylists || **id == playing_tab
+            })
             .flat_map(|(_, tab)| tab.data.entries.iter())
             .filter(move |row| {
                 !self.failed.contains(&row.id)
@@ -2070,6 +2075,24 @@ impl State {
                     return Err(bad("unknown stop-after entry"));
                 }
                 self.stop_after = mode;
+            }
+            Command::SetPlaybackFollowsCursor(_)
+            | Command::SetPreviousRestartThresholdMs(_)
+            | Command::SetStopAfterAdvance(_)
+            | Command::SetRepeatA { .. }
+            | Command::SetRepeatB { .. }
+            | Command::ClearRepeatAB { .. }
+            | Command::StartSleepTimer(_)
+            | Command::CancelSleepTimer
+            | Command::SkipAlbum(_)
+            | Command::RemoveDeadItems { .. }
+            | Command::RemoveDuplicates { .. }
+            | Command::SetPlaylistLocked { .. }
+            | Command::AddEntriesToPlaylist { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "This playback command is not available in this build.",
+                ));
             }
             Command::SortPlaylist { tab, sort } => {
                 self.sort_playlist(tab, &sort)?;
@@ -3515,7 +3538,8 @@ impl Player {
         let encoding_matches = match codec {
             None => true,
             Some(SourceCodec::Tta) => matches!(format.encoding, Encoding::S32 { .. }),
-            Some(SourceCodec::Flac | SourceCodec::Vorbis) => {
+            Some(SourceCodec::Dsd) => format.encoding == Encoding::DsdMsb,
+            Some(_) => {
                 matches!(format.encoding, Encoding::S32 { .. } | Encoding::F32)
             }
         };

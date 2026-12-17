@@ -1,10 +1,18 @@
 use crate::{TagMap, TrackKey};
-use std::io::{self, Read, Seek};
+use std::{
+    io::{self, Read, Seek},
+    path::Path,
+};
 
 /// A source owns its resources. Live sources implement seek by returning Unsupported.
 pub trait Media: Read + Seek + Send + Sync {
     fn is_seekable(&self) -> bool;
     fn byte_len(&self) -> Option<u64>;
+    /// Filesystem identity for a regular local source. Virtual or archive
+    /// members, live streams and in-memory media must leave this unset.
+    fn local_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 pub trait VfsProvider: Send + Sync {
@@ -56,6 +64,83 @@ impl Format {
     }
 }
 
+/// Source identity established by a validated decoder, never by a name or tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SourceCodec {
+    Tta,
+    Flac,
+    Vorbis,
+    Mp3,
+    Opus,
+    Aac,
+    Alac,
+    WavPackLossless,
+    WavPackHybridLossy,
+    WavPackHybridLossless,
+    Ape,
+    Musepack,
+    Wav,
+    Aiff,
+    Au,
+    Caf,
+    Wave64,
+    Wma,
+    WmaLossless,
+    Dts,
+    Ac3,
+    Eac3,
+    Tak,
+    Shorten,
+    Speex,
+    Amr,
+    Atrac,
+    RealAudio,
+    Midi,
+    Tracker,
+    GameMusic,
+    Dsd,
+}
+
+impl SourceCodec {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tta => "TTA",
+            Self::Flac => "FLAC",
+            Self::Vorbis => "Vorbis",
+            Self::Mp3 => "MP3",
+            Self::Opus => "Opus",
+            Self::Aac => "AAC",
+            Self::Alac => "ALAC",
+            Self::WavPackLossless => "WavPack Lossless",
+            Self::WavPackHybridLossy => "WavPack Hybrid Lossy",
+            Self::WavPackHybridLossless => "WavPack Hybrid Lossless",
+            Self::Ape => "APE",
+            Self::Musepack => "Musepack",
+            Self::Wav => "WAV",
+            Self::Aiff => "AIFF",
+            Self::Au => "AU",
+            Self::Caf => "CAF",
+            Self::Wave64 => "Wave64",
+            Self::Wma => "WMA",
+            Self::WmaLossless => "WMA Lossless",
+            Self::Dts => "DTS",
+            Self::Ac3 => "AC-3",
+            Self::Eac3 => "E-AC-3",
+            Self::Tak => "TAK",
+            Self::Shorten => "Shorten",
+            Self::Speex => "Speex",
+            Self::Amr => "AMR",
+            Self::Atrac => "ATRAC",
+            Self::RealAudio => "RealAudio",
+            Self::Midi => "MIDI",
+            Self::Tracker => "Tracker",
+            Self::GameMusic => "Game Music",
+            Self::Dsd => "DSD",
+        }
+    }
+}
+
 /// Channel-interleaved PCM samples or channel-interleaved groups of DSD bytes.
 pub enum AudioMut<'a> {
     S32(&'a mut [i32]),
@@ -65,6 +150,10 @@ pub enum AudioMut<'a> {
 
 pub trait Decoder: Send {
     fn format(&self) -> Format;
+    /// A positively identified source codec, if reported by this decoder.
+    fn source_codec(&self) -> Option<SourceCodec> {
+        None
+    }
     /// Source frames per channel: one PCM sample or one DSD bit per channel.
     fn total_frames(&self) -> Option<u64>;
     fn position(&self) -> u64;

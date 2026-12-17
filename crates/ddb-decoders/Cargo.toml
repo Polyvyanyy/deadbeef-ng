@@ -20,5 +20,13 @@ oxideav-musepack = "=0.0.4"
 # Keep the Musepack framework dependency within the supported Rust version.
 oxideav-core = "=0.1.41"
 
+rustysynth.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ddb-system-codecs = { path = "system-codecs", optional = true, default-features = false }
+
 [features]
+default = ["native-codecs"]
+native-codecs = ["dep:ddb-system-codecs", "ddb-system-codecs/native-codecs"]
 ffmpeg-extra = []
+retro-codecs = ["dep:ddb-system-codecs", "ddb-system-codecs/retro-codecs"]

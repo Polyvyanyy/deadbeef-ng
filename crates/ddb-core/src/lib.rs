@@ -33,26 +33,14 @@ pub enum ShuffleMode {
     Folders,
     /// A fresh draw on each transition; only an immediate same-row repeat is avoided.
     RandomTracks,
+    /// Shuffle a single cycle of occurrences across all open playlists.
+    AllPlaylists,
 }
 
-/// A codec positively identified by the native source decoder, not a
-/// filename suffix, container label, metadata tag or output encoding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SourceCodec {
-    Tta,
-    Flac,
-    Vorbis,
-}
+pub use ddb_plugin_api::SourceCodec;
 
-impl SourceCodec {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Tta => "TTA",
-            Self::Flac => "FLAC",
-            Self::Vorbis => "Vorbis",
-        }
-    }
-}
+mod release_controls;
+pub use release_controls::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Playhead {
@@ -155,6 +143,40 @@ pub enum Command {
     SetShuffle(ShuffleMode),
     /// Arm or clear Stop After without starting or interrupting playback.
     SetStopAfter(StopAfter),
+    SetPlaybackFollowsCursor(bool),
+    SetPreviousRestartThresholdMs(u32),
+    SetStopAfterAdvance(bool),
+    SetRepeatA {
+        epoch: u64,
+        frame: u64,
+    },
+    SetRepeatB {
+        epoch: u64,
+        frame: u64,
+    },
+    ClearRepeatAB {
+        epoch: u64,
+    },
+    StartSleepTimer(SleepTimerSpec),
+    CancelSleepTimer,
+    SkipAlbum(AlbumDirection),
+    RemoveDeadItems {
+        tab: PlaylistId,
+        revision: u64,
+        missing: Vec<ReviewedOccurrence>,
+    },
+    RemoveDuplicates {
+        tab: PlaylistId,
+        revision: u64,
+    },
+    SetPlaylistLocked {
+        tab: PlaylistId,
+        locked: bool,
+    },
+    AddEntriesToPlaylist {
+        tab: PlaylistId,
+        entries: Vec<EntryId>,
+    },
     SortPlaylist {
         tab: PlaylistId,
         sort: PlaylistSort,
@@ -419,6 +441,8 @@ pub struct Snapshot {
     pub shuffle: ShuffleMode,
     pub stop_after: StopAfter,
     pub stop_after_policy: StopAfterPolicy,
+    /// Read the immutable state after Event::Changed. Failures use Event::Failure.
+    pub playback_controls: PlaybackControls,
     pub signal_path: Option<Arc<SignalPath>>,
     pub signal_path_failure: Option<Arc<SignalPathFailure>>,
 }

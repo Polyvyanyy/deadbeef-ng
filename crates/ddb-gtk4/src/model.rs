@@ -1,4 +1,7 @@
-use ddb_core::{PlaybackStatus, Playhead, TabSnapshot};
+use ddb_core::{
+    LoopMode, PlaybackControls, PlaybackStatus, Playhead, ShuffleMode, Snapshot, StopAfter,
+    TabSnapshot,
+};
 use ddb_plugin_api::{Entry, EntryId, PlaylistId};
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use std::{
@@ -238,6 +241,28 @@ impl PlaylistModel {
 
     pub fn materialized(&self) -> u64 {
         self.imp().materialized.get()
+    }
+}
+
+/// One coherent player snapshot for toolbar, status and seekbar rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlaybackControlsView {
+    pub playhead: Playhead,
+    pub repeat: LoopMode,
+    pub shuffle: ShuffleMode,
+    pub stop_after: StopAfter,
+    pub controls: PlaybackControls,
+}
+
+impl From<&Snapshot> for PlaybackControlsView {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            playhead: snapshot.playhead,
+            repeat: snapshot.loop_mode,
+            shuffle: snapshot.shuffle,
+            stop_after: snapshot.stop_after,
+            controls: snapshot.playback_controls,
+        }
     }
 }
 

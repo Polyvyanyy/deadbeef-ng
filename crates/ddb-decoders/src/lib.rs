@@ -87,27 +87,8 @@ fn probe(mss: MediaSourceStream) -> io::Result<Box<dyn FormatReader>> {
         .map_err(audio_error)
 }
 
-/// Source codec identity established by a successfully opened native decoder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PcmSourceCodec {
-    /// True Audio, through the native TTA decoder.
-    Tta,
-    /// FLAC audio, independent of its container.
-    Flac,
-    /// Vorbis audio, independent of its container.
-    Vorbis,
-}
-
-impl PcmSourceCodec {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Tta => "TTA",
-            Self::Flac => "FLAC",
-            Self::Vorbis => "Vorbis",
-        }
-    }
-}
+/// Compatibility name for the codec identity shared by decoder, core and UI.
+pub use ddb_plugin_api::SourceCodec as PcmSourceCodec;
 
 /// A PCM decoder and its source identity, when this factory reports it.
 #[non_exhaustive]

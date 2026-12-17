@@ -164,6 +164,7 @@ pub fn menu(
             "albums" => ShuffleMode::Albums,
             "folders" => ShuffleMode::Folders,
             "random-tracks" => ShuffleMode::RandomTracks,
+            "all-playlists" => ShuffleMode::AllPlaylists,
             _ => return,
         };
         if shuffle_player
@@ -557,6 +558,7 @@ pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
                 ShuffleMode::Albums => "albums",
                 ShuffleMode::Folders => "folders",
                 ShuffleMode::RandomTracks => "random-tracks",
+                ShuffleMode::AllPlaylists => "all-playlists",
             },
         ),
         ("stop-after", stop_after_key(snapshot.stop_after)),

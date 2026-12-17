@@ -11,10 +11,11 @@ name = "deadbeef-rs"
 path = "src/main.rs"
 
 [features]
-default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "tray", "medialib", "hotkeys", "notifications", "sleep-inhibition"]
+default = ["cli", "gtk4", "mpris", "pipewire", "alsa", "null-output", "dsd", "ffmpeg-extra", "tray", "medialib", "hotkeys", "notifications", "sleep-inhibition"]
 cli = []
 dsd = ["dep:ddb-dsd"]
 ffmpeg-extra = ["ddb-decoders/ffmpeg-extra"]
+retro-codecs = ["ddb-decoders/retro-codecs"]
 gtk4 = ["dep:gio", "dep:ddb-gtk4", "dep:ddb-tags", "dep:ddb-dsp", "dep:ddb-converter", "dep:ddb-rg", "dep:tempfile", "dep:serde_json"]
 mpris = ["dep:ddb-desktop", "ddb-desktop/mpris"]
 tray = ["dep:ddb-desktop", "ddb-desktop/tray"]

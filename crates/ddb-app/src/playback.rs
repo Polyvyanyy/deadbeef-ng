@@ -2447,12 +2447,7 @@ fn open_observed_with(
             metadata,
             file_kbps: file_kbps
                 .filter(|_| opened.source_codec == Some(ddb_decoders::PcmSourceCodec::Flac)),
-            codec: opened.source_codec.and_then(|codec| match codec {
-                ddb_decoders::PcmSourceCodec::Tta => Some(SourceCodec::Tta),
-                ddb_decoders::PcmSourceCodec::Flac => Some(SourceCodec::Flac),
-                ddb_decoders::PcmSourceCodec::Vorbis => Some(SourceCodec::Vorbis),
-                _ => None,
-            }),
+            codec: opened.source_codec,
         });
     #[cfg(feature = "ffmpeg-extra")]
     let decoded = decoded.or_else(|error| {

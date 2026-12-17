@@ -24,8 +24,12 @@ use std::{
     task::{Poll, Waker},
 };
 
+mod release;
+pub use release::*;
+
 #[derive(Clone, Debug)]
 pub enum FileRequest {
+    Release(ReleaseRequest),
     Inspect {
         tab: PlaylistId,
     },
@@ -400,6 +404,7 @@ pub enum SessionExitResult {
 
 #[derive(Clone, Debug)]
 pub enum FileReply {
+    Release(ReleaseReply),
     Done,
     SessionExit(SessionExitResult),
     StatusBarVisible(bool),
