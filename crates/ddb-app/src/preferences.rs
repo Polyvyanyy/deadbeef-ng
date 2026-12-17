@@ -2311,6 +2311,16 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub(crate) fn decoder_soundfont(&self) -> io::Result<Option<PathBuf>> {
+            let prefs = Preferences::load(&self.path)?;
+            Ok(prefs
+                .components
+                .get("decoders")
+                .and_then(|values| values.get("soundfont"))
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from))
+        }
+
         pub fn load_cue_discovery(&self) -> io::Result<ddb_gtk4::files::CueDiscoverySettings> {
             let prefs = Preferences::load(&self.path)?;
             let cue = ddb_core::cue_preferences::CueImportPreferences::from_preferences(&prefs)?;

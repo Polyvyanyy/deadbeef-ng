@@ -379,6 +379,21 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 return Err(io::Error::other("The playback session is closing."));
             }
             match request {
+                FileRequest::Release(ddb_gtk4::files::ReleaseRequest::DecodersLoad) => {
+                    let soundfont = self
+                        .preferences
+                        .as_ref()
+                        .map(crate::preferences::Settings::decoder_soundfont)
+                        .transpose()?
+                        .flatten();
+                    return Ok(FileReply::Release(ddb_gtk4::files::ReleaseReply::Decoders(
+                        ddb_gtk4::files::DecoderPreferences {
+                            soundfont,
+                            ffmpeg: crate::plugin_inventory::ffmpeg_status(),
+                            retro_codecs: cfg!(all(target_os = "linux", feature = "retro-codecs")),
+                        },
+                    )));
+                }
                 FileRequest::Release(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,

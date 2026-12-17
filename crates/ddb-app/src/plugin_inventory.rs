@@ -28,6 +28,45 @@ pub(crate) struct Module {
     pub startup_output: bool,
 }
 
+/// Soft PATH detection only: never start FFmpeg as part of GTK startup or
+/// configuration, and never equate program presence with codec availability.
+pub(crate) fn ffmpeg_status() -> ddb_gtk4::files::CodecAvailability {
+    use ddb_gtk4::files::CodecAvailability;
+    if !cfg!(feature = "ffmpeg-extra") {
+        return CodecAvailability::Missing {
+            program: "ffmpeg-extra".into(),
+            package: None,
+        };
+    }
+
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for program in ["ffmpeg", "ffprobe"] {
+        let found = std::env::split_paths(&path)
+            .filter(|folder| folder.is_absolute())
+            .any(|folder| executable(&folder.join(program)));
+        if !found {
+            return CodecAvailability::Missing {
+                program: program.into(),
+                package: Some("ffmpeg-free (Fedora) or ffmpeg".into()),
+            };
+        }
+    }
+    CodecAvailability::Available
+}
+
+fn executable(path: &std::path::Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
+}
+
 pub(crate) fn modules(output: Option<Output>, library_running: bool) -> Vec<Module> {
     use SettingsPage::*;
     let mut result = Vec::new();
@@ -72,7 +111,14 @@ pub(crate) fn modules(output: Option<Output>, library_running: bool) -> Vec<Modu
             "ffmpeg-extra",
             "Optional FFmpeg formats",
             "Decoder",
-            "Local formats supported by the optional bridge. Uses the distribution FFmpeg and ffprobe executables when available; those are not Rust code licensed by this application.",
+            match ffmpeg_status() {
+                ddb_gtk4::files::CodecAvailability::Available => {
+                    "Uses the installed FFmpeg and ffprobe executables. Supported formats depend on the distribution build."
+                }
+                ddb_gtk4::files::CodecAvailability::Missing { .. } => {
+                    "FFmpeg or ffprobe is not installed. Install ffmpeg-free (Fedora) or ffmpeg to enable additional formats."
+                }
+            },
             None,
             false,
         );
