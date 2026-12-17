@@ -100,3 +100,27 @@ features or relax their acceptance tests.
    source's VFS scope, and accurately report lossy or unsupported cases
    when correction or seek is unavailable. Add ZIP and loopback HTTP
    tests that exercise decode and seek; include a non-seekable source.
+
+4. **Safe Close to Tray and a separate Exit command (W4/W5 and app;
+   #51/#57/#87).** With the preference enabled, the GTK close gesture
+   hides the window only when a tray host is actually reachable. Register
+   when an SNI host appears late and recover its availability after a
+   disconnect. Fall back to an ordinary close if the host is unavailable;
+   explicit Exit always exits. Exercise transitions without assuming a
+   particular desktop environment is installed.
+5. **One priority resolver for inline, Open and Save artwork (W4/W5 and
+   app; #54/#86/#89).** All use the current Embedded/Local/Parent order
+   and the same exact occurrence and scope. Inline requests resolve off
+   the GTK main thread and discard stale replies after selection changes.
+6. **Playlist and library navigation completion (W3/W5 and app;
+   #46/#47/#59/#76/#89).** The empty-space context menu is available below
+   the last row of a populated playlist; reopening the application restores
+   expanded library branches. Expose Recent Playlists and the full new
+   sort choices including Date Added and File Mtime, preserving the exact
+   selection and avoiding filesystem I/O on the GTK main thread.
+7. **Switch device profiles during playback (W2/W3 and app; #42/#70).**
+   Validate and prepare the new route, preserve the exact transport
+   identity/epoch and playback position, and roll back to the previous
+   working route if prepare or reopen fails. An incompatible geometry or
+   unauthorised raw route must be rejected; DSD/DoP must never silently
+   fall back to PCM. Cover successful and failed transactions in tests.
