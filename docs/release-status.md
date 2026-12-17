@@ -2,7 +2,7 @@
 
 ## Batch 1: integrated, not the final release
 
-The workspace version is still 0.1.1. The batch added Linux system-codec
+At this checkpoint the workspace version was 0.1.1. The batch added Linux system-codec
 bindings, a runtime FFmpeg bridge, expanded PCM DSP and playback controls,
 multiformat tag/ReplayGain/converter services, and their GTK4 entry points.
 

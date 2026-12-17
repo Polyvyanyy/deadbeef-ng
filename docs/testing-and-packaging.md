@@ -32,7 +32,7 @@ dbus-run-session -- python3 tests/e2e.py --headless target/release/deadbeef-rs
 cargo build --offline --locked --release --features ffmpeg-extra
 cargo build --offline --locked --release
 xvfb-run -a dbus-run-session -- env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
-    python3 tests/e2e.py target/release/deadbeef-rs --album-artwork
+    python3 tests/e2e.py target/release/deadbeef-rs --album-artwork --waveform --long-ipc
 ```
 
 The smoke test uses isolated config and state, drives the actual binary over
@@ -43,6 +43,10 @@ the painted pixels of the inline Cover pane for each configured priority,
 then advances to a track without artwork and checks that the old image is
 cleared. This does not substitute cover-grid, notification, or MPRIS output
 for the inline pane.
+The waveform option checks painted peaks, the private bounded disk cache,
+and clearing when playback stops. The long-runtime option starts a
+separate headless profile beyond Linux's Unix socket path limit and opens
+an escaped `file://` playlist through its running CLI instance.
 
 The Linux 1.0.0 release gate does not require a comparison with the reference
 player. The separate [visual comparison guide](gtk4-acceptance.md) can help
