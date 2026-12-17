@@ -864,7 +864,10 @@ mod tests {
         assert!(queued.try_recv().map_err(io::Error::other)?.is_err());
         assert_eq!(stops.load(Ordering::Relaxed), 2);
         assert!(Arc::ptr_eq(&publisher.current()?, &initial));
-        assert!(!bridge.capabilities().map_err(io::Error::other)?.null_output);
+        assert!(matches!(
+            bridge.capabilities(),
+            Err(reason) if reason == "Choose an explicit ALSA hw: device before comparing"
+        ));
 
         let latest = publisher.mark_saved()?;
         let pending = publisher.request(

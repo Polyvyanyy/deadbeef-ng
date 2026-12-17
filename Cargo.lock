@@ -496,7 +496,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "ddb-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "ddb-audio",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-dsp",
  "ddb-plugin-api",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nix 0.29.0",
  "serde",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-converter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-dsp",
  "ddb-plugin-api",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-cue",
  "ddb-playlist",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-cue"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chardetng",
  "ddb-plugin-api",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-decoders"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ape-decoder",
  "crc32fast",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ashpd",
  "async-io",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-dsd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "encoding_rs",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "ebur128",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-gtk4"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-core",
  "ddb-desktop",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-integration"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-audio",
  "ddb-converter",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-medialib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "notify",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-output-alsa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alsa",
  "ddb-plugin-api",
@@ -678,14 +678,14 @@ dependencies = [
 
 [[package]]
 name = "ddb-output-null"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
 ]
 
 [[package]]
 name = "ddb-output-pipewire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "pipewire",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-playlist"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "ddb-vfs",
@@ -710,11 +710,11 @@ dependencies = [
 
 [[package]]
 name = "ddb-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ddb-rg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "ebur128",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-tags"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "id3",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "ddb-vfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddb-plugin-api",
  "libc",

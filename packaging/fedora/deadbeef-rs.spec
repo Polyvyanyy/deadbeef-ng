@@ -1,7 +1,7 @@
 %bcond_with ffmpeg
 
 Name:           deadbeef-rs
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Modular audio player for Linux
 
@@ -100,5 +100,7 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 %{_datadir}/fish/vendor_completions.d/deadbeef-rs.fish
 
 %changelog
+* Thu Dec 17 2026 deadbeef-rs contributors - 0.1.1-1
+- prepare the local X11 FLAC/DSF maintenance release
 * Tue Dec 15 2026 deadbeef-rs contributors - 0.1.0-1
 - add initial local package
