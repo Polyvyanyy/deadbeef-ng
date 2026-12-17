@@ -135,28 +135,12 @@ pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
 
 #[cfg(feature = "dsd")]
 fn sacd(path: &Path, area: ddb_plugin_api::SacdAreaPreference) -> io::Result<Vec<Track>> {
-    use ddb_plugin_api::SacdAreaPreference::*;
     let path = ddb_vfs::canonicalize_local_path(path)?;
     let uri = path
         .to_str()
         .ok_or_else(|| io::Error::other("media path is not valid UTF-8"))?;
     let mut source = ddb_vfs::open_local_with_metadata(uri)?.0;
-    let tracks = ddb_dsd::read_toc(source.as_mut())?;
-    let selected: Vec<_> = tracks
-        .into_iter()
-        .filter(|info| match area {
-            Automatic => true,
-            Stereo => info.stream & (1 << 16) == 0,
-            Multichannel => info.stream & (1 << 16) != 0,
-        })
-        .collect();
-    if selected.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "This SACD does not have tracks in the selected area.",
-        ));
-    }
-    Ok(selected
+    Ok(ddb_dsd::read_toc_with_area(source.as_mut(), area)?
         .into_iter()
         .map(|info| {
             let mut track = ddb_playlist::uri_track(uri);
@@ -170,6 +154,7 @@ fn sacd(path: &Path, area: ddb_plugin_api::SacdAreaPreference) -> io::Result<Vec
                 ("title", info.title),
                 ("artist", info.performer),
                 ("album", info.album),
+                ("album artist", info.album_artist),
             ] {
                 if !value.is_empty() {
                     track.tags.insert(key.into(), vec![value]);

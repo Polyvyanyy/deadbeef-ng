@@ -1,61 +1,12 @@
 use super::GtkFiles;
-use ddb_core::config::Preferences;
+use crate::dsp_settings::rack_presets::{
+    list_rack_presets, load_rack_preset, remove_rack_preset, save_rack_preset,
+};
 use ddb_gtk4::files::{BatchThreeReply, BatchThreeRequest, ReleaseReply, ReleaseRequest};
-use ddb_plugin_api::{NamedPcmRackPreset, PcmRackPreferences};
-use serde_json::Value;
 use std::io;
-
-const RACK_PRESETS: &str = "dsp_rack_presets";
-const MAX_RACK_PRESETS: usize = 128;
 
 fn bad(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn preset_name(name: &str) -> io::Result<&str> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 96 || trimmed.chars().any(char::is_control) {
-        return Err(bad("Enter a rack preset name of at most 96 bytes."));
-    }
-    Ok(trimmed)
-}
-
-fn decode_rack(value: &Value) -> io::Result<PcmRackPreferences> {
-    let mut isolated = Preferences::default();
-    isolated.set(Some("dsp"), "full_rack", value.clone());
-    crate::dsp_settings::load_pcm_rack(&isolated)?
-        .ok_or_else(|| bad("The saved rack preset is missing its stages."))
-}
-
-fn encode_rack(rack: &PcmRackPreferences) -> io::Result<Value> {
-    let mut isolated = Preferences::default();
-    let mut rack = rack.clone();
-    rack.revision = 0;
-    crate::dsp_settings::store_pcm_rack(&mut isolated, &rack)?;
-    isolated
-        .components
-        .get_mut("dsp")
-        .and_then(|dsp| dsp.remove("full_rack"))
-        .ok_or_else(|| bad("The rack settings could not be saved."))
-}
-
-fn read_presets(prefs: &Preferences) -> io::Result<Vec<NamedPcmRackPreset>> {
-    let Some(presets) = prefs.components.get(RACK_PRESETS) else {
-        return Ok(Vec::new());
-    };
-    if presets.len() > MAX_RACK_PRESETS {
-        return Err(bad("The rack preset list exceeds its capacity."));
-    }
-    presets
-        .iter()
-        .map(|(name, value)| {
-            preset_name(name)?;
-            Ok(NamedPcmRackPreset {
-                name: name.clone(),
-                rack: decode_rack(value)?,
-            })
-        })
-        .collect()
 }
 
 impl GtkFiles {
@@ -63,42 +14,66 @@ impl GtkFiles {
         &self,
         request: BatchThreeRequest,
     ) -> io::Result<BatchThreeReply> {
-        let profile = self.release_profile()?;
         match request {
+            BatchThreeRequest::ResolveAlbumArtwork { target } => {
+                #[cfg(target_os = "linux")]
+                {
+                    let prefs = self.release_profile()?.load_profile()?;
+                    let settings = ddb_desktop::services::Settings::load(&prefs)?;
+                    crate::front_cover::album_artwork_preview(&self.player, &target, &settings)
+                        .map(BatchThreeReply::AlbumArtwork)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = target;
+                    Ok(BatchThreeReply::AlbumArtwork(None))
+                }
+            }
+            BatchThreeRequest::RecentPlaylists => Ok(BatchThreeReply::RecentPlaylists(
+                self.player.recent_playlist_paths(),
+            )),
+            BatchThreeRequest::SortPlaylistFileMtime {
+                tab,
+                revision,
+                direction,
+            } => {
+                self.player
+                    .sort_playlist_file_mtime(tab, revision, direction)?;
+                Ok(BatchThreeReply::Done)
+            }
+            BatchThreeRequest::LoadLibraryExpansion => {
+                #[cfg(feature = "medialib")]
+                if let Some(library) = &self.library {
+                    return library
+                        .load_folder_expansion()
+                        .map(BatchThreeReply::LibraryExpansion);
+                }
+                Ok(BatchThreeReply::LibraryExpansion(Vec::new()))
+            }
+            BatchThreeRequest::SaveLibraryExpansion(paths) => {
+                #[cfg(feature = "medialib")]
+                if let Some(library) = &self.library {
+                    return library
+                        .save_folder_expansion(paths)
+                        .map(BatchThreeReply::LibraryExpansion);
+                }
+                Ok(BatchThreeReply::LibraryExpansion(paths))
+            }
             BatchThreeRequest::RackPresets => {
-                read_presets(&profile.load_profile()?).map(BatchThreeReply::RackPresets)
+                list_rack_presets(&self.release_profile()?.load_profile()?)
+                    .map(BatchThreeReply::RackPresets)
             }
             BatchThreeRequest::SaveRackPreset { preset, replace } => {
-                let name = preset_name(&preset.name)?;
+                let profile = self.release_profile()?;
                 let mut prefs = profile.load_profile()?;
-                let peq = profile.release_active_peq(&self.player, &prefs)?;
-                // A preset must be admissible before persistence; never change live audio here.
-                crate::dsp_settings::prepare_pcm_rack(&preset.rack, peq.as_ref())?;
-                let existing = prefs.components.get(RACK_PRESETS);
-                if existing.is_some_and(|rows| rows.contains_key(name)) {
-                    if !replace {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "That rack preset already exists. Confirm replacement to change it.",
-                        ));
-                    }
-                } else if existing.is_some_and(|rows| rows.len() >= MAX_RACK_PRESETS) {
-                    return Err(bad("Remove a rack preset before adding another."));
-                }
-                prefs.set(Some(RACK_PRESETS), name, encode_rack(&preset.rack)?);
-                let updated = read_presets(&prefs)?;
+                save_rack_preset(&mut prefs, preset, replace)?;
+                let updated = list_rack_presets(&prefs)?;
                 profile.save_profile(&prefs)?;
                 Ok(BatchThreeReply::RackPresets(updated))
             }
             BatchThreeRequest::ApplyRackPreset { name } => {
-                let name = preset_name(&name)?;
-                let prefs = profile.load_profile()?;
-                let value = prefs
-                    .components
-                    .get(RACK_PRESETS)
-                    .and_then(|rows| rows.get(name))
-                    .ok_or_else(|| bad("That rack preset no longer exists."))?;
-                let mut rack = decode_rack(value)?;
+                let prefs = self.release_profile()?.load_profile()?;
+                let mut rack = load_rack_preset(&prefs, &name)?.rack;
                 rack.revision = crate::dsp_settings::resolved_pcm_rack(&prefs)?.revision;
                 match self.execute_release(ReleaseRequest::DspRackSave(rack))? {
                     ReleaseReply::DspRack(applied) => Ok(BatchThreeReply::RackApplied(applied)),
@@ -106,14 +81,10 @@ impl GtkFiles {
                 }
             }
             BatchThreeRequest::RemoveRackPreset { name } => {
-                let name = preset_name(&name)?;
+                let profile = self.release_profile()?;
                 let mut prefs = profile.load_profile()?;
-                prefs
-                    .components
-                    .get_mut(RACK_PRESETS)
-                    .and_then(|rows| rows.remove(name))
-                    .ok_or_else(|| bad("That rack preset no longer exists."))?;
-                let updated = read_presets(&prefs)?;
+                remove_rack_preset(&mut prefs, &name)?;
+                let updated = list_rack_presets(&prefs)?;
                 profile.save_profile(&prefs)?;
                 Ok(BatchThreeReply::RackPresets(updated))
             }
@@ -121,6 +92,7 @@ impl GtkFiles {
                 crate::preferences::sacd_area(&profile.load_profile()?),
             )),
             BatchThreeRequest::SacdAreaSave(area) => {
+                let profile = self.release_profile()?;
                 let mut prefs = profile.load_profile()?;
                 prefs.set(Some("decoders"), "sacd_area", area.as_str().into());
                 profile.save_profile(&prefs)?;

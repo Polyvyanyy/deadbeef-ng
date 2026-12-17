@@ -392,6 +392,11 @@ fn run(
         tray_scroll.clone(),
         #[cfg(feature = "tray")]
         tray_available.clone(),
+        #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
+        paths.as_ref().and_then(|paths| {
+            artwork_cache_directory(portable_root.as_deref())
+                .map(|cache| (paths.preferences.clone(), cache))
+        }),
         #[cfg(feature = "notifications")]
         notifications.clone(),
     );
@@ -473,6 +478,11 @@ fn run(
             None
         }
     };
+
+    #[cfg(feature = "gtk4")]
+    if let (Some(bridge), Some(paths)) = (&playback.abx, &paths) {
+        bridge.set_preset_preferences(paths.preferences.clone());
+    }
 
     let result = if headless {
         while !stop.load(Ordering::Acquire) {
@@ -926,6 +936,23 @@ fn read_input_tracks(paths: Vec<String>) -> io::Result<Vec<ddb_plugin_api::Track
     Ok(tracks)
 }
 
+#[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
+fn artwork_cache_directory(portable: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = portable {
+        return Some(root.join("cache").join("album-artwork"));
+    }
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".cache"))
+        })
+        .map(|root| root.join("deadbeef-rs").join("album-artwork"))
+}
+
 #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
 fn start_desktop(
     player: Arc<Player>,
@@ -934,6 +961,7 @@ fn start_desktop(
     _headless: bool,
     #[cfg(feature = "tray")] tray_scroll: Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>,
     #[cfg(feature = "tray")] tray_available: Arc<AtomicBool>,
+    #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))] artwork_paths: Option<(PathBuf, PathBuf)>,
     #[cfg(feature = "notifications")] notifications: Option<notification_policy::Control>,
 ) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -945,9 +973,26 @@ fn start_desktop(
             let quit = Arc::new(move || stopped.store(true, Ordering::Release));
 
             #[cfg(feature = "mpris")]
-            let mpris =
-                ddb_desktop::mpris::start(player.clone(), raise.clone(), quit.clone(), !_headless)
-                    .ok();
+            let art_state = ddb_desktop::mpris::ArtState::default();
+            #[cfg(feature = "mpris")]
+            let mpris = ddb_desktop::mpris::start_with_art(
+                player.clone(),
+                raise.clone(),
+                quit.clone(),
+                !_headless,
+                art_state.clone(),
+            )
+            .ok();
+            #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
+            let artwork = artwork_paths.and_then(|paths| {
+                front_cover::ArtworkWorker::start().ok().map(|worker| (worker, paths))
+            });
+            #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
+            let mut requested_art = None;
+            #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
+            let mut cover_path = None::<PathBuf>;
+            #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
+            let mut cover_wait = None::<std::time::Instant>;
             #[cfg(feature = "tray")]
             let mut last_scroll = *tray_scroll
                 .lock()
@@ -979,9 +1024,48 @@ fn start_desktop(
             while !stop.load(Ordering::Acquire) {
                 let first = events.recv_timeout(Duration::from_millis(40)).ok();
                 let next = player.snapshot();
+                #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
+                if let Some((worker, (preferences, cache))) = &artwork {
+                    let identity = next.playhead.entry.zip(next.playing.as_ref()).map(|(id, track)| {
+                        (next.playhead.epoch, id, track.key.clone())
+                    });
+                    if identity != requested_art {
+                        requested_art = identity;
+                        cover_path = None;
+                        #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
+                        { cover_wait = None; }
+                        if let (Some((epoch, entry, _)), Some(track)) = (&requested_art, &next.playing) {
+                            if let Ok(settings) = ddb_core::config::Preferences::load(preferences)
+                                .and_then(|prefs| ddb_desktop::services::Settings::load(&prefs))
+                            {
+                                worker.request(*epoch, *entry, track.clone(), settings, cache.clone());
+                                #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
+                                { cover_wait = Some(std::time::Instant::now() + Duration::from_millis(300)); }
+                            }
+                        }
+                    }
+                    if let Some(update) = worker.take().filter(|update| {
+                        requested_art.as_ref().is_some_and(|(epoch, entry, key)| {
+                            *epoch == update.epoch && *entry == update.entry && *key == update.key
+                        })
+                    }) {
+                        cover_path = update.path;
+                        #[cfg(feature = "mpris")]
+                        if let Some(connection) = &mpris {
+                            let _ = ddb_desktop::mpris::publish_art(
+                                connection,
+                                &art_state,
+                                &next,
+                                cover_path.as_deref().and_then(ddb_desktop::artwork::file_url),
+                            );
+                        }
+                        #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
+                        { cover_wait = None; }
+                    }
+                }
                 #[cfg(feature = "mpris")]
                 if let Some(connection) = &mpris {
-                    let _ = ddb_desktop::mpris::publish(connection, &previous, &next);
+                    let _ = ddb_desktop::mpris::publish_with_art(connection, &previous, &next, &art_state);
                     for event in first.into_iter().chain(events.try_iter().take(32)) {
                         if let ddb_core::Event::Seeked {
                             epoch,
@@ -1016,28 +1100,20 @@ fn start_desktop(
                 }
                 #[cfg(feature = "notifications")]
                 if let (Some(control), Some(track)) = (&notifications, &next.playing) {
-                    if next.playhead.status == PlaybackStatus::Playing {
+                    #[cfg(all(feature = "gtk4", target_os = "linux"))]
+                    let artwork_ready = cover_wait.is_none_or(|limit| std::time::Instant::now() >= limit);
+                    #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
+                    let artwork_ready = true;
+                    if artwork_ready && next.playhead.status == PlaybackStatus::Playing {
                         if let Some(snapshot) =
                             control.for_playing_epoch(next.playhead.epoch, &mut notified)
                         {
                             if let Some(formatter) = snapshot.formatter() {
                                 let text = formatter.render(track, next.playhead);
-                                let cover =
-                                    ddb_vfs::local_path(&track.key.uri).ok().and_then(|path| {
-                                        let directory = path.parent()?;
-                                        let allowed = directory.parent().unwrap_or(directory);
-                                        match ddb_desktop::artwork::resolve(
-                                            &path,
-                                            allowed,
-                                            ddb_desktop::artwork::DEFAULT_PRIORITY,
-                                            || Ok(None),
-                                        )? {
-                                            ddb_desktop::artwork::Artwork::LocalFile(path) => {
-                                                Some(path)
-                                            }
-                                            ddb_desktop::artwork::Artwork::Embedded(_) => None,
-                                        }
-                                    });
+                                #[cfg(all(feature = "gtk4", target_os = "linux"))]
+                                let cover = cover_path.as_deref();
+                                #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
+                                let cover = None;
                                 if control.still_current(&snapshot) && notice.is_none() {
                                     notice = ddb_desktop::notify::Notifications::new().ok();
                                 }
@@ -1047,7 +1123,7 @@ fn start_desktop(
                                             .now_playing(
                                                 &text.title,
                                                 &text.body,
-                                                cover.as_deref(),
+                                                cover,
                                                 -1,
                                             )
                                             .is_err()

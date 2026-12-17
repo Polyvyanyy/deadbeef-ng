@@ -5,7 +5,7 @@ use ddb_core::{
     Control,
 };
 use ddb_gtk4::files::{
-    BatchTwoRequest, ConversionRequest, FileRequest, MetadataRequest, ReleaseReply, ReleaseRequest,
+    BatchThreeRequest, BatchTwoRequest, ConversionRequest, FileRequest, MetadataRequest, ReleaseReply, ReleaseRequest,
     ReplayGainRequest,
 };
 use std::io;
@@ -21,6 +21,10 @@ pub(super) fn is_background(request: &FileRequest) -> bool {
                 ReplayGainRequest::Preview { .. }
             ))
             | FileRequest::Release(ReleaseRequest::Metadata(MetadataRequest::Preview { .. }))
+            | FileRequest::Release(ReleaseRequest::BatchThree(
+                BatchThreeRequest::ResolveAlbumArtwork { .. }
+                    | BatchThreeRequest::SortPlaylistFileMtime { .. }
+            ))
             | FileRequest::Release(ReleaseRequest::BatchTwo(
                 BatchTwoRequest::Browse { .. } | BatchTwoRequest::RunShellAction { .. }
             ))

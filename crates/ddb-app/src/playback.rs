@@ -1,13 +1,13 @@
 //! Bridge from player intent to the non-real-time audio controller.
 
 use crate::output_binding::OutputBinding;
-use ddb_audio::{DsdMode, Playback, PlaybackOptions, PlaybackSegment, PlaybackStartError};
+use ddb_audio::{DsdMode, PcmBoundaryKind, Playback, PlaybackOptions, PlaybackSegment, PlaybackStartError};
 use ddb_cli::Output;
 use ddb_core::{
     bookmarks::Observation as BookmarkEvent,
     device_profiles::{DeviceKey, OutputBackend, PeqKind, PeqProfile, ResolvedProfile},
     track_eq::{TrackEqOverride, TrackEqOverrides},
-    Control, CrossFileCueCompletion, Event, PlaybackStatus, Player, SignalBackend, SignalDither,
+    Control, CrossFileCueCompletion, Event, PlaybackBoundaryKind, PlaybackBoundaryReceipt, PlaybackStatus, Player, SignalBackend, SignalDither,
     SignalDsp, SignalDspRack, SignalDspStages, SignalPath, SignalProcessing, SignalRackStage,
     SignalReplayGain, Snapshot, SourceCodec,
 };
@@ -36,6 +36,7 @@ use crate::bookmarks::{
 };
 
 mod pending_crossfade;
+mod pending_pcm_loop;
 #[cfg(feature = "gtk4")]
 pub(crate) mod pending_dither;
 #[cfg(all(feature = "gtk4", feature = "dsd"))]
@@ -1045,7 +1046,12 @@ fn drive(
     let mut cross_tail: Option<crate::cross_file_cue::Transition> = None;
     let mut consumed_cross_tail: Option<crate::cross_file_cue::Consumed> = None;
     let mut overlap: Option<pending_crossfade::Transition> = None;
-    let mut consumed_overlap: Option<pending_crossfade::Consumed> = None;
+    let mut overlap_receipt: Option<(u64, PlaybackBoundaryReceipt)> = None;
+    let mut repeat_pcm: Option<pending_pcm_loop::Armed> = None;
+    let mut repeat_prefetch: Option<pending_pcm_loop::Prefetch> = None;
+    let mut repeat_receipt: Option<(u64, PlaybackBoundaryReceipt)> = None;
+    let mut repeat_attempt = None;
+    let mut boundary_token = 0u64;
     let mut last_radio_poll = std::time::Instant::now();
     let mut deferred_cross_end = false;
     let mut recover_cross_seek = None;
@@ -1174,7 +1180,10 @@ fn drive(
                 deferred_cross_end = false;
                 let drained_tail = consumed_cross_tail.take();
                 overlap = None;
-                let drained_overlap = consumed_overlap.take();
+                overlap_receipt = None;
+                repeat_pcm = None;
+                repeat_receipt = None;
+                repeat_attempt = None;
                 let recovery = recover_cross_seek.take() == Some(head.epoch);
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
                     if let Some(reason) = &signal.alsa_refusal {
@@ -1403,14 +1412,6 @@ fn drive(
                         0
                     };
                     let fresh_start = restored == 0 && seek.is_none() && bookmark_target.is_none();
-                    let overlapped = drained_overlap
-                        .and_then(|token| token.frames(head.epoch, id, track, metadata.as_ref()))
-                        .unwrap_or(0);
-                    let restored = if fresh_start {
-                        restored.max(overlapped)
-                    } else {
-                        restored
-                    };
                     let absolute = origin.saturating_add(restored);
                     #[cfg(feature = "gtk4")]
                     if let Some(widening) = next_pcm_widening.as_ref().filter(|_| {
@@ -1777,6 +1778,7 @@ fn drive(
                     }
                     if fresh_start
                         && !recovery
+                        && !profile.profile().bit_perfect
                         && cross_tail.is_none()
                         && snapshot.playback_controls.repeat_ab.is_none()
                     {
@@ -1844,6 +1846,12 @@ fn drive(
                     if overlap.take().is_some() {
                         audio.cancel_uncommitted_pcm_crossfade();
                     }
+                    overlap_receipt = None;
+                    if repeat_pcm.take().is_some() {
+                        audio.clear_pcm_repeat_ab();
+                    }
+                    repeat_receipt = None;
+                    repeat_attempt = None;
                     audio.seek(
                         track
                             .key
@@ -1866,19 +1874,171 @@ fn drive(
                     }
                     position = None;
                 }
+                let repeat_range = snapshot
+                    .playback_controls
+                    .repeat_ab
+                    .filter(|range| range.epoch == head.epoch && range.b.is_some());
                 if overlap.as_ref().is_some_and(|transition| {
-                    snapshot.playback_controls.repeat_ab.is_some()
-                        || !transition.still_valid(player)
+                    repeat_range.is_some() || !transition.still_valid(player)
+                }) || overlap_receipt.as_ref().is_some_and(|(_, receipt)| {
+                    !player.allows_playback_boundary(receipt)
                 }) {
                     audio.cancel_uncommitted_pcm_crossfade();
                     overlap = None;
+                    overlap_receipt = None;
                 }
-                let current = if let Some(tail) = &cross_tail {
-                    audio.poll_with_outgoing_pcm_tail(|_, candidate| {
-                        tail.allows(player, candidate)
-                    })?
+                if let Some(transition) = overlap.as_ref().filter(|_| overlap_receipt.is_none()) {
+                    boundary_token = boundary_token.wrapping_add(1);
+                    overlap_receipt = player
+                        .prepare_playback_boundary(
+                            head.epoch,
+                            boundary_token,
+                            PlaybackBoundaryKind::Sequential { next: transition.next_entry() },
+                        )
+                        .map(|receipt| (boundary_token, receipt));
+                }
+
+                if repeat_pcm.is_some_and(|armed| {
+                    repeat_range.is_none_or(|range| {
+                        armed.epoch != head.epoch
+                            || Some(armed.entry) != head.entry
+                            || track.key.range.start.checked_add(range.a) != Some(armed.start)
+                            || range.b.and_then(|b| track.key.range.start.checked_add(b))
+                                != Some(armed.end)
+                    }) || repeat_receipt.as_ref().is_some_and(|(_, receipt)| {
+                        !player.allows_playback_boundary(receipt)
+                    })
+                }) {
+                    audio.clear_pcm_repeat_ab();
+                    repeat_pcm = None;
+                    repeat_receipt = None;
+                }
+                if repeat_range.is_none() {
+                    repeat_attempt = None;
+                }
+                if let Some(prefetch) = &repeat_prefetch {
+                    let candidate = prefetch.candidate;
+                    let expected = repeat_range
+                        .filter(|range| {
+                            candidate.epoch == head.epoch
+                                && Some(candidate.entry) == head.entry
+                                && track.key.range.start.checked_add(range.a) == Some(candidate.start)
+                                && range.b.and_then(|b| track.key.range.start.checked_add(b))
+                                    == Some(candidate.end)
+                        })
+                        .filter(|_| {
+                            repeat_receipt.as_ref().is_some_and(|(_, receipt)| {
+                                player.allows_playback_boundary(receipt)
+                            })
+                        })
+                        .map(|_| (candidate, track));
+                    if let Some(result) = prefetch.poll_install(&mut audio, expected) {
+                        repeat_prefetch = None;
+                        if matches!(result, Ok(true)) {
+                            repeat_pcm = Some(candidate);
+                        } else {
+                            repeat_receipt = None;
+                        }
+                    }
+                }
+                if let (Some(range), Some(entry), Some((metadata, _))) =
+                    (repeat_range, head.entry, &bookmark_input)
+                {
+                    if repeat_pcm.is_none()
+                        && repeat_prefetch.is_none()
+                        && repeat_attempt != Some((range, applied_seek))
+                        && !profile.profile().bit_perfect
+                        && cross_tail.is_none()
+                        && overlap.is_none()
+                        && divisor == 1
+                        && head.status == PlaybackStatus::Playing
+                    {
+                        boundary_token = boundary_token.wrapping_add(1);
+                        if let Some(receipt) = player.prepare_playback_boundary(
+                            head.epoch,
+                            boundary_token,
+                            PlaybackBoundaryKind::RepeatAb,
+                        ) {
+                            repeat_attempt = Some((range, applied_seek));
+                            if let Ok(Some(prefetch)) = pending_pcm_loop::Prefetch::start(
+                                head.epoch,
+                                entry,
+                                track,
+                                metadata,
+                                range.a,
+                                range.b.unwrap_or(range.a),
+                            ) {
+                                repeat_prefetch = Some(prefetch);
+                                repeat_receipt = Some((boundary_token, receipt));
+                            }
+                        }
+                    }
+                }
+
+                let heard_wraps_before = audio.repeat_ab_wrap_count();
+                let current = audio.poll_with_pcm_boundaries(
+                    |_, candidate| cross_tail.as_ref().is_some_and(|tail| tail.allows(player, candidate)),
+                    |boundary| match boundary {
+                        PcmBoundaryKind::RepeatAb { start, end } => repeat_pcm
+                            .is_some_and(|armed| armed.start == start && armed.end == end)
+                            && repeat_receipt.as_ref().is_some_and(|(_, receipt)| {
+                                player.allows_playback_boundary(receipt)
+                            }),
+                        PcmBoundaryKind::Crossfade { next } => overlap.as_ref()
+                            .is_some_and(|transition| transition.next_entry() == next)
+                            && overlap_receipt.as_ref().is_some_and(|(_, receipt)| {
+                                player.allows_playback_boundary(receipt)
+                            }),
+                    },
+                )?;
+                if audio.repeat_ab_wrap_count() > heard_wraps_before {
+                    if let Some((marker, receipt)) = repeat_receipt.take() {
+                        if player.commit_playback_boundary(&receipt, marker).is_some() {
+                            // Retain the sink and decoder. Re-observe authority in
+                            // Core before letting another producer-side wrap through.
+                            boundary_token = boundary_token.wrapping_add(1);
+                            repeat_receipt = player
+                                .prepare_playback_boundary(
+                                    head.epoch,
+                                    boundary_token,
+                                    PlaybackBoundaryKind::RepeatAb,
+                                )
+                                .map(|receipt| (boundary_token, receipt));
+                        }
+                    }
+                    if repeat_receipt.is_none() {
+                        audio.clear_pcm_repeat_ab();
+                        repeat_pcm = None;
+                    }
+                    position = None;
+                }
+                let audible_crossfade = if let Some(next) = audio.pcm_crossfade_started() {
+                    let committed = overlap
+                        .take()
+                        .filter(|transition| transition.next_entry() == next)
+                        .zip(overlap_receipt.take())
+                        .and_then(|(transition, (marker, receipt))| {
+                            player.commit_playback_boundary(&receipt, marker)
+                                .map(|accepted| (accepted, transition.source))
+                        });
+                    audio.acknowledge_pcm_crossfade(next);
+                    let Some((accepted, source)) = committed else {
+                        // A user-controlled seek/selection raced the already-heard
+                        // marker. Never let an obsolete successor take over Core.
+                        audio.stop()?;
+                        epoch = None;
+                        return Ok(());
+                    };
+                    if let Some(bookmark) = &mut bookmarks {
+                        bookmark.event(BookmarkEvent::Ended);
+                    }
+                    source_format = Some(source.format);
+                    source_codec = source.codec;
+                    source_file_kbps = source.file_kbps;
+                    bookmark_input = Some((source.metadata, source.total));
+                    Some(accepted.epoch)
                 } else {
-                    audio.poll()?
+                    None
                 };
                 #[cfg(feature = "gtk4")]
                 if current.status == ddb_audio::PlaybackStatus::Playing
@@ -1911,7 +2071,7 @@ fn drive(
                 if current.entry != head.entry && current.entry.is_some() {
                     // The sink has crossed a boundary without reopening the decoder.
                     // Keep its queued PCM only while core still chooses that same row.
-                    let mut expected = head.epoch;
+                    let mut expected = audible_crossfade.unwrap_or(head.epoch);
                     for _ in 0..128 {
                         let before = player.snapshot();
                         if before.playhead.epoch != expected {
@@ -1924,10 +2084,14 @@ fn drive(
                                 player.report_ready(
                                     expected,
                                     current.rate_hz,
-                                    track.key.range.end.map(|n| {
-                                        n.div_ceil(divisor)
-                                            - track.key.range.start.div_ceil(divisor)
-                                    }),
+                                    if audible_crossfade.is_some() {
+                                        current.length_frames
+                                    } else {
+                                        track.key.range.end.map(|n| {
+                                            n.div_ceil(divisor)
+                                                - track.key.range.start.div_ceil(divisor)
+                                        })
+                                    },
                                     head.seekable,
                                 );
                                 if let Some(format) = source_format {
@@ -1966,6 +2130,18 @@ fn drive(
                                 }
                                 if current.ended && player.report_ended(expected) {
                                     natural_epoch = Some(player.snapshot().playhead.epoch);
+                                } else if let Some(entry) = current
+                                    .entry
+                                    .filter(|_| audible_crossfade.is_some() && !current.ended)
+                                {
+                                    overlap = pending_crossfade::Transition::arm(
+                                        &mut audio,
+                                        player,
+                                        expected,
+                                        entry,
+                                        track,
+                                        replaygain.for_playback(before.shuffle),
+                                    );
                                 }
                             }
                             break;
@@ -2021,16 +2197,19 @@ fn drive(
                         }
                     } else if player.report_ended(head.epoch) {
                         let after = player.snapshot().playhead;
-                        consumed_overlap = overlap.take().and_then(|transition| {
-                            transition.consumed(&audio, current.epoch, after.epoch, after.entry)
-                        });
+                        overlap = None;
+                        overlap_receipt = None;
                         natural_epoch = Some(after.epoch);
                     }
                 } else {
                     let relative = current
                         .absolute_frames
                         .saturating_sub(track.key.range.start.div_ceil(divisor));
-                    if position != Some(relative) {
+                    let safe_position = repeat_pcm.is_none()
+                        || repeat_range
+                            .and_then(|range| range.b)
+                            .is_none_or(|end| relative < end);
+                    if safe_position && position != Some(relative) {
                         position = Some(relative);
                         player.report_position(head.epoch, relative);
                         if let Some(bookmark) = &mut bookmarks {
@@ -2446,6 +2625,18 @@ pub fn probe(uri: &str) -> io::Result<ddb_core::ProbedSource> {
 }
 
 fn probe_track(track: &Track) -> io::Result<ddb_core::ProbedSource> {
+    if track.key.range == ddb_plugin_api::TrackRange::default() && track.key.stream.is_none() {
+        if let Ok(mut source) = ddb_vfs::open_local_or_zip(&track.key.uri) {
+            if let Ok(Some(info)) = ddb_decoders::inspect_pcm_headers(source.as_mut(), None) {
+                if info.total_frames.is_some() {
+                    return Ok(ddb_core::ProbedSource {
+                        sample_rate: info.format.rate,
+                        total_frames: info.total_frames,
+                    });
+                }
+            }
+        }
+    }
     let (decoder, _) = open(track)?;
     Ok(ddb_core::ProbedSource {
         sample_rate: decoder.format().rate,
