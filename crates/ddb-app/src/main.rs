@@ -1034,7 +1034,7 @@ fn start_desktop(
             };
 
             #[cfg(feature = "notifications")]
-            let mut notice = None;
+            let mut notice = None::<ddb_desktop::notify::Notifications>;
             #[cfg(feature = "notifications")]
             let mut notified = None;
             #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
