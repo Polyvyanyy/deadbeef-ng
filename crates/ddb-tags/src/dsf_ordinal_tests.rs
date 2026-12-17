@@ -1,5 +1,6 @@
 use super::*;
 use crate::{read_path, write_path, TagMap};
+use id3::TagLike;
 
 const META: usize = 92 + 2 * 4096;
 

@@ -216,15 +216,6 @@ impl Sender {
         self.submit_edit(core_epoch, entry, RackEdit::Legacy(replacement))
     }
 
-    pub(crate) fn submit_pcm_rack(
-        &self,
-        core_epoch: u64,
-        entry: Option<EntryId>,
-        chain: PcmDspChain,
-    ) -> mpsc::Receiver<Delivery> {
-        self.submit_edit(core_epoch, entry, RackEdit::Full(chain, None))
-    }
-
     pub(crate) fn submit_pcm_rack_with_buffering(
         &self,
         core_epoch: u64,
