@@ -229,6 +229,11 @@ pub struct GtkFiles {
     portable_root: Option<PathBuf>,
     #[cfg(feature = "tray")]
     tray_scroll: Option<std::sync::Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>>,
+    #[cfg(feature = "tray")]
+    tray_close: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
     migration: Option<crate::migration::Wizard>,
     #[cfg(feature = "sleep-inhibition")]
     sleep_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -277,6 +282,8 @@ impl GtkFiles {
             portable_root: None,
             #[cfg(feature = "tray")]
             tray_scroll: None,
+            #[cfg(feature = "tray")]
+            tray_close: None,
             migration: None,
             #[cfg(feature = "sleep-inhibition")]
             sleep_enabled: None,
@@ -405,6 +412,16 @@ impl GtkFiles {
         self
     }
 
+    #[cfg(feature = "tray")]
+    pub(crate) fn with_tray_close(
+        mut self,
+        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        available: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.tray_close = Some((enabled, available));
+        self
+    }
+
     pub fn with_active_layout(mut self, path: PathBuf) -> Self {
         self.active_layout = Some(path);
         self
@@ -427,6 +444,14 @@ impl GtkFiles {
 
 #[cfg(feature = "gtk4")]
 impl ddb_gtk4::files::FileControl for GtkFiles {
+    #[cfg(feature = "tray")]
+    fn close_to_tray_available(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.tray_close.as_ref().is_some_and(|(enabled, available)| {
+            enabled.load(Acquire) && available.load(Acquire)
+        })
+    }
+
     fn supports_session_exit(&self) -> bool {
         self.session_exit.is_some()
     }

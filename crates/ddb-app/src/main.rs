@@ -300,11 +300,13 @@ fn run(
         .and_then(|paths| paths.session.parent())
         .map(Path::to_owned);
     #[cfg(feature = "tray")]
-    let tray_scroll = Arc::new(std::sync::Mutex::new(
-        ddb_desktop::services::Settings::load(&prefs)
-            .unwrap_or_default()
-            .tray_scroll,
-    ));
+    let tray_settings = ddb_desktop::services::Settings::load(&prefs).unwrap_or_default();
+    #[cfg(feature = "tray")]
+    let tray_scroll = Arc::new(std::sync::Mutex::new(tray_settings.tray_scroll));
+    #[cfg(all(feature = "tray", feature = "gtk4"))]
+    let tray_close_enabled = Arc::new(AtomicBool::new(tray_settings.close_to_tray));
+    #[cfg(feature = "tray")]
+    let tray_available = Arc::new(AtomicBool::new(false));
     if let Some(path) = preferences::configured_soundfont(&prefs) {
         if let Err(error) = ddb_decoders::set_midi_soundfont(Some(path)) {
             eprintln!(
@@ -388,6 +390,8 @@ fn run(
         headless,
         #[cfg(feature = "tray")]
         tray_scroll.clone(),
+        #[cfg(feature = "tray")]
+        tray_available.clone(),
         #[cfg(feature = "notifications")]
         notifications.clone(),
     );
@@ -484,7 +488,9 @@ fn run(
                 .with_session_exit(session_exit.clone())
                 .with_service_paths(service_state_directory.clone(), portable_root.clone());
             #[cfg(feature = "tray")]
-            let front = front.with_tray_scroll(tray_scroll.clone());
+            let front = front
+                .with_tray_scroll(tray_scroll.clone())
+                .with_tray_close(tray_close_enabled, tray_available);
             let front = front
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
@@ -927,6 +933,7 @@ fn start_desktop(
     raise: Arc<AtomicBool>,
     _headless: bool,
     #[cfg(feature = "tray")] tray_scroll: Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>,
+    #[cfg(feature = "tray")] tray_available: Arc<AtomicBool>,
     #[cfg(feature = "notifications")] notifications: Option<notification_policy::Control>,
 ) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -953,7 +960,14 @@ fn start_desktop(
                     scroll: last_scroll.into(),
                     ..Default::default()
                 };
-                ddb_desktop::tray::Service::start(player.clone(), settings, raise, quit).ok()
+                ddb_desktop::tray::Service::start_monitored(
+                    player.clone(),
+                    settings,
+                    raise,
+                    quit,
+                    tray_available,
+                )
+                .ok()
             };
 
             #[cfg(feature = "notifications")]

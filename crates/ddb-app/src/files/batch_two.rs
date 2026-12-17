@@ -331,7 +331,7 @@ impl GtkFiles {
                 let profile = self.release_profile()?;
                 let mut prefs = profile.load_profile()?;
                 #[cfg(feature = "tray")]
-                let tray_scroll = value.tray_scroll;
+                let (tray_scroll, close_to_tray) = (value.tray_scroll, value.close_to_tray);
                 crate::desktop_preferences::save(&mut prefs, value)?;
                 profile.save_profile(&prefs)?;
                 #[cfg(feature = "tray")]
@@ -339,6 +339,10 @@ impl GtkFiles {
                     *shared
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = tray_scroll;
+                }
+                #[cfg(feature = "tray")]
+                if let Some((enabled, _)) = &self.tray_close {
+                    enabled.store(close_to_tray, std::sync::atomic::Ordering::Release);
                 }
                 self.desktop_service_preferences()
                     .map(BatchTwoReply::Desktop)
