@@ -2,15 +2,18 @@
 """Exercise the real player and its CLI in a private desktop session."""
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import struct
 import subprocess
 import tempfile
 import time
 import wave
+import zlib
 
 
 def assert_equal(actual, expected):
@@ -160,15 +163,147 @@ def run(binary, headless):
             session.cleanup()
 
 
+def make_color_png(path, color):
+    size = 192
+
+    def chunk(kind, value):
+        return (struct.pack(">I", len(value)) + kind + value
+                + struct.pack(">I", zlib.crc32(kind + value)))
+
+    row = b"\0" + bytes(color) * size
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(row * size))
+        + chunk(b"IEND", b"")
+    )
+
+
+def capture_swatches(ffmpeg, colors):
+    display = os.environ["DISPLAY"]
+    # The private Xvfb display has only this one cover-pane window. No
+    # accessibility or in-process renderer hook can substitute for pixels.
+    frame = subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "x11grab", "-draw_mouse", "0",
+         "-video_size", "800x600", "-i", display, "-frames:v", "1",
+         "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+        check=True, capture_output=True, timeout=5,
+    ).stdout
+    assert_equal(len(frame), 800 * 600 * 3)
+    histogram = dict.fromkeys(colors, 0)
+    for index in range(0, len(frame), 3):
+        red, green, blue = frame[index:index + 3]
+        # Allow for a compositor's tiny rounding, not GTK theme lookalikes.
+        for name, (r, g, b) in colors.items():
+            if abs(red - r) < 4 and abs(green - g) < 4 and abs(blue - b) < 4:
+                histogram[name] += 1
+    return histogram
+
+
+def wait_for_cover(ffmpeg, colors, wanted, previous=None):
+    deadline = time.monotonic() + 8
+    swatches = {}
+    while time.monotonic() < deadline:
+        swatches = capture_swatches(ffmpeg, colors)
+        if wanted is not None:
+            matching = swatches[wanted] >= 4000
+            not_stale = all(n < 80 for k, n in swatches.items() if k != wanted)
+        else:
+            matching = not_stale = all(n < 80 for n in swatches.values())
+        if matching and not_stale:
+            return
+    raise AssertionError(
+        f"inline Cover pane failed {previous or 'initial'} → {wanted or 'empty'}: "
+        f"screen swatches {swatches}"
+    )
+
+
+def run_album_artwork(binary):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("the graphical album-art smoke needs FFmpeg with x11grab")
+    colors = {
+        "embedded": (244, 21, 43),
+        "directory": (23, 244, 91),
+        "parent": (38, 63, 246),
+    }
+    with tempfile.TemporaryDirectory(prefix="ddb-cover-e2e-") as tempdir:
+        root = Path(tempdir)
+        audio = root / "isolated" / "No artwork.wav"
+        audio.parent.mkdir()
+        make_audio(audio)
+        album = root / "Album"
+        disc = album / "Disc 1"
+        disc.mkdir(parents=True)
+        embedded = root / "embedded.png"
+        make_color_png(embedded, colors["embedded"])
+        make_color_png(disc / "cover.png", colors["directory"])
+        make_color_png(album / "cover.png", colors["parent"])
+        track = disc / "Red Green Blue.flac"
+        subprocess.run(
+            [ffmpeg, "-v", "error", "-i", str(audio), "-i", str(embedded),
+             "-map", "0:a", "-map", "1:v", "-c:a", "flac", "-c:v", "copy",
+             "-disposition:v:0", "attached_pic", "-metadata:s:v:0", "title=Front",
+             "-metadata:s:v:0", "comment=Cover (front)", str(track)],
+            check=True, timeout=8,
+        )
+        for preferred in colors:
+            instance = root / f"test-{preferred}"
+            instance.mkdir()
+            session = Session(binary, instance, False)
+            config = Path(session.environment["XDG_CONFIG_HOME"]) / "deadbeef-rs"
+            config.mkdir()
+            (config / "active-layout.json").write_text(
+                json.dumps({"version": 1, "root": {"id": 1, "kind": {"type": "cover"}}}),
+                encoding="utf-8",
+            )
+            order = [preferred] + [name for name in colors if name != preferred]
+            (config / "preferences.json").write_text(
+                json.dumps({"version": 1, "components": {"desktop": {"cover_priority": order}}}),
+                encoding="utf-8",
+            )
+            try:
+                session.start()
+                assert_equal(session.status(), "stopped")
+                session.call("--queue", "--", str(track), str(audio))
+                session.call("--play")
+                wait_for_cover(ffmpeg, colors, preferred)
+                session.call("--next")
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    title = session.call("--nowplaying-tf", "%title%", check=False)
+                    if title.returncode == 0 and "No artwork" in title.stdout:
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("the player did not advance to the coverless track")
+                wait_for_cover(ffmpeg, colors, None, previous=preferred)
+                session.call("--quit")
+                session.wait_clean()
+                print(f"inline Cover: {preferred} priority painted, then cleared on next track")
+            except Exception:
+                if session.log.exists():
+                    print(session.log.read_text(encoding="utf-8", errors="replace"))
+                raise
+            finally:
+                session.cleanup()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--album-artwork", action="store_true",
+                        help="also test the actual inline Cover pane using private Xvfb")
     args = parser.parse_args()
+    if args.headless and args.album_artwork:
+        parser.error("--album-artwork requires the graphical player")
     if not args.headless and not os.environ.get("DISPLAY"):
         parser.error("run the graphical test under xvfb-run")
     run(args.binary, args.headless)
     print("playback, seek, SIGTERM, SIGINT, restart and --quit passed")
+    if args.album_artwork:
+        run_album_artwork(args.binary)
 
 
 if __name__ == "__main__":
