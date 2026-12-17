@@ -55,6 +55,8 @@ mod remote;
 #[cfg(feature = "gtk4")]
 mod replaygain_write;
 mod runtime_profile;
+// A headless server shares the final save but has no interactive recovery buttons.
+#[cfg_attr(not(any(feature = "gtk4", test)), allow(dead_code))]
 mod session_exit;
 mod session_startup;
 #[cfg(feature = "hotkeys")]
@@ -295,6 +297,7 @@ fn run(
     output_binding::publish_output_recovery_policy(output_binding::load_output_recovery_policy(
         &prefs,
     ));
+    #[cfg(any(feature = "gtk4", feature = "scrobbling"))]
     let service_state_directory = paths
         .as_ref()
         .and_then(|paths| paths.session.parent())

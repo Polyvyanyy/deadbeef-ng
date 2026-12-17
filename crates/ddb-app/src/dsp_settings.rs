@@ -14,7 +14,9 @@ use ddb_core::{
 #[allow(unused_imports)]
 pub(crate) use full_rack::store_pcm_rack;
 #[allow(unused_imports)] // Used by the release app glue.
-pub(crate) use full_rack::{load_pcm_rack, prepare_pcm_rack, resolved_pcm_rack};
+pub(crate) use full_rack::{load_pcm_rack, prepare_pcm_rack};
+#[cfg(feature = "gtk4")]
+pub(crate) use full_rack::resolved_pcm_rack;
 pub(crate) use rack::{Rack, RackStage};
 use std::{
     io::{self, Read},

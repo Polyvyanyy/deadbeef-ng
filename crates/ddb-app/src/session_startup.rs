@@ -69,6 +69,7 @@ impl SessionSaveTarget {
         .map_err(Self::classify_error)
     }
 
+    #[cfg_attr(not(any(feature = "gtk4", test)), allow(dead_code))]
     pub(crate) fn save_checked(&self, player: &Player) -> Result<(), SessionSaveError> {
         match self {
             #[cfg(target_os = "linux")]

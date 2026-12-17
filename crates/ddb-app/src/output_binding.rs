@@ -157,6 +157,7 @@ pub(crate) fn load_output_recovery_policy(prefs: &Preferences) -> OutputRecovery
     }
 }
 
+#[cfg(feature = "gtk4")]
 pub(crate) fn store_output_recovery_policy(prefs: &mut Preferences, policy: OutputRecoveryPolicy) {
     for (key, value) in [
         ("hardware_alsa_only", policy.hardware_alsa_only),

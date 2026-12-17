@@ -304,6 +304,7 @@ fn radio_tags(
 
 /// Build the new session tags without creating any connection or replacing
 /// the original station identity. The caller commits to the exact row.
+#[cfg(feature = "gtk4")]
 pub(crate) fn radio_save_tags(track: &Track, mut prefs: RadioPreferences) -> io::Result<TagMap> {
     radio_preferences(track)?;
     if let Some(name) = prefs.station_override.take() {
@@ -322,6 +323,7 @@ pub(crate) fn radio_save_tags(track: &Track, mut prefs: RadioPreferences) -> io:
 
 /// Refresh from the active stream or from a bounded independent metadata
 /// probe for a nonplaying row. Does not stop or restart the current decoder.
+#[cfg(feature = "gtk4")]
 pub(crate) fn radio_refresh_tags(track: &Track) -> io::Result<TagMap> {
     let prefs = radio_preferences(track)?;
     let metadata = match stream_snapshot(&track.key.uri) {

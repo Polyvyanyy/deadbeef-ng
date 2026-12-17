@@ -1,4 +1,6 @@
-use super::{parse_impulse, Rack, RackStage, Settings};
+use super::parse_impulse;
+#[cfg(feature = "gtk4")]
+use super::{Rack, RackStage, Settings};
 use ddb_audio::{PcmDspChain, PcmStageSpec, PeqPreset};
 use ddb_core::config::Preferences;
 use ddb_plugin_api::{
@@ -123,6 +125,7 @@ pub(crate) fn load_pcm_rack(prefs: &Preferences) -> io::Result<Option<PcmRackPre
     }))
 }
 
+#[cfg(feature = "gtk4")]
 pub(crate) fn resolved_pcm_rack(prefs: &Preferences) -> io::Result<PcmRackPreferences> {
     if let Some(rack) = load_pcm_rack(prefs)? {
         return Ok(rack);
