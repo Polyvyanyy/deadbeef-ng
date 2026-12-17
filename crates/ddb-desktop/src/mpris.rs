@@ -2,7 +2,6 @@ use ddb_core::{Command, Control, LoopMode, PlaybackStatus, SeekTarget, ShuffleMo
 use ddb_plugin_api::{EntryId, Track, TrackKey};
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{Arc, RwLock},
 };
 use zbus::{
@@ -73,7 +72,7 @@ impl Root {
     }
     #[zbus(property)]
     fn identity(&self) -> &str {
-        "DeaDBeeF"
+        crate::DISPLAY_NAME
     }
     #[zbus(property)]
     fn desktop_entry(&self) -> &str {
@@ -163,9 +162,14 @@ fn metadata(state: &Snapshot, art: &ArtState) -> HashMap<String, Value<'static>>
     if let Some(url) = art.url(state) {
         values.insert("mpris:artUrl".into(), Value::from(url));
     }
-    #[cfg(target_os = "linux")]
-    if let Some(url) = crate::artwork::file_url(Path::new(&track.key.uri)) {
-        values.insert("xesam:url".into(), Value::from(url));
+    let uri = &track.key.uri;
+    if uri.starts_with("http://") || uri.starts_with("https://") {
+        values.insert("xesam:url".into(), Value::from(uri.clone()));
+    } else {
+        #[cfg(target_os = "linux")]
+        if let Some(url) = crate::artwork::file_url(std::path::Path::new(uri)) {
+            values.insert("xesam:url".into(), Value::from(url));
+        }
     }
     for (keys, field) in [
         (["track", "tracknumber"], "xesam:trackNumber"),
@@ -538,6 +542,42 @@ mod tests {
     }
 
     #[test]
+    fn mpris_preserves_stream_uris_and_still_encodes_local_paths() {
+        let get_url = |uri: &str| {
+            let track = Track {
+                key: TrackKey {
+                    uri: uri.into(),
+                    stream: None,
+                    range: Default::default(),
+                },
+                sample_rate: None,
+                tags: Default::default(),
+                cue: None,
+            };
+            metadata(
+                &Snapshot {
+                    playing: Some(Arc::new(track)),
+                    ..Snapshot::default()
+                },
+                &ArtState::default(),
+            )
+            .remove("xesam:url")
+        };
+        for stream in [
+            "http://example.invalid/audio%20live?station=one&quality=2",
+            "https://example.invalid/stream#channel",
+        ] {
+            assert_eq!(get_url(stream), Some(Value::from(stream.to_owned())));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            get_url("/music/Some Song.flac"),
+            Some(Value::from("file:///music/Some%20Song.flac"))
+        );
+        assert!(get_url("provider:station").is_none());
+    }
+
+    #[test]
     fn private_bus_routes_command_and_exports_metadata() {
         if std::env::var_os("DDB_TEST_DBUS").is_none() {
             return;
@@ -566,6 +606,11 @@ mod tests {
         let player = Arc::new(Fake::default());
         let _service = start(player.clone(), Arc::new(|| {}), Arc::new(|| {}), false).unwrap();
         let connection = blocking::Connection::session().unwrap();
+        let root = blocking::Proxy::new(&connection, NAME, PATH, "org.mpris.MediaPlayer2").unwrap();
+        assert_eq!(
+            root.get_property::<String>("Identity").unwrap(),
+            "DeaDBeeF RS"
+        );
         let proxy = blocking::Proxy::new(&connection, NAME, PATH, PLAYER_INTERFACE).unwrap();
         assert_eq!(
             proxy.get_property::<String>("PlaybackStatus").unwrap(),

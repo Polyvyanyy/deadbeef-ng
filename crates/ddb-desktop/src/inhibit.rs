@@ -77,7 +77,10 @@ fn logind(connection: &Connection) -> Result<Lease, CallFailure> {
         )
         .await?;
         proxy
-            .call("Inhibit", &("sleep", "DeaDBeeF", "Playing audio", "block"))
+            .call(
+                "Inhibit",
+                &("sleep", crate::DISPLAY_NAME, "Playing audio", "block"),
+            )
             .await
     })?;
     Ok(Lease::Logind {
@@ -91,7 +94,9 @@ fn screen_saver(connection: &Connection) -> Result<Lease, CallFailure> {
     for path in SCREEN_SAVER_PATHS {
         let acquired = bounded(async {
             let proxy = Proxy::new(connection.inner(), owner.as_str(), path, SCREEN_SAVER).await?;
-            proxy.call("Inhibit", &("DeaDBeeF", "Playing audio")).await
+            proxy
+                .call("Inhibit", &(crate::DISPLAY_NAME, "Playing audio"))
+                .await
         });
         match acquired {
             Ok(cookie) => {

@@ -146,7 +146,7 @@ fn display_name(uri: &str) -> &str {
         .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("DeaDBeeF")
+        .unwrap_or(crate::DISPLAY_NAME)
 }
 
 fn clean(value: &str, limit: usize, multiline: bool) -> String {
