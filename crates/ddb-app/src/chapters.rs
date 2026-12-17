@@ -148,7 +148,7 @@ fn rows(original: &Track, ranges: Vec<ChapterRange>, rate: u32, length: Option<u
 /// Do not omit a playable original if its chapter tags are unsupported,
 /// malformed, or the automatic expansion bounds have been reached.
 pub fn expand(tracks: Vec<Track>) -> Vec<Track> {
-    expand_inner(tracks, None)
+    expand_inner(tracks, None, &mut || Ok(())).expect("infallible chapter checkpoint")
 }
 
 /// Apply the same priority setting used by CUE discovery to embedded
@@ -158,10 +158,19 @@ pub fn expand_with_cue_priority(
     preference: CuePreference,
     paths: &[PathBuf],
 ) -> Vec<Track> {
+    expand_with_cue_priority_checked(tracks, preference, paths, || Ok(()))
+        .expect("infallible chapter checkpoint")
+}
+
+pub(crate) fn expand_with_cue_priority_checked(
+    tracks: Vec<Track>,
+    preference: CuePreference,
+    paths: &[PathBuf],
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<Track>> {
     match preference {
-        CuePreference::ExternalFirst => expand(tracks),
-        CuePreference::ExternalOnly | CuePreference::Never => tracks,
-        CuePreference::EmbeddedOnly => expand(tracks),
+        CuePreference::ExternalFirst | CuePreference::EmbeddedOnly => expand_inner(tracks, None, &mut check),
+        CuePreference::ExternalOnly | CuePreference::Never => Ok(tracks),
         CuePreference::EmbeddedFirst => {
             let explicit: HashSet<_> = paths
                 .iter()
@@ -171,12 +180,16 @@ pub fn expand_with_cue_priority(
                 })
                 .map(|p| ddb_vfs::canonicalize_local_path(p).unwrap_or_else(|_| p.to_owned()))
                 .collect();
-            expand_inner(tracks, Some(&explicit))
+            expand_inner(tracks, Some(&explicit), &mut check)
         }
     }
 }
 
-fn expand_inner(tracks: Vec<Track>, preserve_explicit: Option<&HashSet<PathBuf>>) -> Vec<Track> {
+fn expand_inner(
+    tracks: Vec<Track>,
+    preserve_explicit: Option<&HashSet<PathBuf>>,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Vec<Track>> {
     let mut output = Vec::with_capacity(tracks.len());
     let mut files = 0;
     let mut new_rows = 0;
@@ -187,6 +200,7 @@ fn expand_inner(tracks: Vec<Track>, preserve_explicit: Option<&HashSet<PathBuf>>
     #[cfg(feature = "ffmpeg-extra")]
     let mut opus_budget = 32;
     for track in tracks {
+        check()?;
         let external = track.cue.as_ref().filter(|cue| !cue.embedded);
         let identity = (track.key.uri.clone(), track.key.stream);
         let can_replace = external.is_some_and(|cue| {
@@ -229,7 +243,7 @@ fn expand_inner(tracks: Vec<Track>, preserve_explicit: Option<&HashSet<PathBuf>>
         }
         output.push(track);
     }
-    output
+    Ok(output)
 }
 
 #[cfg(test)]

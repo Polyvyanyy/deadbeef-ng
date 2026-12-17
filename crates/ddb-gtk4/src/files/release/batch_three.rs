@@ -7,6 +7,12 @@ use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum BatchThreeRequest {
+    ImportMedia {
+        target: MediaImportTarget,
+        paths: Vec<PathBuf>,
+        disposition: super::BrowserImportDisposition,
+        job: super::FileJob,
+    },
     WaveformSeekOverview {
         target: TrackActionTarget,
         columns: u16,
@@ -48,6 +54,12 @@ pub enum BatchThreeRequest {
 
 #[derive(Clone, Debug)]
 pub enum BatchThreeReply {
+    MediaImported {
+        tab: PlaylistId,
+        entries: Vec<ddb_plugin_api::EntryId>,
+        post_action_error: Option<String>,
+    },
+    ImportCancelled,
     AlbumArtwork(Option<Arc<[u8]>>),
     WaveformSeekOverview(WaveformSeekOverview),
     RecentPlaylists(Vec<PathBuf>),
@@ -71,4 +83,11 @@ pub struct WaveformSeekOverview {
 pub struct WaveformSeekPeak {
     pub min: f64,
     pub max: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MediaImportTarget {
+    /// Capture the normal Add target once, before scanning.
+    Preferred,
+    Reviewed(super::BrowserImportTarget),
 }

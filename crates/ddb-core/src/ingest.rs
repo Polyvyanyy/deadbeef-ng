@@ -459,7 +459,12 @@ impl<'a> Importer<'a> {
         self.enrich_cue(&mut tracks);
         Ok(tracks)
     }
-    fn archive(&mut self, path: &Path, result: &mut ImportResult) -> io::Result<()> {
+    fn archive(
+        &mut self,
+        path: &Path,
+        result: &mut ImportResult,
+        mut check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         let entries = ddb_vfs::list_zip(path)?
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -476,6 +481,7 @@ impl<'a> Importer<'a> {
                 .iter()
                 .filter(|name| cue_file(Path::new(name)) && self.options.permits(Path::new(name)))
             {
+                check()?;
                 match self.zip_cue(path, name, &entries) {
                     Ok(mut tracks) => {
                         if self.options.cue == CuePreference::EmbeddedFirst {
@@ -503,6 +509,7 @@ impl<'a> Importer<'a> {
             }
         }
         for name in &entries {
+            check()?;
             if cue_file(Path::new(name)) {
                 continue;
             }
@@ -561,13 +568,17 @@ enum Input {
 /// Visit each selected root in caller order. Each folder's own CUE sheets
 /// precede its other entries; a descendant's sheets do not jump ahead of
 /// ordinary media in an earlier part of the parent folder.
-fn ordered_local_paths(paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, bool)>> {
+fn ordered_local_paths(
+    paths: &[PathBuf],
+    mut check: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Vec<(PathBuf, bool)>> {
     if paths.len() > IMPORT_LIMIT {
         return Err(invalid("import exceeds file limit"));
     }
     let mut pending = Vec::new();
     let mut direct = BTreeSet::new();
     for path in paths {
+        check(path)?;
         let path = ddb_vfs::canonicalize_local_path(path)?;
         let kind = if path.is_dir() {
             Input::Folder
@@ -583,6 +594,7 @@ fn ordered_local_paths(paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, bool)>> {
     let mut emitted = BTreeSet::new();
     let mut result = Vec::new();
     while let Some((path, kind)) = pending.pop() {
+        check(&path)?;
         if matches!(kind, Input::Folder) {
             if !directories.insert(path.clone()) {
                 continue;
@@ -590,6 +602,7 @@ fn ordered_local_paths(paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, bool)>> {
             let mut entries = Vec::new();
             for entry in fs::read_dir(&path)? {
                 let entry = entry?;
+                check(&path)?;
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
@@ -642,9 +655,26 @@ pub fn import_media_paths(
     options: &ImportOptions,
     probe: &ProbeSource<'_>,
 ) -> io::Result<ImportResult> {
+    import_media_paths_checked(paths, options, probe, |_| Ok(()))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ImportStep<'a> {
+    Discover(&'a Path),
+    Inspect { completed: usize, total: usize, path: &'a Path },
+}
+
+/// Cancellation is only observed at source boundaries; no playlist is modified.
+pub fn import_media_paths_checked(
+    paths: &[PathBuf],
+    options: &ImportOptions,
+    probe: &ProbeSource<'_>,
+    mut progress: impl FnMut(ImportStep<'_>) -> io::Result<()>,
+) -> io::Result<ImportResult> {
     let mut importer = Importer::new(options, probe);
     let mut result = ImportResult::default();
-    let all = ordered_local_paths(paths)?;
+    let all = ordered_local_paths(paths, |path| progress(ImportStep::Discover(path)))?;
+    let total = all.len();
     let mut covered = BTreeSet::new();
     let mut explicit_sheets = BTreeMap::new();
     // Explicit sheets reserve their sources against automatic pairing,
@@ -653,6 +683,7 @@ pub fn import_media_paths(
         .iter()
         .filter(|(path, explicit)| *explicit && cue_file(path))
     {
+        progress(ImportStep::Inspect { completed: 0, total, path })?;
         let tracks = importer.external_local(path, None, false)?;
         covered.extend(cue_sources(&tracks).map(str::to_owned));
         explicit_sheets.insert(path.clone(), tracks);
@@ -662,7 +693,9 @@ pub fn import_media_paths(
         options.cue,
         CuePreference::ExternalFirst | CuePreference::EmbeddedFirst | CuePreference::ExternalOnly
     );
-    for (path, explicit) in all {
+    for (completed, (path, explicit)) in all.into_iter().enumerate() {
+        let step = ImportStep::Inspect { completed, total, path: &path };
+        progress(step)?;
         if cue_file(&path) {
             if let Some(tracks) = explicit_sheets.remove(&path) {
                 add_cue(&mut result, tracks);
@@ -703,7 +736,7 @@ pub fn import_media_paths(
             continue;
         }
         let incoming = if extension(&path, "zip") && options.archives {
-            importer.archive(&path, &mut result)
+            importer.archive(&path, &mut result, || progress(step))
         } else if Format::from_name(&uri).is_ok() {
             if explicit {
                 ddb_playlist::load(&path).map(|tracks| result.tracks.extend(tracks))
@@ -714,7 +747,7 @@ pub fn import_media_paths(
             importer.audio(&path, explicit, &mut covered, &mut result)
         };
         if let Err(error) = incoming {
-            if explicit {
+            if explicit || error.kind() == io::ErrorKind::Interrupted {
                 return Err(error);
             }
             if !matches!(
