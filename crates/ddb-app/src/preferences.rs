@@ -544,6 +544,7 @@ pub fn library_enabled(prefs: &Preferences) -> bool {
 pub struct ReplayPreferences {
     source: ReplaySource,
     processing: Option<ddb_audio::ReplayGainProcessing>,
+    protection: ddb_audio::ReplayGainProtection,
     preamp_db: f64,
     missing_preamp_db: f64,
 }
@@ -568,10 +569,20 @@ impl From<device_profiles::ReplayGainProfile> for ReplayPreferences {
             processing: match profile.processing {
                 ReplayGainProcessing::Disabled => None,
                 ReplayGainProcessing::Gain => Some(OutputProcessing::Gain),
-                ReplayGainProcessing::PreventClipping => Some(OutputProcessing::PreventClipping),
-                ReplayGainProcessing::GainAndPreventClipping => {
+                ReplayGainProcessing::PreventClipping | ReplayGainProcessing::PreventClippingWithLimiter => {
+                    Some(OutputProcessing::PreventClipping)
+                }
+                ReplayGainProcessing::GainAndPreventClipping | ReplayGainProcessing::GainAndPreventClippingWithLimiter => {
                     Some(OutputProcessing::GainAndPreventClipping)
                 }
+            },
+            protection: if matches!(profile.processing,
+                ReplayGainProcessing::PreventClippingWithLimiter
+                    | ReplayGainProcessing::GainAndPreventClippingWithLimiter
+            ) {
+                ddb_audio::ReplayGainProtection::Limiter
+            } else {
+                ddb_audio::ReplayGainProtection::Peak
             },
             preamp_db: profile.preamp_db,
             missing_preamp_db: profile.missing_preamp_db,
@@ -605,13 +616,36 @@ impl ReplayPreferences {
             },
             processing: match name("processing") {
                 Some("gain") => Some(Gain),
-                Some("prevent_clipping") => Some(PreventClipping),
-                Some("gain_and_prevent_clipping") => Some(GainAndPreventClipping),
+                Some("prevent_clipping" | "prevent_clipping_with_limiter") => Some(PreventClipping),
+                Some("gain_and_prevent_clipping" | "gain_and_prevent_clipping_with_limiter") => Some(GainAndPreventClipping),
                 _ => None,
+            },
+            protection: if matches!(name("processing"),
+                Some("prevent_clipping_with_limiter" | "gain_and_prevent_clipping_with_limiter")
+            ) {
+                ddb_audio::ReplayGainProtection::Limiter
+            } else {
+                ddb_audio::ReplayGainProtection::Peak
             },
             preamp_db: db("preamp_db"),
             missing_preamp_db: db("missing_preamp_db"),
         }
+    }
+
+    pub fn protection(self) -> ddb_audio::ReplayGainProtection {
+        self.protection
+    }
+
+    pub fn for_plan(self, shuffle: ShuffleMode, limiter_active: bool) -> Option<ddb_audio::ReplayGain> {
+        use ddb_audio::ReplayGainProcessing::*;
+        let mut settings = self.for_playback(shuffle)?;
+        if limiter_active && self.protection() == ddb_audio::ReplayGainProtection::Limiter {
+            settings.processing = match settings.processing {
+                PreventClipping => return None,
+                GainAndPreventClipping | Gain => Gain,
+            };
+        }
+        Some(settings)
     }
 
     pub fn for_playback(self, shuffle: ShuffleMode) -> Option<ddb_audio::ReplayGain> {
@@ -2190,10 +2224,18 @@ mod gtk_settings {
                             ReplayGainProcessingSetting::Gain
                         }
                         Some(ddb_audio::ReplayGainProcessing::PreventClipping) => {
-                            ReplayGainProcessingSetting::PreventClipping
+                            if replay.protection() == ddb_audio::ReplayGainProtection::Limiter {
+                                ReplayGainProcessingSetting::PreventClippingWithLimiter
+                            } else {
+                                ReplayGainProcessingSetting::PreventClipping
+                            }
                         }
                         Some(ddb_audio::ReplayGainProcessing::GainAndPreventClipping) => {
-                            ReplayGainProcessingSetting::GainAndPreventClipping
+                            if replay.protection() == ddb_audio::ReplayGainProtection::Limiter {
+                                ReplayGainProcessingSetting::GainAndPreventClippingWithLimiter
+                            } else {
+                                ReplayGainProcessingSetting::GainAndPreventClipping
+                            }
                         }
                     },
                     rg_preamp_db: replay.preamp_db,
@@ -2727,6 +2769,10 @@ mod gtk_settings {
                 ReplayGainProcessingSetting::Gain => "gain",
                 ReplayGainProcessingSetting::PreventClipping => "prevent_clipping",
                 ReplayGainProcessingSetting::GainAndPreventClipping => "gain_and_prevent_clipping",
+                ReplayGainProcessingSetting::PreventClippingWithLimiter => "prevent_clipping_with_limiter",
+                ReplayGainProcessingSetting::GainAndPreventClippingWithLimiter => {
+                    "gain_and_prevent_clipping_with_limiter"
+                }
             };
             prefs.set(Some("replaygain"), "source", source.into());
             prefs.set(Some("replaygain"), "processing", processing.into());
@@ -2793,7 +2839,7 @@ mod gtk_settings {
             let live = self
                 .output_handoff
                 .as_ref()
-                .map(OutputHandoff::live_selection);
+                .map(|handoff| handoff.live_selection());
             let owner_ref = match &live {
                 Some(Ok((owner, _))) => Some(owner),
                 _ => None,
@@ -2804,7 +2850,7 @@ mod gtk_settings {
                     && self
                         .output_handoff
                         .as_ref()
-                        .is_some_and(OutputHandoff::is_initial));
+                        .is_some_and(|handoff| handoff.is_initial()));
             let running_context = if startup_owner {
                 self.live_startup_context.clone()
             } else {
@@ -3049,7 +3095,7 @@ mod gtk_settings {
             if gain_changed {
                 effects.replaygain_note = match gain_delivery {
                     Some((true, Ok(GainPublication::Deferred))) => Some(
-                        "ReplayGain applies to the next eligible new local PCM stream. The current stream is unchanged.",
+                        "ReplayGain applies to eligible PCM, including the current stream when supported.",
                     ),
                     Some((true, Ok(GainPublication::Current))) => Some(
                         "The saved global ReplayGain settings are already current.",
@@ -4645,5 +4691,34 @@ pub(crate) fn sacd_area(prefs: &ddb_core::config::Preferences) -> ddb_plugin_api
         Some("stereo") => Stereo,
         Some("multichannel") => Multichannel,
         _ => Automatic,
+    }
+}
+
+#[cfg(all(test, feature = "gtk4"))]
+mod replaygain_protection_tests {
+    use super::*;
+
+    #[test]
+    fn old_peak_policy_is_unchanged_and_limiter_requires_an_active_stage() {
+        let mut prefs = Preferences::default();
+        prefs.set(Some("replaygain"), "source", "track".into());
+        prefs.set(Some("replaygain"), "processing", "gain_and_prevent_clipping".into());
+        let mut tags = ddb_plugin_api::TagMap::new();
+        tags.insert("REPLAYGAIN_TRACK_GAIN".into(), vec!["6 dB".into()]);
+        tags.insert("REPLAYGAIN_TRACK_PEAK".into(), vec!["0.9".into()]);
+        let adjustment = |policy: ReplayPreferences, has_stage| {
+            policy.for_plan(ShuffleMode::None, has_stage).unwrap().resolve(&tags).apply(0.5)
+        };
+        let peak = ReplayPreferences::load(&prefs);
+        assert_eq!(adjustment(peak, true), adjustment(peak, false));
+        assert!(adjustment(peak, false) < 0.6);
+        prefs.set(Some("replaygain"), "processing", "gain_and_prevent_clipping_with_limiter".into());
+        let limiter = ReplayPreferences::load(&prefs);
+        assert_eq!(adjustment(limiter, false), adjustment(peak, false));
+        assert!(adjustment(limiter, true) > 0.9);
+        let fallback = DeviceProfiles::from_preferences(&prefs).unwrap().resolve(
+            OutputBackend::Null, None, &prefs,
+        ).unwrap();
+        assert_eq!(ReplayPreferences::from(fallback.profile().replaygain), limiter);
     }
 }

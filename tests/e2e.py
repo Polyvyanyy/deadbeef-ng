@@ -147,6 +147,16 @@ def run(binary, headless):
                 raise AssertionError("queued audio never appeared as the current track")
             session.call("--pause")
             assert_equal(session.status(), "paused")
+            if not headless:
+                denied = session.call("--output", "null", "--device", "not-the-null-endpoint", check=False)
+                if denied.returncode == 0 or "named output" not in denied.stderr:
+                    raise AssertionError(f"running player did not safely reject the wrong endpoint: {denied!r}")
+                switched = session.call("--device", "null")
+                assert_equal(switched.stdout.strip(), "Applied output null")
+                assert_equal(session.status(), "paused")
+                title = session.call("--nowplaying-tf", "%title%").stdout
+                if "Stereo Exercise" not in title:
+                    raise AssertionError("active CLI output switch replaced the selected track")
             session.player.send_signal(signal.SIGTERM)
             session.wait_clean()
             session.start()

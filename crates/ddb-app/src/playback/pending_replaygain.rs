@@ -53,6 +53,7 @@ struct State {
         ddb_plugin_api::EntryId,
         ddb_core::ShuffleMode,
         ddb_audio::ReplayGainProtection,
+        bool,
     )>,
 }
 
@@ -110,11 +111,12 @@ impl Control {
         entry: ddb_plugin_api::EntryId,
         tags: &ddb_plugin_api::TagMap,
         shuffle: ddb_core::ShuffleMode,
-        protection: ddb_audio::ReplayGainProtection,
     ) -> io::Result<Option<ReplayPreferences>> {
         let mut state = lock(&self.0)?;
         let epoch = audio.transport_epoch();
-        let stamp = (epoch, entry, shuffle, protection);
+        let protection = state.desired.protection();
+        let limiter = audio.pcm_extended_signal().is_some_and(|(prepared, _)| prepared.limiter);
+        let stamp = (epoch, entry, shuffle, protection, limiter);
         if state.opening.is_some()
             || (state.desired == state.admitted && state.last_live == Some(stamp))
         {

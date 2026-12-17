@@ -2114,6 +2114,13 @@ impl Playback {
         Some(session.pcm_dsp_snapshot(self.current.epoch))
     }
 
+    /// Whether the current/full PCM rack will provide clipping protection.
+    pub fn configured_pcm_limiter(&self) -> bool {
+        !self.effects.bit_perfect && self.effects.full_chain.as_ref().is_some_and(|chain| {
+            chain.stages().iter().any(|stage| matches!(stage, PcmStageSpec::Limiter { .. }))
+        })
+    }
+
     /// Prepared processor observations and whether this stream has submitted
     /// an ordinary PCM overlap. This does not infer device DSP.
     pub fn pcm_extended_signal(&self) -> Option<(PcmExtendedSignal, PcmExtendedSignal)> {

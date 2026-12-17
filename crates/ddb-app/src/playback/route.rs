@@ -509,8 +509,9 @@ impl Publisher {
             .filter(|metadata| seekable && metadata.is_file())
             .ok_or_else(|| error("Active output switching requires a seekable local file."))?;
         let stamp = CueSourceStamp::from_open_metadata(&metadata)?;
+        let limiter = prepared.audio.as_ref().is_some_and(PreparedPlayback::configured_pcm_limiter);
         let replaygain = ReplayPreferences::from(prepared.profile.profile().replaygain)
-            .for_playback(snapshot.shuffle)
+            .for_plan(snapshot.shuffle, limiter)
             .map(|setting| setting.resolve(&track.tags));
         let graphic_eq = prepared.graphic_eq.get(&track.key).map(|over| match over {
             ddb_core::track_eq::TrackEqOverride::Off => EqPreset::default(),

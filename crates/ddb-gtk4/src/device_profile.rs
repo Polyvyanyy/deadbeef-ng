@@ -36,14 +36,13 @@ const SOURCE: [(ReplayGainSource, &str); 3] = [
     (ReplayGainSource::Album, "Album"),
 ];
 
-const PROCESSING: [(ReplayGainProcessing, &str); 4] = [
+const PROCESSING: [(ReplayGainProcessing, &str); 6] = [
     (ReplayGainProcessing::Disabled, "None"),
     (ReplayGainProcessing::Gain, "Apply gain"),
-    (ReplayGainProcessing::PreventClipping, "Prevent clipping"),
-    (
-        ReplayGainProcessing::GainAndPreventClipping,
-        "Apply gain and prevent clipping",
-    ),
+    (ReplayGainProcessing::PreventClipping, "Prevent clipping using tagged peaks"),
+    (ReplayGainProcessing::GainAndPreventClipping, "Apply gain and prevent clipping using tagged peaks"),
+    (ReplayGainProcessing::PreventClippingWithLimiter, "Prevent clipping with the rack limiter (tagged peak if absent)"),
+    (ReplayGainProcessing::GainAndPreventClippingWithLimiter, "Apply gain with the rack limiter (tagged peak if absent)"),
 ];
 
 fn spin(value: f64, low: f64, high: f64, step: f64, digits: u32) -> gtk::SpinButton {

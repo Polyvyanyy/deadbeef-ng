@@ -148,16 +148,24 @@ const RG_SOURCES: [(ReplayGainSourceSetting, &str); 3] = [
     (ReplayGainSourceSetting::Album, "Album"),
 ];
 
-const RG_PROCESSING: [(ReplayGainProcessingSetting, &str); 4] = [
+const RG_PROCESSING: [(ReplayGainProcessingSetting, &str); 6] = [
     (ReplayGainProcessingSetting::None, "None"),
     (ReplayGainProcessingSetting::Gain, "Apply gain"),
     (
         ReplayGainProcessingSetting::PreventClipping,
-        "Prevent clipping",
+        "Prevent clipping using tagged peaks",
     ),
     (
         ReplayGainProcessingSetting::GainAndPreventClipping,
-        "Apply gain and prevent clipping",
+        "Apply gain and prevent clipping using tagged peaks",
+    ),
+    (
+        ReplayGainProcessingSetting::PreventClippingWithLimiter,
+        "Prevent clipping with the rack limiter (tagged peak if absent)",
+    ),
+    (
+        ReplayGainProcessingSetting::GainAndPreventClippingWithLimiter,
+        "Apply gain with the rack limiter (tagged peak if absent)",
     ),
 ];
 

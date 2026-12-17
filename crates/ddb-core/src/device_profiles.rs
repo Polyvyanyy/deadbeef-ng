@@ -114,6 +114,8 @@ pub enum ReplayGainProcessing {
     Gain,
     PreventClipping,
     GainAndPreventClipping,
+    PreventClippingWithLimiter,
+    GainAndPreventClippingWithLimiter,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -374,6 +376,8 @@ fn legacy_replaygain(prefs: &Preferences) -> ReplayGainProfile {
             Some("gain") => ReplayGainProcessing::Gain,
             Some("prevent_clipping") => ReplayGainProcessing::PreventClipping,
             Some("gain_and_prevent_clipping") => ReplayGainProcessing::GainAndPreventClipping,
+            Some("prevent_clipping_with_limiter") => ReplayGainProcessing::PreventClippingWithLimiter,
+            Some("gain_and_prevent_clipping_with_limiter") => ReplayGainProcessing::GainAndPreventClippingWithLimiter,
             _ => ReplayGainProcessing::Disabled,
         },
         preamp_db: db("preamp_db"),

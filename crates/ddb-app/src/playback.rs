@@ -211,12 +211,9 @@ pub fn start(
     let (output_routes, route_worker, replaygain_control, dither_control) = if let Some(initial) =
         route::initial_owner(kind, &options, &output_binding, &profile).filter(|_| !headless)
     {
-        let (replaygain, replaygain_control) = match initial {
-            route::InitialOwner::Pinned => pending_replaygain::global_fallback(&profile),
-            // This owner may only release its old output. Endpoint-scoped
-            // updates still wait for an actually applied named route.
-            route::InitialOwner::OrdinaryDefault => (None, None),
-        };
+        // Global ReplayGain is software-only and does not require a pinned
+        // physical endpoint. An exact device profile still owns its own gain.
+        let (replaygain, replaygain_control) = pending_replaygain::global_fallback(&profile);
         let (dither_publisher, dither_control) = if initial == route::InitialOwner::Pinned {
             let (publisher, control) = pending_dither::channel(dither);
             (Some(publisher), Some(control))
@@ -1511,7 +1508,8 @@ fn drive(
                         .map_or(replaygain, pending_replaygain::Admission::setting);
                     #[cfg(not(feature = "gtk4"))]
                     let plan_replaygain = replaygain;
-                    let gain_settings = plan_replaygain.for_playback(snapshot.shuffle);
+                    let gain_settings = plan_replaygain
+                        .for_plan(snapshot.shuffle, audio.configured_pcm_limiter());
                     if gain_settings.is_some() || !graphic_eq.is_empty() {
                         let mut pending: HashSet<_> = segments.iter().map(|s| s.entry).collect();
                         for row in snapshot.tabs.iter().flat_map(|tab| tab.entries.iter()) {
@@ -1986,21 +1984,9 @@ fn drive(
                 #[cfg(feature = "gtk4")]
                 if let (Some(control), Some(entry)) = (&replaygain_control, head.entry) {
                     if cross_tail.is_none() && overlap.is_none() {
-                        let protection = if audio
-                            .pcm_extended_signal()
-                            .is_some_and(|(prepared, _)| prepared.limiter)
+                        if let Some(applied) =
+                            control.apply_live(&mut audio, entry, &track.tags, snapshot.shuffle)?
                         {
-                            ddb_audio::ReplayGainProtection::Limiter
-                        } else {
-                            ddb_audio::ReplayGainProtection::Peak
-                        };
-                        if let Some(applied) = control.apply_live(
-                            &mut audio,
-                            entry,
-                            &track.tags,
-                            snapshot.shuffle,
-                            protection,
-                        )? {
                             replaygain = applied;
                         }
                     }
@@ -2164,13 +2150,15 @@ fn drive(
                                     .entry
                                     .filter(|_| audible_crossfade.is_some() && !current.ended)
                                 {
+                                    let gain = replaygain
+                                        .for_plan(before.shuffle, audio.configured_pcm_limiter());
                                     overlap = pending_crossfade::Transition::arm(
                                         &mut audio,
                                         player,
                                         expected,
                                         entry,
                                         track,
-                                        replaygain.for_playback(before.shuffle),
+                                        gain,
                                     );
                                 }
                             }

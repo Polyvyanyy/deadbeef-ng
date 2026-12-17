@@ -809,6 +809,8 @@ pub enum ReplayGainProcessingSetting {
     Gain,
     PreventClipping,
     GainAndPreventClipping,
+    PreventClippingWithLimiter,
+    GainAndPreventClippingWithLimiter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -37,6 +37,10 @@ pub struct PreparedPlaybackSettings {
 pub struct PreparedPlayback(Playback);
 
 impl PreparedPlayback {
+    pub fn configured_pcm_limiter(&self) -> bool {
+        self.0.configured_pcm_limiter()
+    }
+
     pub fn with_output_recovery(mut self, control: Option<crate::OutputRecoveryControl>) -> Self {
         if let Some(control) = control {
             self.0.attach_output_recovery(control);
