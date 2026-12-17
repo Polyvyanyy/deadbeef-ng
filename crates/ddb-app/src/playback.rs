@@ -2513,7 +2513,7 @@ pub(crate) fn audio_streams(
     {
         let mut source = std::fs::File::open(&path)?;
         let mut prefix = [0; 4096];
-        let len = source.read(&mut prefix)?;
+        let len = std::io::Read::read(&mut source, &mut prefix)?;
         if ddb_dsd::DsdFactory.probe(&prefix[..len], Some(&target.key.uri)) > 0 {
             return Err(io::Error::other(
                 "Native DSD uses the existing DSD track selection.",
