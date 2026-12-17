@@ -936,10 +936,28 @@ impl Vfs {
         })
     }
 
-    pub fn stream(&self, uri: &str) -> io::Result<(Box<dyn Media>, StreamInfo)> {
+    /// Open an explicitly requested network source and report its validated
+    /// effective HTTP(S) URL for resolving relative playlist entries.
+    pub fn open_http_with_origin(&self, uri: &str) -> io::Result<(Box<dyn Media>, String)> {
+        let http = self.connect_http(uri)?;
+        let origin = http.url.clone();
+        Ok((Box::new(http), origin))
+    }
+
+    /// Apply the same target rules used by HTTP source opens and redirects.
+    pub fn validate_http_uri(uri: &str) -> io::Result<()> {
+        let url = Url::parse(uri).map_err(io::Error::other)?;
+        validate_http_target(&url)
+    }
+
+    fn connect_http(&self, uri: &str) -> io::Result<Http> {
         let options = self.clone();
         let uri = uri.to_owned();
-        let http = deadline::network(self.timeout, move || Http::connect(&uri, &options))?;
+        deadline::network(self.timeout, move || Http::connect(&uri, &options))
+    }
+
+    pub fn stream(&self, uri: &str) -> io::Result<(Box<dyn Media>, StreamInfo)> {
+        let http = self.connect_http(uri)?;
         let info = http.info.clone();
         Ok((Box::new(http), info))
     }

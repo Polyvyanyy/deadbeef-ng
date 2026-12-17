@@ -196,6 +196,18 @@ pub fn open(uri: &str) -> io::Result<Box<dyn Media>> {
     current().snapshot().open(uri)
 }
 
+/// Playlist input shares the configured network client, redirect and proxy
+/// rules without adding a completed playlist download to live-radio metadata.
+pub(crate) fn open_http_playlist(uri: &str) -> io::Result<(Box<dyn Media>, String)> {
+    if !is_radio_uri(uri) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "A network playlist needs an HTTP(S) URL."));
+    }
+    match current().snapshot().as_ref() {
+        Network::Ready(vfs) => vfs.open_http_with_origin(uri),
+        Network::Unavailable(reason) => Err(io::Error::other(format!("Network media is disabled: {reason}"))),
+    }
+}
+
 const STATION: &str = "station";
 const STATION_DISPLAY: &str = "station_display";
 const STATION_OVERRIDE: &str = "radio_station_override";

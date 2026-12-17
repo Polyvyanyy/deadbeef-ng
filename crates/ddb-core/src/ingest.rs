@@ -670,7 +670,19 @@ pub fn import_media_paths_checked(
     paths: &[PathBuf],
     options: &ImportOptions,
     probe: &ProbeSource<'_>,
+    progress: impl FnMut(ImportStep<'_>) -> io::Result<()>,
+) -> io::Result<ImportResult> {
+    import_media_paths_with_container(paths, options, probe, progress, |_| None)
+}
+
+/// Let the app expand an optional local container decoder in traversal
+/// order, without rediscovering files or depending on it from Core.
+pub fn import_media_paths_with_container(
+    paths: &[PathBuf],
+    options: &ImportOptions,
+    probe: &ProbeSource<'_>,
     mut progress: impl FnMut(ImportStep<'_>) -> io::Result<()>,
+    mut expand: impl FnMut(&Path) -> Option<io::Result<Vec<Track>>>,
 ) -> io::Result<ImportResult> {
     let mut importer = Importer::new(options, probe);
     let mut result = ImportResult::default();
@@ -734,6 +746,19 @@ pub fn import_media_paths_checked(
         }
         let uri = display_path(&path)?;
         if covered.contains(&uri) {
+            continue;
+        }
+        if let Some(expanded) = expand(&path) {
+            match expanded {
+                Ok(tracks) => result.tracks.extend(tracks),
+                Err(error) if explicit || error.kind() == io::ErrorKind::Interrupted => {
+                    return Err(error);
+                }
+                Err(error) if result.warnings.len() < 12 => {
+                    result.warnings.push(format!("{}: {error}", path.display()));
+                }
+                Err(_) => {}
+            }
             continue;
         }
         let incoming = if extension(&path, "zip") && options.archives {
@@ -859,6 +884,38 @@ mod tests {
             sample_rate: 48_000,
             total_frames: Some(144_000),
         })
+    }
+
+    #[test]
+    fn container_hook_expands_discovered_iso_in_order_and_rejects_explicit_invalid_iso() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        let nested = root.join("b");
+        fs::create_dir(&nested)?;
+        for path in [root.join("a.wav"), nested.join("first.ISO"), nested.join("third.iso"), root.join("c.wav")] {
+            fs::write(path, b"synthetic")?;
+        }
+        let expand = |path: &Path| extension(path, "iso").then(|| {
+            if path.file_name().is_some_and(|name| name == "third.iso") {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad synthetic SACD"));
+            }
+            let mut track = ddb_playlist::uri_track(path.to_string_lossy());
+            track.key.stream = Some(1);
+            Ok(vec![track])
+        });
+        let result = import_media_paths_with_container(
+            std::slice::from_ref(&root), &ImportOptions::default(), &synthetic_probe,
+            |_| Ok(()), expand,
+        )?;
+        let names: Vec<_> = result.tracks.iter().map(|track| Path::new(&track.key.uri).file_name().unwrap()).collect();
+        assert_eq!(names, ["a.wav", "first.ISO", "c.wav"]);
+        assert_eq!(result.tracks[1].key.stream, Some(1));
+        assert_eq!(result.warnings.len(), 1);
+        assert!(matches!(import_media_paths_with_container(
+            &[nested.join("third.iso")], &ImportOptions::default(), &synthetic_probe,
+            |_| Ok(()), expand,
+        ), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        Ok(())
     }
 
     #[test]
