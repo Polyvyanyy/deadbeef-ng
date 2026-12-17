@@ -125,3 +125,54 @@ impl GtkFiles {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ddb_core::{Control, Player};
+    use ddb_gtk4::files::{BatchThreeRequest, FileControl, FileReply, FileRequest, ReleaseReply, ReleaseRequest};
+    use std::sync::Arc;
+
+    #[test]
+    fn cancelled_add_publishes_nothing_then_reviewed_add_returns_exact_occurrences() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = directory.path().join("Synthetic FLAC.flac");
+        std::fs::write(&input, include_bytes!("../../../../tests/fixtures/fixed.flac"))?;
+        let player = Arc::new(Player::new());
+        let files = GtkFiles::new(player.clone());
+        let send = |job| {
+            files.execute(FileRequest::Release(ReleaseRequest::BatchThree(
+                BatchThreeRequest::ImportMedia {
+                    target: MediaImportTarget::Reviewed(BrowserImportTarget::New),
+                    paths: vec![input.clone()],
+                    disposition: BrowserImportDisposition::Add,
+                    job,
+                },
+            )))
+        };
+        let tabs_before = player.snapshot().tabs.len();
+        let (job, _progress) = FileJob::channel();
+        job.cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            send(job),
+            Ok(FileReply::Release(ReleaseReply::BatchThree(BatchThreeReply::ImportCancelled)))
+        ));
+        assert_eq!(player.snapshot().tabs.len(), tabs_before);
+
+        let (job, progress) = FileJob::channel();
+        let Ok(FileReply::Release(ReleaseReply::BatchThree(BatchThreeReply::MediaImported {
+            tab, entries, post_action_error: None,
+        }))) = send(job) else {
+            return Err(io::Error::other("The import did not report exact added occurrences."));
+        };
+        assert!(progress.try_recv().is_ok());
+        assert_eq!(entries.len(), 1);
+        let snapshot = player.snapshot();
+        let row = snapshot.tabs.iter().find(|candidate| candidate.id == tab)
+            .and_then(|candidate| candidate.entries.first())
+            .ok_or_else(|| io::Error::other("The reported playlist was not committed."))?;
+        assert_eq!(row.id, entries[0]);
+        assert!(snapshot.queue.is_empty());
+        Ok(())
+    }
+}
