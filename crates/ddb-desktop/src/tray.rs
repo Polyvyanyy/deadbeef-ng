@@ -230,7 +230,7 @@ impl Service {
             has_watcher: has_watcher.clone(),
             managed: false,
         }
-        .spawn()?;
+        .spawn_without_dbus_name()?;
         Ok(Self {
             handle,
             has_watcher,
