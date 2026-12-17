@@ -152,7 +152,7 @@ fn dff_dst_crc_failure_does_not_output_unverified_frame() {
 }
 
 #[test]
-fn dff_dst_decodes_a_one_tap_coded_frame_and_rejects_other_profiles() {
+fn dff_dst_decodes_a_one_tap_coded_frame_at_multiple_rates() {
     // Single literal filter tap -1, one-entry probability table, and
     // an all-zero arithmetic point. The alternating predictor outputs
     // 10101010 MSB first; the decoder supplies the implicit zero tail.
@@ -162,15 +162,16 @@ fn dff_dst_decodes_a_one_tap_coded_frame_and_rejects_other_profiles() {
     assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), FRAME_BITS);
     assert_eq!(out, [0xaa; FRAME_BYTES]);
 
-    let different_mapping = [0xf8, 0, 0xff, 0x80];
-    let e = open(file(1, 75, 2_822_400, &[(&different_mapping, None)]))
+    let mut fast = open(file(1, 75, 5_644_800, &[(&coded, None)])).unwrap();
+    let mut out = [0; FRAME_BYTES * 2];
+    assert_eq!(fast.read(AudioMut::Dsd(&mut out)).unwrap(), FRAME_BITS * 2);
+    assert_eq!(out, [0xaa; FRAME_BYTES * 2]);
+
+    let invalid = [0xe8, 0, 0xff, 0x80];
+    let e = open(file(1, 75, 2_822_400, &[(&invalid, None)]))
         .err()
         .unwrap();
-    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-    let e = open(file(1, 75, 5_644_800, &[(&coded, None)]))
-        .err()
-        .unwrap();
-    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]

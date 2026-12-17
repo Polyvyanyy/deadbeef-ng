@@ -7,7 +7,7 @@ use crate::{
 use ddb_plugin_api::{Format, Media};
 use std::io::{self, ErrorKind, SeekFrom};
 
-const MAX_FRAME_BYTES: u64 = 65_536;
+const MAX_FRAME_BYTES: u64 = 131_072;
 // More than 3.5 hours at 75 fps, without allocating from FRTE on open.
 const MAX_FRAMES: u32 = 1_000_000;
 const FRAME_RATE: u16 = 75;
@@ -37,6 +37,7 @@ struct Frame {
 
 pub(super) struct DffDst {
     channels: usize,
+    bytes_per_channel: usize,
     total: u32,
     limit: u64,
     cursor: u64,
@@ -56,12 +57,17 @@ impl DffDst {
         first: u64,
         length: u64,
     ) -> io::Result<Self> {
-        if format.rate != 2_822_400 {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "only DSD64 DST is supported",
-            ));
-        }
+        let bytes_per_channel = match format.rate {
+            2_822_400 => BYTES_PER_CHANNEL,
+            5_644_800 => BYTES_PER_CHANNEL * 2,
+            11_289_600 => BYTES_PER_CHANNEL * 4,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::Unsupported,
+                    "unsupported DSDIFF DST sample rate",
+                ))
+            }
+        };
         let limit = first
             .checked_add(length)
             .ok_or_else(|| invalid("DSDIFF DST chunk length"))?;
@@ -80,6 +86,7 @@ impl DffDst {
         let channels = usize::from(format.channels);
         let mut track = Self {
             channels,
+            bytes_per_channel,
             total,
             limit,
             cursor,
@@ -87,7 +94,7 @@ impl DffDst {
             crc_present: None,
             cached: None,
             encoded: Vec::new(),
-            decoded: vec![0; BYTES_PER_CHANNEL * channels],
+            decoded: vec![0; bytes_per_channel * channels],
         };
         // Reject unsupported coding at open rather than exposing a
         // decoder that cannot produce its first frame.
@@ -96,7 +103,7 @@ impl DffDst {
     }
 
     pub(super) fn bits(&self) -> u64 {
-        u64::from(self.total) * (BYTES_PER_CHANNEL as u64 * 8)
+        u64::from(self.total) * (self.bytes_per_channel as u64 * 8)
     }
 
     fn index(&mut self, r: &mut dyn Media, number: usize) -> io::Result<Frame> {
@@ -171,7 +178,7 @@ impl DffDst {
         }
         let mut group = first_group;
         let mut output = out;
-        let groups_per_frame = BYTES_PER_CHANNEL as u64;
+        let groups_per_frame = self.bytes_per_channel as u64;
         while !output.is_empty() {
             let number = group / groups_per_frame;
             if number >= u64::from(self.total) {

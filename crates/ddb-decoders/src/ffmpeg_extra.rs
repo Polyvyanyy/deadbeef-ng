@@ -1,12 +1,12 @@
 //! Optional local-file fallback using the distribution's ffmpeg and ffprobe
 //! executables. This backend does not provide native DSD or network input.
 use crate::err;
-use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
+use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, SourceCodec};
 use std::{
-    fs::File,
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::OnceLock,
 };
 
 #[cfg(target_os = "linux")]
@@ -82,28 +82,85 @@ pub fn open_local_opus_chapter_with_cancel(
     open_local_opus_chapter(path, serial, expected)
 }
 
-fn local_demuxer(path: &Path) -> io::Result<&'static str> {
-    let mut b = [0; 16];
-    File::open(path)?.read_exact(&mut b)?;
-    let kind = match &b {
-        [b'w', b'v', b'p', b'k', ..] => "wv",
-        [b'O', b'g', b'g', b'S', ..] => "ogg",
-        [b'M', b'P', b'+', ..] => "mpc",
-        [b'M', b'P', b'C', b'K', ..] => "mpc8",
-        [b'M', b'A', b'C', b' ', ..] => "ape",
-        [b'T', b'T', b'A', b'1', ..] => "tta",
-        [0x1a, 0x45, 0xdf, 0xa3, ..] => "matroska",
-        [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, ..] => "asf",
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "mov",
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => "wav",
-        _ => {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "not a supported local FFmpeg container",
-            ))
-        }
-    };
-    Ok(kind)
+// Let libavformat sniff the bytes, not the filename. Keep script/playlist,
+// image-sequence, device, and network formats outside this local-file backend.
+const INPUT_FORMATS: &str = concat!(
+    "aac,ac3,eac3,adts,aiff,amr,ape,asf,au,avi,caf,dts,flac,flv,matroska,webm,",
+    "mov,mp4,m4a,3gp,3g2,mj2,mp3,mpc,mpc8,mpeg,mpegts,ogg,oma,rm,shn,",
+    "tak,tta,w64,wav,wv"
+);
+
+/// Probe the system tools once per process. Call from a non-audio thread.
+pub fn available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        ["ffmpeg", "ffprobe"].into_iter().all(|bin| {
+            child(bin)
+                .stdout(Stdio::null())
+                .arg("-version")
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    })
+}
+
+/// The absolute container stream index understood by `open_local`, not
+/// its ordinal among audio streams and not a Symphonia track ID.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioStream {
+    pub index: u32,
+    pub format: Format,
+    pub source_codec: Option<SourceCodec>,
+    pub bitrate: Option<u64>,
+}
+
+fn input_path(path: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.metadata()?.is_file() {
+        return Err(err(
+            ErrorKind::InvalidInput,
+            "FFmpeg fallback requires a regular file",
+        ));
+    }
+    Ok(path)
+}
+
+fn codec_identity(codec: &str) -> Option<SourceCodec> {
+    use SourceCodec::*;
+    Some(match codec {
+        "aac" | "aac_latm" => Aac,
+        "ac3" => Ac3,
+        "alac" => Alac,
+        "ape" => Ape,
+        "amr_nb" | "amr_wb" => Amr,
+        "atrac1" | "atrac3" | "atrac3al" | "atrac3p" | "atrac3pal" | "atrac9" => Atrac,
+        "dts" => Dts,
+        "eac3" => Eac3,
+        "flac" => Flac,
+        "mp3" => Mp3,
+        "musepack7" | "musepack8" => Musepack,
+        "opus" => Opus,
+        "cook" | "ralf" | "ra_144" | "ra_288" | "sipr" => RealAudio,
+        "shorten" => Shorten,
+        "speex" => Speex,
+        "tak" => Tak,
+        "tta" => Tta,
+        "vorbis" => Vorbis,
+        "wmav1" | "wmav2" | "wmapro" | "wmavoice" => Wma,
+        "wmalossless" => WmaLossless,
+        _ => return None,
+    })
+}
+
+fn container_identity(probe: &str) -> Option<SourceCodec> {
+    Some(match probe {
+        "aiff" => SourceCodec::Aiff,
+        "au" => SourceCodec::Au,
+        "caf" => SourceCodec::Caf,
+        "w64" => SourceCodec::Wave64,
+        "wav" => SourceCodec::Wav,
+        _ => return None,
+    })
 }
 
 fn child(bin: &str) -> Command {
@@ -130,7 +187,13 @@ fn required_stdio(process: &mut Process) -> io::Result<&mut std::process::ChildS
         .ok_or_else(|| io::Error::other("audio subprocess has no output pipe"))
 }
 
-fn probe(path: &Path, demux: &str, stream: Option<u32>) -> io::Result<(u32, Format)> {
+/// Enumerate playable audio stream descriptors via ffprobe, off the audio thread.
+pub fn audio_streams(path: &Path) -> io::Result<Vec<AudioStream>> {
+    let path = input_path(path)?;
+    probe(&path)
+}
+
+fn probe(path: &Path) -> io::Result<Vec<AudioStream>> {
     let mut proc = Process(
         child("ffprobe")
             .args([
@@ -142,12 +205,12 @@ fn probe(path: &Path, demux: &str, stream: Option<u32>) -> io::Result<(u32, Form
                 "1048576",
                 "-analyzeduration",
                 "2000000",
-                "-f",
-                demux,
+                "-format_whitelist",
+                INPUT_FORMATS,
                 "-select_streams",
                 "a",
                 "-show_entries",
-                "stream=index,codec_name,sample_rate,channels,channel_layout,bits_per_raw_sample",
+                "stream=index,codec_name,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample,bit_rate:format=format_name",
                 "-of",
                 "compact=p=0:nk=0",
                 "-i",
@@ -173,9 +236,22 @@ fn probe(path: &Path, demux: &str, stream: Option<u32>) -> io::Result<(u32, Form
     }
     let data = std::str::from_utf8(&bytes)
         .map_err(|_| err(ErrorKind::InvalidData, "invalid ffprobe output"))?;
+    let container = data
+        .lines()
+        .find_map(|line| line.strip_prefix("format_name="))
+        .and_then(container_identity);
+    let mut streams = Vec::new();
     for line in data.lines() {
-        let (mut id, mut rate, mut channels, mut layout, mut codec, mut bits) =
-            (None, None, None, "", "", None);
+        let (
+            mut id,
+            mut rate,
+            mut channels,
+            mut layout,
+            mut codec,
+            mut bits,
+            mut raw_bits,
+            mut bitrate,
+        ) = (None, None, None, "", "", None, None, None);
         for item in line.split('|') {
             if let Some((key, value)) = item.split_once('=') {
                 match key {
@@ -184,7 +260,9 @@ fn probe(path: &Path, demux: &str, stream: Option<u32>) -> io::Result<(u32, Form
                     "channels" => channels = value.parse::<u16>().ok(),
                     "channel_layout" => layout = value,
                     "codec_name" => codec = value,
-                    "bits_per_raw_sample" => bits = value.parse::<u8>().ok(),
+                    "bits_per_sample" => bits = value.parse::<u8>().ok().filter(|&b| b > 0),
+                    "bits_per_raw_sample" => raw_bits = value.parse::<u8>().ok().filter(|&b| b > 0),
+                    "bit_rate" => bitrate = value.parse::<u64>().ok().filter(|&b| b > 0),
                     _ => {}
                 }
             }
@@ -192,14 +270,8 @@ fn probe(path: &Path, demux: &str, stream: Option<u32>) -> io::Result<(u32, Form
         let (Some(id), Some(rate), Some(channels)) = (id, rate, channels) else {
             continue;
         };
-        if stream.is_some_and(|wanted| wanted != id) {
-            continue;
-        }
         if !(1..=32).contains(&channels) || !(1..=1_536_000).contains(&rate) {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "FFmpeg stream has unsupported dimensions",
-            ));
+            continue;
         }
         let channel_mask = match (layout, channels) {
             ("mono", 1) => 4,
@@ -211,95 +283,100 @@ fn probe(path: &Path, demux: &str, stream: Option<u32>) -> io::Result<(u32, Form
         };
         let int = matches!(
             codec,
-            "flac" | "alac" | "ape" | "tta" | "wavpack" | "wmalossless"
-        ) || codec.starts_with("pcm_s");
+            "flac" | "alac" | "ape" | "tta" | "wmalossless" | "tak" | "shorten" | "ralf"
+        ) || codec.starts_with("pcm_s")
+            || codec.starts_with("pcm_u");
         let encoding = if int {
             Encoding::S32 {
-                valid_bits: bits.filter(|&n| (1..=32).contains(&n)).unwrap_or(32),
+                valid_bits: raw_bits.or(bits).filter(|&n| n <= 32).unwrap_or(32),
             }
         } else {
             Encoding::F32
         };
-        return Ok((
-            id,
-            Format {
+        streams.push(AudioStream {
+            index: id,
+            format: Format {
                 rate,
                 channels,
                 channel_mask,
                 encoding,
             },
-        ));
+            source_codec: codec_identity(codec).or(container),
+            bitrate,
+        });
     }
-    Err(err(
-        ErrorKind::Unsupported,
-        "ffprobe did not find the requested audio stream",
-    ))
+    Ok(streams)
 }
 
-/// Use after the native registry fails. Input must be a regular local file of
-/// a known binary container. Output is PCM and seeking replays from the start.
+/// Use after the native registry fails. Open a whole stream so application
+/// playback can apply CUE ranges once, in absolute PCM frame coordinates.
 pub fn open_local(path: &Path, stream: Option<u32>) -> io::Result<Box<dyn Decoder>> {
-    let path = path.canonicalize()?;
-    if !path.metadata()?.is_file() {
-        return Err(err(
-            ErrorKind::InvalidInput,
-            "FFmpeg fallback requires a regular file",
-        ));
-    }
-    let demux = local_demuxer(&path)?;
-    let (id, format) = probe(&path, demux, stream)?;
-    let proc = decode(&path, demux, id, format.encoding)?;
+    let path = input_path(path)?;
+    let metadata = probe(&path)?
+        .into_iter()
+        .find(|s| stream.is_none_or(|id| id == s.index))
+        .ok_or_else(|| {
+            err(
+                ErrorKind::Unsupported,
+                "ffprobe did not find the requested audio stream",
+            )
+        })?;
+    let proc = decode(&path, metadata, 0)?;
     Ok(Box::new(Ffmpeg {
         path,
-        demux,
-        id,
-        format,
+        metadata,
         proc,
         pos: 0,
+        total: None,
         eof: false,
         buf: Vec::new(),
     }))
 }
 
-fn decode(path: &Path, demux: &str, id: u32, encoding: Encoding) -> io::Result<Process> {
-    let (fmt, codec) = if encoding == Encoding::F32 {
+fn decode(path: &Path, stream: AudioStream, start: u64) -> io::Result<Process> {
+    let (fmt, codec) = if stream.format.encoding == Encoding::F32 {
         ("f32le", "pcm_f32le")
     } else {
         ("s32le", "pcm_s32le")
     };
-    Ok(Process(
-        child("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-probesize",
-                "1048576",
-                "-analyzeduration",
-                "2000000",
-                "-f",
-                demux,
-                "-i",
-            ])
-            .arg(path)
-            .arg("-map")
-            .arg(format!("0:{id}"))
-            .args([
-                "-vn", "-sn", "-dn", "-threads", "1", "-c:a", codec, "-f", fmt, "pipe:1",
-            ])
-            .spawn()?,
-    ))
+    let mut command = child("ffmpeg");
+    command
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-probesize",
+            "1048576",
+            "-analyzeduration",
+            "2000000",
+            "-format_whitelist",
+            INPUT_FORMATS,
+            "-i",
+        ])
+        .arg(path)
+        .arg("-map")
+        .arg(format!("0:{}", stream.index));
+    // Count samples from the start rather than trusting container PTS or
+    // a codec's seek preroll. FFmpeg discards them before the pipe.
+    if start != 0 {
+        command
+            .arg("-af")
+            .arg(format!("atrim=start_sample={start}"));
+    }
+    command.args([
+        "-vn", "-sn", "-dn", "-threads", "1", "-c:a", codec, "-f", fmt, "pipe:1",
+    ]);
+    Ok(Process(command.spawn()?))
 }
 
 struct Ffmpeg {
     path: PathBuf,
-    demux: &'static str,
-    id: u32,
-    format: Format,
+    metadata: AudioStream,
     proc: Process,
     pos: u64,
+    total: Option<u64>,
     eof: bool,
     buf: Vec<u8>,
 }
@@ -308,7 +385,7 @@ impl Ffmpeg {
         if self.eof {
             return Ok(0);
         }
-        let frame = usize::from(self.format.channels) * 4;
+        let frame = usize::from(self.metadata.format.channels) * 4;
         self.buf.resize(frames.min(4096) * frame, 0);
         let mut n = 0;
         while n < self.buf.len() {
@@ -330,22 +407,40 @@ impl Ffmpeg {
             .pos
             .checked_add(frames as u64)
             .ok_or_else(|| io::Error::other("PCM position overflow"))?;
+        if self.eof {
+            self.total = Some(self.pos);
+        }
         Ok(frames)
     }
 }
 impl Decoder for Ffmpeg {
     fn format(&self) -> Format {
-        self.format
+        self.metadata.format
     }
     fn position(&self) -> u64 {
         self.pos
     }
     fn total_frames(&self) -> Option<u64> {
-        self.eof.then_some(self.pos)
+        self.total
+    }
+    fn source_codec(&self) -> Option<SourceCodec> {
+        self.metadata.source_codec
     }
     fn seek(&mut self, position: u64) -> io::Result<()> {
+        if position == self.pos {
+            return Ok(());
+        }
+        if self.total.is_some_and(|n| position > n) {
+            return Err(err(ErrorKind::UnexpectedEof, "FFmpeg seek past source"));
+        }
+        if self.total.is_some() {
+            self.proc = decode(&self.path, self.metadata, position)?;
+            self.pos = position;
+            self.eof = false;
+            return Ok(());
+        }
         if position < self.pos {
-            self.proc = decode(&self.path, self.demux, self.id, self.format.encoding)?;
+            self.proc = decode(&self.path, self.metadata, 0)?;
             self.pos = 0;
             self.eof = false;
         }
@@ -357,8 +452,8 @@ impl Decoder for Ffmpeg {
         Ok(())
     }
     fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
-        let ch = usize::from(self.format.channels);
-        let n = match (&dst, self.format.encoding) {
+        let ch = usize::from(self.metadata.format.channels);
+        let n = match (&dst, self.metadata.format.encoding) {
             (AudioMut::S32(b), Encoding::S32 { .. }) => b.len() / ch,
             (AudioMut::F32(b), Encoding::F32) => b.len() / ch,
             _ => return Err(err(ErrorKind::InvalidInput, "wrong FFmpeg PCM buffer type")),

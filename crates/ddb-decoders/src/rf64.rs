@@ -109,11 +109,11 @@ impl PcmFormat {
             )
         };
         let encoding = match (kind, bits) {
-            (1, 16 | 24 | 32) if (1..=bits).contains(&valid) => Encoding::S32 {
+            (1, 8 | 16 | 24 | 32) if (1..=bits).contains(&valid) => Encoding::S32 {
                 valid_bits: valid as u8,
             },
             (3, 32) if valid == 32 => Encoding::F32,
-            (1, 16 | 24 | 32) | (3, 32) => return Err(invalid("invalid RF64 PCM precision")),
+            (1, 8 | 16 | 24 | 32) | (3, 32) => return Err(invalid("invalid RF64 PCM precision")),
             _ => {
                 return Err(err(
                     ErrorKind::Unsupported,
@@ -250,6 +250,76 @@ pub(crate) fn inspect(r: &mut dyn Media) -> io::Result<Option<Parts>> {
     Ok(Some(Parts { pcm, start, frames }))
 }
 
+pub(crate) fn inspect_wave64(r: &mut dyn Media) -> io::Result<Option<Parts>> {
+    const RIFF_TAIL: [u8; 12] = [
+        0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00, 0x00,
+    ];
+    const CHUNK_TAIL: [u8; 12] = [
+        0xf3, 0xac, 0xd3, 0x11, 0x8c, 0xd1, 0x00, 0xc0, 0x4f, 0x8e, 0xdb, 0x8a,
+    ];
+    if !r.is_seekable() {
+        return Ok(None);
+    }
+    r.seek(SeekFrom::Start(0))?;
+    let top = read::<40>(r);
+    r.seek(SeekFrom::Start(0))?;
+    let Ok(top) = top else { return Ok(None) };
+    if top[..4] != *b"riff" || top[4..16] != RIFF_TAIL {
+        return Ok(None);
+    }
+    let end = u64_at(&top, 16);
+    let physical = r.byte_len().map_or_else(|| r.seek(SeekFrom::End(0)), Ok)?;
+    if !(40..=physical).contains(&end) || top[24..28] != *b"wave" || top[28..40] != CHUNK_TAIL {
+        return Err(invalid("invalid Wave64 container"));
+    }
+    let (mut pcm, mut data) = (None, None);
+    let mut at = 40;
+    for _ in 0..MAX_CHUNKS {
+        if at == end {
+            break;
+        }
+        if end - at < 24 {
+            return Err(invalid("short Wave64 chunk"));
+        }
+        r.seek(SeekFrom::Start(at))?;
+        let head = read::<24>(r)?;
+        let size = u64_at(&head, 16);
+        let start = at + 24;
+        if !(24..=end - at).contains(&size) {
+            return Err(invalid("invalid Wave64 chunk length"));
+        }
+        let len = size - 24;
+        at = at
+            .checked_add(size)
+            .and_then(|pos| pos.checked_add((8 - pos % 8) % 8))
+            .filter(|&pos| pos <= end)
+            .ok_or_else(|| invalid("invalid Wave64 chunk alignment"))?;
+        if head[4..16] != CHUNK_TAIL {
+            continue;
+        }
+        match &head[..4] {
+            b"fmt " if pcm.is_none() => pcm = Some(PcmFormat::read(r, len)?),
+            b"data" if data.is_none() => data = Some((start, len)),
+            b"fmt " | b"data" => return Err(invalid("duplicate Wave64 audio chunk")),
+            _ => {}
+        }
+    }
+    if at != end {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "Wave64 chunk count exceeds scan limit",
+        ));
+    }
+    let pcm = pcm.ok_or_else(|| invalid("missing Wave64 format"))?;
+    let (start, size) = data.ok_or_else(|| invalid("missing Wave64 audio payload"))?;
+    if size % pcm.align as u64 != 0 {
+        return Err(invalid("incomplete Wave64 PCM frame"));
+    }
+    let frames = size / pcm.align as u64;
+    r.seek(SeekFrom::Start(start))?;
+    Ok(Some(Parts { pcm, start, frames }))
+}
+
 pub(crate) fn decoder(source: Box<dyn Media>, parts: Parts) -> Box<dyn Decoder> {
     Box::new(Rf64 {
         source,
@@ -322,6 +392,9 @@ impl Decoder for Rf64 {
                 for (sample, raw) in out.iter_mut().zip(self.bytes.chunks_exact(width)) {
                     let mut bytes = [0; 4];
                     bytes[4 - width..].copy_from_slice(raw);
+                    if width == 1 {
+                        bytes[3] ^= 0x80;
+                    }
                     *sample = (u32::from_le_bytes(bytes) & mask) as i32;
                 }
             }

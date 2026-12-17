@@ -62,6 +62,13 @@ pub(crate) fn technical_fields(uri: &str, stream: Option<u32>) -> Vec<(String, S
         ));
         return fields;
     }
+    if let Ok(Some(kbps)) = ddb_decoders::mp3_header_bitrate(source.as_mut()) {
+        return vec![
+            ("Source format".into(), "MP3".into()),
+            ("Nominal MPEG bitrate".into(), format!("{kbps} kb/s")),
+            ("Source file size".into(), format!("{size} bytes")),
+        ];
+    }
     Vec::new()
 }
 

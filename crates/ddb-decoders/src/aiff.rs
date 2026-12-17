@@ -10,6 +10,8 @@ fn invalid(message: &str) -> io::Error {
 enum Storage {
     Integer { little: bool },
     Float { width: usize },
+    MuLaw,
+    ALaw,
 }
 
 pub(crate) struct Parts {
@@ -18,6 +20,80 @@ pub(crate) struct Parts {
     width: usize,
     start: u64,
     frames: u64,
+}
+
+pub(crate) fn inspect_au(r: &mut dyn Media) -> io::Result<Option<Parts>> {
+    if !r.is_seekable() {
+        return Ok(None);
+    }
+    r.seek(SeekFrom::Start(0))?;
+    let mut header = [0; 24];
+    let parsed = r.read_exact(&mut header);
+    r.seek(SeekFrom::Start(0))?;
+    if parsed.is_err() || !header.starts_with(b".snd") {
+        return Ok(None);
+    }
+    let start = u64::from(be32(&header, 4));
+    let size = be32(&header, 8);
+    let physical = r.byte_len().map_or_else(|| r.seek(SeekFrom::End(0)), Ok)?;
+    if !(24..=physical).contains(&start) {
+        return Err(invalid("invalid AU data offset"));
+    }
+    let size = if size == u32::MAX {
+        physical - start
+    } else {
+        u64::from(size)
+    };
+    let (storage, width, encoding) = match be32(&header, 12) {
+        1 => (Storage::MuLaw, 1, Encoding::S32 { valid_bits: 16 }),
+        2..=5 => {
+            let width = (be32(&header, 12) - 1) as usize;
+            (
+                Storage::Integer { little: false },
+                width,
+                Encoding::S32 {
+                    valid_bits: 8 * width as u8,
+                },
+            )
+        }
+        6 => (Storage::Float { width: 4 }, 4, Encoding::F32),
+        7 => (Storage::Float { width: 8 }, 8, Encoding::F32),
+        27 => (Storage::ALaw, 1, Encoding::S32 { valid_bits: 16 }),
+        _ => {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "unsupported AU sample encoding",
+            ))
+        }
+    };
+    let rate = be32(&header, 16);
+    let channels = u16::try_from(be32(&header, 20)).unwrap_or(0);
+    let align = width * usize::from(channels);
+    if rate == 0
+        || !(1..=32).contains(&channels)
+        || size > physical - start
+        || size % align as u64 != 0
+    {
+        return Err(invalid("invalid AU audio dimensions or payload extent"));
+    }
+    let channel_mask = match channels {
+        1 => 4,
+        2 => 3,
+        _ => 0,
+    };
+    r.seek(SeekFrom::Start(start))?;
+    Ok(Some(Parts {
+        format: Format {
+            rate,
+            channels,
+            channel_mask,
+            encoding,
+        },
+        storage,
+        width,
+        start,
+        frames: size / align as u64,
+    }))
 }
 
 /// The common and sound chunks may appear in either order. Unknown compression
@@ -92,6 +168,7 @@ pub(crate) fn inspect(r: &mut dyn Media) -> io::Result<Option<Parts>> {
                         },
                         usize::from(bits.div_ceil(8)),
                     ),
+                    Storage::MuLaw | Storage::ALaw => unreachable!(),
                     Storage::Float { width } if usize::from(bits) == width * 8 => {
                         (Encoding::F32, width)
                     }
@@ -237,6 +314,31 @@ impl Decoder for Aiff {
                         *sample = s[if *little { width - i - 1 } else { i }];
                     }
                     *output = (u32::from_be_bytes(msb) & mask) as i32;
+                }
+            }
+            (AudioMut::S32(out), Storage::MuLaw | Storage::ALaw, _) => {
+                for (o, &byte) in out.iter_mut().zip(&self.buffer) {
+                    let unscaled = if matches!(self.parts.storage, Storage::MuLaw) {
+                        let code = !byte;
+                        let amplitude = ((i32::from(code & 15) << 3) + 132) << ((code >> 4) & 7);
+                        if code & 128 == 0 {
+                            amplitude - 132
+                        } else {
+                            132 - amplitude
+                        }
+                    } else {
+                        let code = byte ^ 0x55;
+                        let segment = (code >> 4) & 7;
+                        let amplitude =
+                            (i32::from(code & 15) << 4) + if segment == 0 { 8 } else { 264 };
+                        let amplitude = amplitude << segment.saturating_sub(1);
+                        if code & 128 != 0 {
+                            amplitude
+                        } else {
+                            -amplitude
+                        }
+                    };
+                    *o = unscaled << 16;
                 }
             }
             (AudioMut::F32(out), Storage::Float { .. }, _) => {

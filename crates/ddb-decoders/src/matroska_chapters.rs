@@ -607,3 +607,123 @@ fn display(p: &mut Parser<'_>, e: Element) -> io::Result<String> {
     }
     title.ok_or_else(|| bad("missing Matroska chapter name"))
 }
+
+// Symphonia delivers audio packets but does not expose Matroska's signed
+// DiscardPadding field. Read it separately without copying block payloads.
+#[cfg(all(feature = "native-codecs", target_os = "linux"))]
+pub(super) fn opus_discard_padding(
+    source: &mut dyn Media,
+    length: u64,
+) -> io::Result<Vec<(u32, u64, i32)>> {
+    const BLOCK: u32 = 0xa1;
+    const DISCARD: u32 = 0x75a2;
+    let mut p = Parser {
+        source,
+        elements_left: 2_000_000,
+    };
+    let header = p.element(0, length)?;
+    let mut at = header.extent()?.1;
+    let segment = loop {
+        let e = p.element(at, length)?;
+        if e.id == SEGMENT {
+            break Element {
+                end: Some(e.end.unwrap_or(length)),
+                ..e
+            };
+        }
+        at = e.extent()?.1;
+    };
+    let mut roots = Children::new(segment)?;
+    let mut opus = Vec::new();
+    while let Some(e) = roots.next(&mut p)? {
+        if e.id != TRACKS {
+            continue;
+        }
+        let mut tracks = Children::new(e)?;
+        while let Some(track) = tracks.next(&mut p)? {
+            if track.id != TRACK_ENTRY {
+                continue;
+            }
+            let (mut number, mut is_opus) = (None, false);
+            let mut fields = Children::new(track)?;
+            while let Some(field) = fields.next(&mut p)? {
+                match field.id {
+                    TRACK_NUMBER => number = u32::try_from(p.uint(field)?).ok(),
+                    CODEC_ID => is_opus = p.text(field, 64)? == "A_OPUS",
+                    _ => {}
+                }
+            }
+            if let (true, Some(number)) = (is_opus, number) {
+                opus.push(number);
+            }
+        }
+        break;
+    }
+    if opus.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut roots = Children::new(segment)?;
+    let mut result = Vec::new();
+    while let Some(e) = roots.next(&mut p)? {
+        if e.id != CLUSTER {
+            continue;
+        }
+        let mut cluster_time = 0;
+        let mut blocks = Children::new(e)?;
+        while let Some(block) = blocks.next(&mut p)? {
+            if block.id == CLUSTER_TIMESTAMP {
+                cluster_time = p.uint(block)?;
+            } else if block.id == BLOCK_GROUP {
+                let mut children = Children::new(block)?;
+                let (mut audio, mut padding) = (None, 0i64);
+                while let Some(field) = children.next(&mut p)? {
+                    match field.id {
+                        BLOCK => audio = Some(field),
+                        DISCARD => {
+                            let (start, end) = field.extent()?;
+                            let n = end - start;
+                            if !(1..=8).contains(&n) {
+                                return Err(bad("invalid Matroska discard padding width"));
+                            }
+                            padding = (p.uint(field)? << (64 - n * 8)) as i64 >> (64 - n * 8);
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(audio) = audio.filter(|_| padding != 0) else {
+                    continue;
+                };
+                let (mut at, end) = audio.extent()?;
+                p.source.seek(SeekFrom::Start(at))?;
+                let (number, marker) = p.vint(&mut at, end, 8)?;
+                let Ok(number) = u32::try_from(number - marker) else {
+                    continue;
+                };
+                if !opus.contains(&number) {
+                    continue;
+                }
+                if end - at < 3 {
+                    return Err(bad("short Opus block header"));
+                }
+                let mut head = [0; 3];
+                p.source.read_exact(&mut head)?;
+                if head[2] & 6 != 0 {
+                    return Err(unsupported("discard padding in a laced Opus block"));
+                }
+                let timestamp = cluster_time
+                    .checked_add_signed(i64::from(i16::from_be_bytes([head[0], head[1]])))
+                    .ok_or_else(|| bad("invalid Opus block time"))?;
+                let frames = (i128::from(padding).abs() * 48_000 + 500_000_000) / 1_000_000_000;
+                if frames > 5760 {
+                    return Err(bad("Opus discard padding exceeds maximum packet"));
+                }
+                let frames = frames as i32 * if padding < 0 { -1 } else { 1 };
+                if result.len() >= 8192 {
+                    return Err(unsupported("too many Opus padding entries"));
+                }
+                result.push((number, timestamp, frames));
+            }
+        }
+    }
+    Ok(result)
+}
