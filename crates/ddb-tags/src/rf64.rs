@@ -73,10 +73,10 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Option<Layout>> {
             if length == u32::MAX {
                 return Err(unsupported());
             }
-            if chunk[..4].eq_ignore_ascii_case(b"id3 ") {
-                if id3.replace((at, length)).is_some() || u64::from(length) > MAX_TAG {
-                    return Err(unsupported());
-                }
+            if chunk[..4].eq_ignore_ascii_case(b"id3 ")
+                && (id3.replace((at, length)).is_some() || u64::from(length) > MAX_TAG)
+            {
+                return Err(unsupported());
             }
             u64::from(length)
         };
