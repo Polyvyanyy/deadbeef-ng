@@ -15,6 +15,13 @@ impl GtkFiles {
         request: BatchThreeRequest,
     ) -> io::Result<BatchThreeReply> {
         match request {
+            BatchThreeRequest::WaveformSeekOverview {
+                target,
+                columns,
+                job,
+            } => self
+                .waveform_seek_overview(&target, columns, &job)
+                .map(BatchThreeReply::WaveformSeekOverview),
             BatchThreeRequest::MigrationApplyExtra { ticket, extra } => {
                 let wizard = self.migration.as_ref()
                     .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;

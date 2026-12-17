@@ -13,6 +13,9 @@ use std::io;
 #[path = "release_batch_three.rs"]
 mod batch_three;
 
+#[path = "release_waveform.rs"]
+mod waveform;
+
 pub(super) fn is_background(request: &FileRequest) -> bool {
     matches!(
         request,
@@ -24,6 +27,7 @@ pub(super) fn is_background(request: &FileRequest) -> bool {
             | FileRequest::Release(ReleaseRequest::BatchThree(
                 BatchThreeRequest::ResolveAlbumArtwork { .. }
                     | BatchThreeRequest::SortPlaylistFileMtime { .. }
+                    | BatchThreeRequest::WaveformSeekOverview { .. }
             ))
             | FileRequest::Release(ReleaseRequest::BatchTwo(
                 BatchTwoRequest::Browse { .. } | BatchTwoRequest::RunShellAction { .. }
