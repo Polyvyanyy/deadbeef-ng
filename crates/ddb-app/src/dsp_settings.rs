@@ -3,6 +3,8 @@ mod full_rack;
 #[cfg(feature = "gtk4")]
 pub(crate) mod named;
 mod rack;
+#[cfg(feature = "gtk4")]
+pub(crate) mod rack_presets;
 use ddb_audio::{Bs2bPreset, FirImpulse, MAX_IR_WAV_BYTES};
 use ddb_core::{
     config::Preferences,

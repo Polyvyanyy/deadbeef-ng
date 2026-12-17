@@ -20,6 +20,7 @@ use std::{
 const BLOCKS: usize = 12;
 const SAMPLES: usize = 32 * 1024;
 const INTERVAL: Duration = Duration::from_millis(35);
+const FADE: Duration = Duration::from_millis(210);
 
 struct Published {
     request: u64,
@@ -199,6 +200,8 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
             let mut analysis = LiveVisualizer::new(LiveViews::default());
             let mut current_stamp = None;
             let mut dirty = None;
+            let mut last_visual: Option<(u64, LiveVisualData)> = None;
+            let mut fading = None;
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let timeout = next_tick.saturating_duration_since(Instant::now());
@@ -217,7 +220,21 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
                             let analyzed = analysis
                                 .consume(packet.read, packet.buffer.as_deref().unwrap_or(&[]))
                                 .is_ok();
-                            dirty = Some((stamp, Presentation::from(packet.read), analyzed));
+                            let presentation = Presentation::from(packet.read);
+                            if presentation == Presentation::Idle && packet.request & 15 != 0 {
+                                if let Some((request, data)) = last_visual
+                                    .take()
+                                    .filter(|(request, _)| *request == packet.request)
+                                {
+                                    fading = Some((request, packet.sequence, Instant::now(), data));
+                                }
+                            } else {
+                                fading = None;
+                                if !matches!(presentation, Presentation::Pcm(..)) {
+                                    last_visual = None;
+                                }
+                            }
+                            dirty = Some((stamp, presentation, analyzed));
                         }
                         if let Some(buffer) = packet.buffer.take() {
                             let _ = free.try_send(buffer);
@@ -233,6 +250,23 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
                 // The UI clock does not depend on PipeWire quantum, ALSA
                 // period, output FIFO settings, or arrival of the next packet.
                 next_tick = now + INTERVAL;
+                if let Some((request, sequence, started, original)) = &fading {
+                    let (request, sequence) = (*request, *sequence);
+                    let age = now.saturating_duration_since(*started);
+                    if age < FADE {
+                        let mut snapshot = original.clone();
+                        attenuate(&mut snapshot, 1.0 - age.as_secs_f32() / FADE.as_secs_f32());
+                        if let Ok(mut current) = consumer.latest.lock() {
+                            *current = Some(Published {
+                                request,
+                                sequence,
+                                state: Arc::new(LiveVisualState::Data(snapshot)),
+                            });
+                        }
+                        continue;
+                    }
+                    fading = None;
+                }
                 let Some(((request, sequence), presentation, analyzed)) = dirty.take() else {
                     continue;
                 };
@@ -249,6 +283,14 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
                     }
                     Presentation::Pcm(epoch, format) => LiveVisualState::Pending { epoch, format },
                 };
+                if let LiveVisualState::Data(data) = &state {
+                    last_visual = Some((request, data.clone()));
+                } else if matches!(
+                    state,
+                    LiveVisualState::Idle | LiveVisualState::RawUnsupported { .. }
+                ) {
+                    last_visual = None;
+                }
                 if let Ok(mut current) = consumer.latest.lock() {
                     *current = Some(Published {
                         request,
@@ -269,6 +311,34 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
         last_sent: None,
     };
     Ok((lens, feed, worker))
+}
+
+fn attenuate(data: &mut LiveVisualData, factor: f32) {
+    if let Some(levels) = &mut data.levels {
+        for level in Arc::make_mut(&mut levels.channels) {
+            level.sample_peak *= factor;
+            level.vu = level.vu.map(|value| value * factor);
+        }
+        let drop = 20.0 * f64::from(factor.max(f32::MIN_POSITIVE)).log10();
+        levels.momentary_lufs = levels.momentary_lufs.map(|lufs| lufs + drop);
+        levels.short_term_lufs = levels.short_term_lufs.map(|lufs| lufs + drop);
+    }
+    if let Some(spectrum) = &mut data.spectrum {
+        for sample in Arc::make_mut(&mut spectrum.amplitudes) {
+            *sample *= factor;
+        }
+    }
+    if let Some(scope) = &mut data.oscilloscope {
+        for sample in Arc::make_mut(&mut scope.interleaved_samples) {
+            *sample *= factor;
+        }
+    }
+    if let Some(waveform) = &mut data.waveform {
+        for column in Arc::make_mut(&mut waveform.columns) {
+            column.min *= factor;
+            column.max *= factor;
+        }
+    }
 }
 
 fn data(snapshot: LiveVisualSnapshot) -> LiveVisualData {

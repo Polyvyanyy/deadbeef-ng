@@ -449,3 +449,137 @@ mod tests {
         );
     }
 }
+
+/// Independently prepared route for the same playback occurrence. Neither
+/// commit nor the Core receipt starts a device or destroys a retained owner.
+#[must_use = "install or explicitly roll back the staged output on the playback control worker"]
+pub struct LivePlaybackSwap<'a> {
+    owner: &'a mut Playback,
+    candidate: Playback,
+    cursor: u64,
+}
+
+impl Playback {
+    /// Release the incumbent PCM handle only after validating a separately
+    /// opened decoder for the same current occurrence. The old Session stays
+    /// available for rollback until the prepared route commits. Call outside
+    /// Core/route locks; opening and seeking are control-worker operations.
+    pub fn stage_live_output(
+        &mut self,
+        prepared: PreparedPlayback,
+        decoder: Box<dyn ddb_plugin_api::Decoder>,
+        replaygain: Option<ddb_dsp::ReplayGainAdjustment>,
+        graphic_eq: Option<EqPreset>,
+    ) -> Result<LivePlaybackSwap<'_>, PlaybackError> {
+        let mut candidate = prepared.0;
+        let Some(session) = &self.session else {
+            return Err(invalid("there is no active audio session to switch"));
+        };
+        if self.released
+            || !matches!(
+                self.current.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+            || session.wire.is_passthrough()
+            || session.source.encoding == ddb_plugin_api::Encoding::DsdMsb
+            || candidate.options.dsd_mode != super::DsdMode::Auto
+            || decoder.format() != session.source
+            || session.segments.len() != 1
+            || session.pregaps.iter().any(|&n| n != 0)
+            || session.overlap.is_some()
+            || session.crossfade_clock.is_some()
+            || session.repeat_pcm.is_some()
+            || session.outgoing_tail.is_some()
+            || session.finalized
+        {
+            return Err(invalid(
+                "this active source or boundary cannot safely switch output; stop first",
+            ));
+        }
+        let (entry, range) = session.segments[0];
+        if self.current.entry != Some(entry) {
+            return Err(invalid(
+                "the occurrence changed before the new output could prepare",
+            ));
+        }
+        let cursor = self.current.absolute_frames;
+        if decoder.total_frames().is_some_and(|total| cursor >= total) {
+            return Err(invalid(
+                "the new decoder no longer contains this playback cursor",
+            ));
+        }
+        candidate.current.epoch = self.current.epoch;
+        candidate.requested_gain = self.requested_gain;
+        candidate.gain = if candidate.effects.bit_perfect {
+            1.0
+        } else {
+            0.0
+        };
+        candidate.visualization_enabled = self.visualization_enabled;
+        if let Some(adjustment) = replaygain {
+            candidate.effects.replaygain.insert(entry, adjustment);
+        }
+        if let Some(eq) = graphic_eq {
+            candidate.effects.eq_per_track.insert(entry, eq);
+        }
+        // A selected route must actually open its selected backend. Even a
+        // general ordinary fallback opt-in isn't a successful validation of
+        // this separately selected route.
+        if let Some(control) = &candidate.output_recovery {
+            control.set_exact_pcm(true);
+        }
+        self.output.stop()?;
+        let same_track = [super::PlaybackSegment {
+            entry,
+            range,
+            pregap_frames: 0,
+        }];
+        let opened = candidate.play_segments_from(decoder, &same_track, cursor);
+        if let Some(control) = &candidate.output_recovery {
+            control.set_exact_pcm(candidate.effects.bit_perfect);
+        }
+        if let Err(error) = opened {
+            if let Err(stop) = candidate.stop() {
+                let _ = self.stop();
+                return Err(OutputError::Unavailable(format!(
+                    "new output was rejected: {error}; it did not acknowledge release: {stop}"
+                ))
+                .into());
+            }
+            if let Err(rollback) = self.seek_inner(cursor, None, None) {
+                let _ = self.stop();
+                return Err(OutputError::Unavailable(format!("new output was rejected: {error}; previous output could not recover: {rollback}")).into());
+            }
+            return Err(error);
+        }
+        if self.paused_at.is_some() {
+            candidate.paused_at = Some(std::time::Instant::now());
+            candidate.current.status = PlaybackStatus::Paused;
+        }
+        Ok(LivePlaybackSwap {
+            owner: self,
+            candidate,
+            cursor,
+        })
+    }
+}
+
+impl LivePlaybackSwap<'_> {
+    /// Call under the current Core receipt. No file, callback, or device
+    /// operations; the retired owner must be dropped outside the commit.
+    pub fn install(self) -> RetiredPlayback {
+        RetiredPlayback {
+            _owner: mem::replace(self.owner, self.candidate),
+        }
+    }
+
+    /// Call outside all route/Core locks after an invalidated receipt.
+    pub fn rollback(mut self) -> Result<(), PlaybackError> {
+        if let Err(error) = self.candidate.stop() {
+            let _ = self.owner.stop();
+            return Err(error);
+        }
+        self.owner.gain = 0.0;
+        self.owner.seek_inner(self.cursor, None, None)
+    }
+}

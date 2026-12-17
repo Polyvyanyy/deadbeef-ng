@@ -112,6 +112,59 @@ impl AbxPcmPair {
         Ok(pair)
     }
 
+    /// Render the same finite PCM excerpt through two independent DSP racks
+    /// on the worker. Output geometries must be compatible; time effects may
+    /// differ, in which case only their common audible duration is compared.
+    pub fn from_rack_range(
+        decoder: &mut dyn Decoder,
+        range: TrackRange,
+        chains: [&crate::PcmDspChain; 2],
+        graphic: Option<crate::EqPreset>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<Self> {
+        check_cancel(&mut cancelled)?;
+        let source = decoder.format();
+        abx_pcm_format(source)?;
+        let end = range_end(decoder, range)?;
+        abx_sample_count(source, end - range.start)?;
+        let mut a = crate::PreparedPcmRack::prepare(chains[0], source, graphic)?;
+        let mut b = crate::PreparedPcmRack::prepare(chains[1], source, graphic)?;
+        let format = abx_pcm_format(a.output_format())?;
+        if format != abx_pcm_format(b.output_format())? {
+            return Err(invalid(
+                "ABX DSP racks must produce a common rate and channel layout",
+            ));
+        }
+        let mut lanes = [Vec::new(), Vec::new()];
+        let [left, right] = &mut lanes;
+        let mut reader = PcmReader::seek(decoder, source, range.start, &mut cancelled)?;
+        let channels = usize::from(format.channels);
+        let limit = (crate::MAX_ABX_SECONDS as usize * format.rate as usize * channels)
+            .min(crate::MAX_ABX_PAIR_BYTES / 8);
+        reader.read_until(end, &mut cancelled, |samples| {
+            a.push(samples, left)?;
+            b.push(samples, right)?;
+            if left.len() > 4 * limit || right.len() > 4 * limit {
+                return Err(invalid("DSP comparison exceeded its sample budget"));
+            }
+            Ok(())
+        })?;
+        a.finish(left)?;
+        b.finish(right)?;
+        let samples = left.len().min(right.len()).min(limit);
+        let samples = samples - samples % channels;
+        if samples < format.rate as usize * channels {
+            return Err(invalid(
+                "The rendered excerpts need at least one second in common",
+            ));
+        }
+        for lane in &mut lanes {
+            lane.truncate(samples);
+            check_finite(lane)?;
+        }
+        Ok(Self { format, lanes })
+    }
+
     pub fn format(&self) -> Format {
         self.format
     }

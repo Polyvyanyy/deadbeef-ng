@@ -44,6 +44,20 @@ pub struct WaveformOverview {
 }
 
 impl WaveformOverview {
+    pub(crate) fn from_verified_cache(
+        format: Format,
+        origin: u64,
+        length: u64,
+        columns: Vec<WaveformColumn>,
+    ) -> Self {
+        Self {
+            format,
+            origin,
+            length,
+            columns,
+        }
+    }
+
     pub fn format(&self) -> Format {
         self.format
     }
