@@ -373,4 +373,4 @@ mod waveform;
 pub use waveform::{analyze_waveform, WaveformColumn, WaveformOptions, WaveformOverview};
 
 mod waveform_cache;
-pub use waveform_cache::analyze_waveform_cached;
+pub use waveform_cache::{analyze_waveform_cached, WaveformCacheSource};
