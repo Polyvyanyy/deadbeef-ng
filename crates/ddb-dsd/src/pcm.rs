@@ -339,6 +339,7 @@ impl PcmDecoder {
     }
 }
 impl Decoder for PcmDecoder {
+    fn source_codec(&self) -> Option<ddb_plugin_api::SourceCodec> { Some(ddb_plugin_api::SourceCodec::Dsd) }
     fn format(&self) -> Format {
         self.format
     }

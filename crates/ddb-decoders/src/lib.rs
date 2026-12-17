@@ -7,6 +7,8 @@ mod exact_aac;
 pub use chapters::{read_chapters, resolve_chapter_ranges, Chapter, ChapterRange};
 pub use exact_aac::{prepare_exact_aac_range, ExactAacRange};
 mod flac;
+mod header_probe;
+pub use header_probe::{inspect_pcm_headers, PcmHeaderInfo};
 pub use flac::{
     inspect_native_flac_source, native_flac as is_native_flac, verify_flac_md5, FlacMd5,
     FlacSourceInfo,
@@ -120,6 +122,29 @@ impl OpenedPcm {
     }
 }
 
+struct ReportedDecoder {
+    inner: Box<dyn Decoder>,
+    codec: PcmSourceCodec,
+}
+impl Decoder for ReportedDecoder {
+    fn source_codec(&self) -> Option<PcmSourceCodec> { Some(self.codec) }
+    fn format(&self) -> Format { self.inner.format() }
+    fn total_frames(&self) -> Option<u64> { self.inner.total_frames() }
+    fn position(&self) -> u64 { self.inner.position() }
+    fn seek(&mut self, absolute: u64) -> io::Result<()> { self.inner.seek(absolute) }
+    fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> { self.inner.read(dst) }
+}
+impl OpenedPcm {
+    fn with_reported_identity(mut self) -> Self {
+        if let Some(codec) = self.source_codec {
+            if self.decoder.source_codec() != self.source_codec {
+                self.decoder = Box::new(ReportedDecoder { inner: self.decoder, codec });
+            }
+        }
+        self
+    }
+}
+
 /// Built-in decoder factory for supported PCM formats.
 pub struct PcmFactory;
 
@@ -165,7 +190,7 @@ impl PcmFactory {
         source: Box<dyn Media>,
         stream: Option<u32>,
     ) -> io::Result<OpenedPcm> {
-        self.open_pcm(source, stream, false)
+        self.open_pcm(source, stream, false).map(OpenedPcm::with_reported_identity)
     }
 
     /// Require an exact chapter-capable timeline for supported Matroska
@@ -179,7 +204,7 @@ impl PcmFactory {
         stream: Option<u32>,
     ) -> io::Result<Box<dyn Decoder>> {
         self.open_pcm(source, stream, true)
-            .map(|opened| opened.decoder)
+            .map(|opened| opened.with_reported_identity().decoder)
     }
 
     fn open_pcm(
@@ -189,18 +214,16 @@ impl PcmFactory {
         require_verified_chapter_seek: bool,
     ) -> io::Result<OpenedPcm> {
         #[cfg(all(feature = "native-codecs", target_os = "linux"))]
-        if source.is_seekable()
-            && source.local_path().is_some()
-            && mp4_trim::get::<4>(source.as_mut(), 0).is_ok_and(|m| m == *b"wvpk")
         {
-            if stream.is_some_and(|id| id != 0) {
-                return Err(err(ErrorKind::InvalidInput, "unknown WavPack stream"));
+            let (recovered, hybrid) = wavpack::sniff(source)?;
+            source = recovered;
+            if let Some(hybrid) = hybrid {
+                if stream.is_some_and(|id| id != 0) {
+                    return Err(err(ErrorKind::InvalidInput, "unknown WavPack stream"));
+                }
+                let decoder = wavpack::WavPackPcm::open(source, hybrid)?;
+                return Ok(OpenedPcm { source_codec: decoder.source_codec(), decoder: Box::new(decoder) });
             }
-            let decoder = wavpack::WavPackPcm::open(source.local_path().unwrap())?;
-            return Ok(OpenedPcm {
-                source_codec: decoder.source_codec(),
-                decoder: Box::new(decoder),
-            });
         }
         if source.is_seekable() {
             source.seek(SeekFrom::Start(0))?;
@@ -316,6 +339,7 @@ impl PcmFactory {
             None
         };
         let matroska = magic == Some([0x1a, 0x45, 0xdf, 0xa3]);
+        let iso_mp4 = seekable && mp4_trim::get::<8>(source.as_mut(), 0).is_ok_and(|head| &head[4..] == b"ftyp");
         let ogg_link = if require_verified_chapter_seek && magic == Some(*b"OggS") {
             #[cfg(all(feature = "native-codecs", target_os = "linux"))]
             let opus = source_bytes
@@ -386,7 +410,7 @@ impl PcmFactory {
                 None
             };
         let source = Source(source);
-        let (media, seek_bytes): (Box<dyn MediaSource>, _) = if matroska {
+        let (media, seek_bytes): (Box<dyn MediaSource>, _) = if matroska || magic == Some(*b"OggS") {
             let (source, budget) = matroska_flac::capped_source(source);
             (source, Some(budget))
         } else {
@@ -432,6 +456,7 @@ impl PcmFactory {
                 padding,
                 seekable,
                 verified_total,
+                seek_bytes,
             )?;
             return Ok(OpenedPcm {
                 decoder: Box::new(decoder),
@@ -440,7 +465,7 @@ impl PcmFactory {
         }
         // Metadata alone cannot restore the decoder's perceptual noise
         // substitution state at a cold AAC packet boundary.
-        if require_verified_chapter_seek && params.codec == CODEC_TYPE_AAC && !matroska {
+        if require_verified_chapter_seek && params.codec == CODEC_TYPE_AAC && !(matroska || iso_mp4) {
             return Err(err(
                 ErrorKind::Unsupported,
                 "AAC chapters require a verified PCM timeline from the beginning",
@@ -495,12 +520,13 @@ impl PcmFactory {
             .make(&params, &DecoderOptions::default())
             .map_err(audio_error)?;
         let mkv_flac = seek_bytes
-            .filter(|_| params.codec == CODEC_TYPE_FLAC)
+            .filter(|_| matroska && params.codec == CODEC_TYPE_FLAC)
             .map(|budget| {
                 MatroskaFlac::new(params.extra_data.as_deref().unwrap_or_default(), budget)
             })
             .transpose()?;
-        let replay_seek = matroska && matches!(params.codec, CODEC_TYPE_AAC | CODEC_TYPE_VORBIS);
+        let replay_seek = matroska && matches!(params.codec, CODEC_TYPE_AAC | CODEC_TYPE_VORBIS)
+            || iso_mp4 && params.codec == CODEC_TYPE_AAC;
         let mut result = Pcm {
             reader: Some(reader),
             replay_seek,
@@ -527,7 +553,7 @@ impl PcmFactory {
             return Err(err(ErrorKind::UnexpectedEof, "no audio packets"));
         }
         let source_rate = result.format.rate;
-        if !replay_seek {
+        if !matroska || !replay_seek {
             result.total = params
                 .n_frames
                 .filter(|&n| n != 0)
@@ -590,11 +616,10 @@ impl PcmFactory {
                     .map_or(length, |n| length.min(n.saturating_sub(start)));
                 if length > 0 && start.checked_add(length).is_some() {
                     result.discard_until(start)?;
-                    return Ok(OpenedPcm::unreported(Box::new(mp4_trim::Trimmed {
-                        inner: Box::new(result),
-                        start,
-                        length,
-                    })));
+                    return Ok(OpenedPcm {
+                        decoder: Box::new(mp4_trim::Trimmed { inner: Box::new(result), start, length }),
+                        source_codec: Some(if params.codec == CODEC_TYPE_AAC { PcmSourceCodec::Aac } else { PcmSourceCodec::Alac }),
+                    });
                 }
             }
         }
@@ -607,6 +632,7 @@ impl PcmFactory {
             CODEC_TYPE_AAC => Some(PcmSourceCodec::Aac),
             CODEC_TYPE_ALAC => Some(PcmSourceCodec::Alac),
             _ if magic == Some(*b"caff") => Some(PcmSourceCodec::Caf),
+            _ if magic == Some(*b"RIFF") => Some(PcmSourceCodec::Wav),
             _ => None,
         };
         Ok(OpenedPcm {

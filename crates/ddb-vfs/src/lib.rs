@@ -188,9 +188,35 @@ impl Seek for Local {
         self.file.seek(pos)
     }
 }
+fn wv_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wv"))
+}
+fn optional_correction(opened: io::Result<Box<dyn Media>>) -> io::Result<Option<Box<dyn Media>>> {
+    match opened {
+        Ok(media) => Ok(Some(media)),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl Media for Local {
     fn local_path(&self) -> Option<&Path> {
         Some(&self.path)
+    }
+    #[cfg(target_os = "linux")]
+    fn wavpack_correction(&self) -> io::Result<Option<Box<dyn Media>>> {
+        if !wv_extension(&self.path) { return Ok(None); }
+        let path = self.path.clone();
+        optional_correction(deadline::file(LOCAL_TIMEOUT, move || {
+            let path = if path.is_absolute() { path } else { std::env::current_dir()?.join(path) };
+            let parent = path.parent().ok_or_else(|| invalid("missing WavPack parent directory"))?;
+            let directory = GuardedLocalDirectory::open_absolute(parent)?;
+            let mut name = path.file_name().ok_or_else(|| invalid("missing WavPack filename"))?.to_os_string();
+            name.push("c");
+            let correction = directory.open_regular(&name)?;
+            let len = correction.metadata()?.len();
+            Ok(Box::new(Local { file: correction, path: parent.join(name), len }) as Box<dyn Media>)
+        }))
     }
     fn is_seekable(&self) -> bool {
         true
@@ -205,6 +231,8 @@ struct Section {
     at: u64,
     start: u64,
     len: u64,
+    archive: PathBuf,
+    entry: String,
 }
 impl Read for Section {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -232,6 +260,12 @@ impl Seek for Section {
     }
 }
 impl Media for Section {
+    fn wavpack_correction(&self) -> io::Result<Option<Box<dyn Media>>> {
+        if !wv_extension(Path::new(&self.entry)) { return Ok(None); }
+        let path = self.archive.clone();
+        let name = format!("{}c", self.entry);
+        optional_correction(deadline::file(LOCAL_TIMEOUT, move || open_zip(&path, &name)))
+    }
     fn is_seekable(&self) -> bool {
         true
     }
@@ -359,6 +393,8 @@ fn open_zip(path: &Path, name: &str) -> io::Result<Box<dyn Media>> {
             at: 0,
             start,
             len,
+            archive: path.to_owned(),
+            entry: name.to_owned(),
         }));
     }
     if entry.compression() != zip::CompressionMethod::Deflated {
@@ -384,6 +420,8 @@ fn open_zip(path: &Path, name: &str) -> io::Result<Box<dyn Media>> {
         at: 0,
         start: 0,
         len,
+        archive: path.to_owned(),
+        entry: name.to_owned(),
     }))
 }
 
@@ -430,7 +468,7 @@ impl Read for Icy {
             }
             let mut metadata = vec![0; usize::from(size[0]) * 16];
             self.input.read_exact(&mut metadata)?;
-            let text = String::from_utf8_lossy(&metadata);
+            let text = icy_text(&metadata);
             if let Some((_, rest)) = text.split_once("StreamTitle='") {
                 if let Some((title, _)) = rest.split_once("';") {
                     let mut info = self
@@ -461,6 +499,24 @@ struct Http {
     seekable: bool,
     validator: Option<String>,
     metadata_interval: Option<usize>,
+    timeout: Duration,
+    reconnect_budget: u8,
+}
+
+fn icy_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) { return text.into(); }
+    const UPPER: [char; 64] = [
+        'Ђ','Ѓ','‚','ѓ','„','…','†','‡','€','‰','Љ','‹','Њ','Ќ','Ћ','Џ',
+        'ђ','‘','’','“','”','•','–','—','�','™','љ','›','њ','ќ','ћ','џ',
+        ' ','Ў','ў','Ј','¤','Ґ','¦','§','Ё','©','Є','«','¬','­','®','Ї',
+        '°','±','І','і','ґ','µ','¶','·','ё','№','є','»','ј','Ѕ','ѕ','ї',
+    ];
+    let decoded: String = bytes.iter().map(|&b| match b {
+        0..=127 => char::from(b),
+        128..=191 => UPPER[usize::from(b - 128)],
+        _ => char::from_u32(0x410 + u32::from(b - 192)).unwrap_or('�'),
+    }).collect();
+    decoded.into()
 }
 
 fn clean_stream_text(value: &str) -> Option<String> {
@@ -585,6 +641,10 @@ impl Http {
         }
         let client = builder.build();
         let (url, response) = initial_response(&client, parsed, options.http_proxy.is_some())?;
+        Ok(Self::from_response(client, url, response, options.timeout, None))
+    }
+
+    fn from_response(client: ureq::Agent, url: Url, response: ureq::Response, timeout: Duration, previous: Option<StreamInfo>) -> Self {
         let length = response
             .header("Content-Length")
             .and_then(|s| s.parse().ok());
@@ -608,7 +668,15 @@ impl Http {
             stream_title: None,
             title_received: false,
         };
-        let info = StreamInfo(Arc::new(Mutex::new(metadata)));
+        let radio = length.is_none() && (interval.is_some() || metadata.station.is_some());
+        let info = if let Some(info) = previous {
+            let mut state = info.0.lock().unwrap_or_else(|p| p.into_inner());
+            if state.station.is_none() { state.station = metadata.station; }
+            state.stream_title = None;
+            state.title_received = true;
+            drop(state);
+            info
+        } else { StreamInfo(Arc::new(Mutex::new(metadata))) };
         let input = response.into_reader();
         let (input, length): (Box<dyn Read + Send + Sync>, _) = if let Some(interval) = interval {
             (
@@ -623,7 +691,7 @@ impl Http {
         } else {
             (input, length)
         };
-        Ok(Self {
+        Self {
             client,
             url: url.into(),
             input,
@@ -633,7 +701,36 @@ impl Http {
             seekable,
             validator,
             metadata_interval: interval,
-        })
+            timeout,
+            reconnect_budget: u8::from(radio),
+        }
+    }
+
+    fn request_exact(client: &ureq::Agent, url: &Url, icy: bool) -> io::Result<ureq::Response> {
+        let mut request = client.get(url.as_str()).set("Accept-Encoding", "identity");
+        if icy { request = request.set("Icy-MetaData", "1"); }
+        let response = request.call().map_err(response_err)?;
+        if response.status() != 200 {
+            return Err(unsupported("related media or radio reconnect would redirect"));
+        }
+        Ok(response)
+    }
+
+    fn reconnect(&mut self) -> io::Result<()> {
+        let url = Url::parse(&self.url).map_err(io::Error::other)?;
+        let client = self.client.clone();
+        let timeout = self.timeout;
+        let info = self.info.clone();
+        let mut next = deadline::network(timeout, move || {
+            std::thread::sleep(Duration::from_millis(125));
+            let response = Self::request_exact(&client, &url, true)?;
+            Ok(Self::from_response(client, url, response, timeout, Some(info)))
+        })?;
+        if next.length.is_some() || next.seekable { return Err(invalid("radio reconnect returned non-live media")); }
+        next.reconnect_budget = 0;
+        next.position = self.position;
+        *self = next;
+        Ok(())
     }
 }
 impl Read for Http {
@@ -645,7 +742,17 @@ impl Read for Http {
             dst.len()
                 .min(usize::try_from(end - self.position).unwrap_or(usize::MAX))
         });
-        let count = self.input.read(&mut dst[..limit])?;
+        if limit == 0 { return Ok(0); }
+        let result = self.input.read(&mut dst[..limit]);
+        let retry = match &result {
+            Ok(n) => *n == 0,
+            Err(e) => matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof),
+        };
+        let count = if retry && self.reconnect_budget != 0 {
+            self.reconnect_budget = 0;
+            self.reconnect()?;
+            self.input.read(&mut dst[..limit])?
+        } else { result? };
         self.position += count as u64;
         Ok(count)
     }
@@ -694,6 +801,24 @@ impl Seek for Http {
     }
 }
 impl Media for Http {
+    fn wavpack_correction(&self) -> io::Result<Option<Box<dyn Media>>> {
+        if !self.seekable { return Ok(None); }
+        let mut url = Url::parse(&self.url).map_err(io::Error::other)?;
+        if !wv_extension(Path::new(url.path())) { return Ok(None); }
+        let path = format!("{}c", url.path());
+        url.set_path(&path);
+        url.set_query(None);
+        url.set_fragment(None);
+        let client = self.client.clone();
+        let timeout = self.timeout;
+        optional_correction(deadline::network(timeout, move || {
+            let response = Self::request_exact(&client, &url, false)?;
+            let mut correction = Self::from_response(client, url, response, timeout, None);
+            correction.reconnect_budget = 0;
+            if !correction.seekable { return Err(unsupported("WavPack correction has no verified HTTP range support")); }
+            Ok(Box::new(correction) as Box<dyn Media>)
+        }))
+    }
     fn is_seekable(&self) -> bool {
         self.seekable
     }
@@ -764,6 +889,7 @@ impl Vfs {
         let uri = uri.to_owned();
         deadline::network(self.timeout, move || {
             let mut http = Http::connect(&uri, &options)?;
+            http.reconnect_budget = 0;
             if let Some(interval) = http.metadata_interval.filter(|n| *n <= 65_536) {
                 let mut scratch = [0; 4096];
                 let mut left = interval + 1;

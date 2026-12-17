@@ -112,6 +112,42 @@ pub struct AudioStream {
     pub format: Format,
     pub source_codec: Option<SourceCodec>,
     pub bitrate: Option<u64>,
+    clock: Option<StreamClock>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreamClock { start_pts: i64, numer: u32, denom: u32 }
+
+fn input_clock(time_base: &str) -> Option<(u32, u32)> {
+    let (n, d) = time_base.split_once('/')?;
+    let n = n.parse().ok()?;
+    let d = d.parse().ok()?;
+    (n != 0 && d != 0).then_some((n, d))
+}
+
+fn nearest(value: i128, denominator: i128) -> i128 {
+    let absolute = value.abs();
+    (absolute + denominator / 2) / denominator * value.signum()
+}
+
+struct SeekPlan { input_seconds: String, filter: String }
+fn plan_seek(stream: AudioStream, frame: u64) -> io::Result<Option<SeekPlan>> {
+    let rate = u64::from(stream.format.rate);
+    if frame < 8 * rate { return Ok(None); }
+    let unavailable = || err(ErrorKind::Unsupported, "FFmpeg stream has no reliable timestamp clock for a distant seek");
+    let clock = stream.clock.ok_or_else(unavailable)?;
+    let source_start = i128::from(clock.start_pts) * i128::from(clock.numer);
+    let clock_den = i128::from(clock.denom);
+    let origin_us = nearest(source_start * 1_000_000, clock_den);
+    let coarse_seconds = frame / rate - 5;
+    let seek_us = origin_us + i128::from(coarse_seconds) * 1_000_000;
+    if seek_us < 0 || seek_us > i128::from(i64::MAX) { return Err(unavailable()); }
+    let start_sample = nearest(source_start * i128::from(rate), clock_den);
+    let target_sample = i64::try_from(start_sample + i128::from(frame)).map_err(|_| unavailable())?;
+    Ok(Some(SeekPlan {
+        input_seconds: format!("{}.{:06}", seek_us / 1_000_000, seek_us % 1_000_000),
+        filter: format!("asettb=1/{rate},atrim=start_pts={target_sample}"),
+    }))
 }
 
 fn input_path(path: &Path) -> io::Result<PathBuf> {
@@ -210,7 +246,7 @@ fn probe(path: &Path) -> io::Result<Vec<AudioStream>> {
                 "-select_streams",
                 "a",
                 "-show_entries",
-                "stream=index,codec_name,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample,bit_rate:format=format_name",
+                "stream=index,codec_name,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample,bit_rate,time_base,start_pts:format=format_name",
                 "-of",
                 "compact=p=0:nk=0",
                 "-i",
@@ -242,6 +278,7 @@ fn probe(path: &Path) -> io::Result<Vec<AudioStream>> {
         .and_then(container_identity);
     let mut streams = Vec::new();
     for line in data.lines() {
+        let (mut time_base, mut start_pts) = (None, None);
         let (
             mut id,
             mut rate,
@@ -263,6 +300,8 @@ fn probe(path: &Path) -> io::Result<Vec<AudioStream>> {
                     "bits_per_sample" => bits = value.parse::<u8>().ok().filter(|&b| b > 0),
                     "bits_per_raw_sample" => raw_bits = value.parse::<u8>().ok().filter(|&b| b > 0),
                     "bit_rate" => bitrate = value.parse::<u64>().ok().filter(|&b| b > 0),
+                    "time_base" => time_base = input_clock(value),
+                    "start_pts" => start_pts = value.parse::<i64>().ok(),
                     _ => {}
                 }
             }
@@ -303,6 +342,7 @@ fn probe(path: &Path) -> io::Result<Vec<AudioStream>> {
             },
             source_codec: codec_identity(codec).or(container),
             bitrate,
+            clock: time_base.map(|(numer, denom)| StreamClock { start_pts: start_pts.unwrap_or(0), numer, denom }),
         });
     }
     Ok(streams)
@@ -330,6 +370,7 @@ pub fn open_local(path: &Path, stream: Option<u32>) -> io::Result<Box<dyn Decode
         total: None,
         eof: false,
         buf: Vec::new(),
+        prefetched: Vec::new(),
     }))
 }
 
@@ -339,6 +380,7 @@ fn decode(path: &Path, stream: AudioStream, start: u64) -> io::Result<Process> {
     } else {
         ("s32le", "pcm_s32le")
     };
+    let plan = plan_seek(stream, start)?;
     let mut command = child("ffmpeg");
     command
         .args([
@@ -353,17 +395,15 @@ fn decode(path: &Path, stream: AudioStream, start: u64) -> io::Result<Process> {
             "2000000",
             "-format_whitelist",
             INPUT_FORMATS,
-            "-i",
-        ])
-        .arg(path)
-        .arg("-map")
-        .arg(format!("0:{}", stream.index));
-    // Count samples from the start rather than trusting container PTS or
-    // a codec's seek preroll. FFmpeg discards them before the pipe.
-    if start != 0 {
-        command
-            .arg("-af")
-            .arg(format!("atrim=start_sample={start}"));
+        ]);
+    if let Some(plan) = &plan {
+        command.args(["-copyts", "-seek_timestamp", "1", "-ss"]).arg(&plan.input_seconds);
+    }
+    command.arg("-i").arg(path).arg("-map").arg(format!("0:{}", stream.index));
+    if let Some(plan) = plan {
+        command.arg("-af").arg(plan.filter);
+    } else if start != 0 {
+        command.arg("-af").arg(format!("atrim=start_sample={start}"));
     }
     command.args([
         "-vn", "-sn", "-dn", "-threads", "1", "-c:a", codec, "-f", fmt, "pipe:1",
@@ -379,6 +419,7 @@ struct Ffmpeg {
     total: Option<u64>,
     eof: bool,
     buf: Vec<u8>,
+    prefetched: Vec<u8>,
 }
 impl Ffmpeg {
     fn pull(&mut self, frames: usize) -> io::Result<usize> {
@@ -387,7 +428,9 @@ impl Ffmpeg {
         }
         let frame = usize::from(self.metadata.format.channels) * 4;
         self.buf.resize(frames.min(4096) * frame, 0);
-        let mut n = 0;
+        let mut n = self.prefetched.len();
+        self.buf[..n].copy_from_slice(&self.prefetched);
+        self.prefetched.clear();
         while n < self.buf.len() {
             let got = required_stdio(&mut self.proc)?.read(&mut self.buf[n..])?;
             if got == 0 {
@@ -433,16 +476,24 @@ impl Decoder for Ffmpeg {
         if self.total.is_some_and(|n| position > n) {
             return Err(err(ErrorKind::UnexpectedEof, "FFmpeg seek past source"));
         }
-        if self.total.is_some() {
-            self.proc = decode(&self.path, self.metadata, position)?;
+        let distant = position.abs_diff(self.pos) >= u64::from(self.metadata.format.rate) * 8;
+        if self.total.is_some() || distant || position < self.pos {
+            let mut process = decode(&self.path, self.metadata, position)?;
+            let eof = self.total == Some(position);
+            let mut first = Vec::new();
+            if !eof {
+                first.resize(usize::from(self.metadata.format.channels) * 4, 0);
+                if let Err(error) = required_stdio(&mut process)?.read_exact(&mut first) {
+                    return Err(if error.kind() == ErrorKind::UnexpectedEof {
+                        err(ErrorKind::UnexpectedEof, "FFmpeg seek past source or no indexed audio at target")
+                    } else { error });
+                }
+            }
+            self.proc = process;
             self.pos = position;
-            self.eof = false;
+            self.eof = eof;
+            self.prefetched = first;
             return Ok(());
-        }
-        if position < self.pos {
-            self.proc = decode(&self.path, self.metadata, 0)?;
-            self.pos = 0;
-            self.eof = false;
         }
         while self.pos < position {
             if self.pull((position - self.pos).min(4096) as usize)? == 0 {
@@ -482,5 +533,47 @@ impl Decoder for Ffmpeg {
             }
         }
         Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod fast_seek_tests {
+    use super::*;
+
+    #[test]
+    fn distant_ffmpeg_seek_keeps_the_exact_unrounded_sample_window() -> io::Result<()> {
+        if !available() { return Ok(()); }
+        let path = std::env::temp_dir().join(format!("ddb-ffmpeg-seek-{}.wav", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let _cleanup = Cleanup(path.clone());
+        let rate = 44_100u32;
+        let frames = rate * 36;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + frames * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1,0,1,0]);
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend([2,0,16,0]);
+        wav.extend(b"data");
+        wav.extend((frames * 2).to_le_bytes());
+        for i in 0..frames { wav.extend(((i.wrapping_mul(7919) as i16) ^ 0x5132).to_le_bytes()); }
+        std::fs::write(&path, wav)?;
+        let target = u64::from(rate) * 33 + 37;
+        let meta = audio_streams(&path)?[0];
+        let plan = plan_seek(meta, target)?.unwrap();
+        assert_eq!(plan.input_seconds, "28.000000");
+        let mut sought = open_local(&path, None)?;
+        sought.seek(target)?;
+        let mut actual = [0; 257];
+        assert_eq!(sought.read(AudioMut::S32(&mut actual))?, actual.len());
+        for (i, actual) in actual.into_iter().enumerate() {
+            let frame = target as u32 + i as u32;
+            let expected = (frame.wrapping_mul(7919) as i16) ^ 0x5132;
+            assert_eq!(actual, i32::from(expected) << 16);
+        }
+        Ok(())
     }
 }

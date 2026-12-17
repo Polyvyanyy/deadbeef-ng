@@ -147,6 +147,43 @@ pub(crate) struct Parts {
     frames: u64,
 }
 
+impl Parts {
+    pub(super) fn header(&self) -> (Format, u64) { (self.pcm.audio, self.frames) }
+}
+
+pub(super) fn inspect_riff_pcm(r: &mut dyn Media) -> io::Result<Option<Parts>> {
+    if !r.is_seekable() { return Ok(None); }
+    r.seek(SeekFrom::Start(0))?;
+    let header = read::<12>(r);
+    r.seek(SeekFrom::Start(0))?;
+    let Ok(header) = header else { return Ok(None) };
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" { return Ok(None); }
+    let end = 8 + u64::from(u32_at(&header, 4));
+    if r.byte_len().is_some_and(|bytes| end > bytes) { return Err(invalid("WAV container exceeds source")); }
+    let mut at = 12;
+    let (mut pcm, mut data) = (None, None);
+    for _ in 0..MAX_CHUNKS {
+        if end.saturating_sub(at) < 8 { break; }
+        r.seek(SeekFrom::Start(at))?;
+        let head = read::<8>(r)?;
+        let size = u64::from(u32_at(&head, 4));
+        let start = at + 8;
+        at = extent(start, size)?;
+        if at > end { return Err(invalid("WAV chunk exceeds its container")); }
+        match &head[..4] {
+            b"fmt " if pcm.is_none() => pcm = Some(PcmFormat::read(r, size)?),
+            b"data" if data.is_none() => data = Some((start, size)),
+            _ => {}
+        }
+        if let (Some(pcm), Some((start, size))) = (pcm.as_ref(), data) {
+            if size % pcm.align as u64 != 0 { return Err(invalid("incomplete WAV PCM frame")); }
+            let frames = size / pcm.align as u64;
+            return Ok(Some(Parts { pcm: PcmFormat { audio: pcm.audio, width: pcm.width, align: pcm.align }, start, frames }));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn inspect(r: &mut dyn Media) -> io::Result<Option<Parts>> {
     if !r.is_seekable() {
         return Ok(None);

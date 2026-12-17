@@ -9,7 +9,7 @@ pub use wire::{pack, transport_format};
 mod fir;
 mod sacd;
 pub use fir::Fir;
-pub use sacd::{read_toc, SacdFactory, SacdTrack};
+pub use sacd::{read_toc, read_toc_with_area, SacdFactory, SacdTrack};
 
 mod wavpack;
 mod wavpack_fast;

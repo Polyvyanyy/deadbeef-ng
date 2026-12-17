@@ -366,6 +366,112 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_wavpack_uses_zip_and_http_readers_and_respects_seekability() -> io::Result<()> {
+        use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, SourceCodec};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            sync::atomic::{AtomicBool, Ordering},
+            thread,
+        };
+        const ENTRY: &str = "Музыка/Тест.wv";
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Тест.zip");
+        std::fs::write(&path, include_bytes!("../../ddb-vfs/tests/fixtures/virtual-wavpack.zip"))?;
+        let uri = ddb_vfs::zip_uri(&path, ENTRY)?;
+        let vfs = Vfs::default();
+        let expected = |frame: usize| (((frame * 7919 + 1049) % 65521) as i32 - 32760) << 16;
+        let check = |decoder: &mut dyn Decoder, frame: u64| -> io::Result<()> {
+            decoder.seek(frame)?;
+            let mut out = [0; 123];
+            let mut written = 0;
+            while written < out.len() {
+                let n = decoder.read(AudioMut::S32(&mut out[written..]))?;
+                assert!(n > 0);
+                written += n;
+            }
+            for (i, sample) in out.into_iter().enumerate() {
+                assert_eq!(sample, expected(frame as usize + i));
+            }
+            Ok(())
+        };
+        let mut zipped = ddb_decoders::PcmFactory.open(vfs.open(&uri)?, None)?;
+        assert_eq!(zipped.source_codec(), Some(SourceCodec::WavPackHybridLossless));
+        check(zipped.as_mut(), 6201)?;
+        check(zipped.as_mut(), 99)?;
+        let mut wv = Vec::new();
+        let mut wvc = Vec::new();
+        vfs.open(&uri)?.read_to_end(&mut wv)?;
+        vfs.open(&ddb_vfs::zip_uri(&path, &format!("{ENTRY}c"))?)?.read_to_end(&mut wvc)?;
+
+        let socket = TcpListener::bind(("127.0.0.1", 0))?;
+        socket.set_nonblocking(true)?;
+        let base = format!("http://{}", socket.local_addr()?);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_for_server = done.clone();
+        let server = thread::spawn(move || -> io::Result<()> {
+            while !done_for_server.load(Ordering::Acquire) {
+                let (mut connection, _) = match socket.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                connection.set_read_timeout(Some(Duration::from_secs(1)))?;
+                let mut request = BufReader::new(&connection);
+                let mut line = String::new();
+                if request.read_line(&mut line)? == 0 { continue; }
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (body, ranges) = match path {
+                    "/track.wv" | "/lossy.wv" => (&wv, true),
+                    "/track.wvc" => (&wvc, true),
+                    "/live.wv" => (&wv, false),
+                    _ => {
+                        let _ = connection.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                };
+                let mut from = None;
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line)? == 0 || line == "\r\n" { break; }
+                    if let Some(bytes) = line.trim().to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        from = bytes.strip_suffix('-').and_then(|n| n.parse::<usize>().ok());
+                    }
+                }
+                let response = if let Some(from) = from.filter(|&n| n < body.len()) {
+                    format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", body.len()-1, body.len(), body.len()-from)
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n", body.len(), if ranges { "Accept-Ranges: bytes\r\n" } else { "" })
+                };
+                if connection.write_all(response.as_bytes()).is_ok() {
+                    let _ = connection.write_all(&body[from.filter(|&n| n < body.len()).unwrap_or(0)..]);
+                }
+            }
+            Ok(())
+        });
+        let result = (|| {
+            let mut http = ddb_decoders::PcmFactory.open(vfs.open(&format!("{base}/track.wv"))?, None)?;
+            assert_eq!(http.source_codec(), Some(SourceCodec::WavPackHybridLossless));
+            check(http.as_mut(), 5743)?;
+            check(http.as_mut(), 67)?;
+            let lossy = ddb_decoders::PcmFactory.open(vfs.open(&format!("{base}/lossy.wv"))?, None)?;
+            assert_eq!(lossy.source_codec(), Some(SourceCodec::WavPackHybridLossy));
+            let mut live = ddb_decoders::PcmFactory.open(vfs.open(&format!("{base}/live.wv"))?, None)?;
+            assert_eq!(live.source_codec(), Some(SourceCodec::WavPackHybridLossy));
+            assert!(live.read(AudioMut::S32(&mut [0; 32]))? > 0);
+            assert_eq!(live.seek(7000).unwrap_err().kind(), io::ErrorKind::Unsupported);
+            Ok::<_, io::Error>(())
+        })();
+        done.store(true, Ordering::Release);
+        server.join().map_err(|_| io::Error::other("loopback server panicked"))??;
+        result
+    }
+
     #[test]
     fn radio_rename_does_not_replace_station_and_swap_only_changes_song_fields() {
         let track = ddb_playlist::uri_track("http://example.invalid/music");

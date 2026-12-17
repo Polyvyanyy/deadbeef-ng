@@ -268,6 +268,32 @@ pub(crate) fn open(mut source: Box<dyn Media>) -> io::Result<Box<dyn Decoder>> {
     }))
 }
 
+// Scan group headers and jump over compressed payload. A cold long seek
+// must decode only its destination group, not the preceding DSD audio.
+fn group_extent(source: &mut dyn Media, mut at: u64, start: u64) -> io::Result<(u64, u64)> {
+    let mut samples = None;
+    for i in 0..6 {
+        let mut header = [0; 32];
+        source.seek(SeekFrom::Start(at))?;
+        source.read_exact(&mut header)?;
+        let flags = le32(&header, 24);
+        let index = u64::from(le32(&header, 16)) | (u64::from(header[10]) << 32);
+        let count = u64::from(le32(&header, 20));
+        if !probe(&header) || (flags & 0x800 != 0) != (i == 0) || index * 8 != start
+            || count == 0 || samples.is_some_and(|old| old != count)
+        {
+            return Err(invalid("inconsistent WavPack DSD seek group headers"));
+        }
+        samples = Some(count);
+        let payload = le32(&header, 4).checked_sub(24).filter(|&size| size as usize <= MAX_BLOCK_BYTES)
+            .ok_or_else(|| invalid("invalid WavPack DSD group extent"))?;
+        at = at.checked_add(32 + u64::from(payload)).filter(|&end| source.byte_len().is_none_or(|n| end <= n))
+            .ok_or_else(|| invalid("WavPack DSD seek group outside file"))?;
+        if flags & 0x1000 != 0 { return Ok((start + count * 8, at)); }
+    }
+    Err(invalid("WavPack DSD seek group exceeds channel limit"))
+}
+
 struct WavPackDsd {
     source: Box<dyn Media>,
     format: Format,
@@ -277,6 +303,33 @@ struct WavPackDsd {
     anchors: Vec<(u64, u64)>,
 }
 impl WavPackDsd {
+    fn seek_group(&mut self, pos: u64) -> io::Result<()> {
+        if (self.group.start..self.group.end).contains(&pos) { return Ok(()); }
+        let anchor = self.anchors.partition_point(|&(sample, _)| sample <= pos) - 1;
+        let (mut sample, mut offset) = self.anchors[anchor];
+        for _ in 0..1_000_000 {
+            let (end, next) = group_extent(self.source.as_mut(), offset, sample)?;
+            if end > pos {
+                let next = group(self.source.as_mut(), offset)?;
+                if next.start != sample || next.end != end
+                    || next.rate != self.format.rate || next.channels != self.format.channels {
+                    return Err(invalid("WavPack DSD seek landed in an incompatible group"));
+                }
+                self.group = next;
+                return Ok(());
+            }
+            if self.total.is_some_and(|n| end >= n) {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WavPack DSD seek past source"));
+            }
+            if self.anchors.last().is_none_or(|&(seen, _)| seen < end) {
+                self.anchors.push((end, next));
+            }
+            sample = end;
+            offset = next;
+        }
+        Err(io::Error::new(io::ErrorKind::Unsupported, "WavPack DSD seek index exceeds block budget"))
+    }
+
     fn find(&mut self, pos: u64) -> io::Result<()> {
         if pos < self.group.start {
             let anchor = self.anchors.partition_point(|&(sample, _)| sample <= pos) - 1;
@@ -306,6 +359,7 @@ impl WavPackDsd {
     }
 }
 impl Decoder for WavPackDsd {
+    fn source_codec(&self) -> Option<ddb_plugin_api::SourceCodec> { Some(ddb_plugin_api::SourceCodec::Dsd) }
     fn format(&self) -> Format {
         self.format
     }
@@ -323,7 +377,7 @@ impl Decoder for WavPackDsd {
             ));
         }
         if self.total != Some(pos) {
-            self.find(pos)?;
+            self.seek_group(pos)?;
         }
         self.pos = pos;
         Ok(())

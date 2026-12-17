@@ -1,6 +1,6 @@
 //! Scarlet Book logical sectors and area track lists.
 use crate::dst::{self, BYTES_PER_CHANNEL};
-use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
+use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media, SacdAreaPreference, SourceCodec};
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind, SeekFrom},
@@ -74,6 +74,7 @@ pub struct SacdTrack {
     pub title: String,
     pub performer: String,
     pub album: String,
+    pub album_artist: String,
     pub channels: u16,
     pub channel_mask: u32,
     pub frames: u64,
@@ -82,6 +83,34 @@ pub struct SacdTrack {
     shared_end_sector: bool,
     first_frame: u64,
     dst: bool,
+}
+
+impl SacdTrack {
+    pub fn area(&self) -> SacdAreaPreference {
+        if self.stream & (1 << 16) == 0 { SacdAreaPreference::Stereo }
+        else { SacdAreaPreference::Multichannel }
+    }
+
+    /// Duration measured in the disc's exact 75 fps TOC clock.
+    pub fn duration(&self) -> std::time::Duration {
+        let ticks = self.frames / BITS_PER_FRAME;
+        std::time::Duration::new(ticks / 75, (ticks % 75 * 1_000_000_000 / 75) as u32)
+    }
+}
+
+pub fn read_toc_with_area(source: &mut dyn Media, preference: SacdAreaPreference) -> io::Result<Vec<SacdTrack>> {
+    let mut tracks = read_toc(source)?;
+    if preference != SacdAreaPreference::Automatic {
+        tracks.retain(|track| track.area() == preference);
+        if tracks.is_empty() {
+            return Err(unsupported(match preference {
+                SacdAreaPreference::Stereo => "this SACD image does not contain a stereo area",
+                SacdAreaPreference::Multichannel => "this SACD image does not contain a multichannel area",
+                _ => unreachable!(),
+            }));
+        }
+    }
+    Ok(tracks)
 }
 
 /// Enumerate both areas. The stable stream IDs are 1-based track numbers;
@@ -252,6 +281,7 @@ fn read_area(
             title,
             performer,
             album: album.to_owned(),
+            album_artist: album_artist.to_owned(),
             channels,
             channel_mask: mask,
             frames,
@@ -565,6 +595,7 @@ impl Sacd {
     }
 }
 impl Decoder for Sacd {
+    fn source_codec(&self) -> Option<SourceCodec> { Some(SourceCodec::Dsd) }
     fn format(&self) -> Format {
         Format {
             rate: 2_822_400,

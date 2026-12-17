@@ -1,10 +1,29 @@
-//! Packet-based Opus at its 48 kHz presentation clock. A cold seek replays
-//! packet state so the result is the same as uninterrupted playback.
+//! Packet-based Opus at 48 kHz. Fast seeks use Ogg granule bisection or
+//! Matroska Cues, then warm the decoder and discard on the sample clock.
 use crate::{audio_error, err, probe, PcmSourceCodec};
 use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
 use ddb_system_codecs::opus::{Opus, MAX_FRAMES};
-use std::io::{self, ErrorKind, Seek, SeekFrom};
-use symphonia::core::{codecs::CodecParameters, errors::Error, formats::FormatReader};
+use std::{
+    collections::VecDeque,
+    io::{self, ErrorKind, Seek, SeekFrom},
+    sync::{atomic::AtomicUsize, Arc},
+};
+use symphonia::core::{
+    codecs::CodecParameters, errors::Error, formats::{FormatReader, Packet, SeekMode, SeekTo}, units::TimeBase,
+};
+
+const RATE: u64 = 48_000;
+// RFC 7845 requires 80 ms of Opus preroll. Four seconds also lets SILK/CELT
+// convergence finish for ordinary music before delivering the requested sample.
+const PREROLL: u64 = 4 * RATE;
+const MAX_REPLAY: u64 = 8 * RATE;
+
+fn matroska_frame(ticks: u64, clock: TimeBase) -> Option<u64> {
+    let grid = u128::from(clock.denom) * 120;
+    if grid == 0 { return None; }
+    let samples = u128::from(ticks) * u128::from(clock.numer) * u128::from(RATE);
+    u64::try_from((samples + grid / 2) / grid * 120).ok()
+}
 
 pub(super) struct OpusPcm {
     reader: Option<Box<dyn FormatReader>>,
@@ -22,6 +41,10 @@ pub(super) struct OpusPcm {
     total: Option<u64>,
     end: bool,
     seekable: bool,
+    seek_bytes: Option<Arc<AtomicUsize>>,
+    clock: Option<(TimeBase, u64)>,
+    timestamp_bias: i64,
+    pending: VecDeque<Packet>,
     pos: u64,
     pcm: Vec<f32>,
     at: usize,
@@ -29,13 +52,14 @@ pub(super) struct OpusPcm {
 }
 impl OpusPcm {
     pub fn open(
-        reader: Box<dyn FormatReader>,
+        mut reader: Box<dyn FormatReader>,
         track: u32,
         params: CodecParameters,
         matroska: bool,
         matroska_padding: Vec<(u64, i32)>,
         seekable: bool,
         verified_total: Option<u64>,
+        seek_bytes: Option<Arc<AtomicUsize>>,
     ) -> io::Result<Self> {
         let invalid = || err(ErrorKind::InvalidData, "invalid Opus identification packet");
         let header = params
@@ -84,6 +108,39 @@ impl OpusPcm {
         let gain_db_x256 = i16::from_le_bytes([header[16], header[17]]);
         let initial_skip = usize::from(u16::from_le_bytes([header[10], header[11]]));
         let codec = Opus::new(&mapping, streams, coupled)?;
+        let mut clock = params.time_base.map(|clock| (clock, params.start_ts));
+        let mut pending = VecDeque::new();
+        let mut timestamp_bias = 0;
+        if matroska {
+            // The first packet can have its negative codec-delay timestamp
+            // clamped to zero. Measure the grid phase of later packets
+            // against their actual duration from the beginning of the link.
+            let mut packet_start = 0u64;
+            let mut phase = None;
+            for _ in 0..128 {
+                let packet = match reader.next_packet() {
+                    Ok(packet) => packet,
+                    Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => break,
+                    Err(error) => return Err(audio_error(error)),
+                };
+                if packet.track_id() != track { continue; }
+                if !pending.is_empty() {
+                    if let Some((time_base, origin)) = clock {
+                        let measured = matroska_frame(packet.ts().saturating_sub(origin), time_base);
+                        let bias = measured.and_then(|frame| i64::try_from(frame).ok())
+                            .map(|frame| frame - packet_start as i64);
+                        if let Some(bias) = bias.filter(|bias| bias.unsigned_abs() < RATE) {
+                            if phase.is_some_and(|phase| phase != bias) { clock = None; }
+                            phase = Some(bias);
+                        } else { clock = None; }
+                    }
+                }
+                packet_start += crate::opus_layout::packet_frames(packet.buf())?;
+                pending.push_back(packet);
+                if pending.len() == 3 { break; }
+            }
+            timestamp_bias = phase.unwrap_or(0);
+        }
         Ok(Self {
             reader: Some(reader),
             track,
@@ -112,6 +169,10 @@ impl OpusPcm {
                 }
             }),
             seekable,
+            seek_bytes,
+            clock,
+            timestamp_bias,
+            pending,
             end: false,
             pos: 0,
             pcm: vec![0.0; MAX_FRAMES * ch],
@@ -119,6 +180,71 @@ impl OpusPcm {
             end_at: 0,
         })
     }
+    fn reset_decoder(&mut self, frame: u64, skip: usize) -> io::Result<()> {
+        self.codec = Opus::new(&self.mapping, self.streams, self.coupled)?;
+        self.pos = frame;
+        self.end = false;
+        self.skip = skip;
+        self.at = 0;
+        self.end_at = 0;
+        Ok(())
+    }
+
+    fn reopen_from_start(&mut self) -> io::Result<()> {
+        let reader = self.reader.take().ok_or_else(|| io::Error::other("Opus demuxer is unavailable"))?;
+        let mut media = reader.into_inner();
+        media.seek(SeekFrom::Start(0))?;
+        self.reader = Some(probe(media)?);
+        self.pending.clear();
+        self.reset_decoder(0, self.initial_skip)
+    }
+
+    fn indexed_seek(&mut self, absolute: u64) -> io::Result<()> {
+        let unavailable = || err(ErrorKind::Unsupported, "Opus stream has no bounded seek index and reliable sample clock");
+        let (clock, origin) = self.clock.filter(|(c, _)| c.numer != 0 && c.denom != 0).ok_or_else(unavailable)?;
+        if self.matroska && u64::from(clock.numer) * 1000 > u64::from(clock.denom) {
+            // Coarser than 1 ms risks an ambiguous Opus 2.5 ms packet boundary.
+            return Err(unavailable());
+        }
+        let requested_frame = absolute.saturating_sub(PREROLL).saturating_add(self.initial_skip as u64);
+        let clock_num = u128::from(clock.numer) * u128::from(RATE);
+        let clock_den = u128::from(clock.denom);
+        let anchor = u64::try_from(u128::from(requested_frame) * clock_den / clock_num)
+            .ok().and_then(|n| n.checked_add(origin)).ok_or_else(unavailable)?;
+        let budget = self.seek_bytes.as_ref().cloned().ok_or_else(unavailable)?;
+        let _budget = crate::matroska_flac::SeekReadLimit::new(budget);
+        let to = self.reader.as_mut().ok_or_else(unavailable)?
+            .seek(SeekMode::Accurate, SeekTo::TimeStamp { ts: anchor, track_id: self.track })
+            .map_err(audio_error)?;
+        let raw = to.actual_ts.saturating_sub(origin);
+        let frame = if self.matroska {
+            matroska_frame(raw, clock).and_then(|frame| frame.checked_add_signed(-self.timestamp_bias))
+        } else {
+            u64::try_from((u128::from(raw) * clock_num + clock_den / 2) / clock_den).ok()
+        }.ok_or_else(unavailable)?;
+        self.pending.clear();
+        let start = frame.saturating_sub(self.initial_skip as u64);
+        if start > absolute || absolute - start > MAX_REPLAY {
+            return Err(unavailable());
+        }
+        let skip = (self.initial_skip as u64).saturating_sub(frame) as usize;
+        self.reset_decoder(start, skip)?;
+        self.discard_to(absolute)
+    }
+
+    fn discard_to(&mut self, absolute: u64) -> io::Result<()> {
+        let ch = usize::from(self.format.channels);
+        while self.pos < absolute {
+            if !self.fill()? {
+                return Err(err(ErrorKind::UnexpectedEof, "Opus seek past source"));
+            }
+            let count = (absolute - self.pos).min(((self.end_at - self.at) / ch) as u64);
+            self.pos += count;
+            self.at += count as usize * ch;
+        }
+        Ok(())
+    }
+
     fn fill(&mut self) -> io::Result<bool> {
         while self.at == self.end_at {
             if self.end || self.total == Some(self.pos) {
@@ -128,7 +254,8 @@ impl OpusPcm {
                 .reader
                 .as_mut()
                 .ok_or_else(|| io::Error::other("Opus demuxer failed to restart"))?;
-            let packet = match reader.next_packet() {
+            let next = self.pending.pop_front().map_or_else(|| reader.next_packet(), Ok);
+            let packet = match next {
                 Ok(packet) => packet,
                 Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                     self.end = true;
@@ -189,34 +316,18 @@ impl Decoder for OpusPcm {
         if self.total.is_some_and(|n| absolute > n) {
             return Err(err(ErrorKind::UnexpectedEof, "Opus seek past source"));
         }
-        if absolute < self.pos {
-            if !self.seekable {
-                return Err(err(ErrorKind::Unsupported, "Opus source is not seekable"));
-            }
-            let reader = self
-                .reader
-                .take()
-                .ok_or_else(|| io::Error::other("Opus demuxer is unavailable"))?;
-            let mut media = reader.into_inner();
-            media.seek(SeekFrom::Start(0))?;
-            self.reader = Some(probe(media)?);
-            self.codec = Opus::new(&self.mapping, self.streams, self.coupled)?;
-            self.pos = 0;
-            self.end = false;
-            self.skip = self.initial_skip;
-            self.at = 0;
-            self.end_at = 0;
+        if absolute == self.pos { return Ok(()); }
+        if !self.seekable {
+            return Err(err(ErrorKind::Unsupported, "Opus source is not seekable"));
         }
-        let ch = usize::from(self.format.channels);
-        while self.pos < absolute {
-            if !self.fill()? {
-                return Err(err(ErrorKind::UnexpectedEof, "Opus seek past source"));
-            }
-            let count = (absolute - self.pos).min(((self.end_at - self.at) / ch) as u64);
-            self.pos += count;
-            self.at += count as usize * ch;
+        if absolute > self.pos && absolute - self.pos <= MAX_REPLAY {
+            return self.discard_to(absolute);
         }
-        Ok(())
+        if absolute <= MAX_REPLAY {
+            self.reopen_from_start()?;
+            return self.discard_to(absolute);
+        }
+        self.indexed_seek(absolute)
     }
     fn read(&mut self, dst: AudioMut<'_>) -> io::Result<usize> {
         let AudioMut::F32(out) = dst else {
