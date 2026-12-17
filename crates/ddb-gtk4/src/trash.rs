@@ -246,8 +246,18 @@ impl Confirmation {
         let weak = window.downgrade();
         let keyboard = gtk::EventControllerKey::new();
         keyboard.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keyboard.connect_key_pressed(move |_, key, _, _| {
-            if key != gdk::Key::Escape {
+        let yes = Rc::downgrade(&confirmation);
+        keyboard.connect_key_pressed(move |_, key, _, mods| {
+            if !(mods & gtk::accelerator_get_default_mod_mask()).is_empty() {
+                return glib::Propagation::Proceed;
+            }
+            if key.to_lower() == gdk::Key::y {
+                if let Some(confirmation) = yes.upgrade().filter(|c| c.move_files.is_sensitive()) {
+                    confirmation.apply();
+                }
+                return glib::Propagation::Stop;
+            }
+            if key != gdk::Key::Escape && key.to_lower() != gdk::Key::n {
                 return glib::Propagation::Proceed;
             }
             if let Some(window) = weak.upgrade() {

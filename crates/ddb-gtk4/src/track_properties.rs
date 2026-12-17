@@ -383,6 +383,7 @@ fn technical(
     check: Option<&flac_verification::Checker>,
     analysis: Option<&crate::track_analysis::AnalysisPane>,
     stream_picker: Option<&gtk::Box>,
+    usage: Option<&gtk::Label>,
 ) -> gtk::ScrolledWindow {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     inset(&content, 12);
@@ -414,6 +415,9 @@ fn technical(
         grid.attach(&value, 1, i as i32, 1, 1);
     }
     content.append(&grid);
+    if let Some(usage) = usage {
+        content.append(usage);
+    }
     if let Some(check) = check {
         content.append(&check.widget);
     }
@@ -427,6 +431,46 @@ fn technical(
         .child(&content)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build()
+}
+
+fn usage_statistics(
+    service: Arc<dyn FileControl>,
+    target: crate::files::TrackActionTarget,
+) -> gtk::Label {
+    use crate::files::{BatchTwoReply, BatchTwoRequest};
+    let label = crate::release_ui::selected_label("");
+    label.set_visible(false);
+    let weak = label.downgrade();
+    glib::spawn_future_local(async move {
+        let Ok(BatchTwoReply::Statistics(result)) =
+            crate::batch_two_ui::ask(service, BatchTwoRequest::Statistics(target)).await
+        else {
+            return;
+        };
+        let Some(label) = weak.upgrade() else {
+            return;
+        };
+        let mut values = vec![format!("Play count: {}", result.play_count)];
+        for (name, time) in [
+            ("First played", result.first_played_unix_secs),
+            ("Last played", result.last_played_unix_secs),
+            ("Date added", result.added_unix_secs),
+        ] {
+            if let Some(date) = time
+                .and_then(|value| i64::try_from(value).ok())
+                .and_then(|time| glib::DateTime::from_unix_local(time).ok())
+                .and_then(|time| time.format("%Y-%m-%d %H:%M").ok())
+            {
+                values.push(format!("{name}: {date}"));
+            }
+        }
+        if let Some(rating) = result.rating {
+            values.push(format!("Rating: {rating}/5"));
+        }
+        label.set_text(&values.join("\n"));
+        label.set_visible(true);
+    });
+    label
 }
 
 fn stream_picker(
@@ -663,12 +707,28 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
+    let usage = if let [entry] = snapshot.entries.as_slice() {
+        let state = navigation.player.snapshot();
+        state
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.entries.iter())
+            .find(|row| row.id == *entry)
+            .map(|row| {
+                usage_statistics(
+                    service.clone(),
+                    crate::files::TrackActionTarget {
+                        entry: *entry,
+                        key: row.track.key.clone(),
+                    },
+                )
+            })
+    } else {
+        None
+    };
     let mut statistics = snapshot.technical;
     if let [entry] = snapshot.entries.as_slice() {
-        for (label, names) in [
-            ("Encoder", &["encoder", "encoded by", "tenc"][..]),
-            ("Play count", &["playcount", "play count", "play_count"][..]),
-        ] {
+        for (label, names) in [("Encoder", &["encoder", "encoded by", "tenc"][..])] {
             if !statistics
                 .iter()
                 .any(|(key, _)| key.eq_ignore_ascii_case(label))
@@ -713,6 +773,7 @@ fn dialog(
             flac.as_deref(),
             analysis.as_deref(),
             stream_picker.as_ref(),
+            usage.as_ref(),
         ),
         Some(&gtk::Label::new(Some("Properties / Statistics"))),
     );

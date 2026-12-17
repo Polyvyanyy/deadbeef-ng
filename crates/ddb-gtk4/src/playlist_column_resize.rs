@@ -20,7 +20,7 @@ impl From<&Column> for Width {
     fn from(column: &Column) -> Self {
         Self {
             chars: column_chars(column),
-            expand: column.expand,
+            expand: column.expand && !column.lock_width,
         }
     }
 }
@@ -183,7 +183,7 @@ impl Header {
             let grip = gtk::CenterBox::new();
             grip.set_width_request(HANDLE_WIDTH);
             widget.append(&grip);
-            if column.is_playback_marker() {
+            if column.is_playback_marker() || column.lock_width {
                 grips.push(None);
             } else {
                 grips.push(Some(grip));

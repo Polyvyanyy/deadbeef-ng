@@ -167,6 +167,8 @@ fn playlist_formats_searches_and_keeps_a_large_model_virtualized() {
             right_aligned: false,
             center_aligned: false,
             width_chars: None,
+            lock_width: false,
+            lock_sorting: false,
         },
     );
     settings.grouping = Some(Grouping {

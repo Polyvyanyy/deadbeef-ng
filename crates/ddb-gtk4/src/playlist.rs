@@ -74,6 +74,10 @@ pub struct Column {
     /// Optional font-relative width; absent fields retain the legacy layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width_chars: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_width: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_sorting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -96,6 +100,8 @@ impl Default for PlaylistSettings {
             center_aligned: false,
             expand,
             width_chars: None,
+            lock_width: false,
+            lock_sorting: false,
         };
         Self {
             columns: vec![
@@ -226,7 +232,7 @@ impl Column {
     }
 
     pub(crate) fn sort_expression(&self) -> Option<&str> {
-        (!self.is_playback_marker())
+        (!self.is_playback_marker() && !self.lock_sorting)
             .then(|| {
                 self.sort_format
                     .as_deref()
@@ -777,6 +783,34 @@ impl Projection {
         self.imp().fresh.get() && self.select_all()
     }
 
+    fn visible_tracks(&self, list: &gtk::ListView) -> usize {
+        let Some(scroll) = list
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return 1;
+        };
+        let Some(bound) = self
+            .imp()
+            .bound
+            .borrow()
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+        else {
+            return 1;
+        };
+        let height = scroll.vadjustment().page_size() as f32;
+        let count = bound
+            .borrow()
+            .0
+            .values()
+            .filter_map(|(_, row)| row.upgrade())
+            .filter_map(|row| row.compute_bounds(&scroll))
+            .filter(|rect| rect.y() < height && rect.y() + rect.height() > 0.0)
+            .count();
+        count.max(1)
+    }
+
     fn move_range(&self, list: &gtk::ListView, nav: gtk::gdk::Key, additive: bool) {
         let data = self.results();
         let current = self.imp().primary.get().or_else(|| self.focused_row(list));
@@ -787,12 +821,7 @@ impl Projection {
         let index = data.tracks.partition_point(|&position| position < current);
         let last = data.tracks.len().saturating_sub(1);
         let start = index.min(last);
-        let page = (list
-            .vadjustment()
-            .map_or(300.0, |adjustment| adjustment.page_size())
-            / 25.0)
-            .round()
-            .max(1.0) as usize;
+        let page = self.visible_tracks(list);
         let target = match nav {
             gtk::gdk::Key::Up => start.saturating_sub(1),
             gtk::gdk::Key::Down => start.saturating_add(1).min(last),
@@ -1402,11 +1431,24 @@ fn row_context(
             return;
         };
         let window = cells.root().and_downcast::<gtk::ApplicationWindow>();
-        let actions = [(
-            "Track Spectrogram…",
-            "track-spectrogram-entry",
-            "win.track-spectrogram-entry",
-        )]
+        let actions = [
+            ("Play", "context-play-entry", "win.context-play-entry"),
+            (
+                "Add to Playlist →",
+                "context-add-to-playlist",
+                "win.context-add-to-playlist",
+            ),
+            (
+                "Open Containing Folder",
+                "context-open-folder",
+                "win.context-open-folder",
+            ),
+            (
+                "Track Spectrogram…",
+                "track-spectrogram-entry",
+                "win.track-spectrogram-entry",
+            ),
+        ]
         .into_iter()
         .filter(|(_, name, _)| {
             window
@@ -1556,6 +1598,12 @@ fn row_context(
             reload.append(&menu, &popup);
         }
         for (title, _, action) in actions {
+            if action == "win.context-open-folder"
+                && !(entry.track.key.uri.starts_with('/')
+                    || entry.track.key.uri.starts_with("file:"))
+            {
+                continue;
+            }
             let item = gtk::Button::with_label(title);
             item.set_has_frame(false);
             let anchor = cells.downgrade();
@@ -1565,6 +1613,26 @@ fn row_context(
                 // Resolve the GTK action before its anchor becomes unparented.
                 if let Some(anchor) = anchor.upgrade() {
                     let _ = anchor.activate_action(action, Some(&id.0.to_variant()));
+                }
+                if let Some(popup) = weak.upgrade() {
+                    popup.popdown();
+                }
+            });
+            menu.append(&item);
+        }
+        if window
+            .as_ref()
+            .is_some_and(|window| window.lookup_action("context-shell-exec").is_some())
+        {
+            let item = gtk::Button::builder()
+                .label("ShellExec →")
+                .has_frame(false)
+                .build();
+            let anchor = cells.downgrade();
+            let weak = popup.downgrade();
+            item.connect_clicked(move |_| {
+                if let Some(anchor) = anchor.upgrade() {
+                    let _ = anchor.activate_action("win.context-shell-exec", None);
                 }
                 if let Some(popup) = weak.upgrade() {
                     popup.popdown();
@@ -2609,6 +2677,23 @@ impl PlaylistPane {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 4);
         widget.append(&search_bar);
         widget.append(&header.scroller(&scroll));
+        let horizontal = scroll.hadjustment();
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        wheel.connect_scroll(move |controller, dx, dy| {
+            if !controller
+                .current_event_state()
+                .contains(gtk::gdk::ModifierType::SHIFT_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let shift = if dy != 0.0 { dy } else { dx };
+            let low = horizontal.lower();
+            let high = (horizontal.upper() - horizontal.page_size()).max(low);
+            horizontal.set_value((horizontal.value() + shift * 36.0).clamp(low, high));
+            glib::Propagation::Stop
+        });
+        scroll.add_controller(wheel);
         let scroll_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         scroll_frame.set_vexpand(true);
         scroll_frame.append(&scroll);
@@ -2650,6 +2735,47 @@ impl PlaylistPane {
             };
             let mods = modifiers & gtk::accelerator_get_default_mod_mask();
             let ctrl = mods.contains(Mod::CONTROL_MASK);
+            if mods.is_empty()
+                && matches!(key, Key::j | Key::k | Key::Page_Up | Key::Page_Down)
+                && model.imp().fresh.get()
+            {
+                let data = model.results();
+                if !data.tracks.is_empty() {
+                    let primary = model
+                        .imp()
+                        .primary
+                        .get()
+                        .or_else(|| model.focused_row(&view));
+                    let index = primary
+                        .and_then(|id| data.positions.get(&id))
+                        .map_or(0, |position| {
+                            data.tracks.partition_point(|value| value < position)
+                        });
+                    let page = model.visible_tracks(&view);
+                    let index = match key {
+                        Key::j => index.saturating_add(1),
+                        Key::k => index.saturating_sub(1),
+                        Key::Page_Up => index.saturating_sub(page),
+                        _ => index.saturating_add(page),
+                    }
+                    .min(data.tracks.len() - 1);
+                    let position = data.tracks[index];
+                    if let Some(entry) = data.entry(position) {
+                        model.select_item(position, true);
+                        model.primary(entry.id, true);
+                        if !model
+                            .bound_widget(entry.id)
+                            .is_some_and(|row| row.grab_focus())
+                        {
+                            let _ = view.activate_action(
+                                "list.scroll-to-item",
+                                Some(&position.to_variant()),
+                            );
+                        }
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
             if mods == Mod::CONTROL_MASK && key.to_lower() == Key::a {
                 model.select_all_tracks();
                 return glib::Propagation::Stop;
@@ -3427,12 +3553,15 @@ impl PlaylistPane {
                     .get(&id)
                     .and_then(|&position| data.entry(position))
                     .ok_or("A marked row is no longer visible in this playlist.")?;
+                if row.track.cue.is_some() || row.track.key.range != Default::default() {
+                    return Err("This track belongs to a shared CUE image. Moving the source file would also remove the other tracks in that image; use Remove Marked Tracks to remove only playlist rows.");
+                }
                 Ok(TrackActionTarget {
                     entry: id,
                     key: row.track.key.clone(),
                 })
             })
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<_, &str>>()?;
         Ok(TrackGainBatchTarget {
             tab,
             revision,

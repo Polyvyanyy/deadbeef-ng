@@ -1348,6 +1348,7 @@ mod tests {
         let panel = Rc::new(Panel {
             service: probe.clone(),
             albums: false,
+            cover_size: Cell::new(128),
             preset: Cell::new(LibraryViewPreset::Folders),
             inventory: RefCell::default(),
             stock_catalog: RefCell::default(),

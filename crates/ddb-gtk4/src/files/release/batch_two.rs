@@ -2,13 +2,30 @@
 use super::{FileJob, TrackActionTarget};
 use ddb_core::TrackStatistics;
 use ddb_plugin_api::{
-    CoverSearchSource, OutputRecoveryPolicy, RadioPreferences, ScrobbleProvider, TrayScrollAction,
+    CoverSearchSource, EntryId, OutputRecoveryPolicy, PlaylistId, RadioPreferences,
+    ScrobbleProvider, TrayScrollAction,
 };
 use std::{fmt, path::PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum BatchTwoRequest {
     DesktopLoad,
+    SaveAlbumArtwork {
+        target: TrackActionTarget,
+        folder: PathBuf,
+    },
+    OpenAlbumArtwork {
+        target: TrackActionTarget,
+    },
+    ImportPaths {
+        target: BrowserImportTarget,
+        paths: Vec<PathBuf>,
+        disposition: BrowserImportDisposition,
+    },
+    Mp3TagPriorityLoad,
+    Mp3TagPrioritySave(Mp3TagPriority),
+    PlaylistPresentationLoad,
+    PlaylistPresentationSave(PlaylistPresentation),
     DesktopSave(DesktopPreferences),
     ScrobbleCredential {
         provider: ScrobbleProvider,
@@ -37,6 +54,12 @@ pub enum BatchTwoRequest {
 #[derive(Clone, Debug)]
 pub enum BatchTwoReply {
     Desktop(DesktopPreferences),
+    Imported {
+        tab: PlaylistId,
+        entries: Vec<EntryId>,
+    },
+    Mp3TagPriority(Mp3TagPriority),
+    PlaylistPresentation(PlaylistPresentation),
     Output(OutputRecoveryPolicy),
     Browser(Vec<FileBrowserEntry>),
     Radio(RadioPreferences),
@@ -121,4 +144,36 @@ pub struct FileBrowserEntry {
 pub struct LyricLine {
     pub start_ms: Option<u64>,
     pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserImportTarget {
+    Tab { tab: PlaylistId, revision: u64 },
+    New,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserImportDisposition {
+    Add,
+    Play,
+    Enqueue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mp3TagKind {
+    Id3v2,
+    ApeV2,
+    Id3v1,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Mp3TagPriority {
+    pub order: [Mp3TagKind; 3],
+    pub first_tag_only: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlaylistPresentation {
+    pub named_groups: Vec<(String, String)>,
+    pub status_bar_format: Option<String>,
 }

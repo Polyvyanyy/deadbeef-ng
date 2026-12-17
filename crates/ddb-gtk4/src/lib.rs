@@ -5,6 +5,7 @@ mod abx;
 pub mod abx_control;
 mod appearance;
 mod artwork;
+mod batch_two_ui;
 mod bookmarks;
 mod chrome;
 mod classic_chrome;
@@ -17,6 +18,7 @@ mod device_profile;
 mod dsd_fir;
 mod dsp_preferences;
 mod equalizer;
+mod file_browser;
 pub mod files;
 mod flac_verification;
 mod header_sort;
@@ -24,6 +26,7 @@ mod history;
 mod hotkey_preferences;
 pub mod hotkeys;
 mod incoming_files_preferences;
+mod keyboard_nav;
 pub mod layout;
 mod library;
 mod live_visual;
@@ -39,6 +42,9 @@ mod playlist_clipboard;
 mod playlist_edit;
 mod plugins;
 mod preferences;
+mod presentation;
+mod queue_manager;
+mod release_preferences;
 mod release_rack;
 mod release_ui;
 mod relocate;
@@ -58,7 +64,7 @@ use gtk::{gio, glib, prelude::*};
 use model::PlaylistModel;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::Duration,
@@ -160,6 +166,31 @@ pub fn run_with_session_notice(
     shortcuts: Vec<hotkeys::HotkeyBinding>,
     session_notice: Option<SessionStartupNotice>,
 ) -> glib::ExitCode {
+    run_with_window_commands(
+        control,
+        stop,
+        raise,
+        files,
+        appearance,
+        shortcuts,
+        session_notice,
+        Arc::new(AtomicU8::new(0)),
+    )
+}
+
+/// Process CLI window events without raising on unrelated control requests.
+/// Commands: 0 = none, 1 = hide, 2 = toggle visibility.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_window_commands(
+    control: Arc<dyn Control>,
+    stop: Arc<AtomicBool>,
+    raise: Arc<AtomicBool>,
+    files: Option<Arc<dyn files::FileControl>>,
+    appearance: files::AppearanceSettings,
+    shortcuts: Vec<hotkeys::HotkeyBinding>,
+    session_notice: Option<SessionStartupNotice>,
+    commands: Arc<AtomicU8>,
+) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
         eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
         return glib::ExitCode::FAILURE;
@@ -234,15 +265,38 @@ pub fn run_with_session_notice(
                 smart_playlists::install(&window, control.clone(), files.clone(), &notice);
             }
         }
+        let presentation = files
+            .as_ref()
+            .map(|service| presentation::Runtime::install(&window, service.clone()))
+            .unwrap_or_default();
+        queue_manager::install(&window, control.clone());
         panel.append(&chrome::menu(&window, &control, files.as_deref()));
         if let Some(notice) = session_notice {
             panel.append(&session_notice_banner(notice));
         }
         hotkeys.install(&window, control.clone());
+        keyboard_nav::install(&window, control.clone());
         let transport = chrome::Transport::new(control.clone());
         panel.append(&transport.widget);
         let tab_context = tab_context::TabContext::new(&window, control.clone(), files.clone());
         let (tab_strip, tabs) = chrome::tabs(&tab_context);
+        if let Some(service) = &files {
+            let service = service.clone();
+            let notice = notice.downgrade();
+            batch_two_ui::file_drop(&tab_strip, move |paths| {
+                let Some(notice) = notice.upgrade() else {
+                    return false;
+                };
+                batch_two_ui::start_import(
+                    service.clone(),
+                    files::BrowserImportTarget::New,
+                    paths,
+                    files::BrowserImportDisposition::Add,
+                    &notice,
+                );
+                true
+            });
+        }
         panel.append(&tab_strip);
         let (layout, track_follow) = design::surface(
             &window,
@@ -272,6 +326,7 @@ pub fn run_with_session_notice(
         let player = control.clone();
         let stop = stop.clone();
         let raise = raise.clone();
+        let commands = commands.clone();
         let weak_app = app.downgrade();
         let weak_window = window.downgrade();
         let events = player.subscribe(64);
@@ -291,6 +346,12 @@ pub fn run_with_session_notice(
             if raise.swap(false, Ordering::Relaxed) {
                 window.present();
             }
+            match commands.swap(0, Ordering::AcqRel) {
+                1 => window.set_visible(false),
+                2 if window.is_visible() => window.set_visible(false),
+                2 => window.present(),
+                _ => {}
+            }
             for event in events.try_iter().take(64) {
                 if let Event::Failure { reason, .. } = event {
                     runtime_notice.report(&reason);
@@ -299,6 +360,12 @@ pub fn run_with_session_notice(
             let state = player.snapshot();
             window_titles.refresh(&window, &state);
             track_follow(&state);
+            let text = presentation
+                .text(&state)
+                .unwrap_or_else(|| chrome::playback_status(&state.playhead));
+            if status.label() != text {
+                status.set_label(&text);
+            }
             if version == Some(state.version) {
                 // Palette policy can change after Save even with identical
                 // player state. Do not replace tabs or playlist models here.
@@ -364,10 +431,6 @@ pub fn run_with_session_notice(
                 model.replace_named(Arc::from([]), "");
             }
             model.reflect_playback(&state.playhead, &state.queue);
-            let text = chrome::playback_status(&state.playhead);
-            if status.label() != text {
-                status.set_label(&text);
-            }
             let flags = chrome::playback_flags(&state);
             playback_flags.set_visible(!flags.is_empty());
             if playback_flags.text() != flags {

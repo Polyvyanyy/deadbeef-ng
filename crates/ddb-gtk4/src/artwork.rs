@@ -857,3 +857,176 @@ mod tests {
         window.close();
     }
 }
+
+/// Cover panel positioned on the current track and using exact artwork requests.
+pub(crate) fn album_panel(
+    window: &gtk::ApplicationWindow,
+    player: Arc<dyn ddb_core::Control>,
+    service: Arc<dyn FileControl>,
+) -> gtk::Box {
+    use crate::{
+        batch_two_ui,
+        files::{BatchTwoReply, BatchTwoRequest},
+        release_ui,
+    };
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    let cover = gtk::Picture::builder()
+        .height_request(116)
+        .width_request(116)
+        .can_shrink(true)
+        .hexpand(true)
+        .vexpand(true)
+        .alternative_text("Current album cover")
+        .build();
+    root.append(&cover);
+    let status = release_ui::selected_label("No track is playing.");
+    root.append(&status);
+    let export = gtk::Button::with_label("Save Album Art to Folder…");
+    export.set_sensitive(false);
+    root.append(&export);
+    let target = Rc::new(std::cell::RefCell::new(None::<TrackActionTarget>));
+    let weak = cover.downgrade();
+    let live = target.clone();
+    let loader = service.clone();
+    let caption = status.downgrade();
+    let save = export.downgrade();
+    let mut last = None;
+    glib::timeout_add_local(std::time::Duration::from_millis(220), move || {
+        let Some(image) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let snapshot = player.snapshot();
+        let current =
+            snapshot
+                .playhead
+                .entry
+                .zip(snapshot.playing.as_ref())
+                .map(|(entry, track)| TrackActionTarget {
+                    entry,
+                    key: track.key.clone(),
+                });
+        let state = (current.clone(), image.scale_factor());
+        if last.as_ref() == Some(&state) {
+            return glib::ControlFlow::Continue;
+        }
+        last = Some(state);
+        live.replace(current.clone());
+        image.set_paintable(None::<&gdk::Texture>);
+        if let Some(save) = save.upgrade() {
+            save.set_sensitive(current.is_some());
+        }
+        let Some(track) = current else {
+            if let Some(label) = caption.upgrade() {
+                label.set_text("No track is playing.");
+            }
+            return glib::ControlFlow::Continue;
+        };
+        if let Some(label) = caption.upgrade() {
+            label.set_text("Loading cover…");
+        }
+        let (live, image, caption, loader) =
+            (live.clone(), weak.clone(), caption.clone(), loader.clone());
+        glib::spawn_future_local(async move {
+            let result = ask(
+                loader,
+                FileRequest::ListEmbeddedArtwork {
+                    target: track.clone(),
+                },
+            )
+            .await;
+            let (Some(image), Some(label)) = (image.upgrade(), caption.upgrade()) else {
+                return;
+            };
+            if live.borrow().as_ref() != Some(&track) {
+                return;
+            }
+            let texture = match result {
+                Ok(FileReply::EmbeddedArtwork(artwork)) => artwork
+                    .pictures
+                    .iter()
+                    .filter_map(|picture| {
+                        picture
+                            .thumbnail
+                            .as_ref()
+                            .map(|thumb| (picture.picture_type, thumb))
+                    })
+                    .min_by_key(|(kind, _)| *kind != 3)
+                    .and_then(|(_, thumb)| {
+                        bounded_texture(thumb, 256.0 * f64::from(image.scale_factor().max(1)))
+                    }),
+                _ => None,
+            };
+            image.set_paintable(texture.as_ref());
+            label.set_text(if texture.is_some() {
+                ""
+            } else {
+                "No embedded cover preview. Middle-click to open the available album artwork."
+            });
+        });
+        glib::ControlFlow::Continue
+    });
+    let click = gtk::GestureClick::builder().button(2).build();
+    let (copy, parent, note, commands) = (
+        target.clone(),
+        window.downgrade(),
+        status.downgrade(),
+        service.clone(),
+    );
+    click.connect_released(move |_, _, _, _| {
+        let (Some(parent), Some(note), Some(target)) =
+            (parent.upgrade(), note.upgrade(), copy.borrow().clone())
+        else {
+            return;
+        };
+        let commands = commands.clone();
+        glib::spawn_future_local(async move {
+            match batch_two_ui::ask(commands, BatchTwoRequest::OpenAlbumArtwork { target }).await {
+                Ok(BatchTwoReply::Done) => note.set_text(""),
+                Err(error) => {
+                    release_ui::report(parent.upcast_ref(), "Open Album Artwork", error).await
+                }
+                _ => note.set_text("Opening the album artwork was not confirmed."),
+            }
+        });
+    });
+    cover.add_controller(click);
+    let parent = window.downgrade();
+    export.connect_clicked(move |_| {
+        let (Some(parent), Some(target)) = (parent.upgrade(), target.borrow().clone()) else {
+            return;
+        };
+        let service = service.clone();
+        glib::spawn_future_local(async move {
+            let Some(folder) =
+                release_ui::folder(parent.upcast_ref(), "Save Album Art to Folder").await
+            else {
+                return;
+            };
+            match batch_two_ui::ask(
+                service,
+                BatchTwoRequest::SaveAlbumArtwork { target, folder },
+            )
+            .await
+            {
+                Ok(BatchTwoReply::Done) => {
+                    release_ui::report(
+                        parent.upcast_ref(),
+                        "Album Artwork",
+                        "Album artwork saved.".into(),
+                    )
+                    .await
+                }
+                Err(error) => release_ui::report(parent.upcast_ref(), "Album Artwork", error).await,
+                _ => {
+                    release_ui::report(
+                        parent.upcast_ref(),
+                        "Album Artwork",
+                        "The export was not confirmed.".into(),
+                    )
+                    .await
+                }
+            }
+        });
+    });
+    root
+}

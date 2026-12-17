@@ -2290,6 +2290,7 @@ pub(crate) fn install(
         gtk::gdk::DragAction::COPY,
     );
     let weak_notice = notice.downgrade();
+    let drop_control = control.clone();
     drop_target.connect_drop(move |_, value, _, _| {
         let Ok(files) = value.get::<gtk::gdk::FileList>() else {
             return false;
@@ -2301,13 +2302,27 @@ pub(crate) fn install(
         let Some(job) = file_work.start() else {
             return false;
         };
+        let Some(tab) = active(drop_control.as_ref()) else {
+            return false;
+        };
         let service = service.clone();
         let weak_notice = weak_notice.clone();
         glib::MainContext::default().spawn_local(async move {
             let _job = job;
-            if let Err(message) = ask(service, FileRequest::Add(paths)).await {
-                if let Some(notice) = weak_notice.upgrade() {
-                    notice.set_label(&message);
+            let result = ask(
+                service,
+                FileRequest::OpenMedia {
+                    tab: tab.id,
+                    revision: tab.revision,
+                    paths,
+                },
+            )
+            .await;
+            if let Some(notice) = weak_notice.upgrade() {
+                match result {
+                    Ok(FileReply::Done) => notice.set_text(""),
+                    Err(message) => notice.set_text(&message),
+                    _ => notice.set_text("The player did not confirm opening the dropped files."),
                 }
             }
         });
