@@ -227,5 +227,7 @@ fn five_channel_shared_coded_and_literal_frames_keep_bit_coordinates() {
     ))
     .err()
     .unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    // Six channels are supported; a five-channel frame with a six-channel
+    // header is malformed rather than an unsupported channel layout.
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
