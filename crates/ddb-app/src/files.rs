@@ -1462,7 +1462,9 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .migration
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Migration wizard is unavailable."))?;
-                    return wizard.preview(inputs).map(FileReply::MigrationPreview);
+                    return wizard
+                        .preview_reviewed(inputs, p, self.active_layout.as_deref())
+                        .map(FileReply::MigrationPreview);
                 }
                 FileRequest::MigrationImportPlaylists { ticket, selected } => {
                     let wizard = self

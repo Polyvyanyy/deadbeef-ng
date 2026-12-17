@@ -322,12 +322,20 @@ fn run(
         player,
         save_target: session_save_target,
         notice: session_notice,
-    } = session_startup::SessionStartup::load(state_path);
+    } = session_startup::SessionStartup::load(state_path.clone());
     let session_exit = Arc::new(session_exit::SessionExit::new(
         session_save_target,
         session_notice,
     ));
     let player = Arc::new(player);
+    let session_autosave = state_path
+        .filter(|_| session_exit.has_target())
+        .map(|path| session_startup::SessionAutosave::start(path, player.clone()))
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!("deadbeef-rs: cannot start background session recovery: {error}");
+            None
+        });
     let statistics = paths
         .as_ref()
         .map(|paths| {
@@ -389,9 +397,10 @@ fn run(
         raise.clone(),
         headless,
         #[cfg(feature = "tray")]
-        tray_scroll.clone(),
-        #[cfg(feature = "tray")]
-        tray_available.clone(),
+        DesktopTray {
+            scroll: tray_scroll.clone(),
+            available: tray_available.clone(),
+        },
         #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
         paths.as_ref().and_then(|paths| {
             artwork_cache_directory(portable_root.as_deref())
@@ -619,6 +628,9 @@ fn run(
         if desktop.is_finished() {
             let _ = desktop.join();
         }
+    }
+    if let Some(recovery) = session_autosave {
+        recovery.finish();
     }
     let saved = session_exit.finish_unattended(&player);
     let _ = player.apply(Command::Shutdown);
@@ -953,14 +965,19 @@ fn artwork_cache_directory(portable: Option<&Path>) -> Option<PathBuf> {
         .map(|root| root.join("deadbeef-rs").join("album-artwork"))
 }
 
+#[cfg(feature = "tray")]
+struct DesktopTray {
+    scroll: Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>,
+    available: Arc<AtomicBool>,
+}
+
 #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
 fn start_desktop(
     player: Arc<Player>,
     stop: Arc<AtomicBool>,
     raise: Arc<AtomicBool>,
     _headless: bool,
-    #[cfg(feature = "tray")] tray_scroll: Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>,
-    #[cfg(feature = "tray")] tray_available: Arc<AtomicBool>,
+    #[cfg(feature = "tray")] tray_state: DesktopTray,
     #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))] artwork_paths: Option<(PathBuf, PathBuf)>,
     #[cfg(feature = "notifications")] notifications: Option<notification_policy::Control>,
 ) -> io::Result<thread::JoinHandle<()>> {
@@ -994,7 +1011,8 @@ fn start_desktop(
             #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
             let mut cover_wait = None::<std::time::Instant>;
             #[cfg(feature = "tray")]
-            let mut last_scroll = *tray_scroll
+            let mut last_scroll = *tray_state
+                .scroll
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             #[cfg(feature = "tray")]
@@ -1010,7 +1028,7 @@ fn start_desktop(
                     settings,
                     raise,
                     quit,
-                    tray_available,
+                    tray_state.available,
                 )
                 .ok()
             };
@@ -1087,7 +1105,8 @@ fn start_desktop(
                 let _ = first;
                 #[cfg(feature = "tray")]
                 if let Some(tray) = &tray {
-                    let scroll = *tray_scroll
+                    let scroll = *tray_state
+                        .scroll
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if scroll != last_scroll {
