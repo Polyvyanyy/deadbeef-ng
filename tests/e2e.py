@@ -37,15 +37,17 @@ def make_audio(path, amplitude=2000):
 
 
 class Session:
-    def __init__(self, binary, root, headless):
+    def __init__(self, binary, root, headless, long_ipc=False):
         self.command = [str(binary)]
         self.headless = headless
+        self.long_ipc = long_ipc
         self.log = root / "player.log"
         self.environment = os.environ.copy()
         self.environment["LC_ALL"] = "C"
         for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                      "XDG_DATA_HOME", "XDG_RUNTIME_DIR"):
-            directory = root / name.lower()
+            suffix = "-long-" + "q" * 100 if long_ipc and name == "XDG_RUNTIME_DIR" else ""
+            directory = root / (name.lower() + suffix)
             directory.mkdir(mode=0o700)
             self.environment[name] = str(directory)
         self.socket = Path(self.environment["XDG_RUNTIME_DIR"]) / "deadbeef-rs/control.sock"
@@ -81,7 +83,8 @@ class Session:
             if self.player.poll() is not None:
                 raise RuntimeError(f"player exited during startup: {self.player.returncode}")
             # Check the documented runtime path as well as a live response.
-            if self.socket.is_socket() and self.call("--status", check=False).returncode == 0:
+            if ((self.long_ipc or self.socket.is_socket())
+                    and self.call("--status", check=False).returncode == 0):
                 return
             time.sleep(0.05)
         raise TimeoutError("player did not accept control commands")
@@ -96,6 +99,8 @@ class Session:
     def wait_clean(self):
         assert_equal(self.player.wait(timeout=8), 0)
         self.socket_absent()
+        if self.long_ipc and self.call("--status", check=False).returncode == 0:
+            raise AssertionError("long-runtime fallback still replied after exit")
         log = self.log.read_text(encoding="utf-8", errors="replace").lower()
         if "we had a crash" in log or "previous session crashed" in log:
             raise AssertionError("unexpected crash warning after clean shutdown")
@@ -368,6 +373,45 @@ def run_waveform(binary):
             session.cleanup()
 
 
+def run_long_ipc(binary):
+    with tempfile.TemporaryDirectory(prefix="ddb-long-ipc-") as tempdir:
+        root = Path(tempdir)
+        audio = root / "Local URI Exercise.wav"
+        make_audio(audio)
+        playlist = root / "Linked Music - café.m3u8"
+        playlist.write_text(f"#EXTM3U\n{audio}\n", encoding="utf-8")
+        session = Session(binary, root, True, long_ipc=True)
+        if len(os.fsencode(session.socket)) <= 108:
+            raise AssertionError("fixture does not exceed the Linux Unix socket path limit")
+        try:
+            session.start()
+            assert_equal(session.status(), "stopped")
+            # This must route to the existing instance, then decode the escaped
+            # file URI without mistaking it for a literal filesystem path.
+            session.call(playlist.as_uri())
+            title = session.call("--active-playlist").stdout
+            if "Linked Music" not in title:
+                raise AssertionError(f"file URI playlist was not selected: {title!r}")
+            session.call("--play")
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                value = session.call("--nowplaying-tf", "%title%", check=False)
+                if value.returncode == 0 and "Local URI Exercise" in value.stdout:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("opened file URI playlist did not play its track")
+            session.call("--quit")
+            session.wait_clean()
+            print("long XDG runtime IPC and escaped file URI playlist passed")
+        except Exception:
+            if session.log.exists():
+                print(session.log.read_text(encoding="utf-8", errors="replace"))
+            raise
+        finally:
+            session.cleanup()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve(strict=True))
@@ -376,6 +420,8 @@ def main():
                         help="also test the actual inline Cover pane using private Xvfb")
     parser.add_argument("--waveform", action="store_true",
                         help="also verify painted and disk-cached waveform overview")
+    parser.add_argument("--long-ipc", action="store_true",
+                        help="also verify a long Unix runtime path and escaped file URI playlist")
     args = parser.parse_args()
     if args.headless and (args.album_artwork or args.waveform):
         parser.error("artwork and waveform tests require the graphical player")
@@ -387,6 +433,8 @@ def main():
         run_album_artwork(args.binary)
     if args.waveform:
         run_waveform(args.binary)
+    if args.long_ipc:
+        run_long_ipc(args.binary)
 
 
 if __name__ == "__main__":
