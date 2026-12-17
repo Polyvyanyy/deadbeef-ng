@@ -3344,19 +3344,19 @@ mod gtk_settings {
         pub fn import_device_peq(
             path: &std::path::Path,
         ) -> io::Result<device_profiles::PeqProfile> {
-            use std::{io::Read, time::Duration};
-            if !path.is_absolute() || !path.is_file() {
+            use std::io::Read;
+            if !path.is_absolute() || !ddb_vfs::local_metadata(path)?.is_file() {
                 return Err(error(
                     "Select an existing local EqualizerAPO/AutoEq text file",
                 ));
             }
-            let canonical = path.canonicalize()?;
+            let canonical = ddb_vfs::canonicalize_local_path(path)?;
             let filename = canonical
                 .to_str()
                 .ok_or_else(|| error("The PEQ path is not valid UTF-8"))?;
             let mut text = String::new();
-            ddb_vfs::Vfs::new(Duration::ZERO)
-                .open(filename)?
+            ddb_vfs::open_local_with_metadata(filename)?
+                .0
                 .take(64 * 1024 + 1)
                 .read_to_string(&mut text)?;
             let preset = ddb_audio::PeqPreset::parse_apo(&text).map_err(io::Error::other)?;

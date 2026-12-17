@@ -17,7 +17,9 @@ pub enum Artwork {
     Embedded(Vec<u8>),
 }
 
-pub const DEFAULT_PRIORITY: &[Source] = &[Source::Embedded, Source::Local, Source::Parent];
+// Existing library and notification callers retain their folder-first lookup.
+// Track Properties resolves the separately configurable desktop order.
+pub const DEFAULT_PRIORITY: &[Source] = &[Source::Local, Source::Embedded, Source::Parent];
 
 impl From<ddb_plugin_api::CoverSearchSource> for Source {
     fn from(value: ddb_plugin_api::CoverSearchSource) -> Self {

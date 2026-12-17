@@ -76,7 +76,7 @@ mod trash_backend;
 mod visualization;
 
 use ddb_cli::{
-    ipc::{Address, Reply, Server},
+    ipc::{Reply, Server},
     Invocation, Output, PlaylistSelector, RepeatSetting, Request, ShuffleSetting, Volume,
 };
 use ddb_core::{

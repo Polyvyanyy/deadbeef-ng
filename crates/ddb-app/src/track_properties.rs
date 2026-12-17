@@ -19,7 +19,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
 };
 
 #[cfg(target_os = "linux")]
@@ -128,7 +127,7 @@ fn open_local_media(path: &Path) -> io::Result<Box<dyn Media>> {
         .to_str()
         .ok_or_else(|| io::Error::other("Cannot open a non-UTF-8 media path"))?;
     // whole_local returns a canonical absolute filesystem path, never a URL or archive.
-    ddb_vfs::Vfs::new(Duration::ZERO).open(path)
+    ddb_vfs::open_local_with_metadata(path).map(|(source, _)| source)
 }
 
 pub(crate) fn flac_capability(rows: &[Arc<Track>]) -> bool {
