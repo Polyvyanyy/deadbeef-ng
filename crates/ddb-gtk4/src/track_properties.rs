@@ -382,6 +382,7 @@ fn technical(
     details: Vec<(String, String)>,
     check: Option<&flac_verification::Checker>,
     analysis: Option<&crate::track_analysis::AnalysisPane>,
+    stream_picker: Option<&gtk::Box>,
 ) -> gtk::ScrolledWindow {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     inset(&content, 12);
@@ -419,10 +420,90 @@ fn technical(
     if let Some(analysis) = analysis {
         content.append(&analysis.widget);
     }
+    if let Some(stream_picker) = stream_picker {
+        content.append(stream_picker);
+    }
     gtk::ScrolledWindow::builder()
         .child(&content)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build()
+}
+
+fn stream_picker(
+    parent: &gtk::Window,
+    service: Arc<dyn FileControl>,
+    target: crate::files::TrackActionTarget,
+) -> gtk::Box {
+    use crate::{
+        files::{ReleaseReply, ReleaseRequest},
+        modal::Modal,
+        release_ui::request,
+    };
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let button = gtk::Button::with_label("Choose Audio Stream…");
+    button.set_halign(gtk::Align::Start);
+    panel.append(&button);
+    let status = note("");
+    panel.append(&status);
+    let parent = parent.downgrade();
+    button.connect_clicked(move |button| {
+        let Some(parent) = parent.upgrade() else { return; };
+        button.set_sensitive(false);
+        status.set_text("Reading audio streams…");
+        let (service, target, button, status) =
+            (service.clone(), target.clone(), button.clone(), status.clone());
+        glib::MainContext::default().spawn_local(async move {
+            let streams = match request(service.clone(), ReleaseRequest::AudioStreams(target.clone())).await {
+                Ok(ReleaseReply::AudioStreams(streams)) => streams,
+                Ok(_) => {
+                    status.set_text("The player did not return a list of audio streams.");
+                    button.set_sensitive(true);
+                    return;
+                }
+                Err(error) => {
+                    status.set_text(&error);
+                    button.set_sensitive(true);
+                    return;
+                }
+            };
+            if streams.len() < 2 {
+                status.set_text("This file does not contain multiple supported audio streams.");
+                return;
+            }
+            status.set_text("");
+            let dialog = Modal::new(&parent, "Choose Audio Stream", 420, 145);
+            let descriptions: Vec<_> = streams.iter().map(|stream| {
+                format!("Stream {}: {} ({} Hz, {} channels)", stream.index,
+                    stream.codec.map_or("Unknown codec", |codec| codec.label()),
+                    stream.format.rate, stream.format.channels)
+            }).collect();
+            let labels: Vec<_> = descriptions.iter().map(String::as_str).collect();
+            let picker = gtk::DropDown::from_strings(&labels);
+            picker.set_selected(streams.iter().position(|item| item.selected).unwrap_or(0) as u32);
+            inset(&picker, 10);
+            dialog.content_area().append(&picker);
+            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+            dialog.add_button("Use This Stream", gtk::ResponseType::Accept);
+            let action = dialog.run_future().await;
+            dialog.destroy();
+            if action != gtk::ResponseType::Accept {
+                button.set_sensitive(true);
+                return;
+            }
+            if let Some(selected) = streams.get(picker.selected() as usize) {
+                match request(service, ReleaseRequest::SetAudioStream { target, stream: selected.index }).await {
+                    Ok(ReleaseReply::Done) => {
+                        status.set_text("The selected stream will be used the next time this row plays. Reopen Properties to refresh its details.");
+                        return;
+                    }
+                    Err(error) => status.set_text(&error),
+                    Ok(_) => status.set_text("The player did not confirm the stream selection."),
+                }
+            }
+            button.set_sensitive(true);
+        });
+    });
+    panel
 }
 
 const REOPEN_TAGS: &str =
@@ -545,6 +626,11 @@ fn dialog(
             glib::Propagation::Proceed
         });
     }
+    let stream_picker = snapshot
+        .analysis_track
+        .as_ref()
+        .filter(|target| target.key.range == ddb_plugin_api::TrackRange::default())
+        .map(|target| stream_picker(&window, service.clone(), target.clone()));
     let analysis = snapshot
         .analysis_track
         .map(|target| crate::track_analysis::AnalysisPane::new(service.clone(), target));
@@ -622,7 +708,12 @@ fn dialog(
     let (metadata, fields) = metadata(editable, snapshot.fields);
     tabs.append_page(&metadata, Some(&gtk::Label::new(Some("Metadata"))));
     tabs.append_page(
-        &technical(statistics, flac.as_deref(), analysis.as_deref()),
+        &technical(
+            statistics,
+            flac.as_deref(),
+            analysis.as_deref(),
+            stream_picker.as_ref(),
+        ),
         Some(&gtk::Label::new(Some("Properties / Statistics"))),
     );
     if let Some(release_artwork) = release_artwork {

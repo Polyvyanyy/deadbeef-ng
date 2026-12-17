@@ -2482,26 +2482,73 @@ fn explicit_ffmpeg_stream(track: &Track) -> Option<u32> {
 }
 
 #[cfg(all(feature = "gtk4", feature = "ffmpeg-extra"))]
+pub(crate) fn audio_streams(
+    target: &ddb_gtk4::files::TrackActionTarget,
+) -> io::Result<Vec<ddb_gtk4::files::AudioStreamChoice>> {
+    if target.key.range != ddb_plugin_api::TrackRange::default() {
+        return Err(io::Error::other(
+            "Audio stream selection is unavailable for chapter or CUE rows.",
+        ));
+    }
+    let path = ddb_vfs::local_path(&target.key.uri)?;
+    if !path.is_absolute() || !path.is_file() {
+        return Err(io::Error::other(
+            "Audio stream selection requires a regular local file.",
+        ));
+    }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["dsf", "dff", "iso"]
+                .iter()
+                .any(|name| ext.eq_ignore_ascii_case(name))
+        })
+    {
+        return Err(io::Error::other(
+            "Native DSD uses the existing DSD track selection.",
+        ));
+    }
+    #[cfg(feature = "dsd")]
+    {
+        let mut source = std::fs::File::open(&path)?;
+        let mut prefix = [0; 4096];
+        let len = source.read(&mut prefix)?;
+        if ddb_dsd::DsdFactory.probe(&prefix[..len], Some(&target.key.uri)) > 0 {
+            return Err(io::Error::other(
+                "Native DSD uses the existing DSD track selection.",
+            ));
+        }
+    }
+    Ok(ddb_decoders::ffmpeg_extra::audio_streams(&path)?
+        .into_iter()
+        .filter(|stream| stream.index < FFMPEG_SELECTED_STREAM)
+        .map(|stream| ddb_gtk4::files::AudioStreamChoice {
+            index: stream.index,
+            codec: stream.source_codec,
+            format: stream.format,
+            selected: target.key.stream == Some(FFMPEG_SELECTED_STREAM | stream.index),
+        })
+        .collect())
+}
+
+#[cfg(all(feature = "gtk4", not(feature = "ffmpeg-extra")))]
+pub(crate) fn audio_streams(
+    _target: &ddb_gtk4::files::TrackActionTarget,
+) -> io::Result<Vec<ddb_gtk4::files::AudioStreamChoice>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Audio stream selection requires FFmpeg support.",
+    ))
+}
+
+#[cfg(all(feature = "gtk4", feature = "ffmpeg-extra"))]
 pub(crate) fn select_audio_stream(
     player: &Player,
     target: &ddb_gtk4::files::TrackActionTarget,
     index: u32,
 ) -> io::Result<()> {
-    if index >= FFMPEG_SELECTED_STREAM || target.key.range != ddb_plugin_api::TrackRange::default()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Select an audio stream of the whole local file, not a CUE or chapter row.",
-        ));
-    }
-    let path = ddb_vfs::local_path(&target.key.uri)?;
-    if !path.is_absolute() || !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Audio stream selection requires a regular local file.",
-        ));
-    }
-    let stream = ddb_decoders::ffmpeg_extra::audio_streams(&path)?
+    let stream = audio_streams(target)?
         .into_iter()
         .find(|stream| stream.index == index)
         .ok_or_else(|| io::Error::other("That audio stream is no longer present."))?;

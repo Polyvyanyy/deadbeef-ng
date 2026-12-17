@@ -99,6 +99,9 @@ impl GtkFiles {
                 }
                 Ok(ReleaseReply::Done)
             }
+            ReleaseRequest::AudioStreams(target) => {
+                crate::playback::audio_streams(&target).map(ReleaseReply::AudioStreams)
+            }
             ReleaseRequest::SetAudioStream { target, stream } => {
                 crate::playback::select_audio_stream(player, &target, stream)?;
                 Ok(ReleaseReply::Done)

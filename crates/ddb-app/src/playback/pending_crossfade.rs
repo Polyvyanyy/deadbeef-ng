@@ -1,6 +1,6 @@
 //! Control-side crossfade admission. Never speculate on a radio or CUE source.
 use ddb_audio::{Playback, ReplayGain};
-use ddb_core::{CueSourceStamp, Player};
+use ddb_core::{Control, CueSourceStamp, Player};
 use ddb_plugin_api::{EntryId, Track, TrackRange};
 use std::{fs::Metadata, sync::Arc};
 

@@ -23,6 +23,7 @@ pub enum ReleaseRequest {
     },
     DecodersLoad,
     SoundFontSave(Option<PathBuf>),
+    AudioStreams(TrackActionTarget),
     SetAudioStream {
         target: TrackActionTarget,
         stream: u32,
@@ -47,6 +48,7 @@ pub enum ReleaseReply {
     },
     DspRack(PcmRackPreferences),
     Decoders(DecoderPreferences),
+    AudioStreams(Vec<AudioStreamChoice>),
     Done,
 }
 
@@ -254,6 +256,14 @@ pub struct MetadataPreviewRow {
     pub destination: Option<PathBuf>,
     pub tags: TagMap,
     pub problem: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioStreamChoice {
+    pub index: u32,
+    pub format: ddb_plugin_api::Format,
+    pub codec: Option<ddb_plugin_api::SourceCodec>,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

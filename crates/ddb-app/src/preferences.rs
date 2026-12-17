@@ -314,13 +314,13 @@ fn validate_dsd_choice(
     }
 }
 
-pub(crate) fn configured_soundfont(prefs: &Preferences) -> Option<PathBuf> {
+pub(crate) fn configured_soundfont(prefs: &Preferences) -> Option<std::path::PathBuf> {
     prefs
         .components
         .get("decoders")
         .and_then(|values| values.get("soundfont"))
         .and_then(|value| value.as_str())
-        .map(PathBuf::from)
+        .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
 }
 
