@@ -3,9 +3,12 @@
 pub mod front_cover_write;
 #[path = "incoming_playlist.rs"]
 mod incoming_playlist;
+#[path = "release_player.rs"]
+mod release_player;
 pub use incoming_playlist::{
     IncomingPlaylist, IncomingPlaylistApplied, IncomingPlaylistMode, IncomingPlaylistTarget,
 };
+use release_player::SleepTimer;
 #[path = "local_relocation.rs"]
 mod local_relocation;
 pub use local_relocation::{LocalRelocationPlan, LocalRelocationRow, LocalRelocationScope};
@@ -594,12 +597,18 @@ struct State {
     shuffle: ShuffleMode,
     loop_mode: LoopMode,
     order: Vec<EntryId>,
+    order_scope: Option<PlaylistId>,
+    order_dirty: bool,
     random: u64,
     random_tracks: u64,
     random_sort: u64,
     all_tabs: bool,
     stop_after: StopAfter,
     stop_after_policy: StopAfterPolicy,
+    playback_controls: PlaybackControls,
+    sleep_timer: Option<SleepTimer>,
+    restart_after_stop: bool,
+    prepared_after_stop: Option<EntryId>,
     queue: VecDeque<EntryId>,
     live_queue: RefCell<LiveQueue>,
     queue_return: Option<EntryId>,
@@ -648,12 +657,18 @@ impl State {
             shuffle: ShuffleMode::None,
             loop_mode: LoopMode::None,
             order: Vec::new(),
+            order_scope: None,
+            order_dirty: true,
             random: 0x7129_67ba_f04e_7ab1,
             random_tracks: random_seed(0x892d_c055_179b_77bd),
             random_sort: random_seed(0xbcd7_6a11_493a_2289),
             all_tabs: false,
             stop_after: StopAfter::Off,
             stop_after_policy: StopAfterPolicy::default(),
+            playback_controls: PlaybackControls::default(),
+            sleep_timer: None,
+            restart_after_stop: false,
+            prepared_after_stop: None,
             queue: VecDeque::new(),
             live_queue: RefCell::default(),
             queue_return: None,
@@ -887,6 +902,16 @@ impl State {
             || self.loop_mode != LoopMode::None
             || self.shuffle != ShuffleMode::None
             || self.stop_after != StopAfter::Off
+            || self.playback_controls.follows_cursor
+            || self
+                .playback_controls
+                .repeat_ab
+                .and_then(|range| range.b)
+                .is_some()
+            || self
+                .sleep_timer
+                .as_ref()
+                .is_some_and(SleepTimer::at_track_boundary)
             || self.with_live_queue(|queue| !queue.entries.is_empty())
             || self.from_queue
             || self.all_tabs
@@ -996,7 +1021,10 @@ impl State {
             shuffle: self.shuffle,
             stop_after: self.stop_after,
             stop_after_policy: self.stop_after_policy,
-            playback_controls: PlaybackControls::default(),
+            playback_controls: PlaybackControls {
+                sleep_timer: self.sleep_timer.as_ref().map(SleepTimer::snapshot),
+                ..self.playback_controls
+            },
             signal_path: self.signal_path.clone(),
             signal_path_failure: self.signal_path_failure.clone(),
         }
@@ -1026,7 +1054,7 @@ impl State {
             self.undo.pop_front();
         }
         self.redo.clear();
-        self.order.clear();
+        self.order_dirty = true;
     }
 
     fn restore_edit(&mut self, redo: bool) -> io::Result<()> {
@@ -1035,6 +1063,15 @@ impl State {
         } else {
             self.undo.back()
         };
+        if pending.is_some_and(|edit| {
+            edit.before
+                .keys()
+                .any(|id| self.tabs.get(id).is_some_and(|tab| tab.locked))
+        }) {
+            return Err(bad(
+                "unlock the playlist before undoing or redoing its edits",
+            ));
+        }
         if pending.is_some_and(|edit| edit.relocates_media)
             && (self.playhead.status != PlaybackStatus::Stopped || self.playing.is_some())
         {
@@ -1076,7 +1113,10 @@ impl State {
                 }
                 let revision = current.data.revision;
                 let viewport = current.viewport;
+                let duplicate_filter = current.duplicate_filter;
                 *current = saved.clone();
+                current.locked = false;
+                current.duplicate_filter = duplicate_filter;
                 current.origin = origin;
                 current.viewport = viewport;
                 current.data.revision = revision.wrapping_add(1);
@@ -1087,7 +1127,7 @@ impl State {
         } else {
             self.redo.push_back(transaction);
         }
-        self.order.clear();
+        self.order_dirty = true;
         Ok(())
     }
 
@@ -1384,9 +1424,6 @@ impl State {
         self.resume = None;
         self.clear_queue_continuation();
         self.from_queue = false;
-        if self.active != tab {
-            self.order.clear();
-        }
         self.active = tab;
         self.play(entry, true);
         self.playhead.epoch
@@ -1394,6 +1431,9 @@ impl State {
 
     fn play(&mut self, entry: Entry, note: bool) {
         self.stopped_at = None;
+        self.restart_after_stop = false;
+        self.prepared_after_stop = None;
+        self.playback_controls.repeat_ab = None;
         self.terminal_retry = None;
         self.restoring_saved = false;
         self.latest_seek = None;
@@ -1453,6 +1493,7 @@ impl State {
     }
 
     fn stop(&mut self) {
+        self.playback_controls.repeat_ab = None;
         self.follow_pending_from = None;
         self.started_follow = None;
         self.history_from = None;
@@ -1508,46 +1549,172 @@ impl State {
     }
 
     fn refresh_order(&mut self, current: Option<EntryId>) {
-        if !self.order.is_empty() {
-            return;
-        }
         let playing_tab = current
             .and_then(|id| self.entry(id))
             .map_or(self.active, |(tab, _)| tab);
+        let scope =
+            (!self.all_tabs && self.shuffle != ShuffleMode::AllPlaylists).then_some(playing_tab);
+        if self.order_scope != scope {
+            self.order.clear();
+            self.order_scope = scope;
+        }
+        if !self.order_dirty && !self.order.is_empty() {
+            return;
+        }
+        self.order_dirty = false;
         let entries: Vec<_> = self
             .tabs
             .iter()
-            .filter(|(id, _)| {
-                self.all_tabs || self.shuffle == ShuffleMode::AllPlaylists || **id == playing_tab
-            })
+            .filter(|(id, _)| scope.is_none_or(|tab| tab == **id))
             .flat_map(|(_, tab)| tab.data.entries.iter().cloned())
             .collect();
-        self.order = match self.shuffle {
-            ShuffleMode::None => entries.iter().map(|e| e.id).collect(),
-            ShuffleMode::Tracks | ShuffleMode::AllPlaylists => self
-                .shuffle_indices(entries.len())
-                .into_iter()
-                .map(|i| entries[i].id)
-                .collect(),
-            // RandomTracks uses a fresh draw, never a replayed permutation.
-            ShuffleMode::RandomTracks => Vec::new(),
-            other => {
+        match self.shuffle {
+            ShuffleMode::None => self.order = entries.into_iter().map(|e| e.id).collect(),
+            ShuffleMode::Tracks | ShuffleMode::AllPlaylists => {
+                let mut missing: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
+                self.order.retain(|id| missing.remove(id));
+                let missing: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| missing.contains(&entry.id))
+                    .collect();
+                let shuffled = self.shuffle_indices(missing.len());
+                self.order
+                    .extend(shuffled.into_iter().map(|i| missing[i].id));
+            }
+            // RandomTracks uses a fresh draw instead of a permutation.
+            ShuffleMode::RandomTracks => self.order.clear(),
+            mode @ (ShuffleMode::Albums | ShuffleMode::Folders) => {
                 let mut groups = Vec::<Vec<EntryId>>::new();
                 let mut indices = BTreeMap::new();
+                let mut membership = HashMap::new();
                 for entry in &entries {
-                    let group = self.group(&entry.track, other);
+                    let group = self.group(&entry.track, mode);
                     let index = *indices.entry(group).or_insert_with(|| {
                         groups.push(Vec::new());
                         groups.len() - 1
                     });
                     groups[index].push(entry.id);
+                    membership.insert(entry.id, index);
                 }
-                self.shuffle_indices(groups.len())
+                let mut represented = HashSet::new();
+                let mut order: Vec<_> = self
+                    .order
+                    .iter()
+                    .filter_map(|id| membership.get(id).copied())
+                    .filter(|index| represented.insert(*index))
+                    .collect();
+                let unrepresented: Vec<_> = (0..groups.len())
+                    .filter(|index| !represented.contains(index))
+                    .collect();
+                order.extend(
+                    self.shuffle_indices(unrepresented.len())
+                        .into_iter()
+                        .map(|i| unrepresented[i]),
+                );
+                // Starting the first cycle in the middle of a permutation
+                // must not silently skip all albums before the current one.
+                if self.order.is_empty() {
+                    if let Some(position) = current
+                        .and_then(|id| membership.get(&id))
+                        .and_then(|group| order.iter().position(|index| index == group))
+                    {
+                        order.rotate_left(position);
+                    }
+                }
+                self.order = order
                     .into_iter()
-                    .flat_map(|i| groups[i].iter().copied())
-                    .collect()
+                    .flat_map(|index| groups[index].iter().copied())
+                    .collect();
             }
+        }
+    }
+
+    fn navigate_ordered(&mut self, direction: AlbumDirection, by_album: bool) -> bool {
+        let current = self.playhead.entry.or(self.stopped_at);
+        self.failed.clear();
+        self.refresh_order(current);
+        // RandomTracks has no cycle. Shuffle distinct albums for an explicit
+        // album skip; ordinary Random Previous keeps drawing individual rows.
+        let order = if self.shuffle == ShuffleMode::RandomTracks {
+            let tab = current
+                .and_then(|id| self.entry(id))
+                .map_or(self.active, |(tab, _)| tab);
+            let ids: Vec<_> = self.random_candidates(tab, None).collect();
+            self.shuffle_indices(ids.len())
+                .into_iter()
+                .map(|i| ids[i])
+                .collect()
+        } else {
+            self.order.clone()
         };
+        let entries: HashMap<_, _> = self
+            .tabs
+            .values()
+            .flat_map(|tab| {
+                tab.data
+                    .entries
+                    .iter()
+                    .map(move |entry| (entry.id, (tab.data.id, entry)))
+            })
+            .collect();
+        let position = current.and_then(|id| order.iter().position(|entry| *entry == id));
+        let mut next = match (position, direction) {
+            (Some(i), AlbumDirection::Next) => (i + 1) % order.len(),
+            (Some(i), AlbumDirection::Previous) => (i + order.len() - 1) % order.len(),
+            (None, AlbumDirection::Next) => 0,
+            (None, AlbumDirection::Previous) => order.len().saturating_sub(1),
+        };
+        if order.is_empty() {
+            return false;
+        }
+        if by_album {
+            let group = |index| {
+                entries
+                    .get(&order[index])
+                    .map(|(_, entry)| self.group(&entry.track, ShuffleMode::Albums))
+            };
+            let old = position.and_then(group);
+            let step = |i| match direction {
+                AlbumDirection::Next => (i + 1) % order.len(),
+                AlbumDirection::Previous => (i + order.len() - 1) % order.len(),
+            };
+            // A track-permutation may have noncontiguous rows for one album.
+            // Its first (playlist-order) occurrence is the target.
+            for _ in 0..order.len() {
+                let candidate = group(next);
+                if candidate.is_some() && candidate != old {
+                    let tab = entries[&order[next]].0;
+                    let first = self.tabs[&tab]
+                        .data
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            candidate.as_ref().is_some_and(|album| {
+                                self.group(&entry.track, ShuffleMode::Albums) == *album
+                            })
+                        })
+                        .cloned();
+                    if let Some(entry) = first {
+                        self.from_queue = false;
+                        self.clear_queue_continuation();
+                        self.resume = None;
+                        self.play(entry, true);
+                        return true;
+                    }
+                }
+                next = step(next);
+            }
+            return false;
+        }
+        let Some((_, entry)) = entries.get(&order[next]) else {
+            return false;
+        };
+        let entry = (*entry).clone();
+        self.from_queue = false;
+        self.clear_queue_continuation();
+        self.resume = None;
+        self.play(entry, true);
+        true
     }
 
     fn first_in_play_order(&self, mut matches: impl FnMut(&Entry) -> bool) -> Option<EntryId> {
@@ -1649,6 +1816,25 @@ impl State {
                 }
             }
         }
+        if next.is_none()
+            && self.shuffle == ShuffleMode::Albums
+            && self.loop_mode == LoopMode::Playlist
+        {
+            let tail_album = current
+                .and_then(|id| self.entry(id))
+                .map(|(_, row)| self.group(&row.track, ShuffleMode::Albums));
+            self.order.clear();
+            self.refresh_order(current);
+            if let Some(first_other) = self.first_in_play_order(|entry| {
+                tail_album
+                    .as_ref()
+                    .is_none_or(|album| self.group(&entry.track, ShuffleMode::Albums) != *album)
+            }) {
+                if let Some(index) = self.order.iter().position(|id| *id == first_other) {
+                    self.order.rotate_left(index);
+                }
+            }
+        }
         next.or_else(|| {
             (self.loop_mode == LoopMode::Playlist)
                 .then(|| self.order.first().copied())
@@ -1672,8 +1858,28 @@ impl State {
         {
             self.note_playback();
         }
+        if self
+            .playhead
+            .length_frames
+            .is_some_and(|end| self.wrap_repeat_at(epoch, self.seek_generation(), end))
+        {
+            self.changed();
+            return;
+        }
         self.notify(Event::Ended { epoch });
-        self.advance(true);
+        if let Some(action) = self
+            .sleep_timer
+            .as_mut()
+            .and_then(SleepTimer::track_finished)
+        {
+            self.sleep_timer = None;
+            if action == SleepTimerAction::Pause {
+                self.advance(true);
+            }
+            self.sleep_now(action);
+        } else {
+            self.advance(true);
+        }
         self.changed();
     }
 
@@ -1756,6 +1962,11 @@ impl State {
     }
 
     fn advance(&mut self, natural_end: bool) {
+        self.restart_after_stop = false;
+        let prepared = self
+            .prepared_after_stop
+            .take()
+            .filter(|id| self.entry(*id).is_some());
         let stopped_at = self.stopped_at.take();
         let retry = self.terminal_retry.take();
         let current = self.playhead.entry.or(stopped_at).or(retry);
@@ -1774,7 +1985,9 @@ impl State {
                 self.original_queue_successor()
             }
         } else {
-            self.successor(current, natural_end)
+            prepared
+                .or_else(|| self.cursor_successor(current, natural_end))
+                .or_else(|| self.successor(current, natural_end))
         };
         let stop = natural_end
             && match self.stop_after {
@@ -1800,12 +2013,25 @@ impl State {
                         self.original_queue_successor()
                     }
                 } else {
-                    self.successor(current, false)
+                    self.cursor_successor(current, false)
+                        .or_else(|| self.successor(current, false))
                 }
             });
-            if let Some((tab, entry)) = next.and_then(|id| self.entry(id)) {
-                if let Some(value) = self.tabs.get_mut(&tab) {
-                    value.data.selected = Arc::from([entry.id]);
+            self.restart_after_stop =
+                self.stop_after == StopAfter::Track && !self.playback_controls.stop_after_advance;
+            if !self.restart_after_stop {
+                if let Some((tab, entry)) = next.and_then(|id| self.entry(id)) {
+                    if let Some(value) = self.tabs.get_mut(&tab) {
+                        value.data.selected = Arc::from([entry.id]);
+                    }
+                    if self.stop_after == StopAfter::Track {
+                        self.active = tab;
+                        self.prepared_after_stop = if queued.is_none() && !self.from_queue {
+                            next
+                        } else {
+                            None
+                        };
+                    }
                 }
             }
             // Keep the interrupted track and queue context. Play/Next must
@@ -1933,7 +2159,14 @@ impl State {
                     }
                 }
                 PlaybackStatus::Stopped => {
-                    if let Some(id) = self.terminal_retry.take() {
+                    if let Some((_, entry)) = self
+                        .restart_after_stop
+                        .then_some(self.stopped_at)
+                        .flatten()
+                        .and_then(|id| self.entry(id))
+                    {
+                        self.play(entry, true);
+                    } else if let Some(id) = self.terminal_retry.take() {
                         if let Some((_, entry)) = self.entry(id) {
                             self.play(entry, true);
                         }
@@ -1988,10 +2221,18 @@ impl State {
                 self.from_queue = false;
                 self.clear_queue_continuation();
                 self.stopped_at = None;
+                self.restart_after_stop = false;
+                self.prepared_after_stop = None;
                 self.resume = None;
                 self.stop();
             }
             Command::Next => self.advance(false),
+            Command::Prev if self.previous_restarts() => {
+                self.seek_to(self.playhead.epoch, 0)?;
+            }
+            Command::Prev if self.shuffle == ShuffleMode::Albums && !self.from_queue => {
+                return Ok(self.navigate_ordered(AlbumDirection::Previous, false));
+            }
             Command::Prev if self.shuffle == ShuffleMode::RandomTracks => {
                 // Unlike Next, legacy random Previous leaves the queued
                 // occurrences waiting. It makes a new draw, not a history jump.
@@ -2026,35 +2267,13 @@ impl State {
                 }
             }
             Command::Seek { epoch, target } => {
-                if self.playhead.epoch != epoch || !self.playhead.seekable {
-                    return Err(bad("playhead is stale or unseekable"));
-                }
                 let target = match target {
                     SeekTarget::AbsoluteFrames(frames) => frames,
                     SeekTarget::RelativeFrames(frames) => {
                         self.playhead.position_frames.saturating_add_signed(frames)
                     }
                 };
-                let target = self
-                    .playhead
-                    .length_frames
-                    .map_or(target, |limit| target.min(limit));
-                self.latest_seek = Some((self.seek_generation().wrapping_add(1), target));
-                self.playhead.position_frames = target;
-                // A seek/rebase cannot be mistaken for a new audible start.
-                self.follow_pending_from = None;
-                self.started_follow = None;
-                // Do not carry codec evidence through a seek until the
-                // playback owner confirms the decoder handling it.
-                self.playhead.source_codec = None;
-                self.playhead.source_file_kbps = None;
-                if self.history_from.is_some() {
-                    self.history_from = Some(target);
-                }
-                self.notify(Event::Seeked {
-                    epoch,
-                    position_frames: target,
-                });
+                self.seek_to(epoch, target)?;
             }
             Command::SetGain(gain) => {
                 if !self.playhead.volume_writable
@@ -2067,6 +2286,9 @@ impl State {
             }
             Command::SetLoop(mode) => self.loop_mode = mode,
             Command::SetShuffle(mode) => {
+                if self.shuffle == mode {
+                    return Ok(false);
+                }
                 self.shuffle = mode;
                 self.order.clear();
             }
@@ -2074,9 +2296,9 @@ impl State {
                 if matches!(mode, StopAfter::Entry(id) if self.entry(id).is_none()) {
                     return Err(bad("unknown stop-after entry"));
                 }
-                self.stop_after = mode;
+                return Ok(std::mem::replace(&mut self.stop_after, mode) != mode);
             }
-            Command::SetPlaybackFollowsCursor(_)
+            cmd @ (Command::SetPlaybackFollowsCursor(_)
             | Command::SetPreviousRestartThresholdMs(_)
             | Command::SetStopAfterAdvance(_)
             | Command::SetRepeatA { .. }
@@ -2088,12 +2310,7 @@ impl State {
             | Command::RemoveDeadItems { .. }
             | Command::RemoveDuplicates { .. }
             | Command::SetPlaylistLocked { .. }
-            | Command::AddEntriesToPlaylist { .. } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "This playback command is not available in this build.",
-                ));
-            }
+            | Command::AddEntriesToPlaylist { .. }) => return self.apply_release_command(cmd),
             Command::SortPlaylist { tab, sort } => {
                 self.sort_playlist(tab, &sort)?;
             }
@@ -2120,9 +2337,6 @@ impl State {
                     .get_mut(&tab)
                     .ok_or_else(|| bad("unknown playlist"))?;
                 value.select(entries);
-                if self.active != tab && self.playing.is_none() {
-                    self.order.clear();
-                }
                 self.active = tab;
                 self.note_view_intent();
             }
@@ -2370,9 +2584,7 @@ impl Player {
         let id = PlaylistId(state.id()?);
         state.tabs.insert(id, Tab::new(id, title.into()));
         state.active = id;
-        if state.playing.is_none() {
-            state.order.clear();
-        }
+        state.order_dirty = true;
         state.changed();
         Ok(id)
     }
@@ -2437,7 +2649,7 @@ impl Player {
         }
         state.undo.retain(|edit| !edit.before.contains_key(&id));
         state.redo.retain(|edit| !edit.before.contains_key(&id));
-        state.order.clear();
+        state.order_dirty = true;
         state.changed();
         Ok(())
     }
@@ -2581,9 +2793,7 @@ impl Player {
         });
         state.tabs.insert(id, tab);
         state.active = id;
-        if state.playing.is_none() {
-            state.order.clear();
-        }
+        state.order_dirty = true;
         state.changed();
         Ok(id)
     }
@@ -2655,7 +2865,7 @@ impl Player {
 
     pub fn set_all_tabs(&self, enabled: bool) {
         let mut state = self.lock();
-        if state.closed {
+        if state.closed || state.all_tabs == enabled {
             return;
         }
         state.all_tabs = enabled;
@@ -3702,6 +3912,7 @@ impl Player {
             .playhead
             .length_frames
             .map_or(frames, |total| frames.min(total));
+        let previous = state.playhead.position_frames;
         state.playhead.position_frames = position;
         if progressed {
             state.note_playback_follow_progress(frames, position);
@@ -3714,6 +3925,17 @@ impl Player {
             } else if position == frames && position > from {
                 state.note_playback();
             }
+        }
+        // Off-RT fallback for transports without an exact submitted boundary.
+        if progressed
+            && state
+                .playback_controls
+                .repeat_ab
+                .and_then(|range| range.b)
+                .is_some_and(|b| previous < b && position >= b)
+        {
+            let generation = state.seek_generation();
+            state.wrap_repeat_at(epoch, generation, position);
         }
         state.changed();
         true
@@ -6070,6 +6292,7 @@ mod tests {
     #[test]
     fn stop_after_command_overrides_repeat_only_at_the_armed_boundary() {
         let (player, tab, ids) = loaded();
+        player.apply(Command::SetStopAfterAdvance(true)).unwrap();
         let control: &dyn Control = &player;
         control
             .try_command(Command::SetLoop(LoopMode::Track))
@@ -6127,6 +6350,7 @@ mod tests {
     fn stop_after_moves_selection_and_preserves_the_queue_return() {
         for stale_queue_tail in [false, true] {
             let player = Player::new();
+            player.apply(Command::SetStopAfterAdvance(true)).unwrap();
             let songs = player.snapshot().active.unwrap();
             let ids = insert_named(&player, songs, &["A", "B", "C", "D", "E"]);
             let requests = player.create_tab("Requests").unwrap();
@@ -6177,6 +6401,7 @@ mod tests {
     fn stop_after_track_can_rearm_but_a_specific_entry_is_always_one_shot() {
         for (track_once, single_entry) in [(true, false), (false, false), (false, true)] {
             let (player, _, ids) = loaded();
+            player.apply(Command::SetStopAfterAdvance(true)).unwrap();
             let policy = StopAfterPolicy {
                 track_once,
                 ..Default::default()
