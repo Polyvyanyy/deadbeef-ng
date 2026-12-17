@@ -210,7 +210,15 @@ impl Reconciler {
             };
             if library
                 .with_current_index(&index, || {
-                    player.refresh_smart_tab(&current.token, result.revision, &result.tracks)
+                    if current.definition.query().autoplaylist().is_some() {
+                        player.refresh_autoplaylist_tab(
+                            &current.token,
+                            result.revision,
+                            &result.tracks,
+                        )
+                    } else {
+                        player.refresh_smart_tab(&current.token, result.revision, &result.tracks)
+                    }
                 })
                 .is_ok()
             {
