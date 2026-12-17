@@ -469,7 +469,7 @@ mod tests {
             logical_px_per_char: 8.0,
         };
         let moved = SurfacePoint::new(1, 477.0).unwrap();
-        let local_delta = moved.x - 420.0 - first.x;
+        let local_delta = moved.x - 480.0 - first.x;
         assert_eq!(reverse.target(local_delta), Some(MIN_WIDTH_CHARS));
         assert_eq!(reverse.target(first.delta_to(&moved).unwrap()), Some(57));
         // RTL uses the same coordinates with reversed direction.
