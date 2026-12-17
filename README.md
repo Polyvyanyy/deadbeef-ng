@@ -4,7 +4,7 @@ A Linux audio player in Rust, with built-in modules and a GTK4 front end. This w
 
 ## Development
 
-The workspace uses Rust 1.82 and edition 2021. Native desktop builds require GTK4, PipeWire and ALSA development files. FFmpeg support is opt-in. Run Fedora verification inside `fedora45`:
+The workspace uses Rust 1.82 and edition 2021. Native desktop builds require GTK4, PipeWire, ALSA, Opus and WavPack development files. The default build can use system FFmpeg and ffprobe when installed; no FFmpeg library is linked. Tracker and chiptune playback can opt in to the `retro-codecs` Cargo feature. Run Fedora verification inside `fedora45`:
 
 ```sh
 distrobox enter fedora45
@@ -13,6 +13,8 @@ cargo test --offline --locked --workspace
 cargo clippy --offline --locked --workspace --all-targets -- -D clippy::incompatible_msrv
 python3 scripts/check-msrv.py --offline
 ```
+
+[Release status](docs/release-status.md) tracks what has been verified and what remains open.
 
 [Testing and packaging](docs/testing-and-packaging.md) describes the audio references, desktop smoke test, and local RPM and Arch recipes.
 
