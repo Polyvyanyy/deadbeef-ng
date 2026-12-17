@@ -150,7 +150,12 @@ fn item_key(tag_type: TagType, key: &str) -> ItemKey {
         "artistsort" | "sort_artist" => ItemKey::TrackArtistSortOrder,
         "albumsort" | "sort_album" => ItemKey::AlbumTitleSortOrder,
         "albumartistsort" | "sort_album_artist" => ItemKey::AlbumArtistSortOrder,
-        "encoder" | "tenc" => ItemKey::EncodedBy,
+        "encoder" | "tenc" => match tag_type {
+            TagType::VorbisComments | TagType::Mp4Ilst | TagType::RiffInfo => {
+                ItemKey::EncoderSoftware
+            }
+            _ => ItemKey::EncodedBy,
+        },
         "rating" | "rate" | "popm" => ItemKey::Popularimeter,
         _ => {
             let mut result = ItemKey::from_key(TagType::VorbisComments, &key.to_uppercase());
