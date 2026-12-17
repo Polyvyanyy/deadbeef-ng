@@ -542,6 +542,7 @@ name = "ddb-cli"
 version = "0.1.1"
 dependencies = [
  "ddb-dsp",
+ "ddb-plugin-api",
  "nix 0.29.0",
  "serde",
  "serde_json",
