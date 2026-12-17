@@ -29,7 +29,7 @@ impl Width {
     fn apply(self, label: &gtk::Label) {
         let _notify = label.freeze_notify();
         label.set_width_chars(self.chars);
-        label.set_max_width_chars(self.chars);
+        label.set_max_width_chars(if self.expand { -1 } else { self.chars });
         label.set_hexpand(self.expand);
     }
 

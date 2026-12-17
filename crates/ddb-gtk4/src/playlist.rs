@@ -143,11 +143,10 @@ impl PlaylistSettings {
             grouped: false,
             ..Self::default()
         };
-        // Keep the classic five columns together instead of expanding Title
-        // across the window. Leave enough width for the full Duration header.
+        // Retain the classic minimum widths, but let Title use the
+        // available space until the user manually fixes its width.
         for (column, width) in settings.columns.iter_mut().zip([5, 17, 6, 17, 10]) {
             column.width_chars = Some(width);
-            column.expand = false;
         }
         settings
     }
@@ -1026,6 +1025,7 @@ fn column_chars(column: &Column) -> i32 {
 
 fn column_label(column: &Column) -> gtk::Label {
     let chars = column_chars(column);
+    let expand = column.expand && !column.lock_width;
     gtk::Label::builder()
         .xalign(match column.alignment() {
             Alignment::Left => 0.0,
@@ -1034,8 +1034,8 @@ fn column_label(column: &Column) -> gtk::Label {
         })
         .ellipsize(pango::EllipsizeMode::End)
         .width_chars(chars)
-        .max_width_chars(chars)
-        .hexpand(column.expand)
+        .max_width_chars(if expand { -1 } else { chars })
+        .hexpand(expand)
         .build()
 }
 
@@ -1043,7 +1043,7 @@ fn playback_cell(column: &Column) -> gtk::Box {
     let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     // The active child fills this cell, but must not make the column itself
     // expand when its header and other rows keep the configured width.
-    cell.set_hexpand(column.expand);
+    cell.set_hexpand(column.expand && !column.lock_width);
     cell.add_css_class("ddb-playback-cell");
     let icon = gtk::Image::builder()
         .pixel_size(16)
@@ -1670,7 +1670,13 @@ fn row_context(
         let can_convert = window
             .as_ref()
             .is_some_and(|window| window.lookup_action("convert-marked").is_some());
-        if cells.last_child().is_some_and(|w| w.is::<gtk::Popover>()) {
+        let Some(list) = cells
+            .ancestor(gtk::ListView::static_type())
+            .and_downcast::<gtk::ListView>()
+        else {
+            return;
+        };
+        if row_context_popup::is_open(&list) {
             return;
         }
         let target = item.item().and_downcast::<glib::BoxedAnyObject>();
@@ -1962,12 +1968,23 @@ fn row_context(
             }
             actions.append_rows(&menu, &popup, &entry);
         }
-        popup.set_parent(&cells);
-        row_context_popup::place(&popup, &menu, &cells);
-        popup.connect_closed(|popup| {
+        row_context_popup::place(&popup, &menu, &cells, &list);
+        // A list-owned popover does not disappear automatically when its
+        // original virtual row is recycled. Close it on that exact change.
+        let popup_ref = popup.downgrade();
+        let row_changed = Cell::new(Some(item.connect_item_notify(move |_| {
+            if let Some(popup) = popup_ref.upgrade() {
+                popup.popdown();
+            }
+        })));
+        let original_row = item.downgrade();
+        popup.connect_closed(move |popup| {
+            if let (Some(row), Some(handler)) = (original_row.upgrade(), row_changed.take()) {
+                row.disconnect(handler);
+            }
             let popup = popup.downgrade();
             glib::idle_add_local_once(move || {
-                if let Some(popup) = popup.upgrade() {
+                if let Some(popup) = popup.upgrade().filter(|popup| popup.parent().is_some()) {
                     popup.unparent();
                 }
             });
@@ -2159,9 +2176,6 @@ fn make_columns(
             palette_for_unbind.borrow_mut().remove(&key);
             if let Some(cells) = stack.child_by_name("track").and_downcast::<gtk::Box>() {
                 BoundRows::paint(&cells, None, None);
-                if let Some(popup) = cells.last_child().and_downcast::<gtk::Popover>() {
-                    popup.popdown();
-                }
             }
         }
     });
