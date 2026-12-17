@@ -1,6 +1,6 @@
 //! Background seekbar peaks for one exact, seekable local PCM occurrence.
 use super::GtkFiles;
-use ddb_core::{CueSourceStamp, Player};
+use ddb_core::{Control, CueSourceStamp, Player};
 use ddb_dsp::{analyze_waveform, analyze_waveform_cached, WaveformCacheSource, WaveformOptions};
 use ddb_gtk4::files::{FileJob, TrackActionTarget, WaveformSeekOverview, WaveformSeekPeak};
 use ddb_plugin_api::{Encoding, Track, TrackRange};
