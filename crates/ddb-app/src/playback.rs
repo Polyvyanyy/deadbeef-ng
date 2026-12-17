@@ -797,11 +797,15 @@ impl Observation {
             if wire != Some(dsp.wire) || dsp.wire.is_passthrough() {
                 return None;
             }
-            let stages = |reported: ddb_audio::PcmStages| SignalDspStages {
+            let (prepared, submitted) = audio.pcm_extended_signal().unwrap_or_default();
+            let stages = |reported: ddb_audio::PcmStages, extra: ddb_audio::PcmExtendedSignal| SignalDspStages {
                 parametric_eq: reported.parametric_eq,
                 bs2b: reported.bs2b,
                 fir_convolver: reported.fir_convolver,
                 pitch_tempo: reported.pitch_tempo,
+                limiter: extra.limiter,
+                channel_matrix: extra.channel_matrix,
+                crossfade: extra.crossfade,
                 resampler: reported.resampler,
                 dither: match reported.dither {
                     Some(ddb_audio::DitherMode::Tpdf) => Some(SignalDither::Tpdf),
@@ -828,8 +832,8 @@ impl Observation {
                 })
             });
             Some(SignalDsp {
-                prepared: stages(dsp.prepared),
-                submitted: stages(dsp.submitted),
+                prepared: stages(dsp.prepared, prepared),
+                submitted: stages(dsp.submitted, submitted),
                 rack,
                 replaygain: match dsp.replaygain {
                     ddb_audio::ReplayGainEvidence::NotObserved => SignalReplayGain::NotObserved,
@@ -1975,6 +1979,28 @@ fn drive(
                     }
                 }
 
+                #[cfg(feature = "gtk4")]
+                if let (Some(control), Some(entry)) = (&replaygain_control, head.entry) {
+                    if cross_tail.is_none() && overlap.is_none() {
+                        let protection = if audio
+                            .pcm_extended_signal()
+                            .is_some_and(|(prepared, _)| prepared.limiter)
+                        {
+                            ddb_audio::ReplayGainProtection::Limiter
+                        } else {
+                            ddb_audio::ReplayGainProtection::Peak
+                        };
+                        if let Some(applied) = control.apply_live(
+                            &mut audio,
+                            entry,
+                            &track.tags,
+                            snapshot.shuffle,
+                            protection,
+                        )? {
+                            replaygain = applied;
+                        }
+                    }
+                }
                 let heard_wraps_before = audio.repeat_ab_wrap_count();
                 let current = audio.poll_with_pcm_boundaries(
                     |_, candidate| cross_tail.as_ref().is_some_and(|tail| tail.allows(player, candidate)),
@@ -2525,8 +2551,10 @@ fn drive(
         if let Some(routes) = &route_worker {
             if !route_cycle_clean {
                 routes.reject_pending("The preceding audio operation failed; stop playback and apply the output again.");
-            } else if paused
-                || cross_tail.is_some()
+            } else if cross_tail.is_some()
+                || overlap.is_some()
+                || repeat_pcm.is_some()
+                || repeat_prefetch.is_some()
                 || consumed_cross_tail.is_some()
                 || recover_cross_seek.is_some()
                 || requested_resume.is_some()
@@ -2539,6 +2567,7 @@ fn drive(
                     player,
                     route::Running {
                         audio: &mut audio,
+                        source_metadata: bookmark_input.as_ref().map(|(metadata, _)| metadata),
                         signal: &mut signal,
                         profile: &mut profile,
                         replaygain: &mut replaygain,

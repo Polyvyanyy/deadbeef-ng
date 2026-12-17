@@ -76,6 +76,9 @@ fn stage_names(stages: SignalDspStages) -> Vec<&'static str> {
         (stages.bs2b, "BS2B crossfeed"),
         (stages.fir_convolver, "FIR convolver"),
         (stages.pitch_tempo, "Pitch/tempo"),
+        (stages.limiter, "Limiter"),
+        (stages.channel_matrix, "Channel matrix / mono"),
+        (stages.crossfade, "Crossfade"),
         (stages.resampler, "Player resampler"),
     ]
     .into_iter()
@@ -103,6 +106,9 @@ fn dsp_text(mut dsp: SignalDsp, wire: WireFormat) -> String {
         bs2b: dsp.prepared.bs2b && !dsp.submitted.bs2b,
         fir_convolver: dsp.prepared.fir_convolver && !dsp.submitted.fir_convolver,
         pitch_tempo: dsp.prepared.pitch_tempo && !dsp.submitted.pitch_tempo,
+        limiter: dsp.prepared.limiter && !dsp.submitted.limiter,
+        channel_matrix: dsp.prepared.channel_matrix && !dsp.submitted.channel_matrix,
+        crossfade: dsp.prepared.crossfade && !dsp.submitted.crossfade,
         resampler: dsp.prepared.resampler && !dsp.submitted.resampler,
         dither: dsp
             .prepared

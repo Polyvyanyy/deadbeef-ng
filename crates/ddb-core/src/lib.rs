@@ -319,6 +319,9 @@ pub struct SignalDspStages {
     pub bs2b: bool,
     pub fir_convolver: bool,
     pub pitch_tempo: bool,
+    pub limiter: bool,
+    pub channel_matrix: bool,
+    pub crossfade: bool,
     pub resampler: bool,
     pub dither: Option<SignalDither>,
 }
@@ -333,6 +336,9 @@ impl SignalDspStages {
             && (!self.bs2b || prepared.bs2b)
             && (!self.fir_convolver || prepared.fir_convolver)
             && (!self.pitch_tempo || prepared.pitch_tempo)
+            && (!self.limiter || prepared.limiter)
+            && (!self.channel_matrix || prepared.channel_matrix)
+            && (!self.crossfade || prepared.crossfade)
             && (!self.resampler || prepared.resampler)
             && (self.dither.is_none() || self.dither == prepared.dither)
     }
@@ -404,6 +410,9 @@ impl SignalDsp {
             && matches(rack.prepared, self.prepared)
             && matches(rack.submitted, self.submitted)
             && (!self.submitted.pitch_tempo || self.prepared.pitch_tempo)
+            && (!self.submitted.limiter || self.prepared.limiter)
+            && (!self.submitted.channel_matrix || self.prepared.channel_matrix)
+            && (!self.submitted.crossfade || self.prepared.crossfade)
             && (!self.submitted.resampler || self.prepared.resampler)
             && (self.submitted.dither.is_none() || self.submitted.dither == self.prepared.dither)
     }

@@ -817,7 +817,7 @@ fn handle(
         }
         Request::Volume(Volume::Read) => {
             let percent = Volume::display_percent(head.linear_gain).round();
-            let db = ddb_dsp::linear_to_db(head.linear_gain);
+            let db = Volume::display_db(head.linear_gain);
             return Ok(format!("{percent:.0}% ({db:.2} dB)"));
         }
         Request::Volume(value) => {

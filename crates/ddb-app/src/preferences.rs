@@ -1993,7 +1993,13 @@ mod gtk_settings {
         pub(crate) fn output_status(&self, player: &Player) -> io::Result<OutputApplyStatus> {
             if let Some(handoff) = &self.output_handoff {
                 let head = player.snapshot().playhead;
-                handoff.status(head.status == PlaybackStatus::Stopped && head.entry.is_none())
+                let stopped = head.status == PlaybackStatus::Stopped && head.entry.is_none();
+                let candidate = head.seekable
+                    && head.source_format.is_some_and(|format| {
+                        format.encoding != ddb_plugin_api::Encoding::DsdMsb
+                    })
+                    && player.capture_live_route_intent().is_some();
+                handoff.status(stopped || candidate)
             } else {
                 Ok(OutputApplyStatus {
                     current_backend: model(Some(self.current)),
