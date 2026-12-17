@@ -14,9 +14,7 @@ pub(crate) fn average_file_kbps(bytes: u64, frames: u64, rate: u32) -> Option<u3
 
 #[cfg(feature = "gtk4")]
 pub(crate) fn technical_fields(uri: &str, stream: Option<u32>) -> Vec<(String, String)> {
-    if stream.is_some_and(|id| id != 0) {
-        return Vec::new();
-    }
+    let default_stream = stream.is_none_or(|id| id == 0);
     let Ok((mut source, metadata)) = ddb_vfs::open_local_with_metadata(uri) else {
         return Vec::new();
     };
@@ -30,7 +28,11 @@ pub(crate) fn technical_fields(uri: &str, stream: Option<u32>) -> Vec<(String, S
             ("Source file size".into(), format!("{size} bytes")),
         ]
     };
-    match ddb_decoders::inspect_native_flac_source(source.as_mut()) {
+    match if default_stream {
+        ddb_decoders::inspect_native_flac_source(source.as_mut())
+    } else {
+        Ok(None)
+    } {
         Ok(Some(info)) => {
             if let ddb_plugin_api::Encoding::S32 { valid_bits } = info.format.encoding {
                 let mut fields = rows("FLAC", info.format, valid_bits);
@@ -48,7 +50,11 @@ pub(crate) fn technical_fields(uri: &str, stream: Option<u32>) -> Vec<(String, S
         Ok(None) => {}
     }
     #[cfg(feature = "dsd")]
-    if let Ok(Some(info)) = ddb_dsd::inspect_dsf_source(source.as_mut()) {
+    if let Ok(Some(info)) = if default_stream {
+        ddb_dsd::inspect_dsf_source(source.as_mut())
+    } else {
+        Ok(None)
+    } {
         use ddb_plugin_api::BitOrder;
         let mut fields = rows("DSF (DSD)", info.format, info.bits_per_sample());
         let order = match info.storage_bit_order {
@@ -62,12 +68,68 @@ pub(crate) fn technical_fields(uri: &str, stream: Option<u32>) -> Vec<(String, S
         ));
         return fields;
     }
-    if let Ok(Some(kbps)) = ddb_decoders::mp3_header_bitrate(source.as_mut()) {
-        return vec![
-            ("Source format".into(), "MP3".into()),
-            ("Nominal MPEG bitrate".into(), format!("{kbps} kb/s")),
-            ("Source file size".into(), format!("{size} bytes")),
-        ];
+    if let Ok(Some(info)) = ddb_decoders::inspect_pcm_headers(source.as_mut(), stream) {
+        if let Some(codec) = info.source_codec {
+            let mut fields = vec![
+                ("Source format".into(), codec.label().into()),
+                (
+                    "Source sample rate".into(),
+                    format!("{} Hz", info.format.rate),
+                ),
+                ("Source channels".into(), info.format.channels.to_string()),
+                ("Source file size".into(), format!("{size} bytes")),
+            ];
+            if let Some(bits) = info.source_bits {
+                fields.push(("Source precision".into(), format!("{bits}-bit")));
+            }
+            if let Some(rate) = info.bitrate {
+                let label = if codec == ddb_plugin_api::SourceCodec::Mp3 {
+                    "MPEG bitrate"
+                } else {
+                    "Average whole-file bitrate"
+                };
+                fields.push((label.into(), format!("{} kb/s", rate.div_ceil(1000))));
+            }
+            return fields;
+        }
+    }
+    if default_stream {
+        if let Ok(Some(kbps)) = ddb_decoders::mp3_header_bitrate(source.as_mut()) {
+            return vec![
+                ("Source format".into(), "MP3".into()),
+                ("Nominal MPEG bitrate".into(), format!("{kbps} kb/s")),
+                ("Source file size".into(), format!("{size} bytes")),
+            ];
+        }
+    }
+    #[cfg(feature = "ffmpeg-extra")]
+    if let Some(path) = source.local_path().filter(|_| default_stream) {
+        if ddb_decoders::ffmpeg_extra::available() {
+            if let Ok(streams) = ddb_decoders::ffmpeg_extra::audio_streams(path) {
+                if let Some(info) = streams.first() {
+                    if let Some(codec) = info.source_codec {
+                        let mut fields = vec![
+                            ("Source format".into(), codec.label().into()),
+                            (
+                                "Source sample rate".into(),
+                                format!("{} Hz", info.format.rate),
+                            ),
+                            ("Source channels".into(), info.format.channels.to_string()),
+                        ];
+                        if let ddb_plugin_api::Encoding::S32 { valid_bits } = info.format.encoding {
+                            fields.push(("Source precision".into(), format!("{valid_bits}-bit")));
+                        }
+                        if let Some(rate) = info.bitrate {
+                            fields.push((
+                                "Stream bitrate".into(),
+                                format!("{} kb/s", rate.div_ceil(1000)),
+                            ));
+                        }
+                        return fields;
+                    }
+                }
+            }
+        }
     }
     Vec::new()
 }

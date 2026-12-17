@@ -237,7 +237,7 @@ fn validate_tags(packet: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn packet_frames(packet: &[u8]) -> io::Result<u64> {
+pub(super) fn packet_frames(packet: &[u8]) -> io::Result<u64> {
     let toc = *packet
         .first()
         .ok_or_else(|| bad("empty Opus audio packet"))?;

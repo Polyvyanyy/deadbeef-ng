@@ -1392,7 +1392,7 @@ fn flac_source_codec_reports_selected_audio_not_a_filename_or_another_track() {
             .open_with_source_codec(memory_media(fs::read(path).unwrap()), stream)
             .unwrap()
     };
-    assert_eq!(open(&misleading_flac, None).source_codec, None);
+    assert_eq!(open(&misleading_flac, None).source_codec, Some(PcmSourceCodec::Wav));
     assert_eq!(open(&container, None).source_codec, None);
     assert_eq!(open(&container, Some(1)).source_codec, None);
     for (path, stream) in [(&misleading_wav, None), (&container, Some(2))] {
@@ -1500,7 +1500,7 @@ fn tta_source_identity_uses_the_open_decoder_not_the_filename() {
 
     let (media, _) = source(&misleading_tta);
     let wav = PcmFactory.open_with_source_codec(media, None).unwrap();
-    assert_eq!(wav.source_codec, None);
+    assert_eq!(wav.source_codec, Some(PcmSourceCodec::Wav));
 
     let (media, stats) = source(&misleading_wav);
     let identified = PcmFactory.open_with_source_codec(media, None).unwrap();

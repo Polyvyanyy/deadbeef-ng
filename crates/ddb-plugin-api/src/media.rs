@@ -13,6 +13,11 @@ pub trait Media: Read + Seek + Send + Sync {
     fn local_path(&self) -> Option<&Path> {
         None
     }
+    /// Optional related WavPack correction in the input's validated VFS
+    /// scope. Never look up arbitrary paths or cross archive/origin bounds.
+    fn wavpack_correction(&self) -> io::Result<Option<Box<dyn Media>>> {
+        Ok(None)
+    }
 }
 
 pub trait VfsProvider: Send + Sync {

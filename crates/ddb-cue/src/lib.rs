@@ -59,6 +59,9 @@ impl CueCharset {
     pub const AUTO: Self = Self(None);
 
     pub fn named(label: &str) -> io::Result<Self> {
+        if latin1(label) {
+            return Ok(Self(Some("iso-8859-1")));
+        }
         Encoding::for_label_no_replacement(label.as_bytes())
             .map(|codec| Self(Some(codec.name())))
             .ok_or_else(|| invalid("unknown or unsupported CUE encoding"))
@@ -70,11 +73,49 @@ impl CueCharset {
     }
 }
 
-fn decode(bytes: &[u8], encoding: Option<&str>) -> io::Result<(String, &'static Encoding, usize)> {
+fn latin1(label: &str) -> bool {
+    ["latin1", "latin-1", "iso-8859-1", "iso_8859-1", "l1"]
+        .iter()
+        .any(|name| label.trim().eq_ignore_ascii_case(name))
+}
+
+#[derive(Clone, Copy)]
+enum DecodedCodec {
+    UnicodeOrLegacy(&'static Encoding),
+    Latin1,
+}
+impl DecodedCodec {
+    fn encode(self, text: &str) -> io::Result<Vec<u8>> {
+        match self {
+            Self::UnicodeOrLegacy(codec) => encode_text(text, codec),
+            Self::Latin1 => text
+                .chars()
+                .map(|c| {
+                    u8::try_from(u32::from(c)).map_err(|_| {
+                        invalid("ReplayGain edit cannot preserve Latin-1 CUE encoding")
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+fn decode(bytes: &[u8], encoding: Option<&str>) -> io::Result<(String, DecodedCodec, usize)> {
     if bytes.len() > MAX_SHEET_BYTES {
         return Err(invalid("CUE sheet exceeds size limit"));
     }
     let bom = Encoding::for_bom(bytes);
+    if encoding.is_some_and(latin1) {
+        if bom.is_some() {
+            return Err(invalid(
+                "selected CUE encoding conflicts with the byte-order mark",
+            ));
+        }
+        return Ok((
+            bytes.iter().copied().map(char::from).collect(),
+            DecodedCodec::Latin1,
+            0,
+        ));
+    }
     let encoding = if let Some(label) = encoding {
         let selected = Encoding::for_label_no_replacement(label.as_bytes())
             .ok_or_else(|| invalid("unknown or unsupported CUE encoding"))?;
@@ -100,7 +141,11 @@ fn decode(bytes: &[u8], encoding: Option<&str>) -> io::Result<(String, &'static 
     if errors {
         return Err(invalid(format!("cannot decode CUE as {}", encoding.name())));
     }
-    Ok((value.into_owned(), encoding, strip))
+    Ok((
+        value.into_owned(),
+        DecodedCodec::UnicodeOrLegacy(encoding),
+        strip,
+    ))
 }
 
 fn word(line: &str) -> (&str, &str) {
@@ -572,13 +617,13 @@ pub fn plan_replaygain(
     if album.is_none() && tracks.is_empty() {
         return Ok(original.to_vec());
     }
-    if encode_text(&decoded, codec)? != original[bom..] {
+    if codec.encode(&decoded)? != original[bom..] {
         return Err(invalid(
             "ReplayGain edit cannot preserve the original CUE bytes",
         ));
     }
     let result = gains_text(&decoded, &sheet, album, tracks)?;
-    let encoded = encode_text(&result, codec)?;
+    let encoded = codec.encode(&result)?;
     if bom + encoded.len() > MAX_SHEET_BYTES {
         return Err(invalid("edited CUE exceeds size limit"));
     }
@@ -744,6 +789,24 @@ mod tests {
             ["-2.15 dB"]
         );
         assert!(saved.windows(2).any(|b| b == b"\r\n"));
+    }
+
+    #[test]
+    fn explicit_latin1_cue_preserves_its_original_bytes() -> io::Result<()> {
+        let cue = b"FILE \"aud\xedo.flac\" WAVE\nTRACK 01 AUDIO\n REM END original \x80\n INDEX 01 00:00:00\n";
+        let charset = CueCharset::named("Latin1")?;
+        assert_eq!(charset.label(), Some("iso-8859-1"));
+        let changes = BTreeMap::from([(
+            1,
+            Gain {
+                db: -1.0,
+                peak: 0.9,
+            },
+        )]);
+        let updated = plan_replaygain(cue, charset, None, &changes)?;
+        assert!(updated.windows(10).any(|line| line == b"original \x80"));
+        assert!(updated.windows(10).any(|line| line == b"aud\xedo.flac"));
+        Ok(())
     }
 
     #[test]

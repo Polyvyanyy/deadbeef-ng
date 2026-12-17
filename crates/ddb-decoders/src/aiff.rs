@@ -22,6 +22,10 @@ pub(crate) struct Parts {
     frames: u64,
 }
 
+impl Parts {
+    pub(super) fn header(&self) -> (Format, u64) { (self.format, self.frames) }
+}
+
 pub(crate) fn inspect_au(r: &mut dyn Media) -> io::Result<Option<Parts>> {
     if !r.is_seekable() {
         return Ok(None);

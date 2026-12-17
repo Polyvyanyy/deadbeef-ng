@@ -1,10 +1,64 @@
 use crate::{err, PcmSourceCodec};
-use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format};
-use ddb_system_codecs::wavpack::WavPack;
-use std::{
-    io::{self, ErrorKind},
-    path::Path,
-};
+use ddb_plugin_api::{AudioMut, Decoder, Encoding, Format, Media};
+use ddb_system_codecs::wavpack::{Input, WavPack};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+
+// Retain the exact bytes examined when the VFS has no byte-seek support.
+struct Prefix {
+    source: Box<dyn Media>,
+    bytes: Vec<u8>,
+    next: usize,
+}
+impl Read for Prefix {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.next == self.bytes.len() { return self.source.read(out); }
+        let n = out.len().min(self.bytes.len() - self.next);
+        out[..n].copy_from_slice(&self.bytes[self.next..self.next+n]);
+        self.next += n;
+        Ok(n)
+    }
+}
+impl Seek for Prefix {
+    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+        Err(err(ErrorKind::Unsupported, "media source is not byte-seekable"))
+    }
+}
+impl Media for Prefix {
+    fn is_seekable(&self) -> bool { false }
+    fn byte_len(&self) -> Option<u64> { self.source.byte_len() }
+}
+
+pub(super) fn sniff(mut source: Box<dyn Media>) -> io::Result<(Box<dyn Media>, Option<bool>)> {
+    let seekable = source.is_seekable();
+    let mut bytes = [0; 28];
+    let mut count = 0;
+    while count < 4 || (count >= 4 && count < bytes.len() && bytes.starts_with(b"wvpk")) {
+        let end = if count < 4 { 4 } else { bytes.len() };
+        match source.read(&mut bytes[count..end]) {
+            Ok(0) => break,
+            Ok(got) => count += got,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let mut hybrid = None;
+    if bytes.starts_with(b"wvpk") && count == bytes.len() {
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        if flags & 0x8000_0000 != 0 {
+            return Err(err(ErrorKind::Unsupported, "WavPack DSD needs the native DSD decoder"));
+        }
+        hybrid = Some(flags & 8 != 0);
+    }
+    if seekable { source.seek(SeekFrom::Start(0))?; }
+    else { source = Box::new(Prefix { source, bytes: bytes[..count].to_vec(), next: 0 }); }
+    Ok((source, hybrid))
+}
+
+fn input(media: Box<dyn Media>) -> Box<Input> {
+    let seekable = media.is_seekable();
+    let len = media.byte_len();
+    Box::new(Input::new(Box::new(media), seekable, len))
+}
 
 pub(crate) struct WavPackPcm {
     decoder: WavPack,
@@ -14,8 +68,9 @@ pub(crate) struct WavPackPcm {
     scratch: Vec<i32>,
 }
 impl WavPackPcm {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let decoder = WavPack::open(path)?;
+    pub fn open(source: Box<dyn Media>, hybrid: bool) -> io::Result<Self> {
+        let correction = if hybrid { source.wavpack_correction().ok().flatten() } else { None };
+        let decoder = WavPack::open(input(source), correction.map(input))?;
         let info = decoder.info;
         let codec = match (info.hybrid, info.lossless) {
             (true, true) => PcmSourceCodec::WavPackHybridLossless,
@@ -56,6 +111,10 @@ impl Decoder for WavPackPcm {
         self.decoder.info.frames
     }
     fn seek(&mut self, absolute: u64) -> io::Result<()> {
+        if absolute == self.pos { return Ok(()); }
+        if !self.decoder.is_seekable() {
+            return Err(err(ErrorKind::Unsupported, "WavPack input does not support seeking"));
+        }
         if self.total_frames() != Some(absolute) {
             self.decoder.seek(absolute)?;
         }
