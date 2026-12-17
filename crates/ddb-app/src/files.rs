@@ -243,6 +243,20 @@ impl GtkFiles {
         self
     }
 
+    fn decoder_preferences(&self) -> io::Result<ddb_gtk4::files::DecoderPreferences> {
+        let soundfont = self
+            .preferences
+            .as_ref()
+            .map(crate::preferences::Settings::decoder_soundfont)
+            .transpose()?
+            .flatten();
+        Ok(ddb_gtk4::files::DecoderPreferences {
+            soundfont,
+            ffmpeg: crate::plugin_inventory::ffmpeg_status(),
+            retro_codecs: cfg!(all(target_os = "linux", feature = "retro-codecs")),
+        })
+    }
+
     pub fn with_startup_output(mut self, output: ddb_cli::Output) -> Self {
         self.startup_output = Some(output);
         self
@@ -380,18 +394,18 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
             }
             match request {
                 FileRequest::Release(ddb_gtk4::files::ReleaseRequest::DecodersLoad) => {
-                    let soundfont = self
+                    return Ok(FileReply::Release(ddb_gtk4::files::ReleaseReply::Decoders(
+                        self.decoder_preferences()?,
+                    )));
+                }
+                FileRequest::Release(ddb_gtk4::files::ReleaseRequest::SoundFontSave(path)) => {
+                    let prefs = self
                         .preferences
                         .as_ref()
-                        .map(crate::preferences::Settings::decoder_soundfont)
-                        .transpose()?
-                        .flatten();
+                        .ok_or_else(|| io::Error::other("No preferences profile is available."))?;
+                    prefs.save_decoder_soundfont(path)?;
                     return Ok(FileReply::Release(ddb_gtk4::files::ReleaseReply::Decoders(
-                        ddb_gtk4::files::DecoderPreferences {
-                            soundfont,
-                            ffmpeg: crate::plugin_inventory::ffmpeg_status(),
-                            retro_codecs: cfg!(all(target_os = "linux", feature = "retro-codecs")),
-                        },
+                        self.decoder_preferences()?,
                     )));
                 }
                 FileRequest::Release(_) => {

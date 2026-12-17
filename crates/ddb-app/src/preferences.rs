@@ -2311,6 +2311,35 @@ mod gtk_settings {
             prefs.save(&self.path)
         }
 
+        pub(crate) fn save_decoder_soundfont(&self, path: Option<PathBuf>) -> io::Result<()> {
+            use std::io::Read as _;
+
+            let path = path
+                .map(|path| -> io::Result<String> {
+                    if !path.is_absolute() {
+                        return Err(error("Choose a local SoundFont file."));
+                    }
+                    let path = path.canonicalize()?;
+                    let metadata = path.metadata()?;
+                    // Limit the user's selected file before handing it to a decoder.
+                    if !metadata.is_file() || !(12..=512 * 1024 * 1024).contains(&metadata.len()) {
+                        return Err(error("Choose a regular SoundFont no larger than 512 MiB."));
+                    }
+                    let mut header = [0; 12];
+                    std::fs::File::open(&path)?.read_exact(&mut header)?;
+                    if &header[..4] != b"RIFF" || &header[8..] != b"sfbk" {
+                        return Err(error("The selected file is not a SoundFont 2 bank."));
+                    }
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|_| error("The SoundFont path is not valid UTF-8."))
+                })
+                .transpose()?;
+            let mut prefs = Preferences::load(&self.path)?;
+            prefs.set(Some("decoders"), "soundfont", path.into());
+            prefs.save(&self.path)
+        }
+
         pub(crate) fn decoder_soundfont(&self) -> io::Result<Option<PathBuf>> {
             let prefs = Preferences::load(&self.path)?;
             Ok(prefs
