@@ -4,10 +4,14 @@
 #[cfg(feature = "dsd")]
 use super::pending_dsd_fir;
 use super::{
-    next_pcm_route_is_pinned, output, pending_dither, pending_pcm_plan, pending_replaygain,
-    peq_preset, SignalReporter,
+    next_pcm_route_is_pinned, pending_dither, pending_pcm_plan, pending_replaygain, peq_preset,
+    SignalReporter,
 };
-use crate::{abx, dsp_live, output_binding::OutputBinding, preferences::ReplayPreferences};
+use crate::{
+    abx, dsp_live,
+    output_binding::{controlled_playback_output, OutputBinding},
+    preferences::ReplayPreferences,
+};
 use ddb_audio::{
     DitherMode, DsdMode, EqPreset, PcmDspChain, PcmPrecisionPolicy, PcmRatePolicy, PcmStageSpec,
     PeqPreset, Playback, PlaybackOptions, PreparedPlayback, PreparedPlaybackSettings,
@@ -41,15 +45,16 @@ pub(super) fn initial_owner(
     binding: &OutputBinding,
     profile: &ResolvedProfile,
 ) -> Option<InitialOwner> {
-    if options.dsd_mode != DsdMode::Auto
-        || profile.profile().bit_perfect
-        || !matches!(binding, OutputBinding::Ordinary)
-    {
+    if !matches!(binding, OutputBinding::Ordinary) {
         return None;
     }
     if next_pcm_route_is_pinned(backend, options.device.as_deref()) {
         Some(InitialOwner::Pinned)
-    } else if matches!(backend, Output::PipeWire | Output::Alsa) && options.device.is_none() {
+    } else if options.dsd_mode == DsdMode::Auto
+        && !profile.profile().bit_perfect
+        && matches!(backend, Output::PipeWire | Output::Alsa)
+        && options.device.is_none()
+    {
         Some(InitialOwner::OrdinaryDefault)
     } else {
         None
@@ -113,13 +118,13 @@ pub(crate) struct PreparedRoute {
     profile: ResolvedProfile,
     graphic_eq: TrackEqOverrides,
     global_eq: Option<EqPreset>,
-    pcm_control: pending_pcm_plan::Control,
+    pcm_control: Option<pending_pcm_plan::Control>,
     replaygain_control: Option<pending_replaygain::Control>,
-    dither_control: pending_dither::Control,
+    dither_control: Option<pending_dither::Control>,
     #[cfg(feature = "dsd")]
     fir_setting: Option<ddb_dsd::PcmPlaybackOptions>,
     #[cfg(feature = "dsd")]
-    fir_control: pending_dsd_fir::Control,
+    fir_control: Option<pending_dsd_fir::Control>,
     view: Arc<CurrentRoute>,
 }
 
@@ -154,17 +159,25 @@ impl PreparedRoute {
         }
         let device_profile = profile.profile();
         device_profile.validate()?;
-        if options.dsd_mode != DsdMode::Auto
-            || device_profile.bit_perfect
-            || !matches!(
-                device_profile.dsd_mode,
-                DsdOutputMode::Auto | DsdOutputMode::Pcm
-            )
+        let expected_dsd = match device_profile.dsd_mode {
+            DsdOutputMode::Auto | DsdOutputMode::Pcm => DsdMode::Auto,
+            DsdOutputMode::Native => DsdMode::Native,
+            DsdOutputMode::Dop => DsdMode::Dop,
+        };
+        if options.dsd_mode != expected_dsd
+            || (expected_dsd == DsdMode::Dop && !profile.dop_allowed())
+            || (expected_dsd == DsdMode::Native && backend != Output::Alsa)
+            || (backend == Output::Alsa
+                && (device_profile.bit_perfect || expected_dsd != DsdMode::Auto)
+                && !options
+                    .device
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("hw:")))
         {
-            return Err(error(
-                "Live output changes are available only for ordinary PCM profiles.",
-            ));
+            return Err(error("This exact output or raw DSD mode is not authorized by the selected device profile."));
         }
+        let bit_perfect = device_profile.bit_perfect;
+        let ordinary = !bit_perfect && options.dsd_mode == DsdMode::Auto;
         #[cfg(feature = "dsd")]
         if dsd_pcm_fir.is_some_and(|fir| {
             !matches!(fir.divisor, 8 | 16 | 32)
@@ -189,27 +202,47 @@ impl PreparedRoute {
             pcm_rate,
             pcm_precision,
             format_preroll_ms: u32::from(device_profile.pre_roll_ms),
-            bit_perfect: false,
+            bit_perfect,
             dither,
             pcm_dsp_chain: chain,
             pcm_buffering: buffering,
             graphic_equalizer: global_eq,
         };
-        let audio = PreparedPlayback::prepare(options.clone(), settings, || {
-            output(backend, &options, false, binding.clone())
-                .map_err(ddb_audio::PlaybackError::from)
-        })
-        .map_err(io::Error::other)?;
-        let abx = abx::PreparedRoute::prepare(backend, &options, binding, false, peq.clone());
-        let signal = SignalReporter::new(backend, DsdMode::Auto, options.device.clone());
-        let (pcm, pcm_control) = pending_pcm_plan::channel(pending_pcm_plan::PcmFormatRequest {
-            rate: pcm_rate,
-            precision: pcm_precision,
-        });
+        let (output, recovery) =
+            controlled_playback_output(backend, &options, bit_perfect, binding.clone())?;
+        let audio = PreparedPlayback::prepare(options.clone(), settings, || Ok(output))
+            .map_err(io::Error::other)?
+            .with_output_recovery(recovery);
+        let abx = abx::PreparedRoute::prepare(backend, &options, binding, bit_perfect, peq.clone());
+        let signal = SignalReporter::new(backend, options.dsd_mode, options.device.clone());
+        let (pcm, pcm_control) = if ordinary {
+            let (publisher, control) =
+                pending_pcm_plan::channel(pending_pcm_plan::PcmFormatRequest {
+                    rate: pcm_rate,
+                    precision: pcm_precision,
+                });
+            (Some(publisher), Some(control))
+        } else {
+            (None, None)
+        };
         #[cfg(feature = "dsd")]
-        let (dsd_fir, fir_control) = pending_dsd_fir::channel(&Ok(dsd_pcm_fir));
-        let (replaygain, replaygain_control) = pending_replaygain::global_fallback(&profile);
-        let (dither, dither_control) = pending_dither::channel(dither);
+        let (dsd_fir, fir_control) = if ordinary {
+            let (publisher, control) = pending_dsd_fir::channel(&Ok(dsd_pcm_fir));
+            (Some(publisher), Some(control))
+        } else {
+            (None, None)
+        };
+        let (replaygain, replaygain_control) = if ordinary {
+            pending_replaygain::global_fallback(&profile)
+        } else {
+            (None, None)
+        };
+        let (dither, dither_control) = if ordinary {
+            let (publisher, control) = pending_dither::channel(dither);
+            (Some(publisher), Some(control))
+        } else {
+            (None, None)
+        };
         let current_profile = profile.clone();
         Ok(Self {
             saved_revision: saved.revision.clone(),
@@ -231,11 +264,11 @@ impl PreparedRoute {
                 backend,
                 device: options.device,
                 profile: current_profile,
-                pcm: Some(pcm),
+                pcm,
                 replaygain,
-                dither: Some(dither),
+                dither,
                 #[cfg(feature = "dsd")]
-                dsd_fir: Some(dsd_fir),
+                dsd_fir,
             }),
         })
     }
@@ -384,6 +417,12 @@ impl Publisher {
     /// After revoking the old offer, mint a new offer only after durable
     /// Save (or explicitly recovering the still-current saved document).
     /// Does not change the actual live route identity.
+    pub(crate) fn is_current_saved(&self, saved: &SavedRevision) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|shared| Arc::ptr_eq(&shared.saved, &saved.revision))
+    }
+
     pub(crate) fn mark_saved(&self) -> io::Result<SavedRevision> {
         let (saved, pending) = {
             let mut shared = self
@@ -562,13 +601,19 @@ impl Worker {
             let view = next.view.clone();
             let prior_view = mem::replace(&mut shared.owner, next.view);
             let (dsp, unused_peq) = match dsp_edit {
-                Some(permit) => (Some(permit.install(next.dsp_peq, false)), None),
+                Some(permit) => (
+                    Some(permit.install(
+                        next.dsp_peq,
+                        next.profile.profile().bit_perfect || next.signal.mode != DsdMode::Auto,
+                    )),
+                    None,
+                ),
                 None => (None, next.dsp_peq),
             };
             #[cfg(feature = "dsd")]
             let fir = (
                 mem::replace(running.fir_setting, Ok(next.fir_setting)),
-                running.fir_control.replace(next.fir_control),
+                mem::replace(running.fir_control, next.fir_control),
             );
             #[cfg(not(feature = "dsd"))]
             let fir = ();
@@ -582,14 +627,14 @@ impl Worker {
                 running.pcm_error.take(),
                 running.dsp_error.take(),
                 running.legacy_width.take(),
-                running.pcm_control.replace(next.pcm_control),
+                mem::replace(running.pcm_control, next.pcm_control),
                 fir,
                 unused_peq,
                 dsp,
                 // A new route owns new desired/admitted state, even when
                 // its logical backend and device name match the old route.
                 mem::replace(running.replaygain_control, next.replaygain_control),
-                running.dither_control.replace(next.dither_control),
+                mem::replace(running.dither_control, next.dither_control),
                 // ABX capabilities update last; its previous slot is moved out.
                 abx_edit.install(next.abx),
             );

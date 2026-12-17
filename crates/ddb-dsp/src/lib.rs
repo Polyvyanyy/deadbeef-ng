@@ -24,11 +24,28 @@ pub fn linear_to_db(linear: f64) -> f64 {
 pub fn db_to_linear(db: f64) -> f64 {
     10.0_f64.powf(db / 20.0)
 }
+/// Display the normalized player gain on the shared cubic volume control.
 pub fn linear_to_percent(linear: f64) -> f64 {
-    100.0 * linear.cbrt()
+    if linear.is_nan() {
+        return 0.0;
+    }
+    100.0 * linear.clamp(0.0, 1.0).cbrt()
 }
+
+/// Convert a UI or CLI volume percentage to normalized player gain.
 pub fn percent_to_linear(percent: f64) -> f64 {
-    (percent / 100.0).powi(3)
+    if percent.is_nan() {
+        return 0.0;
+    }
+    (percent.clamp(0.0, 100.0) / 100.0).powi(3)
+}
+
+pub fn db_to_percent(db: f64) -> f64 {
+    linear_to_percent(db_to_linear(db))
+}
+
+pub fn percent_to_db(percent: f64) -> f64 {
+    linear_to_db(percent_to_linear(percent))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -402,6 +402,42 @@ fn matches_format(format: WireFormat, pod: &Pod, route: Option<Positions>) -> bo
 
 /// The wrapper's safe Buffer doesn't let output set pw_buffer.size (frames).
 /// Use a short-lived borrowed mapping so the graph can account for short EOF.
+fn fade_pcm(data: &mut [u8], format: WireFormat, left: &mut u32) {
+    let total = (format.rate / 200).max(1);
+    let width = format.frame_bytes() / usize::from(format.channels);
+    for frame in data
+        .chunks_exact_mut(format.frame_bytes())
+        .take(*left as usize)
+    {
+        let gain = f64::from(total - *left) / f64::from(total);
+        for sample in frame.chunks_exact_mut(width) {
+            match format.encoding {
+                WireEncoding::S16Le => {
+                    let n = i16::from_le_bytes([sample[0], sample[1]]);
+                    sample.copy_from_slice(&((f64::from(n) * gain) as i16).to_le_bytes());
+                }
+                WireEncoding::S24PackedLe => {
+                    let sign = if sample[2] & 0x80 == 0 { 0 } else { 255 };
+                    let n = i32::from_le_bytes([sample[0], sample[1], sample[2], sign]);
+                    sample.copy_from_slice(&((f64::from(n) * gain) as i32).to_le_bytes()[..3]);
+                }
+                WireEncoding::S24Le | WireEncoding::S32Le => {
+                    let n = i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                    sample.copy_from_slice(&((f64::from(n) * gain) as i32).to_le_bytes());
+                }
+                WireEncoding::F32Le => {
+                    let n = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                    sample.copy_from_slice(
+                        &(if n.is_finite() { n * gain as f32 } else { 0.0 }).to_le_bytes(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        *left -= 1;
+    }
+}
+
 fn process(
     stream: &Stream,
     render: Option<&mut dyn Render>,
@@ -409,6 +445,8 @@ fn process(
     error: &AtomicBool,
     submitted_tail: &drain::TailSignal,
     had_output: &mut bool,
+    safe_pcm_silence: bool,
+    fade_left: &mut u32,
 ) {
     // SAFETY: dequeue on the stream's process callback, queue exactly once in
     // the same callback, and use the mapping only between these two operations.
@@ -443,12 +481,36 @@ fn process(
                                 if report.output_frames <= frames
                                     && report.media_frames <= report.output_frames
                                 {
+                                    if safe_pcm_silence && *fade_left != 0 {
+                                        fade_pcm(
+                                            &mut dst[..report.output_frames * frame_bytes],
+                                            format,
+                                            fade_left,
+                                        );
+                                    }
                                     chunk.size = (report.output_frames * frame_bytes) as u32;
                                     b.size = report.output_frames as u64;
                                     eof = report.eof;
                                 } else {
                                     error.store(true, Ordering::Release);
                                 }
+                            }
+                        } else if safe_pcm_silence && !d.data.is_null() {
+                            *fade_left = (format.rate / 200).max(1);
+                            // A broken negotiation or graph never republishes
+                            // stale bytes from a previously mapped buffer.
+                            let capacity = d.maxsize as usize / frame_bytes;
+                            let requested = usize::try_from(b.requested).unwrap_or(usize::MAX);
+                            let frames = if requested > 0 {
+                                capacity.min(requested)
+                            } else {
+                                capacity
+                            };
+                            let bytes = frames * frame_bytes;
+                            if bytes <= isize::MAX as usize {
+                                std::slice::from_raw_parts_mut(d.data.cast::<u8>(), bytes).fill(0);
+                                chunk.size = bytes as u32;
+                                b.size = frames as u64;
                             }
                         }
                     }
@@ -649,6 +711,8 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     let has_param = changed.clone();
     let fault = Rc::new(RefCell::new(None));
     let state_fault = fault.clone();
+    let route_live = Arc::new(AtomicBool::new(false));
+    let state_route_live = route_live.clone();
     let drained = Rc::new(Cell::new(false));
     let drain_done = drained.clone();
     let _events = stream
@@ -663,6 +727,10 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
             }
         })
         .state_changed(move |_, _, _, state| {
+            state_route_live.store(
+                matches!(state, StreamState::Paused | StreamState::Streaming),
+                Ordering::Release,
+            );
             if let StreamState::Error(error) = state {
                 *state_fault.borrow_mut() = Some(error);
             }
@@ -679,12 +747,13 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     let submitted_tail = Arc::new(drain::TailSignal::default());
     let submitted_in_callback = submitted_tail.clone();
     let _process = stream
-        .add_local_listener_with_user_data((None::<Box<dyn Render>>, false))
-        .process(move |stream, (source, had_output)| {
+        .add_local_listener_with_user_data((None::<Box<dyn Render>>, false, 0_u32))
+        .process(move |stream, (source, had_output, fade_left)| {
             if source.is_none() {
                 *source = render.pop().ok();
             }
-            let src = if check.load(Ordering::Acquire)
+            let src = if route_live.load(Ordering::Acquire)
+                && check.load(Ordering::Acquire)
                 && check_clock.load(Ordering::Acquire)
                 && (!dop || check_path.permits_dop())
             {
@@ -699,6 +768,8 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                 &failed,
                 &submitted_in_callback,
                 had_output,
+                !format.is_passthrough() && !strict_pcm,
+                fade_left,
             );
         })
         .register()
@@ -800,7 +871,11 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
             }
         }
         if let Some(error) = fault.take() {
-            return Err(backend(error));
+            let error = OutputError::Unavailable(error);
+            if let Some((_, reply, _)) = draining.take() {
+                let _ = reply.send(Err(error.clone()));
+            }
+            return Err(error);
         }
         if changed.get() && !negotiated.load(Ordering::Acquire) {
             return Err(OutputError::Unsupported(format));
