@@ -537,7 +537,7 @@ pub struct PreparedLivePcmDspChange {
     peq: LiveStageEdit<PeqPreset, ParametricEq>,
     fir: LiveStageEdit<FirImpulse, FirConvolver>,
     bs2b: LiveStageEdit<Bs2bPreset, Bs2bCrossfeed>,
-    full: Option<PreparedPcmRack>,
+    full: Option<(PreparedPcmRack, PcmDspChain)>,
 }
 
 impl LivePcmDspPreparation {
@@ -549,7 +549,10 @@ impl LivePcmDspPreparation {
             token: self.token,
             full: self
                 .full
-                .map(|(chain, preset)| PreparedPcmRack::prepare(&chain, source, Some(preset)))
+                .map(|(chain, preset)| {
+                    let prepared = PreparedPcmRack::prepare(&chain, source, Some(preset))?;
+                    Ok::<_, io::Error>((prepared, chain))
+                })
                 .transpose()?,
             peq: self.peq.prepare(|preset| {
                 let mut stage = ParametricEq::new(preset.clone())?;
@@ -3159,7 +3162,7 @@ impl Playback {
         let Some(session) = self.session.as_mut() else {
             return Update::NeedsNewPlan;
         };
-        if let Some(mut full) = change.full {
+        if let Some((mut full, chain)) = change.full {
             if let Some(current) = &mut session.full_rack {
                 if !full.inherit_live_prefix(current) {
                     return Update::NeedsNewPlan;
@@ -3170,6 +3173,10 @@ impl Playback {
             session.peq = None;
             session.convolver = None;
             session.bs2b = None;
+            self.effects.full_chain = Some(chain);
+            self.effects.peq = None;
+            self.effects.convolver = None;
+            self.effects.bs2b = None;
             return Update::Staged { first_output_frame };
         }
         session.begin_live_dsp_change(token.order, first_output_frame);
