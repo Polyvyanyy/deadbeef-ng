@@ -1,4 +1,5 @@
 //! Core contracts for playlist queue management and durable play statistics.
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueueChange {
@@ -13,7 +14,7 @@ pub enum QueueChange {
     Clear,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TrackStatistics {
     pub play_count: u64,
     pub first_played_unix_secs: Option<u64>,

@@ -23,7 +23,13 @@ pub struct Drafts {
     pending: Option<Draft>,
 }
 
-fn evaluate(index: &Library, definition: &Definition) -> io::Result<SmartEntries> {
+fn evaluate(index: &Library, player: &Player, definition: &Definition) -> io::Result<SmartEntries> {
+    if let Some(kind) = definition.query().autoplaylist() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let statistics = player.track_statistics_index();
+        return Ok(index.ranked_smart_entries(LIMIT, |key| kind.rank(statistics.get(key), now)));
+    }
     let entries = index.smart_entries(LIMIT, |facts| {
         // Legacy caches and imported playlist records may contain author-
         // supplied text and sample rates. Only observed sources participate.
@@ -80,7 +86,7 @@ pub fn preview(
     }
     let definition = Definition::new(name, expression)?;
     let index = library.ready_index()?;
-    let result = evaluate(&index, &definition)?;
+    let result = evaluate(&index, player, &definition)?;
     library.with_current_index(&index, || {
         drafts.next = drafts
             .next
@@ -149,6 +155,7 @@ pub struct Reconciler {
     index: Option<Arc<Library>>,
     tabs: Vec<(SmartTabToken, bool)>,
     cursor: Option<(u64, Option<EntryId>)>,
+    statistics_revision: Option<(u64, u64)>,
 }
 
 impl Reconciler {
@@ -170,10 +177,16 @@ impl Reconciler {
         let moved = self.cursor != cursor;
         self.cursor = cursor;
         let definitions = player.smart_tabs();
+        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() / 86_400);
+        let stats = Some((player.statistics_revision(), day));
+        let stats_changed = self.statistics_revision != stats;
+        self.statistics_revision = stats;
         self.tabs.retain(|(token, _)| {
             definitions
                 .iter()
-                .any(|definition| &definition.token == token)
+                .any(|definition| &definition.token == token
+                    && (!stats_changed || definition.definition.query().autoplaylist().is_none()))
         });
         for current in definitions {
             if let Some((_, loaded)) = self.tabs.iter().find(|(token, _)| *token == current.token) {
@@ -184,7 +197,7 @@ impl Reconciler {
                 }
                 continue;
             }
-            let result = match evaluate(&index, &current.definition) {
+            let result = match evaluate(&index, player, &current.definition) {
                 Ok(result) => result,
                 Err(error) => {
                     eprintln!("deadbeef-rs: Smart Playlist rows were kept: {error}");

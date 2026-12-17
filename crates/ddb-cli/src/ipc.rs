@@ -9,6 +9,7 @@ use nix::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -52,11 +53,29 @@ impl Address {
     }
 
     pub fn under(runtime: &Path) -> io::Result<Self> {
+        Self::under_name(runtime, "deadbeef-rs")
+    }
+
+    /// Isolate a canonical portable profile from all other instances while
+    /// keeping its socket under the caller's private XDG runtime directory.
+    pub fn for_profile(profile: &Path) -> io::Result<Self> {
+        if !profile.is_absolute() {
+            return Err(invalid("portable profile must be an absolute directory"));
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
+        let mut hasher = DefaultHasher::new();
+        profile.hash(&mut hasher);
+        let name = format!("deadbeef-rs-p-{:016x}", hasher.finish());
+        Self::under_name(Path::new(&runtime), &name)
+    }
+
+    fn under_name(runtime: &Path, name: &str) -> io::Result<Self> {
         if !runtime.is_absolute() {
             return Err(invalid("runtime directory must be absolute"));
         }
         ensure_private_directory(runtime)?;
-        let directory = runtime.join("deadbeef-rs");
+        let directory = runtime.join(name);
         match DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

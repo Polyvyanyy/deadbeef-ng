@@ -1,4 +1,4 @@
-use crate::SourceCodec;
+use crate::{SourceCodec, TrackStatistics};
 use ddb_plugin_api::Track;
 use std::{borrow::Cow, collections::BTreeMap, io};
 use unicode_width::UnicodeWidthStr;
@@ -33,6 +33,8 @@ pub enum Column {
 #[derive(Default)]
 pub struct Context<'a> {
     pub track: Option<&'a Track>,
+    pub statistics: Option<TrackStatistics>,
+    pub bits_per_sample: Option<u8>,
     pub playlist: Option<&'a str>,
     pub items: &'a [Track],
     /// One-based visible row index.
@@ -702,18 +704,18 @@ impl Eval<'_, '_> {
                 let artist = tag(ARTIST)?;
                 (artist != tag(ALBUM_ARTIST).unwrap_or_default()).then_some(artist)
             }
-            "artist sort" | "artistsort" => {
+            "artist sort" | "artistsort" | "sort_artist" => {
                 tag(&["artistsort", "artist sort", "artist_sort_order"])
             }
-            "album artist sort" | "albumartistsort" => tag(&[
+            "album artist sort" | "albumartistsort" | "sort_album_artist" => tag(&[
                 "albumartistsort",
                 "album artist sort",
                 "album_artist_sort_order",
             ]),
-            "album sort" | "albumsort" => {
+            "album sort" | "albumsort" | "sort_album" => {
                 tag(&["albumsort", "album sort", "album_title_sort_order"])
             }
-            "title sort" | "titlesort" => {
+            "title sort" | "titlesort" | "sort_title" => {
                 tag(&["titlesort", "title sort", "track_title_sort_order"])
             }
             "tracknumber" => self.raw_ordinal(TRACK_NUMBER).map(|raw| {
@@ -781,6 +783,17 @@ impl Eval<'_, '_> {
                 let value = rate();
                 (value != 0).then(|| value.to_string())
             }
+            "play_count" => self.ctx.statistics.map(|stats| stats.play_count.to_string()).or_else(|| tag(&["play_count", "playcount"])),
+            "added" => self.ctx.statistics.and_then(|stats| stats.added_unix_secs).map(|seconds| seconds.to_string()).or_else(|| tag(&["added", "added_at"])),
+            "last_played" => self.ctx.statistics.and_then(|stats| stats.last_played_unix_secs).map(|seconds| seconds.to_string()).or_else(|| tag(&["last_played", "lastplayed"])),
+            "rating" => self.ctx.statistics.and_then(|stats| stats.rating).map(|rating| rating.to_string()).or_else(|| tag(&["rating"])),
+            "dr" => tag(&["dr", "dynamic_range", "dynamic range"]),
+            "lufs" => tag(&["lufs", "integrated_lufs", "integrated lufs"]),
+            "true_peak" => tag(&["true_peak", "true peak", "true_peak_dbtp"]),
+            "encoder" => tag(&["encoder", "encoded by", "tenc", "encodedby"]),
+            "bits_per_sample" | "bitspersample" => self.ctx.bits_per_sample.map(|bits| bits.to_string())
+                .or_else(|| tag(&["bits_per_sample", "bits per sample", "bitspersample", ":bps"])),
+            "station" => tag(&["station"]),
             "channels" => self.channels(),
             "bitrate" => tag(&["bitrate", ":bitrate"]),
             "codec" => match self.mode {

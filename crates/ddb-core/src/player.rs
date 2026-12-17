@@ -3,6 +3,10 @@
 pub mod front_cover_write;
 #[path = "incoming_playlist.rs"]
 mod incoming_playlist;
+#[path = "library_statistics.rs"]
+mod library_statistics;
+use library_statistics::Statistics;
+pub use library_statistics::{ScreenLockPause, TrackStatisticsIndex};
 #[path = "release_player.rs"]
 mod release_player;
 pub use incoming_playlist::{
@@ -587,6 +591,9 @@ struct State {
     follow_pending_from: Option<u64>,
     started_follow: Option<StartedPlaybackFollow>,
     playhead: Playhead,
+    transport_revision: u64,
+    statistics: Statistics,
+    failed_http_attempts: u8,
     // Last accepted (generation, relative position) within this epoch.
     // Position reports are observations, not user intent.
     latest_seek: Option<(u64, u64)>,
@@ -645,6 +652,9 @@ impl State {
             follow_pending_from: None,
             started_follow: None,
             latest_seek: None,
+            transport_revision: 0,
+            statistics: Statistics::default(),
+            failed_http_attempts: 0,
             playhead: Playhead {
                 linear_gain: 1.0,
                 volume_writable: true,
@@ -950,7 +960,7 @@ impl State {
     }
 
     fn new_entries(&mut self, tracks: Vec<Track>) -> io::Result<Vec<Entry>> {
-        tracks
+        let entries = tracks
             .into_iter()
             .map(|track| {
                 Ok(Entry {
@@ -958,7 +968,9 @@ impl State {
                     track: Arc::new(track),
                 })
             })
-            .collect()
+            .collect::<io::Result<Vec<_>>>()?;
+        self.added_tracks(&entries);
+        Ok(entries)
     }
 
     fn with_live_queue<T>(&self, f: impl FnOnce(&LiveQueue) -> T) -> T {
@@ -1421,6 +1433,7 @@ impl State {
 
     fn start_entry(&mut self, tab: PlaylistId, entry: Entry) -> u64 {
         self.failed.clear();
+        self.failed_http_attempts = 0;
         self.resume = None;
         self.clear_queue_continuation();
         self.from_queue = false;
@@ -1464,6 +1477,7 @@ impl State {
         self.playhead.seekable = false;
         self.playhead.status = PlaybackStatus::Buffering;
         self.paused_pending = false;
+        self.statistics.begin(&entry.track);
         self.playing = Some(entry);
         self.started_follow = None;
         // A saved position is restoration, not a new playlist interaction.
@@ -1866,6 +1880,9 @@ impl State {
             self.changed();
             return;
         }
+        if let Some(end) = self.playhead.length_frames {
+            self.record_listen_progress(self.playhead.position_frames, end);
+        }
         self.notify(Event::Ended { epoch });
         if let Some(action) = self
             .sleep_timer
@@ -2137,6 +2154,11 @@ impl State {
     }
 
     fn apply(&mut self, command: Command) -> io::Result<bool> {
+        if matches!(command, Command::Play | Command::Toggle | Command::Pause | Command::Stop
+            | Command::Next | Command::Prev | Command::Seek { .. }) {
+            self.transport_revision = self.transport_revision.wrapping_add(1);
+            self.failed_http_attempts = 0;
+        }
         if matches!(
             command,
             Command::Play | Command::Stop | Command::Next | Command::Prev
@@ -2311,11 +2333,8 @@ impl State {
             | Command::RemoveDuplicates { .. }
             | Command::SetPlaylistLocked { .. }
             | Command::AddEntriesToPlaylist { .. }) => return self.apply_release_command(cmd),
-            Command::EditPlaybackQueue { .. } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Queue editing is not available in this build.",
-                ));
+            Command::EditPlaybackQueue { expected, edit } => {
+                return self.apply_playback_queue_change(&expected, edit);
             }
             Command::SortPlaylist { tab, sort } => {
                 self.sort_playlist(tab, &sort)?;
@@ -3504,8 +3523,18 @@ impl Player {
             request_id: RequestId(0),
             reason: reason.into(),
         });
-        if state.restoring_saved {
-            // Automatic startup must never play a different row when this one fails.
+        let failed_http = state.playing.as_ref().is_some_and(|row| {
+            row.track.key.uri.split_once(':').is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            })
+        });
+        if failed_http {
+            state.failed_http_attempts = state.failed_http_attempts.saturating_add(1);
+        } else {
+            state.failed_http_attempts = 0;
+        }
+        if state.restoring_saved || state.failed_http_attempts >= 3 {
+            // Automatic startup and a broken-stream cascade never skip further.
             state.stop();
         } else {
             state.skip_failed(current);
@@ -3921,6 +3950,11 @@ impl Player {
         let previous = state.playhead.position_frames;
         state.playhead.position_frames = position;
         if progressed {
+            if frames == position {
+                let audible = state.playback_controls.repeat_ab.and_then(|range| range.b)
+                    .map_or(position, |b| b.min(position));
+                state.record_listen_progress(previous, audible);
+            }
             state.note_playback_follow_progress(frames, position);
         } else if state.follow_pending_from.is_some() {
             state.follow_pending_from = Some(position);

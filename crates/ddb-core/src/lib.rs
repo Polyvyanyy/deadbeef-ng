@@ -43,6 +43,7 @@ mod release_controls;
 pub use release_controls::*;
 mod batch_two;
 pub use batch_two::*;
+pub use player::{ScreenLockPause, TrackStatisticsIndex};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Playhead {

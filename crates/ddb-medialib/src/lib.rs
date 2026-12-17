@@ -35,6 +35,7 @@ pub struct Library {
     files: BTreeMap<PathBuf, RootIndex>,
     pub offline: BTreeSet<PathBuf>,
     revision: u64,
+    search_index: Arc<std::collections::HashMap<TrackKey, String>>,
 }
 
 impl PartialEq for Library {
@@ -312,6 +313,7 @@ impl Library {
 
     pub fn retain_roots(&mut self, roots: &[Root]) {
         if self.retain_configured_roots(roots) {
+            self.rebuild_search_index();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -371,6 +373,7 @@ impl Library {
             changed = true;
         }
         if changed {
+            self.rebuild_search_index();
             self.revision = self.revision.wrapping_add(1);
         }
         check_cancelled(cancelled)
@@ -406,6 +409,53 @@ impl Library {
         entries
     }
 
+    /// Highest-ranked results, stably ordered on ties, without cloning
+    /// sources or retaining more than the requested number of candidates.
+    pub fn ranked_smart_entries(&self, limit: usize, mut rank: impl FnMut(&TrackKey) -> Option<u64>) -> SmartEntries {
+        let limit = limit.min(SMART_RESULT_LIMIT);
+        let mut seen = HashSet::new();
+        let mut best = std::collections::BTreeMap::new();
+        let mut matches = 0usize;
+        for (index, file) in self.files.values().flat_map(RootIndex::files).enumerate() {
+            let key = file.key();
+            let Some(score) = rank(&key) else { continue; };
+            if !seen.insert(key) { continue; }
+            matches += 1;
+            if limit == 0 { continue; }
+            let order = (std::cmp::Reverse(score), index);
+            if best.len() == limit && best.last_key_value().is_some_and(|(worst, _)| order >= *worst) {
+                continue;
+            }
+            best.insert(order, file);
+            if best.len() > limit { best.pop_last(); }
+        }
+        SmartEntries {
+            revision: self.revision,
+            tracks: best.into_values().map(|file| Arc::new(file.track())).collect(),
+            truncated: matches > limit,
+        }
+    }
+
+    fn search_text(file: &File) -> String {
+        let mut text = file.path.to_string_lossy().into_owned();
+        text.push(' ');
+        text.push_str(&file.uri);
+        for (field, values) in &file.tags {
+            text.push(' ');
+            text.push_str(field);
+            for value in values {
+                text.push(' ');
+                text.push_str(value);
+            }
+        }
+        text.to_lowercase()
+    }
+
+    fn rebuild_search_index(&mut self) {
+        self.search_index = Arc::new(self.files.values().flat_map(RootIndex::files)
+            .map(|file| (file.key(), Self::search_text(file))).collect());
+    }
+
     fn matching_files(&self, words: &str) -> impl Iterator<Item = &File> {
         let terms: Vec<_> = words
             .to_lowercase()
@@ -423,18 +473,8 @@ impl Library {
                 if terms.is_empty() {
                     return true;
                 }
-                let searchable = format!(
-                    "{} {}",
-                    file.path.to_string_lossy(),
-                    file.tags
-                        .values()
-                        .flatten()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
-                .to_lowercase();
-                terms.iter().all(|term| searchable.contains(term.as_str()))
+                let matches = |text: &str| terms.iter().all(|term| text.contains(term.as_str()));
+                self.search_index.get(&file.key()).map_or_else(|| matches(&Self::search_text(file)), |text| matches(text))
             })
     }
 
@@ -514,10 +554,9 @@ impl Library {
             return Err(io::Error::other("library index exceeds size limit"));
         }
         let files = serde_json::from_slice(&bytes)?;
-        Ok(Self {
-            files,
-            ..Self::default()
-        })
+        let mut library = Self { files, ..Self::default() };
+        library.rebuild_search_index();
+        Ok(library)
     }
 }
 
