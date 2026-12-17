@@ -61,6 +61,7 @@ struct GalleryScope {
     tab: PlaylistId,
     revision: u64,
     track: Arc<Track>,
+    active_only: bool,
 }
 
 fn gallery_changed() -> io::Error {
@@ -69,29 +70,41 @@ fn gallery_changed() -> io::Error {
 
 impl GalleryScope {
     fn capture(snapshot: &Snapshot, target: &TrackActionTarget) -> io::Result<Self> {
-        let tab = snapshot
+        Self::capture_with_policy(snapshot, target, true)
+    }
+
+    fn capture_any(snapshot: &Snapshot, target: &TrackActionTarget) -> io::Result<Self> {
+        Self::capture_with_policy(snapshot, target, false)
+    }
+
+    fn capture_with_policy(
+        snapshot: &Snapshot,
+        target: &TrackActionTarget,
+        active_only: bool,
+    ) -> io::Result<Self> {
+        let (tab, row) = snapshot
             .tabs
             .iter()
-            .find(|tab| snapshot.active == Some(tab.id))
-            .ok_or_else(gallery_changed)?;
-        let row = tab
-            .entries
-            .iter()
-            .find(|row| row.id == target.entry && row.track.key == target.key)
+            .filter(|tab| !active_only || snapshot.active == Some(tab.id))
+            .find_map(|tab| {
+                tab.entries
+                    .iter()
+                    .find(|row| row.id == target.entry && row.track.key == target.key)
+                    .map(|row| (tab, row))
+            })
             .ok_or_else(gallery_changed)?;
         Ok(Self {
             tab: tab.id,
             revision: tab.revision,
             track: row.track.clone(),
+            active_only,
         })
     }
 
     fn still_current(&self, snapshot: &Snapshot, target: &TrackActionTarget) -> bool {
-        let Some(tab) = snapshot
-            .tabs
-            .iter()
-            .find(|tab| tab.id == self.tab && snapshot.active == Some(self.tab))
-        else {
+        let Some(tab) = snapshot.tabs.iter().find(|tab| {
+            tab.id == self.tab && (!self.active_only || snapshot.active == Some(self.tab))
+        }) else {
             return false;
         };
         tab.revision == self.revision
@@ -480,7 +493,7 @@ pub(crate) fn save_album_artwork(
     folder: &Path,
     settings: &ddb_desktop::services::Settings,
 ) -> io::Result<std::path::PathBuf> {
-    let scope = GalleryScope::capture(&player.snapshot(), target)?;
+    let scope = GalleryScope::capture_any(&player.snapshot(), target)?;
     let (image, extension) = album_image(album_cover(&scope.track, settings)?)?;
     publish_album_image(folder, &format!("cover.{extension}"), &image, || {
         scope.still_current(&player.snapshot(), target)
@@ -495,7 +508,7 @@ pub(crate) fn open_album_artwork(
     cache: &Path,
     settings: &ddb_desktop::services::Settings,
 ) -> io::Result<std::path::PathBuf> {
-    let scope = GalleryScope::capture(&player.snapshot(), target)?;
+    let scope = GalleryScope::capture_any(&player.snapshot(), target)?;
     let cover = album_cover(&scope.track, settings)?;
     let path = match cover {
         ddb_desktop::artwork::Artwork::LocalFile(path) => {

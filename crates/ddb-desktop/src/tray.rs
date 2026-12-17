@@ -209,7 +209,9 @@ impl Service {
         quit: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, ksni::Error> {
         use blocking::TrayMethods;
-        let has_watcher = Arc::new(AtomicBool::new(false));
+        // ksni only returns a handle if a host accepted the registration.
+        // Starting true leaves a concurrent watcher_offline free to clear it.
+        let has_watcher = Arc::new(AtomicBool::new(true));
         let playback = control.snapshot().playhead.status;
         // Handlers stay registered while a compatible SNI watcher restarts.
         // ksni updates the availability flag exclusively via D-Bus signals.
