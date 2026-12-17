@@ -192,7 +192,10 @@ async fn register(input: &Inputs) -> Option<Handle> {
     };
     // The bus can report a host while its watcher is being replaced. Never
     // mark the icon available until ksni actually registered successfully.
-    future::race(async { item.spawn().await.ok() }, async {
+    // ksni 0.3.1's named path waits for RequestName before its zbus
+    // executor runs. Register the already assigned unique connection name
+    // instead; KDE-compatible watchers also accept that bus name.
+    future::race(async { item.spawn_without_dbus_name().await.ok() }, async {
         async_io::Timer::after(std::time::Duration::from_secs(2)).await;
         None
     })
@@ -321,24 +324,34 @@ mod tests {
     struct Watcher {
         host: Arc<AtomicBool>,
         registrations: Arc<AtomicUsize>,
+        probes: Arc<AtomicUsize>,
     }
 
     #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
     impl Watcher {
-        fn register_status_notifier_item(&self, _name: &str) {
+        fn register_status_notifier_item(&self, name: &str) {
+            assert!(
+                name.starts_with(':'),
+                "expected a unique D-Bus connection name"
+            );
             self.registrations.fetch_add(1, Ordering::AcqRel);
         }
 
         #[zbus(property)]
         fn is_status_notifier_host_registered(&self) -> bool {
-            self.host.load(Ordering::Acquire)
+            let registered = self.host.load(Ordering::Acquire);
+            self.probes.fetch_add(1, Ordering::AcqRel);
+            registered
         }
     }
 
-    fn wait_until(mut condition: impl FnMut() -> bool) {
+    fn wait_until(phase: &str, mut condition: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(4);
         while !condition() {
-            assert!(Instant::now() < end, "SNI availability did not update");
+            assert!(
+                Instant::now() < end,
+                "SNI availability did not update: {phase}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -361,6 +374,7 @@ mod tests {
 
         let host = Arc::new(AtomicBool::new(false));
         let registrations = Arc::new(AtomicUsize::new(0));
+        let probes = Arc::new(AtomicUsize::new(0));
         let watcher = || {
             zbus::blocking::connection::Builder::session()
                 .unwrap()
@@ -369,6 +383,7 @@ mod tests {
                     Watcher {
                         host: host.clone(),
                         registrations: registrations.clone(),
+                        probes: probes.clone(),
                     },
                 )
                 .unwrap()
@@ -378,23 +393,43 @@ mod tests {
                 .unwrap()
         };
         let first = watcher();
-        // A named service without a host is not a safe restoration path.
+        // Verify the watcher was actually probed without a host before
+        // registering one, so this can't pass as ordinary startup.
+        wait_until("hostless watcher probed", || {
+            probes.load(Ordering::Acquire) > 0
+        });
         assert!(!available.load(Ordering::Acquire));
-        host.store(true, Ordering::Release);
-        first
-            .emit_signal(
-                None::<&str>,
-                PATH,
-                WATCHER,
-                "StatusNotifierHostRegistered",
-                &(),
-            )
-            .unwrap();
-        wait_until(|| tray.watcher_available() && registrations.load(Ordering::Acquire) > 0);
+        assert_eq!(registrations.load(Ordering::Acquire), 0);
+        let host_changed = |registered| {
+            host.store(registered, Ordering::Release);
+            let member = if registered {
+                "StatusNotifierHostRegistered"
+            } else {
+                "StatusNotifierHostUnregistered"
+            };
+            first
+                .emit_signal(None::<&str>, PATH, WATCHER, member, &())
+                .unwrap();
+        };
+        host_changed(true);
+        wait_until("late host registration", || {
+            tray.watcher_available() && registrations.load(Ordering::Acquire) > 0
+        });
 
+        let registrations_before = registrations.load(Ordering::Acquire);
+        host_changed(false);
+        wait_until("host unregistered", || !tray.watcher_available());
+        host_changed(true);
+        wait_until("host returned under same watcher", || {
+            tray.watcher_available() && registrations.load(Ordering::Acquire) > registrations_before
+        });
+
+        let registrations_before = registrations.load(Ordering::Acquire);
         assert!(first.release_name(WATCHER).unwrap());
-        wait_until(|| !tray.watcher_available());
+        wait_until("watcher name released", || !tray.watcher_available());
         let _second = watcher();
-        wait_until(|| tray.watcher_available() && registrations.load(Ordering::Acquire) > 1);
+        wait_until("replacement watcher registration", || {
+            tray.watcher_available() && registrations.load(Ordering::Acquire) > registrations_before
+        });
     }
 }
