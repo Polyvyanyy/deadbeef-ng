@@ -18,6 +18,7 @@ use ddb_audio::{
     PreparedPlaybackSettings, ReleasedPlayback,
 };
 use ddb_cli::Output;
+use ddb_core::Control;
 use ddb_core::{
     device_profiles::{DsdOutputMode, ResolvedProfile},
     track_eq::TrackEqOverrides,

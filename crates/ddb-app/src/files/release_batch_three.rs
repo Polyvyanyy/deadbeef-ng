@@ -100,7 +100,7 @@ impl GtkFiles {
                 Ok(BatchThreeReply::RackPresets(updated))
             }
             BatchThreeRequest::SacdAreaLoad => Ok(BatchThreeReply::SacdArea(
-                crate::preferences::sacd_area(&profile.load_profile()?),
+                crate::preferences::sacd_area(&self.release_profile()?.load_profile()?),
             )),
             BatchThreeRequest::SacdAreaSave(area) => {
                 let profile = self.release_profile()?;
