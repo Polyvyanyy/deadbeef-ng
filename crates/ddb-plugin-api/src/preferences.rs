@@ -57,3 +57,23 @@ pub enum ScrobbleProvider {
     LastFm,
     ListenBrainz,
 }
+
+/// Which disc area to prefer when importing an SACD ISO. Explicitly
+/// addressed tracks retain their own area and must never change silently.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SacdAreaPreference {
+    #[default]
+    Automatic,
+    Stereo,
+    Multichannel,
+}
+
+impl SacdAreaPreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Stereo => "stereo",
+            Self::Multichannel => "multichannel",
+        }
+    }
+}

@@ -34,6 +34,10 @@ impl GtkFiles {
     pub(super) fn execute_release(&self, request: ReleaseRequest) -> io::Result<ReleaseReply> {
         let player = self.player.as_ref();
         match request {
+            ReleaseRequest::BatchThree(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "These controls are not available until their release services are installed.",
+            )),
             ReleaseRequest::BatchTwo(request) => {
                 self.execute_batch_two(request).map(ReleaseReply::BatchTwo)
             }

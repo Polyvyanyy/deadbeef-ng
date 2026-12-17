@@ -98,3 +98,11 @@ pub struct PcmRackPreferences {
     pub stages: Vec<PcmRackStage>,
     pub buffering: PcmBufferPreferences,
 }
+
+/// A complete, named rack snapshot. Applying it is a separate action and
+/// obtains the current live revision rather than replaying a saved revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedPcmRackPreset {
+    pub name: String,
+    pub rack: PcmRackPreferences,
+}

@@ -3,6 +3,8 @@ use super::{ConversionRow, DitherSetting, TrackActionTarget, TrackGainBatchTarge
 use ddb_plugin_api::{PcmRackPreferences, TagMap};
 mod batch_two;
 pub use batch_two::*;
+mod batch_three;
+pub use batch_three::*;
 use std::{
     path::PathBuf,
     sync::{
@@ -15,6 +17,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum ReleaseRequest {
     BatchTwo(BatchTwoRequest),
+    BatchThree(BatchThreeRequest),
     Conversion(ConversionRequest),
     ReplayGain(ReplayGainRequest),
     Metadata(MetadataRequest),
@@ -36,6 +39,7 @@ pub enum ReleaseRequest {
 #[derive(Clone, Debug)]
 pub enum ReleaseReply {
     BatchTwo(BatchTwoReply),
+    BatchThree(BatchThreeReply),
     ConversionPresets(Vec<CodecPreset>),
     ConversionPreview {
         ticket: u64,
