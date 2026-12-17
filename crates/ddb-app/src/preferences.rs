@@ -314,6 +314,16 @@ fn validate_dsd_choice(
     }
 }
 
+pub(crate) fn configured_soundfont(prefs: &Preferences) -> Option<PathBuf> {
+    prefs
+        .components
+        .get("decoders")
+        .and_then(|values| values.get("soundfont"))
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 pub fn resume_requested(prefs: &Preferences) -> Option<bool> {
     let force_paused = prefs
         .core
@@ -2336,18 +2346,58 @@ mod gtk_settings {
                 })
                 .transpose()?;
             let mut prefs = Preferences::load(&self.path)?;
+            let previous = configured_soundfont(&prefs);
+            // Parse the SF2 through the actual decoder before committing the
+            // selection, not just by recognizing its file type.
+            ddb_decoders::set_midi_soundfont(path.as_ref().map(PathBuf::from))?;
             prefs.set(Some("decoders"), "soundfont", path.into());
-            prefs.save(&self.path)
+            if let Err(error) = prefs.save(&self.path) {
+                if let Err(rollback) = ddb_decoders::set_midi_soundfont(previous) {
+                    return Err(io::Error::other(format!(
+                        "Could not save the SoundFont ({error}) or restore its previous selection ({rollback})."
+                    )));
+                }
+                return Err(error);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn load_profile(&self) -> io::Result<Preferences> {
+            Preferences::load(&self.path)
+        }
+
+        pub(crate) fn save_profile(&self, profile: &Preferences) -> io::Result<()> {
+            profile.save(&self.path)
+        }
+
+        pub(crate) fn release_active_peq(
+            &self,
+            player: &Player,
+            prefs: &Preferences,
+        ) -> io::Result<Option<ddb_audio::PeqPreset>> {
+            let current = self.output_status(player)?;
+            let backend = match current.current_backend {
+                AudioBackend::PipeWire => OutputBackend::PipeWire,
+                AudioBackend::Alsa => OutputBackend::Alsa,
+                AudioBackend::Null | AudioBackend::Auto => OutputBackend::Null,
+            };
+            let profile = DeviceProfiles::from_preferences(prefs)?
+                .resolve(backend, current.current_device.as_deref(), prefs)
+                .map_err(io::Error::other)?;
+            Ok(profile
+                .profile()
+                .peq
+                .as_ref()
+                .map(crate::playback::peq_preset))
+        }
+
+        pub(crate) fn codec_presets_location(&self) -> PathBuf {
+            self.path.with_file_name("codec-presets.json")
         }
 
         pub(crate) fn decoder_soundfont(&self) -> io::Result<Option<PathBuf>> {
             let prefs = Preferences::load(&self.path)?;
-            Ok(prefs
-                .components
-                .get("decoders")
-                .and_then(|values| values.get("soundfont"))
-                .and_then(|value| value.as_str())
-                .map(PathBuf::from))
+            Ok(configured_soundfont(&prefs))
         }
 
         pub fn load_cue_discovery(&self) -> io::Result<ddb_gtk4::files::CueDiscoverySettings> {

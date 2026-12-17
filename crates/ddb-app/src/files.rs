@@ -99,6 +99,9 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
 }
 
 #[cfg(feature = "gtk4")]
+#[path = "files/release.rs"]
+mod release;
+#[cfg(feature = "gtk4")]
 #[path = "files/session_close.rs"]
 mod session_close;
 
@@ -107,6 +110,7 @@ pub struct GtkFiles {
     abx: Option<std::sync::Arc<crate::abx::Bridge>>,
     graphic_equalizer: Option<crate::graphic_equalizer::Sender>,
     live_dsp: Option<crate::dsp_live::Sender>,
+    track_eq_updates: Option<crate::playback::TrackEqUpdates>,
     player: std::sync::Arc<Player>,
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
@@ -150,6 +154,7 @@ impl GtkFiles {
             abx: None,
             graphic_equalizer: None,
             live_dsp: None,
+            track_eq_updates: None,
             player,
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
@@ -192,6 +197,14 @@ impl GtkFiles {
         sender: Option<crate::graphic_equalizer::Sender>,
     ) -> Self {
         self.graphic_equalizer = sender;
+        self
+    }
+
+    pub(crate) fn with_track_eq_updates(
+        mut self,
+        updates: Option<crate::playback::TrackEqUpdates>,
+    ) -> Self {
+        self.track_eq_updates = updates;
         self
     }
 
@@ -363,7 +376,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryRescan
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
-        ) {
+        ) || release::is_background(&request)
+        {
             None
         } else if session_close::try_barrier(&request) {
             match self.files.try_lock() {
@@ -393,26 +407,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 return Err(io::Error::other("The playback session is closing."));
             }
             match request {
-                FileRequest::Release(ddb_gtk4::files::ReleaseRequest::DecodersLoad) => {
-                    return Ok(FileReply::Release(ddb_gtk4::files::ReleaseReply::Decoders(
-                        self.decoder_preferences()?,
-                    )));
-                }
-                FileRequest::Release(ddb_gtk4::files::ReleaseRequest::SoundFontSave(path)) => {
-                    let prefs = self
-                        .preferences
-                        .as_ref()
-                        .ok_or_else(|| io::Error::other("No preferences profile is available."))?;
-                    prefs.save_decoder_soundfont(path)?;
-                    return Ok(FileReply::Release(ddb_gtk4::files::ReleaseReply::Decoders(
-                        self.decoder_preferences()?,
-                    )));
-                }
-                FileRequest::Release(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "This file operation is not available in this build.",
-                    ));
+                FileRequest::Release(request) => {
+                    return self.execute_release(request).map(FileReply::Release);
                 }
                 FileRequest::BeginSessionExit { .. }
                 | FileRequest::RetrySessionExit { .. }

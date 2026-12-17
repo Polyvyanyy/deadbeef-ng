@@ -349,6 +349,7 @@ impl OutputHandoff {
                 chain: dsp.chain,
                 global_eq: dsp.global_eq,
                 track_eq: dsp.track_eq,
+                buffering: dsp.buffering,
                 #[cfg(feature = "dsd")]
                 dsd_pcm_fir: preferences::dsd_pcm_fir(prefs)?,
             },

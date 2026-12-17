@@ -35,6 +35,7 @@ use crate::bookmarks::{
     Requester as BookmarkRequester, Requests as BookmarkRequests,
 };
 
+mod pending_crossfade;
 #[cfg(feature = "gtk4")]
 pub(crate) mod pending_dither;
 #[cfg(all(feature = "gtk4", feature = "dsd"))]
@@ -54,7 +55,29 @@ struct BookmarkResume {
     reply: BookmarkReply,
 }
 
+/// Latest saved override table, from file control to the ordinary playback
+/// owner. The output callback never touches this slot.
+#[cfg(feature = "gtk4")]
+#[derive(Clone, Default)]
+pub(crate) struct TrackEqUpdates(Arc<std::sync::Mutex<Option<TrackEqOverrides>>>);
+
+#[cfg(feature = "gtk4")]
+impl TrackEqUpdates {
+    pub(crate) fn publish(&self, updated: TrackEqOverrides) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updated);
+    }
+
+    fn take(&self) -> Option<TrackEqOverrides> {
+        self.0.try_lock().ok()?.take()
+    }
+}
+
 pub(crate) struct Started {
+    #[cfg(feature = "gtk4")]
+    pub track_eq_updates: Option<TrackEqUpdates>,
     pub audio: JoinHandle<()>,
     #[cfg(feature = "gtk4")]
     pub abx: Option<Arc<crate::abx::Bridge>>,
@@ -279,58 +302,89 @@ pub fn start(
         fir,
         graphic_eq,
         rack,
+        full_pcm_rack,
     } = dsp;
-    let graphic_eq_listed = match rack {
-        Ok(None) => {
-            audio.set_parametric_eq(peq).map_err(io::Error::other)?;
-            audio.set_bs2b(bs2b).map_err(io::Error::other)?;
-            match fir {
-                Ok(fir) => audio.set_convolver(fir).map_err(io::Error::other)?,
-                Err(error) => dsp_errors.push(error.to_string()),
-            }
-            true
+    let applied_full_rack = full_pcm_rack.and_then(|config| {
+        config
+            .map(|config| {
+                let chain = crate::dsp_settings::prepare_pcm_rack(&config, peq.as_ref())?;
+                audio
+                    .set_pcm_buffer_preferences(config.buffering)
+                    .map_err(io::Error::other)?;
+                audio
+                    .configure_pcm_dsp_chain(chain)
+                    .map_err(io::Error::other)?;
+                Ok(config
+                    .stages
+                    .iter()
+                    .any(|stage| matches!(stage, ddb_plugin_api::PcmRackStage::GraphicEq)))
+            })
+            .transpose()
+    });
+    let full_graphic_eq = match applied_full_rack {
+        Ok(value) => value,
+        Err(error) => {
+            dsp_errors.push(error.to_string());
+            None
         }
-        Ok(Some(rack)) => {
-            use crate::dsp_settings::RackStage;
-            use ddb_audio::{PcmDspChain, PcmStageSpec};
-            let mut stages = Vec::with_capacity(rack.stages().len());
-            let mut peq = peq;
-            let mut fir = Some(fir);
-            let mut uses_graphic = false;
-            for &stage in rack.stages() {
-                match stage {
-                    RackStage::GraphicEq => {
-                        stages.push(PcmStageSpec::GraphicEq);
-                        uses_graphic = true;
-                    }
-                    // Profiles own PEQ payload. A profile with no active
-                    // preset disables this stage, rather than importing a
-                    // preset from a different device.
-                    RackStage::ParametricEq => {
-                        if let Some(preset) = peq.take() {
-                            stages.push(PcmStageSpec::ParametricEq(preset));
+    };
+    let graphic_eq_listed = if let Some(uses_graphic_eq) = full_graphic_eq {
+        uses_graphic_eq
+    } else {
+        match rack {
+            Ok(None) => {
+                audio.set_parametric_eq(peq).map_err(io::Error::other)?;
+                audio.set_bs2b(bs2b).map_err(io::Error::other)?;
+                match fir {
+                    Ok(fir) => audio.set_convolver(fir).map_err(io::Error::other)?,
+                    Err(error) => dsp_errors.push(error.to_string()),
+                }
+                true
+            }
+            Ok(Some(rack)) => {
+                use crate::dsp_settings::RackStage;
+                use ddb_audio::{PcmDspChain, PcmStageSpec};
+                let mut stages = Vec::with_capacity(rack.stages().len());
+                let mut peq = peq;
+                let mut fir = Some(fir);
+                let mut uses_graphic = false;
+                for &stage in rack.stages() {
+                    match stage {
+                        RackStage::GraphicEq => {
+                            stages.push(PcmStageSpec::GraphicEq);
+                            uses_graphic = true;
                         }
-                    }
-                    RackStage::Fir => match fir.take().unwrap_or(Ok(None)) {
-                        Ok(Some(impulse)) => stages.push(PcmStageSpec::Fir(impulse)),
-                        Ok(None) => dsp_errors.push("No WAV impulse is configured for FIR".into()),
-                        Err(error) => dsp_errors.push(error.to_string()),
-                    },
-                    RackStage::Bs2b => {
-                        if let Some(preset) = bs2b {
-                            stages.push(PcmStageSpec::Bs2b(preset));
+                        // Profiles own PEQ payload. A profile with no active
+                        // preset disables this stage, rather than importing a
+                        // preset from a different device.
+                        RackStage::ParametricEq => {
+                            if let Some(preset) = peq.take() {
+                                stages.push(PcmStageSpec::ParametricEq(preset));
+                            }
+                        }
+                        RackStage::Fir => match fir.take().unwrap_or(Ok(None)) {
+                            Ok(Some(impulse)) => stages.push(PcmStageSpec::Fir(impulse)),
+                            Ok(None) => {
+                                dsp_errors.push("No WAV impulse is configured for FIR".into())
+                            }
+                            Err(error) => dsp_errors.push(error.to_string()),
+                        },
+                        RackStage::Bs2b => {
+                            if let Some(preset) = bs2b {
+                                stages.push(PcmStageSpec::Bs2b(preset));
+                            }
                         }
                     }
                 }
+                audio
+                    .configure_pcm_dsp_chain(PcmDspChain::new(stages)?)
+                    .map_err(io::Error::other)?;
+                uses_graphic
             }
-            audio
-                .configure_pcm_dsp_chain(PcmDspChain::new(stages)?)
-                .map_err(io::Error::other)?;
-            uses_graphic
-        }
-        Err(error) => {
-            dsp_errors.push(error.to_string());
-            false
+            Err(error) => {
+                dsp_errors.push(error.to_string());
+                false
+            }
         }
     };
     let (global_eq, graphic_eq) = match graphic_eq {
@@ -380,6 +434,10 @@ pub fn start(
         let (sender, receiver) = crate::graphic_equalizer::channel();
         (Some(sender), Some(receiver))
     };
+    #[cfg(feature = "gtk4")]
+    let track_eq_updates = (!headless).then(TrackEqUpdates::default);
+    #[cfg(feature = "gtk4")]
+    let forward_track_eq = track_eq_updates.clone();
     let events = player.subscribe(128);
     let audio = thread::Builder::new()
         .name("playback-control".into())
@@ -399,6 +457,8 @@ pub fn start(
                     global_eq,
                     #[cfg(feature = "gtk4")]
                     eq_edits,
+                    #[cfg(feature = "gtk4")]
+                    track_eq_updates: forward_track_eq,
                     #[cfg(feature = "gtk4")]
                     dsp_live: dsp_live_worker,
                     #[cfg(feature = "gtk4")]
@@ -427,6 +487,8 @@ pub fn start(
         })?;
     Ok(Started {
         audio,
+        #[cfg(feature = "gtk4")]
+        track_eq_updates,
         #[cfg(feature = "gtk4")]
         abx,
         #[cfg(feature = "gtk4")]
@@ -745,11 +807,14 @@ impl Observation {
             let rack = audio.pcm_dsp_snapshot().and_then(|rack| {
                 use ddb_audio::PcmStageKind;
                 let stage = |slot: Option<PcmStageKind>| {
-                    slot.map(|kind| match kind {
-                        PcmStageKind::GraphicEq => SignalRackStage::GraphicEq,
-                        PcmStageKind::ParametricEq => SignalRackStage::ParametricEq,
-                        PcmStageKind::Fir => SignalRackStage::Fir,
-                        PcmStageKind::Bs2b => SignalRackStage::Bs2b,
+                    slot.and_then(|kind| match kind {
+                        PcmStageKind::GraphicEq => Some(SignalRackStage::GraphicEq),
+                        PcmStageKind::ParametricEq => Some(SignalRackStage::ParametricEq),
+                        PcmStageKind::Fir => Some(SignalRackStage::Fir),
+                        PcmStageKind::Bs2b => Some(SignalRackStage::Bs2b),
+                        // The existing signal report covers the legacy
+                        // four slots; the full ordered report is independent.
+                        _ => None,
                     })
                 };
                 (rack.epoch == dsp.epoch && rack.wire == dsp.wire).then(|| SignalDspRack {
@@ -880,6 +945,8 @@ struct LoopSettings {
     #[cfg(feature = "gtk4")]
     eq_edits: Option<crate::graphic_equalizer::Receiver>,
     #[cfg(feature = "gtk4")]
+    track_eq_updates: Option<TrackEqUpdates>,
+    #[cfg(feature = "gtk4")]
     dsp_live: Option<crate::dsp_live::Worker>,
     #[cfg(feature = "gtk4")]
     next_pcm_widening: Option<crate::preferences::NextPcmWidening>,
@@ -923,6 +990,8 @@ fn drive(
         #[cfg(feature = "gtk4")]
         eq_edits,
         #[cfg(feature = "gtk4")]
+        track_eq_updates,
+        #[cfg(feature = "gtk4")]
         mut dsp_live,
         #[cfg(feature = "gtk4")]
         mut next_pcm_widening,
@@ -963,6 +1032,8 @@ fn drive(
     let mut natural_epoch = None;
     let mut cross_tail: Option<crate::cross_file_cue::Transition> = None;
     let mut consumed_cross_tail: Option<crate::cross_file_cue::Consumed> = None;
+    let mut overlap: Option<pending_crossfade::Transition> = None;
+    let mut consumed_overlap: Option<pending_crossfade::Consumed> = None;
     let mut deferred_cross_end = false;
     let mut recover_cross_seek = None;
     let mut applied_seek: Option<(u64, u64)> = None;
@@ -975,6 +1046,11 @@ fn drive(
     #[cfg(feature = "gtk4")]
     let mut requested_resume: Option<BookmarkResume> = None;
     while !stop.load(Ordering::Acquire) {
+        player.poll_sleep_timer();
+        #[cfg(feature = "gtk4")]
+        if let Some(updated) = track_eq_updates.as_ref().and_then(TrackEqUpdates::take) {
+            graphic_eq = updated;
+        }
         #[cfg(feature = "gtk4")]
         if abx
             .as_mut()
@@ -1080,6 +1156,8 @@ fn drive(
                 cross_tail = None;
                 deferred_cross_end = false;
                 let drained_tail = consumed_cross_tail.take();
+                overlap = None;
+                let drained_overlap = consumed_overlap.take();
                 let recovery = recover_cross_seek.take() == Some(head.epoch);
                 if let (Some(id), Some(track)) = (head.entry, &snapshot.playing) {
                     if let Some(reason) = &signal.alsa_refusal {
@@ -1305,6 +1383,15 @@ fn drive(
                         )
                     } else {
                         0
+                    };
+                    let fresh_start = restored == 0 && seek.is_none() && bookmark_target.is_none();
+                    let overlapped = drained_overlap
+                        .and_then(|token| token.frames(head.epoch, id, track, metadata.as_ref()))
+                        .unwrap_or(0);
+                    let restored = if fresh_start {
+                        restored.max(overlapped)
+                    } else {
+                        restored
                     };
                     let absolute = origin.saturating_add(restored);
                     #[cfg(feature = "gtk4")]
@@ -1670,6 +1757,20 @@ fn drive(
                             bookmark.begin(head.epoch, track, format, *total, Some(metadata));
                         }
                     }
+                    if fresh_start
+                        && !recovery
+                        && cross_tail.is_none()
+                        && snapshot.playback_controls.repeat_ab.is_none()
+                    {
+                        overlap = pending_crossfade::Transition::arm(
+                            &mut audio,
+                            player,
+                            head.epoch,
+                            id,
+                            track,
+                            gain_settings,
+                        );
+                    }
                     if let Some((sequence, _)) = seek {
                         applied_seek = Some((head.epoch, sequence));
                     }
@@ -1722,6 +1823,9 @@ fn drive(
                         return Ok(());
                     }
                     cross_tail = None;
+                    if overlap.take().is_some() {
+                        audio.cancel_uncommitted_pcm_crossfade();
+                    }
                     audio.seek(
                         track
                             .key
@@ -1743,6 +1847,13 @@ fn drive(
                         bookmark.position(head.epoch, relative, divisor, true);
                     }
                     position = None;
+                }
+                if overlap.as_ref().is_some_and(|transition| {
+                    snapshot.playback_controls.repeat_ab.is_some()
+                        || !transition.still_valid(player)
+                }) {
+                    audio.cancel_uncommitted_pcm_crossfade();
+                    overlap = None;
                 }
                 let current = if let Some(tail) = &cross_tail {
                     audio.poll_with_outgoing_pcm_tail(|_, candidate| {
@@ -1891,7 +2002,11 @@ fn drive(
                             }
                         }
                     } else if player.report_ended(head.epoch) {
-                        natural_epoch = Some(player.snapshot().playhead.epoch);
+                        let after = player.snapshot().playhead;
+                        consumed_overlap = overlap.take().and_then(|transition| {
+                            transition.consumed(&audio, current.epoch, after.epoch, after.entry)
+                        });
+                        natural_epoch = Some(after.epoch);
                     }
                 } else {
                     let relative = current
@@ -2247,7 +2362,7 @@ fn drive(
                 );
             }
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(audio.producer_service_interval());
     }
     #[cfg(feature = "gtk4")]
     drop(abx);
@@ -2351,6 +2466,78 @@ impl ObservedDecoder {
     }
 }
 
+// The playlist already stores a u32 stream key. Reserve the tagged
+// namespace for a user-selected whole-file FFmpeg stream so that native
+// demux IDs, SACD areas and chapter serials retain their original meaning.
+#[cfg(feature = "ffmpeg-extra")]
+const FFMPEG_SELECTED_STREAM: u32 = 1 << 31;
+
+#[cfg(feature = "ffmpeg-extra")]
+fn explicit_ffmpeg_stream(track: &Track) -> Option<u32> {
+    (track.cue.is_none() && track.key.range == ddb_plugin_api::TrackRange::default())
+        .then_some(track.key.stream)
+        .flatten()
+        .filter(|stream| stream & FFMPEG_SELECTED_STREAM != 0)
+        .map(|stream| stream & !FFMPEG_SELECTED_STREAM)
+}
+
+#[cfg(all(feature = "gtk4", feature = "ffmpeg-extra"))]
+pub(crate) fn select_audio_stream(
+    player: &Player,
+    target: &ddb_gtk4::files::TrackActionTarget,
+    index: u32,
+) -> io::Result<()> {
+    if index >= FFMPEG_SELECTED_STREAM || target.key.range != ddb_plugin_api::TrackRange::default()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Select an audio stream of the whole local file, not a CUE or chapter row.",
+        ));
+    }
+    let path = ddb_vfs::local_path(&target.key.uri)?;
+    if !path.is_absolute() || !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Audio stream selection requires a regular local file.",
+        ));
+    }
+    let stream = ddb_decoders::ffmpeg_extra::audio_streams(&path)?
+        .into_iter()
+        .find(|stream| stream.index == index)
+        .ok_or_else(|| io::Error::other("That audio stream is no longer present."))?;
+    player.set_entry_stream(
+        target.entry,
+        &target.key,
+        FFMPEG_SELECTED_STREAM | index,
+        Some(stream.format.rate),
+    )
+}
+
+#[cfg(all(feature = "gtk4", not(feature = "ffmpeg-extra")))]
+pub(crate) fn select_audio_stream(
+    _player: &Player,
+    _target: &ddb_gtk4::files::TrackActionTarget,
+    _index: u32,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Audio stream selection requires FFmpeg support.",
+    ))
+}
+
+#[cfg(feature = "ffmpeg-extra")]
+fn observe_ffmpeg(decoder: Box<dyn Decoder>) -> ObservedDecoder {
+    ObservedDecoder {
+        codec: decoder.source_codec(),
+        decoder,
+        seekable: true,
+        // A path opened by the child process does not certify the
+        // filesystem identity of the source descriptor we inspected.
+        metadata: None,
+        file_kbps: None,
+    }
+}
+
 fn requires_local_start_source(track: &Track, bookmarks: bool, pinned_transition: bool) -> bool {
     // The coordinator also handles optional local bookmarks in a regular GTK
     // session. It must not make a whole HTTP(S) source ineligible for play.
@@ -2439,6 +2626,16 @@ fn open_observed_with(
         }
         source
     };
+    #[cfg(feature = "ffmpeg-extra")]
+    if let Some(stream) = explicit_ffmpeg_stream(track) {
+        let path = ddb_vfs::local_path(&track.key.uri)?;
+        if !seekable || !path.is_absolute() {
+            return Err(io::Error::other(
+                "The selected audio stream requires its local file.",
+            ));
+        }
+        return ddb_decoders::ffmpeg_extra::open_local(&path, Some(stream)).map(observe_ffmpeg);
+    }
     let decoded = ddb_decoders::PcmFactory
         .open_with_source_codec(source, track.key.stream)
         .map(|opened| ObservedDecoder {
@@ -2451,41 +2648,35 @@ fn open_observed_with(
         });
     #[cfg(feature = "ffmpeg-extra")]
     let decoded = decoded.or_else(|error| {
-        if !seekable || track.cue.is_some() {
-            return Err(error);
-        }
         let Ok(path) = ddb_vfs::local_path(&track.key.uri) else {
             return Err(error);
         };
-        if !path.is_absolute() {
+        if !seekable || !path.is_absolute() || !ddb_decoders::ffmpeg_extra::available() {
             return Err(error);
         }
-        if track.key.range != ddb_plugin_api::TrackRange::default() {
-            if let Some(serial) = track
-                .key
-                .stream
-                .filter(|_| crate::chapters::opus_path(&path))
-            {
-                return ddb_decoders::ffmpeg_extra::open_local_opus_chapter(
-                    &path,
-                    serial,
-                    track.key.range,
-                )
-                .map(|decoder| ObservedDecoder::unreported(decoder, true, None));
-            }
-            return Err(error);
-        }
-        if crate::chapters::opus_path(&path) {
-            if let Ok(decoder) =
+        if track.cue.is_none() && crate::chapters::opus_path(&path) {
+            if track.key.range != ddb_plugin_api::TrackRange::default() {
+                if let Some(serial) = track.key.stream {
+                    return ddb_decoders::ffmpeg_extra::open_local_opus_chapter(
+                        &path,
+                        serial,
+                        track.key.range,
+                    )
+                    .map(observe_ffmpeg);
+                }
+            } else if let Ok(decoder) =
                 ddb_decoders::ffmpeg_extra::open_local_opus(&path, track.key.stream)
             {
-                return Ok(ObservedDecoder::unreported(decoder, true, None));
+                return Ok(observe_ffmpeg(decoder));
             }
         }
-        // The ordinary FFmpeg fallback opens the path in another process.
-        // Our descriptor does not establish the identity of the bytes decoded.
-        ddb_decoders::ffmpeg_extra::open_local(&path, track.key.stream)
-            .map(|decoder| ObservedDecoder::unreported(decoder, seekable, None))
+        // Explicit native demux IDs and chapter serials are not FFprobe
+        // stream indexes. Ordinary CUE rows have no selected stream and
+        // the playback engine applies their half-open absolute range once.
+        if track.key.stream.is_some() {
+            return Err(error);
+        }
+        ddb_decoders::ffmpeg_extra::open_local(&path, None).map(observe_ffmpeg)
     });
     decoded
 }
@@ -2761,6 +2952,8 @@ mod playback_start_tests {
                             global_eq: None,
                             #[cfg(feature = "gtk4")]
                             eq_edits: None,
+                            #[cfg(feature = "gtk4")]
+                            track_eq_updates: None,
                             #[cfg(feature = "gtk4")]
                             dsp_live: None,
                             #[cfg(feature = "gtk4")]
@@ -3528,6 +3721,8 @@ mod playback_start_tests {
                     global_eq: None,
                     #[cfg(feature = "gtk4")]
                     eq_edits: None,
+                    #[cfg(feature = "gtk4")]
+                    track_eq_updates: None,
                     #[cfg(feature = "gtk4")]
                     dsp_live: None,
                     #[cfg(feature = "gtk4")]

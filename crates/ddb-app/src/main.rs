@@ -269,6 +269,13 @@ fn run(
         .transpose()?
         .unwrap_or_default();
     network::configure(&prefs);
+    if let Some(path) = preferences::configured_soundfont(&prefs) {
+        if let Err(error) = ddb_decoders::set_midi_soundfont(Some(path)) {
+            eprintln!(
+                "deadbeef-rs: configured SoundFont unavailable; using system discovery: {error}"
+            );
+        }
+    }
     files::configure_cue_preferences(paths.as_ref().map(|paths| paths.preferences.clone()));
     let state_path = paths.as_ref().map(|paths| paths.session.clone());
     let (selected, audio_options, device_profile, output_binding) =
@@ -391,6 +398,7 @@ fn run(
                 .with_bookmarks(playback.bookmarks)
                 .with_bookmark_policy(playback.bookmark_policy)
                 .with_graphic_equalizer(playback.graphic_equalizer)
+                .with_track_eq_updates(playback.track_eq_updates)
                 .with_live_dsp(playback.dsp_live);
             #[cfg(feature = "sleep-inhibition")]
             let front = front.with_sleep_control(sleep_enabled.clone());
@@ -661,7 +669,9 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
     }
     let policy = files::incoming_policy()?;
     let mode = policy.mode(enqueue);
-    let plan = player.plan_incoming_playlist(policy.target, mode)?;
+    let plan = player
+        .plan_incoming_playlist(policy.target, mode)?
+        .with_derived_name();
     let mut local = Vec::new();
     let mut remote = Vec::new();
     for uri in paths {
