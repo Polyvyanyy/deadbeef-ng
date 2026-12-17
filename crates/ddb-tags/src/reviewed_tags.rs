@@ -87,10 +87,10 @@ pub struct WriteReceipt {
     pub refreshed: io::Result<Metadata>,
 }
 
-fn refreshed(path: &Path, mut file: File) -> io::Result<Metadata> {
+fn refreshed(path: &Path, mut file: File, options: &Options) -> io::Result<Metadata> {
     let expected = Stamp::from(&file.metadata()?);
     file.rewind()?;
-    let value = read(&mut file, &Options::default())?;
+    let value = read(&mut file, options)?;
     let named = LocalAudio::open(path)?;
     if expected != named.stamp() || expected != Stamp::from(&file.metadata()?) {
         return Err(changed());
@@ -105,6 +105,16 @@ pub fn write(
     path: &Path,
     expected: TagSourceStamp,
     edit: &Edit,
+    recheck: impl FnOnce() -> io::Result<()>,
+) -> io::Result<WriteReceipt> {
+    write_with_options(path, expected, edit, &Options::default(), recheck)
+}
+
+pub fn write_with_options(
+    path: &Path,
+    expected: TagSourceStamp,
+    edit: &Edit,
+    options: &Options,
     recheck: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<WriteReceipt> {
     let mut source = checked_source(path, expected)?;
@@ -127,7 +137,7 @@ pub fn write(
     };
     Ok(WriteReceipt {
         written,
-        refreshed: refreshed(path, file),
+        refreshed: refreshed(path, file, options),
     })
 }
 

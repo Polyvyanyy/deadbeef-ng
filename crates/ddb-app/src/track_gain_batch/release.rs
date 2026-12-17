@@ -1,5 +1,5 @@
 use super::{album_groups, choose_tracks, expired, Editor};
-use ddb_core::{Control, Player};
+use ddb_core::Player;
 use ddb_gtk4::files::{
     FileJob, FileProgress, ReleaseReply, ReplayGainRequest, ReplayGainResult, ReplayGainScanMode,
     ReplayGainValues, TrackGainBatchMode, TrackGainBatchTarget,

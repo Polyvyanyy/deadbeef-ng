@@ -19,6 +19,7 @@ pub mod local_move;
 mod native_header;
 #[cfg(target_os = "linux")]
 pub mod reviewed_tags;
+mod rf64;
 mod selection;
 mod wave_info;
 
@@ -343,6 +344,10 @@ pub fn read<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<Meta
         Err(error) => return Err(error),
     };
     source.rewind()?;
+    if let Some(tagged) = rf64::read(&mut source, options)? {
+        return Ok(tagged);
+    }
+    source.rewind()?;
     let parsed = parse(&mut source, options)?;
     let mut result = metadata(&parsed, options, id3v23);
     if parsed.file_type() == lofty::file::FileType::Mp4 {
@@ -524,6 +529,7 @@ fn write_path_with_alias_scope(input: &Path, edit: &Edit, includes_alias: bool) 
 
 enum TagPatch {
     Wave(wave_info::Patch),
+    Rf64(rf64::Patch),
     Generic(Tag, bool),
     Mp4(Ilst),
 }
@@ -532,6 +538,7 @@ impl TagPatch {
     fn write(self, file: &mut fs::File, staged: &mut fs::File) -> io::Result<()> {
         match self {
             Self::Wave(patch) => patch.write(file, staged),
+            Self::Rf64(patch) => patch.write(file, staged),
             Self::Mp4(tag) => {
                 file.rewind()?;
                 io::copy(file, staged)?;
@@ -554,6 +561,9 @@ fn plan_tag_patch(
     physical_len: u64,
     edit: &Edit,
 ) -> io::Result<Option<TagPatch>> {
+    if let Some(patch) = rf64::prepare(file, edit)? {
+        return Ok(Some(TagPatch::Rf64(patch)));
+    }
     match wave_info::plan(file, physical_len, edit)? {
         wave_info::Plan::Other => (),
         wave_info::Plan::Unchanged => return Ok(None),
@@ -824,7 +834,7 @@ mod tests {
         }
         impl Read for Bounded<'_> {
             fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-                let limit = data.len().min(64 - *self.bytes);
+                let limit = data.len().min(96 - *self.bytes);
                 if limit == 0 {
                     return Err(io::Error::other("RF64 header read budget exhausted"));
                 }
@@ -867,7 +877,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("RF64"));
-        assert!(bytes <= 20);
+        assert!(bytes <= 80);
         Ok(())
     }
 

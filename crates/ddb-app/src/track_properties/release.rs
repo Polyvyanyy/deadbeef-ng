@@ -25,7 +25,7 @@ pub(super) struct State {
 
 struct Pending {
     playlist: TrackGainBatchTarget,
-    before: Snapshot,
+    before: Arc<Snapshot>,
     writes: Vec<TagWrite>,
     moves: Vec<MovePlan>,
 }
