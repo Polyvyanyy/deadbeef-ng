@@ -11,9 +11,11 @@ fn supported_filename(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["m4b", "m4a", "mp4", "mka", "mkv", "opus", "ogg", "oga"]
-                .iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+            [
+                "m4b", "m4a", "mp4", "mka", "mkv", "webm", "opus", "ogg", "oga",
+            ]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
         })
 }
 
@@ -40,10 +42,14 @@ fn from_track(
     };
     // Extensions select a probing route, never establish capability: the
     // decoder validates native metadata before any bounded ranges are emitted.
-    if !path.is_absolute() || !supported_filename(&path) {
+    if !path.is_absolute() {
         return Ok(Vec::new());
     }
     let mut media = ddb_vfs::Vfs::default().open(&track.key.uri)?;
+    let serial = ddb_decoders::ogg_opus_serial(media.as_mut())?;
+    if serial.is_none() && !supported_filename(&path) {
+        return Ok(Vec::new());
+    }
     let definitions = read_chapters(media.as_mut(), track.key.stream)?;
     if definitions.is_empty() {
         return Ok(Vec::new());
@@ -78,6 +84,11 @@ fn from_track(
     let rate = decoder.format().rate;
     let length = decoder.total_frames();
     let ranges = resolve_chapter_ranges(&definitions, rate, length)?;
+    if let Some(serial) = serial {
+        let mut original = track.clone();
+        original.key.stream = Some(serial);
+        return Ok(rows(&original, ranges, rate, length));
+    }
     Ok(rows(track, ranges, rate, length))
 }
 
@@ -259,7 +270,10 @@ mod tests {
         let (mut selected, seekable) = crate::playback::open(&rows[1])?;
         assert!(seekable);
         assert_eq!(selected.position(), 24_000);
-        let mut whole = ddb_decoders::ffmpeg_extra::open_local_opus(&path, rows[1].key.stream)?;
+        let media = ddb_vfs::Vfs::default().open(path.to_str().unwrap())?;
+        let mut whole = ddb_decoders::PcmFactory
+            .open_with_source_codec(media, rows[1].key.stream)?
+            .decoder;
         whole.seek(24_000)?;
         let mut actual = [0.0; 128];
         let mut oracle = [0.0; 128];

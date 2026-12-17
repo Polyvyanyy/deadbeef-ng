@@ -3,7 +3,7 @@
 use crate::{err, ogg_chapters::Page};
 use std::{
     io::{self, ErrorKind, Read},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,13 @@ fn unsupported(reason: &'static str) -> io::Error {
     err(ErrorKind::Unsupported, reason)
 }
 
+fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(err(ErrorKind::Interrupted, "Opus validation cancelled"));
+    }
+    Ok(())
+}
+
 pub(super) fn scan(
     reader: &mut impl Read,
     file_size: u64,
@@ -40,7 +47,7 @@ pub(super) fn scan(
         .filter(|&n| n <= MAX_FILE_BYTES)
         .ok_or_else(|| unsupported("Ogg Opus exceeds the single-link validation budget"))?;
     let mut pages = MAX_PAGES;
-    crate::ffmpeg_opus::checkpoint(cancel)?;
+    checkpoint(cancel)?;
     let first = Page::read(reader, &mut left, &mut pages)?;
     if first.flags != 2 || first.sequence != 0 || first.granule != 0 {
         return Err(bad("invalid Ogg Opus beginning-of-stream page"));
@@ -52,17 +59,22 @@ pub(super) fn scan(
             "requested Opus stream serial does not match",
         ));
     }
-    if first.laces != [19] || !first.bytes.starts_with(b"OpusHead") {
+    if first.laces.len() != 1 || first.bytes.len() < 19 || !first.bytes.starts_with(b"OpusHead") {
         return Err(unsupported(
             "only single-link mapping-family-0 Ogg Opus is supported",
         ));
     }
     let header = &first.bytes;
     let channels = u16::from(header[9]);
-    if header[8] != 1 || !(1..=2).contains(&channels) || header[18] != 0 {
-        return Err(unsupported(
-            "only version-1 mono/stereo mapping-family-0 Opus is supported",
-        ));
+    if header[8] != 1
+        || !match header[18] {
+            0 => (1..=2).contains(&channels),
+            1 => (1..=8).contains(&channels) && header.len() >= 21 + usize::from(channels),
+            255 => (1..=32).contains(&channels) && header.len() >= 21 + usize::from(channels),
+            _ => false,
+        }
+    {
+        return Err(unsupported("unsupported Opus identification header"));
     }
     // OpusHead's original input sample rate is advisory. These coordinates
     // are always at 48 kHz.
@@ -74,7 +86,7 @@ pub(super) fn scan(
     let mut duration = 0u64;
     let mut last_granule = 0;
     while left != 0 {
-        crate::ffmpeg_opus::checkpoint(cancel)?;
+        checkpoint(cancel)?;
         if Instant::now() >= scan_deadline {
             return Err(err(ErrorKind::TimedOut, "Ogg Opus validation timed out"));
         }
@@ -161,6 +173,40 @@ pub(super) fn scan(
         }
     }
     Err(bad("Ogg Opus link has no complete EOS page"))
+}
+
+/// Look for validated EOS pages in a small tail window. This does not
+/// scan or decode a whole file just to get Opus's audible frame count.
+#[cfg(feature = "native-codecs")]
+pub(super) fn tail_granules(
+    source: &mut dyn ddb_plugin_api::Media,
+    size: u64,
+) -> io::Result<Vec<(u32, u64)>> {
+    let len = size.min(256 * 1024);
+    source.seek(std::io::SeekFrom::Start(size - len))?;
+    let mut tail = vec![0; len as usize];
+    source.read_exact(&mut tail)?;
+    let mut result = Vec::new();
+    let mut pos = 0;
+    let mut pages = 1024;
+    while pos + 27 <= tail.len() && pages != 0 {
+        let Some(next) = tail[pos..].windows(4).position(|b| b == b"OggS") else {
+            break;
+        };
+        let start = pos + next;
+        let mut input = &tail[start..];
+        let mut bytes = input.len();
+        match Page::read(&mut input, &mut bytes, &mut pages) {
+            Ok(page) => {
+                if page.flags & 4 != 0 && page.granule != UNSET_GRANULE {
+                    result.push((page.serial, page.granule));
+                }
+                pos = tail.len() - input.len();
+            }
+            Err(_) => pos = start + 4,
+        }
+    }
+    Ok(result)
 }
 
 fn validate_tags(packet: &[u8]) -> io::Result<()> {

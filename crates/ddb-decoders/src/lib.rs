@@ -15,13 +15,25 @@ mod lossless;
 mod matroska_chapters;
 mod matroska_flac;
 mod matroska_pcm;
+mod midi;
+pub use midi::{midi_soundfont_path, set_midi_soundfont};
 mod mp4_trim;
 mod musepack;
 mod musepack_sv7;
+#[cfg(all(feature = "native-codecs", target_os = "linux"))]
+mod native_opus;
 mod ogg_chapters;
 mod quicktime_chapters;
+#[cfg(all(feature = "native-codecs", target_os = "linux"))]
+mod wavpack;
 pub use quicktime_chapters::aac::{prepare_exact_aac_chapters, ExactAacChapters};
 mod rf64;
+mod riff_mp3;
+pub use riff_mp3::mp3_header_bitrate;
+#[cfg(all(feature = "retro-codecs", target_os = "linux"))]
+mod retro;
+#[cfg(all(feature = "retro-codecs", target_os = "linux"))]
+pub use retro::retro_subsongs;
 
 use ddb_plugin_api::{AudioMut, Decoder, DecoderFactory, Encoding, Format, Media};
 use matroska_flac::MatroskaFlac;
@@ -114,9 +126,16 @@ pub struct PcmFactory;
 impl DecoderFactory for PcmFactory {
     fn probe(&self, prefix: &[u8], _hint: Option<&str>) -> u8 {
         match prefix {
+            #[cfg(all(feature = "retro-codecs", target_os = "linux"))]
+            _ if retro::kind(prefix).is_some() => 100,
             _ if musepack_sv7::is_signature(prefix) || rf64::signature(prefix) => 100,
             [b'f', b'L', b'a', b'C', ..]
             | [b'O', b'g', b'g', b'S', ..]
+            | [b'w', b'v', b'p', b'k', ..]
+            | [b'M', b'T', b'h', b'd', ..]
+            | [b'c', b'a', b'f', b'f', ..]
+            | [b'.', b's', b'n', b'd', ..]
+            | [b'r', b'i', b'f', b'f', 0x2e, 0x91, 0xcf, 0x11, ..]
             | [b'T', b'T', b'A', b'1', ..]
             | [b'M', b'A', b'C', b' ', ..]
             | [b'M', b'P', b'C', b'K', ..] => 100,
@@ -169,6 +188,46 @@ impl PcmFactory {
         stream: Option<u32>,
         require_verified_chapter_seek: bool,
     ) -> io::Result<OpenedPcm> {
+        #[cfg(all(feature = "native-codecs", target_os = "linux"))]
+        if source.is_seekable()
+            && source.local_path().is_some()
+            && mp4_trim::get::<4>(source.as_mut(), 0).is_ok_and(|m| m == *b"wvpk")
+        {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown WavPack stream"));
+            }
+            let decoder = wavpack::WavPackPcm::open(source.local_path().unwrap())?;
+            return Ok(OpenedPcm {
+                source_codec: decoder.source_codec(),
+                decoder: Box::new(decoder),
+            });
+        }
+        if source.is_seekable() {
+            source.seek(SeekFrom::Start(0))?;
+        }
+        if source.is_seekable()
+            && mp4_trim::get::<4>(source.as_mut(), 0).is_ok_and(|m| m == *b"MThd")
+        {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown MIDI stream"));
+            }
+            source.seek(SeekFrom::Start(0))?;
+            return Ok(OpenedPcm {
+                decoder: midi::open(source)?,
+                source_codec: Some(PcmSourceCodec::Midi),
+            });
+        }
+        if source.is_seekable() {
+            source.seek(SeekFrom::Start(0))?;
+        }
+        #[cfg(all(feature = "retro-codecs", target_os = "linux"))]
+        if let Some(kind) = retro::inspect(source.as_mut())? {
+            let decoder = retro::open(source, kind, stream)?;
+            return Ok(OpenedPcm {
+                source_codec: decoder.source_codec(),
+                decoder,
+            });
+        }
         if flac::native_flac(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown FLAC stream"));
@@ -185,24 +244,65 @@ impl PcmFactory {
                     "unknown standalone audio stream",
                 ));
             }
-            let source_codec =
-                matches!(kind, lossless::Kind::Tta(_)).then_some(PcmSourceCodec::Tta);
+            let source_codec = Some(match kind {
+                lossless::Kind::Tta(_) => PcmSourceCodec::Tta,
+                lossless::Kind::Ape => PcmSourceCodec::Ape,
+                _ => PcmSourceCodec::Musepack,
+            });
+            #[cfg(feature = "ffmpeg-extra")]
+            let fallback = matches!(kind, lossless::Kind::Ape)
+                .then(|| source.local_path().map(std::path::Path::to_path_buf))
+                .flatten();
+            let decoder = lossless::decoder(kind, source);
+            #[cfg(feature = "ffmpeg-extra")]
+            let decoder = decoder.or_else(|native_error| {
+                fallback.map_or(Err(native_error), |path| {
+                    ffmpeg_extra::open_local(&path, stream)
+                })
+            });
             return Ok(OpenedPcm {
-                decoder: lossless::decoder(kind, source)?,
+                decoder: decoder?,
                 source_codec,
+            });
+        }
+        if let Some(parts) = aiff::inspect_au(source.as_mut())? {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown AU stream"));
+            }
+            return Ok(OpenedPcm {
+                decoder: aiff::decoder(source, parts),
+                source_codec: Some(PcmSourceCodec::Au),
+            });
+        }
+        if let Some(parts) = rf64::inspect_wave64(source.as_mut())? {
+            if stream.is_some_and(|id| id != 0) {
+                return Err(err(ErrorKind::InvalidInput, "unknown Wave64 stream"));
+            }
+            return Ok(OpenedPcm {
+                decoder: rf64::decoder(source, parts),
+                source_codec: Some(PcmSourceCodec::Wave64),
             });
         }
         if let Some(parts) = aiff::inspect(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown AIFF stream"));
             }
-            return Ok(OpenedPcm::unreported(aiff::decoder(source, parts)));
+            return Ok(OpenedPcm {
+                decoder: aiff::decoder(source, parts),
+                source_codec: Some(PcmSourceCodec::Aiff),
+            });
         }
         if let Some(parts) = rf64::inspect(source.as_mut())? {
             if stream.is_some_and(|id| id != 0) {
                 return Err(err(ErrorKind::InvalidInput, "unknown RF64 stream"));
             }
-            return Ok(OpenedPcm::unreported(rf64::decoder(source, parts)));
+            return Ok(OpenedPcm {
+                decoder: rf64::decoder(source, parts),
+                source_codec: Some(PcmSourceCodec::Wav),
+            });
+        }
+        if let Some((start, length)) = riff_mp3::inspect(source.as_mut())? {
+            source = riff_mp3::section(source, start, length)?;
         }
         let seekable = source.is_seekable();
         let source_bytes = source.byte_len();
@@ -217,7 +317,28 @@ impl PcmFactory {
         };
         let matroska = magic == Some([0x1a, 0x45, 0xdf, 0xa3]);
         let ogg_link = if require_verified_chapter_seek && magic == Some(*b"OggS") {
-            Some(ogg_chapters::verify_chapter_link(source.as_mut(), stream)?)
+            #[cfg(all(feature = "native-codecs", target_os = "linux"))]
+            let opus = source_bytes
+                .filter(|_| {
+                    mp4_trim::get::<8>(source.as_mut(), 28).is_ok_and(|p| p == *b"OpusHead")
+                })
+                .map(|len| {
+                    source.seek(SeekFrom::Start(0))?;
+                    opus_layout::scan(
+                        &mut source,
+                        len,
+                        stream,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                    .map(|layout| (ogg_chapters::Codec::Opus, layout.frames))
+                })
+                .transpose()?;
+            #[cfg(not(all(feature = "native-codecs", target_os = "linux")))]
+            let opus = None;
+            match opus {
+                Some(opus) => Some(opus),
+                None => Some(ogg_chapters::verify_chapter_link(source.as_mut(), stream)?),
+            }
         } else {
             None
         };
@@ -245,6 +366,25 @@ impl PcmFactory {
         } else {
             Vec::new()
         };
+        #[cfg(all(feature = "native-codecs", target_os = "linux"))]
+        let matroska_padding = if matroska {
+            let padding = source_bytes
+                .and_then(|len| matroska_chapters::opus_discard_padding(source.as_mut(), len).ok());
+            source.seek(SeekFrom::Start(0))?;
+            padding
+        } else {
+            None
+        };
+        #[cfg(all(feature = "native-codecs", target_os = "linux"))]
+        let opus_granules =
+            if magic == Some(*b"OggS") && ogg_opus_serial(source.as_mut())?.is_some() {
+                let tail = source_bytes
+                    .and_then(|size| opus_layout::tail_granules(source.as_mut(), size).ok());
+                source.seek(SeekFrom::Start(0))?;
+                tail
+            } else {
+                None
+            };
         let source = Source(source);
         let (media, seek_bytes): (Box<dyn MediaSource>, _) = if matroska {
             let (source, budget) = matroska_flac::capped_source(source);
@@ -264,6 +404,40 @@ impl PcmFactory {
         .ok_or_else(|| err(ErrorKind::InvalidData, "no audio track"))?;
         let params = track.codec_params.clone();
         let track_id = track.id;
+        #[cfg(all(feature = "native-codecs", target_os = "linux"))]
+        if params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+            let mut padding: Vec<_> = matroska_padding
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.0 == track_id)
+                .map(|entry| (entry.1, entry.2))
+                .collect();
+            padding.sort_by_key(|entry| entry.0);
+            let verified_total = ogg_link
+                .filter(|(codec, _)| *codec == ogg_chapters::Codec::Opus)
+                .map(|(_, n)| n)
+                .or_else(|| {
+                    let (_, granule) = opus_granules?
+                        .into_iter()
+                        .find(|(serial, _)| *serial == track_id)?;
+                    let head = params.extra_data.as_deref()?.get(10..12)?;
+                    let skip = u64::from(u16::from_le_bytes(head.try_into().ok()?));
+                    granule.checked_sub(skip)
+                });
+            let decoder = native_opus::OpusPcm::open(
+                reader,
+                track_id,
+                params,
+                matroska,
+                padding,
+                seekable,
+                verified_total,
+            )?;
+            return Ok(OpenedPcm {
+                decoder: Box::new(decoder),
+                source_codec: Some(PcmSourceCodec::Opus),
+            });
+        }
         // Metadata alone cannot restore the decoder's perceptual noise
         // substitution state at a cold AAC packet boundary.
         if require_verified_chapter_seek && params.codec == CODEC_TYPE_AAC {
@@ -420,6 +594,10 @@ impl PcmFactory {
         let source_codec = match params.codec {
             CODEC_TYPE_FLAC => Some(PcmSourceCodec::Flac),
             CODEC_TYPE_VORBIS => Some(PcmSourceCodec::Vorbis),
+            CODEC_TYPE_MP3 => Some(PcmSourceCodec::Mp3),
+            CODEC_TYPE_AAC => Some(PcmSourceCodec::Aac),
+            CODEC_TYPE_ALAC => Some(PcmSourceCodec::Alac),
+            _ if magic == Some(*b"caff") => Some(PcmSourceCodec::Caf),
             _ => None,
         };
         Ok(OpenedPcm {
@@ -427,6 +605,80 @@ impl PcmFactory {
             source_codec,
         })
     }
+}
+
+/// Identify canonical Ogg Opus beginning-of-stream headers from media bytes
+/// without changing the reader position.
+pub fn ogg_opus_serial(source: &mut dyn Media) -> io::Result<Option<u32>> {
+    if !source.is_seekable() {
+        return Ok(None);
+    }
+    let position = source.stream_position()?;
+    let header = mp4_trim::get::<36>(source, 0);
+    source.seek(SeekFrom::Start(position))?;
+    match header {
+        Ok(h)
+            if h.starts_with(b"OggS")
+                && h[5] & 2 != 0
+                && h[26] == 1
+                && h[28..36] == *b"OpusHead" =>
+        {
+            Ok(Some(u32::from_le_bytes(h[14..18].try_into().unwrap())))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Open and validate a saved native Opus chapter or gap. The resulting
+/// decoder uses absolute presentation frames and starts at the range's
+/// beginning. Playback is responsible for its exclusive end.
+pub fn open_verified_opus_chapter(
+    mut source: Box<dyn Media>,
+    stream: Option<u32>,
+    expected: ddb_plugin_api::TrackRange,
+) -> io::Result<Box<dyn Decoder>> {
+    let serial = ogg_opus_serial(source.as_mut())?
+        .ok_or_else(|| err(ErrorKind::Unsupported, "not an Ogg Opus link"))?;
+    if stream.is_some_and(|id| id != serial) {
+        return Err(err(ErrorKind::InvalidInput, "unknown Ogg Opus stream"));
+    }
+    let definitions = read_chapters(source.as_mut(), Some(serial))?;
+    let mut decoder = PcmFactory.open_for_chapters(source, Some(serial))?;
+    let rate = decoder.format().rate;
+    let total = decoder.total_frames();
+    let ranges = resolve_chapter_ranges(&definitions, rate, total)?;
+    let mut cursor = 0;
+    let mut matches = false;
+    for chapter in &ranges {
+        let range = chapter.range;
+        matches |= expected == range
+            || cursor < range.start
+                && expected
+                    == (ddb_plugin_api::TrackRange {
+                        start: cursor,
+                        end: Some(range.start),
+                    });
+        cursor = range.end.unwrap_or(range.start);
+    }
+    if let Some(total) = total {
+        matches |= !ranges.is_empty()
+            && cursor < total
+            && expected
+                == (ddb_plugin_api::TrackRange {
+                    start: cursor,
+                    end: Some(total),
+                });
+    }
+    if !matches {
+        return Err(err(
+            ErrorKind::InvalidInput,
+            "selected Opus chapter range is no longer present; refresh chapters",
+        ));
+    }
+    decoder.seek(expected.start)?;
+    Ok(decoder)
 }
 
 enum PcmBlock {
@@ -751,5 +1003,8 @@ impl Decoder for Pcm {
 pub mod ffmpeg_extra;
 #[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
 mod ffmpeg_opus;
-#[cfg(all(feature = "ffmpeg-extra", target_os = "linux"))]
+#[cfg(all(
+    any(feature = "ffmpeg-extra", feature = "native-codecs"),
+    target_os = "linux"
+))]
 mod opus_layout;

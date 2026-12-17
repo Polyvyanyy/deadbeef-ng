@@ -88,6 +88,7 @@ fn open_regular_with_metadata(path: &Path) -> io::Result<(File, Metadata)> {
 
 struct Local {
     file: File,
+    path: PathBuf,
     len: u64,
 }
 impl Local {
@@ -100,6 +101,7 @@ impl Local {
         Ok((
             Self {
                 file,
+                path: path.to_path_buf(),
                 len: metadata.len(),
             },
             metadata,
@@ -117,6 +119,9 @@ impl Seek for Local {
     }
 }
 impl Media for Local {
+    fn local_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
     fn is_seekable(&self) -> bool {
         true
     }
