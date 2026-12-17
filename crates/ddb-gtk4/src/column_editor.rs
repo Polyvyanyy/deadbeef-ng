@@ -176,6 +176,8 @@ fn default_column() -> Column {
         center_aligned: false,
         expand: false,
         width_chars: Some(12),
+        lock_width: false,
+        lock_sorting: false,
     }
 }
 
@@ -319,13 +321,21 @@ fn dialog(
         .activates_default(true)
         .max_length((COLUMN_FORMAT_LIMIT + 1) as i32)
         .build();
-    let alignment = gtk::DropDown::from_strings(&["Left", "Right", "Center"]);
+    let alignment = gtk::DropDown::from_strings(&["Left", "Right", "Middle"]);
     alignment.set_selected(match current.alignment() {
         Alignment::Left => 0,
         Alignment::Right => 1,
         Alignment::Center => 2,
     });
 
+    let lock_width = gtk::CheckButton::builder()
+        .label("Lock Width")
+        .active(current.lock_width)
+        .build();
+    let lock_sorting = gtk::CheckButton::builder()
+        .label("Lock Sorting")
+        .active(current.lock_sorting)
+        .build();
     let grid = gtk::Grid::builder()
         .valign(gtk::Align::Start)
         .margin_start(12)
@@ -341,12 +351,14 @@ fn dialog(
     field(&grid, 3, "_Sort format:", &sort_format);
     field(&grid, 4, "_Alignment:", &alignment);
     let details = gtk::Label::builder().wrap(true).xalign(0.0).build();
-    grid.attach(&details, 0, 5, 2, 1);
+    grid.attach(&lock_width, 0, 5, 1, 1);
+    grid.attach(&lock_sorting, 1, 5, 1, 1);
+    grid.attach(&details, 0, 6, 2, 1);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     actions.append(&cancel);
     actions.append(&confirm);
-    grid.attach(&actions, 0, 6, 2, 1);
+    grid.attach(&actions, 0, 7, 2, 1);
     dialog.set_child(Some(&grid));
 
     let read = {
@@ -355,6 +367,8 @@ fn dialog(
             format.downgrade(),
             alignment.downgrade(),
             sort_format.downgrade(),
+            lock_width.downgrade(),
+            lock_sorting.downgrade(),
         );
         let current = current.clone();
         Rc::new(move || {
@@ -368,9 +382,12 @@ fn dialog(
                 _ => return Err("Choose a column alignment."),
             };
             let sort_format = refs.3.upgrade().ok_or("The editor has closed.")?;
-            current
+            let mut column = current
                 .edited(&title.text(), &format.text(), align)?
-                .with_sort_format(&sort_format.text())
+                .with_sort_format(&sort_format.text())?;
+            column.lock_width = refs.4.upgrade().is_some_and(|field| field.is_active());
+            column.lock_sorting = refs.5.upgrade().is_some_and(|field| field.is_active());
+            Ok(column)
         })
     };
     let update = {

@@ -26,6 +26,7 @@ use std::{
 };
 
 struct SearchTarget {
+    panel: u32,
     bar: glib::WeakRef<gtk::SearchBar>,
     entry: glib::WeakRef<gtk::SearchEntry>,
     list: glib::WeakRef<gtk::ListView>,
@@ -722,7 +723,27 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     }
                     if let Some(files) = &view.files {
                         pane.enable_metadata_reload(files.clone());
+                        let service = files.clone();
+                        let player = view.player.clone();
+                        let notice = view.notice.clone();
+                        crate::batch_two_ui::file_drop(&pane.view, move |paths| {
+                            let (Some(target), Some(notice)) = (
+                                crate::batch_two_ui::active(&player.snapshot()),
+                                notice.upgrade(),
+                            ) else {
+                                return false;
+                            };
+                            crate::batch_two_ui::start_import(
+                                service.clone(),
+                                target,
+                                paths,
+                                crate::files::BrowserImportDisposition::Add,
+                                &notice,
+                            );
+                            true
+                        });
                     }
+                    crate::batch_two_ui::playlist_gestures(&pane.view, view.player.clone());
                     let flush_viewport = pane.remember_viewport(view.player.clone());
                     let owner = Rc::downgrade(view);
                     let list = pane.view.downgrade();
@@ -818,6 +839,7 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                         });
                     }
                     view.search_targets.borrow_mut().push(SearchTarget {
+                        panel,
                         bar: pane.search_bar.downgrade(),
                         entry: pane.search.downgrade(),
                         list: pane.view.downgrade(),
@@ -838,9 +860,22 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             chrome::playback_buttons(&view.player, &bar);
             bar.upcast()
         }
+        Kind::FileBrowser => match &view.files {
+            Some(service) => {
+                crate::file_browser::panel(service.clone(), view.player.clone()).upcast()
+            }
+            None => gtk::Label::new(Some("Folder browsing is unavailable in this build.")).upcast(),
+        },
+        Kind::PlaybackQueue => crate::queue_manager::panel(view.player.clone()).upcast(),
         Kind::Equalizer => match &view.files {
             Some(service) => crate::equalizer::panel(view.player.clone(), service.clone()).upcast(),
             None => gtk::Label::new(Some("Equalizer settings service is unavailable.")).upcast(),
+        },
+        Kind::Cover => match (&view.files, view.window.upgrade()) {
+            (Some(service), Some(window)) => {
+                crate::artwork::album_panel(&window, view.player.clone(), service.clone()).upcast()
+            }
+            _ => gtk::Label::new(Some("Album artwork service is unavailable.")).upcast(),
         },
         Kind::LibraryTree | Kind::CoverGrid => match (&view.files, view.window.upgrade()) {
             (Some(files), Some(window)) => {
@@ -849,7 +884,13 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             }
             _ => gtk::Label::new(Some("No media library service")).upcast(),
         },
-        Kind::TrackProperties | Kind::Lyrics | Kind::PlaylistBrowser => {
+        Kind::PlaylistBrowser => crate::batch_two_ui::playlist_browser(
+            view.player.clone(),
+            view.files.clone(),
+            view.notice.upgrade().as_ref(),
+        )
+        .upcast(),
+        Kind::TrackProperties | Kind::Lyrics => {
             let label = gtk::Label::builder()
                 .xalign(0.0)
                 .yalign(0.0)
@@ -975,6 +1016,8 @@ pub(crate) fn surface(
         Kind::Controls,
         Kind::TrackProperties,
         Kind::Equalizer,
+        Kind::PlaybackQueue,
+        Kind::FileBrowser,
         Kind::Lyrics,
         Kind::LibraryTree,
         Kind::CoverGrid,
@@ -1131,7 +1174,7 @@ pub(crate) fn surface(
         });
     }
     if let Some(app) = window.application() {
-        app.set_accels_for_action("win.find-playlist", &["<Control>f"]);
+        app.set_accels_for_action("win.find-playlist", &["<Control>f", "slash"]);
     }
     let mark_edit = Rc::downgrade(&view);
     let mark_scope = Rc::downgrade(&view);
@@ -1202,6 +1245,67 @@ pub(crate) fn surface(
             },
         );
     }
+    if let Some(service) = &view.files {
+        let owner = Rc::downgrade(&view);
+        let service = service.clone();
+        chrome::action(window, "playlist-named-grouping", move || {
+            let Some(view) = owner.upgrade() else {
+                return;
+            };
+            let (Some(list), Some(window)) = (view.playlist_with_focus(), view.window.upgrade())
+            else {
+                return;
+            };
+            let panel = view
+                .search_targets
+                .borrow()
+                .iter()
+                .find(|item| item.list.upgrade().as_ref() == Some(&list))
+                .map(|item| item.panel);
+            let Some(panel) = panel else {
+                return;
+            };
+            let view = Rc::downgrade(&view);
+            crate::presentation::activate_group(
+                window.upcast(),
+                service.clone(),
+                move |expression| {
+                    if let Some(view) = view.upgrade() {
+                        let result = view.editor.borrow_mut().set_grouping(panel, expression);
+                        match result {
+                            Ok(()) => {
+                                view.rebuild();
+                                view.persist_layout();
+                            }
+                            Err(error) => view.notice(error),
+                        }
+                    }
+                },
+            );
+        });
+    }
+    let selected_tracks = {
+        let weak = Rc::downgrade(&view);
+        move || {
+            let view = weak.upgrade().ok_or("The playlist has closed.")?;
+            let state = view.player.snapshot();
+            let tab = state
+                .tabs
+                .iter()
+                .find(|tab| Some(tab.id) == state.active)
+                .ok_or("No active playlist.")?;
+            let list = view
+                .playlist_with_focus()
+                .ok_or("Show the active playlist first.")?;
+            PlaylistPane::release_target(&list, tab)
+        }
+    };
+    crate::batch_two_ui::install_track_actions(
+        window,
+        view.player.clone(),
+        selected_tracks,
+        view.files.clone(),
+    );
     if let Some(service) = &view.files {
         let weak = Rc::downgrade(&view);
         let target = Rc::new(move || {

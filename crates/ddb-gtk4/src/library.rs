@@ -586,6 +586,7 @@ fn cover_grid(
     service: Arc<dyn FileControl>,
     filter: String,
     scope: CoverScope,
+    size: i32,
 ) -> gtk::Widget {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for group in groups {
@@ -593,15 +594,15 @@ fn cover_grid(
     }
     selection.set_model(Some(&store));
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    factory.connect_setup(move |_, item| {
         if let Some(row) = item.downcast_ref::<gtk::ListItem>() {
             let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            panel.set_size_request(136, 151);
+            panel.set_size_request(size + 8, size + 23);
             panel.add_css_class("ddb-cover");
             panel.append(
                 &gtk::Picture::builder()
-                    .width_request(128)
-                    .height_request(128)
+                    .width_request(size)
+                    .height_request(size)
                     .can_shrink(true)
                     .build(),
             );
@@ -633,6 +634,7 @@ fn cover_grid(
             filter: filter.clone(),
             key: group.key.clone(),
         };
+        let pixels = size.saturating_mul(picture.scale_factor().max(1)).min(640);
         let weak_item = item.downgrade();
         let weak_row = row.downgrade();
         let service = service.clone();
@@ -655,15 +657,15 @@ fn cover_grid(
             let loaded = gio::spawn_blocking(move || {
                 let pixbuf = match artwork {
                     LibraryArtwork::LocalFile(path) => {
-                        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 128, 128, true)
+                        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, pixels, pixels, true)
                     }
                     LibraryArtwork::Embedded(image) => {
                         let stream =
                             gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(image));
                         gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
                             &stream,
-                            128,
-                            128,
+                            pixels,
+                            pixels,
                             true,
                             None::<&gio::Cancellable>,
                         )
@@ -1221,6 +1223,7 @@ struct PresetControls {
 struct Panel {
     service: Arc<dyn FileControl>,
     albums: bool,
+    cover_size: Cell<i32>,
     preset: Cell<LibraryViewPreset>,
     inventory: RefCell<Vec<LibraryCustomPreset>>,
     stock_catalog: RefCell<Option<LibraryStockCatalog>>,
@@ -1973,6 +1976,7 @@ impl Panel {
                                 generation,
                                 revision: page.revision,
                             },
+                            this.cover_size.get(),
                         )
                     } else {
                         folder_view(
@@ -2096,6 +2100,7 @@ pub fn panel(
     let state = Rc::new(Panel {
         service,
         albums,
+        cover_size: Cell::new(128),
         preset: Cell::new(LibraryViewPreset::Folders),
         inventory: RefCell::default(),
         stock_catalog: RefCell::default(),
@@ -2130,6 +2135,30 @@ pub fn panel(
         preset_notice: preset_notice.downgrade(),
         search: search.downgrade(),
     });
+    if albums {
+        let size = gtk::Scale::with_range(gtk::Orientation::Horizontal, 64.0, 256.0, 8.0);
+        size.set_value(128.0);
+        size.set_width_request(135);
+        size.set_tooltip_text(Some("Cover size"));
+        size.update_property(&[gtk::accessible::Property::Label("Cover size")]);
+        tools.append(&size);
+        let state = Rc::downgrade(&state);
+        let resize = Rc::new(Cell::new(0u64));
+        size.connect_value_changed(move |size| {
+            let Some(panel) = state.upgrade() else { return };
+            panel.cover_size.set(size.value() as i32);
+            let stamp = resize.get().wrapping_add(1);
+            resize.set(stamp);
+            let (state, resize) = (state.clone(), resize.clone());
+            glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                if resize.get() == stamp {
+                    if let Some(state) = state.upgrade() {
+                        state.refresh();
+                    }
+                }
+            });
+        });
+    }
     state.status_placeholder();
     state.sync_runtime_controls();
     let visible = Rc::downgrade(&state);

@@ -1375,6 +1375,10 @@ fn build(
     });
     dsp.widget.prepend(&equalizer_button);
     module_settings.append(&tabs, PluginSettingsPage::Dsp, &dsp.widget);
+    tabs.append_page(
+        &crate::release_preferences::panel(&window, service.clone()),
+        Some(&gtk::Label::new(Some("Desktop & Files"))),
+    );
 
     let notifications =
         gtk::CheckButton::with_label("Show a desktop notification when the track changes");

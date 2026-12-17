@@ -49,6 +49,8 @@ pub enum Kind {
     Controls,
     TrackProperties,
     Equalizer,
+    PlaybackQueue,
+    FileBrowser,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -260,6 +262,23 @@ impl Editor {
         Ok(true)
     }
 
+    pub(crate) fn set_grouping(&mut self, id: u32, expression: String) -> Result<(), &'static str> {
+        let mut next = self.layout.clone();
+        let node = next.root.find_mut(id).ok_or("Unknown playlist panel.")?;
+        let mut settings = match &node.kind {
+            Kind::Playlist => crate::playlist::PlaylistSettings::default(),
+            Kind::PlaylistColumns { settings } => settings.clone(),
+            _ => return Err("Not a playlist panel."),
+        };
+        settings.grouping = Some(crate::playlist::Grouping {
+            key: expression.clone(),
+            label: expression,
+        });
+        settings.grouped = true;
+        node.kind = Kind::PlaylistColumns { settings };
+        self.apply(next)
+    }
+
     pub(crate) fn change_columns(
         &mut self,
         id: u32,
@@ -453,6 +472,8 @@ impl Kind {
             Self::Controls => "Playback controls",
             Self::TrackProperties => "Track properties",
             Self::Equalizer => "Equalizer",
+            Self::PlaybackQueue => "Playback Queue",
+            Self::FileBrowser => "File Browser",
         }
     }
 }

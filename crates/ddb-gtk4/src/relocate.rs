@@ -93,35 +93,28 @@ fn discard(service: Arc<dyn FileControl>, ticket: u64) {
     });
 }
 
-// The native chooser lets this read-only workflow explicitly prohibit creating
-// folders. FileDialog does not expose that switch.
-#[allow(deprecated)]
 async fn browse_folder(window: &gtk::Window, pick: Pick) -> Result<Option<PathBuf>, &'static str> {
-    let chooser = gtk::FileChooserNative::builder()
+    let chooser = gtk::FileDialog::builder()
+        .modal(true)
         .title(match pick {
             Pick::Source => "Choose source folder",
             Pick::Destination => "Choose destination folder",
         })
-        .transient_for(window)
-        .action(gtk::FileChooserAction::SelectFolder)
-        .accept_label("Choose")
-        .cancel_label("Cancel")
-        .modal(true)
         .build();
-    chooser.set_create_folders(false);
-    let response = chooser.run_future().await;
-    let chosen = if response == gtk::ResponseType::Accept {
-        chooser
-            .file()
-            .and_then(|file| file.path())
+    match chooser.select_folder_future(Some(window)).await {
+        Ok(file) => file
+            .path()
             .filter(|path| path.is_absolute())
             .map(Some)
-            .ok_or("Choose a local folder.")
-    } else {
-        Ok(None)
-    };
-    chooser.destroy();
-    chosen
+            .ok_or("Choose a local folder."),
+        Err(error)
+            if error.matches(gtk::DialogError::Dismissed)
+                || error.matches(gtk::DialogError::Cancelled) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("Could not open the folder chooser."),
+    }
 }
 
 impl Form {

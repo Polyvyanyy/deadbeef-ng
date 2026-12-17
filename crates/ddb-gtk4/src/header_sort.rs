@@ -152,14 +152,24 @@ impl HeaderSort {
             let sort = stamp
                 .filter(|stamp| stamp.column == column)
                 .map(|stamp| stamp.direction);
+            let settings = label.settings();
+            let alternative = settings
+                .find_property("gtk-alternative-sort-arrows")
+                .is_some()
+                && settings.property::<bool>("gtk-alternative-sort-arrows");
+            let (up, down) = if alternative {
+                ('↓', '↑')
+            } else {
+                ('↑', '↓')
+            };
             let (text, role, ellipsize) = match sort {
                 Some(SortDirection::Ascending) => (
-                    format!("{} ↑", heading.title),
+                    format!("{} {up}", heading.title),
                     gtk::AccessibleSort::Ascending,
                     pango::EllipsizeMode::Middle,
                 ),
                 Some(SortDirection::Descending) => (
-                    format!("{} ↓", heading.title),
+                    format!("{} {down}", heading.title),
                     gtk::AccessibleSort::Descending,
                     pango::EllipsizeMode::Middle,
                 ),

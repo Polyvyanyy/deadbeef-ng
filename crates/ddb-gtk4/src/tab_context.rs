@@ -74,6 +74,29 @@ impl TabContext {
             }
         });
         anchor.add_controller(right);
+        if let Some(id) = id {
+            for (mouse, count) in [(1, 2), (2, 1)] {
+                let click = gtk::GestureClick::builder()
+                    .button(mouse)
+                    .propagation_phase(gtk::PropagationPhase::Capture)
+                    .build();
+                let view = self.clone();
+                click.connect_pressed(move |gesture, pressed, _, _| {
+                    if pressed != count {
+                        return;
+                    }
+                    if let Some(target) = view.target(id) {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        if mouse == 1 {
+                            view.rename(target);
+                        } else {
+                            view.remove(target);
+                        }
+                    }
+                });
+                anchor.add_controller(click);
+            }
+        }
         if keyboard {
             let keys = gtk::EventControllerKey::new();
             let view = self.clone();

@@ -482,9 +482,16 @@ pub fn menu(
             ("Group playlist", "win.group-playlist"),
             ("Design Mode", "win.design-mode"),
             ("Last Played…", "win.last-played"),
+            ("Playback Queue…", "win.playback-queue"),
             ("Log…", "win.view-log"),
         ],
     );
+    if files.is_some() {
+        section(
+            &view,
+            &[("Apply Grouping Template…", "win.playlist-named-grouping")],
+        );
+    }
     if window.lookup_action("equalizer").is_some() {
         section(&view, &[("Equalizer…", "win.equalizer")]);
     }
