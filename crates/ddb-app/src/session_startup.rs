@@ -167,11 +167,9 @@ impl SessionAutosave {
             .name("session-autosave".into())
             .spawn(move || {
                 let mut saved = player.snapshot().version;
-                loop {
-                    match receiver.recv_timeout(Duration::from_secs(30)) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        _ => break,
-                    }
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    receiver.recv_timeout(Duration::from_secs(30))
+                {
                     let version = player.snapshot().version;
                     if version == saved {
                         continue;

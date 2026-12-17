@@ -1233,7 +1233,9 @@ fn drive(
                                 track,
                                 requires_local_start_source(
                                     track,
-                                    bookmarks.is_some(),
+                                    bookmarks.is_some()
+                                        || ddb_vfs::local_path(&track.key.uri)
+                                            .is_ok_and(|path| path.is_absolute()),
                                     cross_candidate.is_some() || resume_from_tail.is_some(),
                                 ),
                                 true,
@@ -1269,7 +1271,9 @@ fn drive(
                         }
                     }
                     if seekable {
-                        if let Some(metadata) = metadata.as_ref().filter(|_| bookmarks.is_some()) {
+                        // The exact descriptor also authorizes in-place A–B
+                        // preparation and active route changes, not just bookmarks.
+                        if let Some(metadata) = &metadata {
                             bookmark_input = Some((metadata.clone(), decoder.total_frames()));
                         }
                     }

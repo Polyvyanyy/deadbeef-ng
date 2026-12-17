@@ -1037,6 +1037,8 @@ fn start_desktop(
             let mut notice = None;
             #[cfg(feature = "notifications")]
             let mut notified = None;
+            #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
+            let mut notice_waiting_for_art: Option<(u64, Arc<notification_policy::Snapshot>)> = None;
             let events = player.subscribe(32);
             let mut previous = player.snapshot();
             while !stop.load(Ordering::Acquire) {
@@ -1110,7 +1112,7 @@ fn start_desktop(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if scroll != last_scroll {
-                        tray.set_scroll(scroll.into());
+                        tray.set_scroll(scroll);
                         last_scroll = scroll;
                     }
                     if previous.playhead.status != next.playhead.status {
@@ -1123,6 +1125,26 @@ fn start_desktop(
                     let artwork_ready = cover_wait.is_none_or(|limit| std::time::Instant::now() >= limit);
                     #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
                     let artwork_ready = true;
+                    #[cfg(all(feature = "gtk4", target_os = "linux"))]
+                    if notice_waiting_for_art
+                        .as_ref()
+                        .is_some_and(|(epoch, policy)| {
+                            *epoch != next.playhead.epoch || !control.still_current(policy)
+                        })
+                    {
+                        notice_waiting_for_art = None;
+                    }
+                    #[cfg(all(feature = "gtk4", target_os = "linux"))]
+                    if let (Some(cover), Some(client)) = (cover_path.as_deref(), notice.as_mut()) {
+                        if let Some((_, policy)) = notice_waiting_for_art.take() {
+                            if let Some(formatter) = policy.formatter() {
+                                let text = formatter.render(track, next.playhead);
+                                // The notification client replaces the current
+                                // ID; this adds the cover without creating a second bubble.
+                                let _ = client.now_playing(&text.title, &text.body, Some(cover), -1);
+                            }
+                        }
+                    }
                     if artwork_ready && next.playhead.status == PlaybackStatus::Playing {
                         if let Some(snapshot) =
                             control.for_playing_epoch(next.playhead.epoch, &mut notified)
@@ -1136,21 +1158,19 @@ fn start_desktop(
                                 if control.still_current(&snapshot) && notice.is_none() {
                                     notice = ddb_desktop::notify::Notifications::new().ok();
                                 }
-                                if control.still_current(&snapshot)
-                                    && notice.as_mut().is_some_and(|client| {
-                                        client
-                                            .now_playing(
-                                                &text.title,
-                                                &text.body,
-                                                cover,
-                                                -1,
-                                            )
-                                            .is_err()
-                                    })
-                                {
-                                    // Try the desktop provider again on a
-                                    // later track, not at every progress tick.
-                                    notice = None;
+                                if control.still_current(&snapshot) {
+                                    if let Some(client) = notice.as_mut() {
+                                        if client.now_playing(&text.title, &text.body, cover, -1).is_err() {
+                                            // Try the provider again on a later track.
+                                            notice = None;
+                                        } else {
+                                            #[cfg(all(feature = "gtk4", target_os = "linux"))]
+                                            if cover.is_none() && cover_wait.is_some() {
+                                                notice_waiting_for_art =
+                                                    Some((next.playhead.epoch, snapshot));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

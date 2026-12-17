@@ -280,18 +280,20 @@ pub(crate) type ApplyReply = Result<Arc<CurrentRoute>, String>;
 
 enum ApplyIntent {
     Stopped(u64),
-    Live {
-        receipt: LiveRouteIntent,
-        decoder: Box<dyn ddb_plugin_api::Decoder>,
-        stamp: CueSourceStamp,
-        replaygain: Option<ddb_dsp::ReplayGainAdjustment>,
-        graphic_eq: Option<EqPreset>,
-    },
+    Live(Box<LiveIntent>),
+}
+
+struct LiveIntent {
+    receipt: LiveRouteIntent,
+    decoder: Box<dyn ddb_plugin_api::Decoder>,
+    stamp: CueSourceStamp,
+    replaygain: Option<ddb_dsp::ReplayGainAdjustment>,
+    graphic_eq: Option<EqPreset>,
 }
 
 enum StagedOwner<'a> {
     Stopped(ReleasedPlayback<'a>),
-    Live(LivePlaybackSwap<'a>),
+    Live(Box<LivePlaybackSwap<'a>>),
 }
 
 struct Proposal {
@@ -521,13 +523,13 @@ impl Publisher {
         }
         self.request_with_intent(
             saved,
-            ApplyIntent::Live {
+            ApplyIntent::Live(Box::new(LiveIntent {
                 receipt,
                 decoder,
                 stamp,
                 replaygain,
                 graphic_eq,
-            },
+            })),
             prepared,
         )
     }
@@ -662,13 +664,8 @@ impl Worker {
                         .map_err(io::Error::other)?,
                 )
             }
-            ApplyIntent::Live {
-                receipt,
-                decoder,
-                stamp,
-                replaygain,
-                graphic_eq,
-            } => {
+            ApplyIntent::Live(intent) => {
+                let LiveIntent { receipt, decoder, stamp, replaygain, graphic_eq } = *intent;
                 if !player.validate_live_route_intent(&receipt)
                     || running
                         .source_metadata
@@ -689,7 +686,7 @@ impl Worker {
                     .stage_live_output(candidate, decoder, replaygain, graphic_eq)
                     .map_err(io::Error::other)?;
                 live_intent = Some(receipt);
-                StagedOwner::Live(live)
+                StagedOwner::Live(Box::new(live))
             }
         });
         let mut prepared = Some(prepared);
