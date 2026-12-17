@@ -326,6 +326,21 @@ struct Eval<'a, 'b> {
 }
 
 impl Program {
+    pub(crate) fn uses_statistics(&self) -> bool {
+        fn has_statistics(nodes: &[Node]) -> bool {
+            nodes.iter().any(|node| match node {
+                Node::Field(name) => matches!(
+                    name.as_str(),
+                    "play_count" | "added" | "last_played" | "rating"
+                ),
+                Node::Optional(children) | Node::Tone(_, children) => has_statistics(children),
+                Node::Call(_, args) => args.iter().any(|arg| has_statistics(arg)),
+                Node::Text(_) => false,
+            })
+        }
+        has_statistics(&self.0)
+    }
+
     pub fn compile(source: &str) -> io::Result<Self> {
         if source.len() > LIMIT {
             return Err(invalid("title format expression exceeds limit"));

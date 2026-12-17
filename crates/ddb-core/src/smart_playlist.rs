@@ -166,6 +166,35 @@ impl<'de> Deserialize<'de> for Definition {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryDiagnostic {
+    /// UTF-8 byte range in the source; safe to map to a GTK text selection.
+    pub start: usize,
+    pub end: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for QueryDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for QueryDiagnostic {}
+
+fn diagnostic(source: &str, start: usize, end: usize, message: impl ToString) -> QueryDiagnostic {
+    let end = if end > start {
+        end
+    } else {
+        start + source[start..].chars().next().map_or(0, char::len_utf8)
+    };
+    QueryDiagnostic {
+        start,
+        end,
+        message: message.to_string(),
+    }
+}
+
 impl Query {
     /// Parse one or more predicates separated by `AND` (case insensitive).
     ///
@@ -178,6 +207,25 @@ impl Query {
     /// Quoted strings support only escaped quotes and backslashes. No shell,
     /// regular expressions, filename matching or implicit grouping is supported.
     pub fn compile(source: &str) -> io::Result<Self> {
+        Self::compile_detailed(source)
+            .map_err(|diagnostic| io::Error::new(io::ErrorKind::InvalidInput, diagnostic))
+    }
+
+    pub fn compile_detailed(source: &str) -> Result<Self, QueryDiagnostic> {
+        if source.len() > MAX_QUERY_BYTES {
+            let start = source
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .take_while(|offset| *offset <= MAX_QUERY_BYTES)
+                .last()
+                .unwrap_or(0);
+            return Err(diagnostic(
+                source,
+                start,
+                source.len(),
+                "smart playlist expression exceeds its size limit",
+            ));
+        }
         if let Some(kind) = Autoplaylist::ALL.into_iter().find(|kind| {
             let mut supplied = source.split_ascii_whitespace();
             kind.expression().split_ascii_whitespace().all(|word| {
@@ -188,21 +236,30 @@ impl Query {
         }) {
             return Ok(Self(Vec::new(), Some(kind)));
         }
-        if source.len() > MAX_QUERY_BYTES {
-            return Err(invalid("smart playlist expression exceeds its size limit"));
-        }
         let mut input = Input(source);
         let mut predicates = Vec::new();
         loop {
+            let start = source.len() - input.0.trim_start().len();
             if predicates.len() == MAX_CLAUSES {
-                return Err(invalid("smart playlist has too many predicates"));
+                return Err(diagnostic(
+                    source,
+                    start,
+                    source.len(),
+                    "smart playlist has too many predicates",
+                ));
             }
-            predicates.push(input.predicate()?);
+            let predicate = input
+                .predicate()
+                .map_err(|error| diagnostic(source, start, source.len() - input.0.len(), error))?;
+            predicates.push(predicate);
             input.space();
             if input.0.is_empty() {
                 return Ok(Self(predicates, None));
             }
-            input.expect_word("AND", "expected AND between smart playlist predicates")?;
+            let start = source.len() - input.0.len();
+            input
+                .expect_word("AND", "expected AND between smart playlist predicates")
+                .map_err(|error| diagnostic(source, start, source.len() - input.0.len(), error))?;
         }
     }
 

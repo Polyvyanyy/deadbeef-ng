@@ -1385,6 +1385,7 @@ impl State {
                     return Err(bad("empty playlist sort expression"));
                 }
                 let expression = crate::tf::Program::compile(expression)?;
+                let include_statistics = expression.uses_statistics();
                 let mut rows: Vec<_> = old
                     .data
                     .entries
@@ -1393,7 +1394,8 @@ impl State {
                     .map(|(index, row)| {
                         let text = expression.render_sort_key(&crate::tf::Context {
                             track: Some(&row.track),
-                            statistics: Some(self.statistics_for(&row.track.key)),
+                            statistics: include_statistics
+                                .then(|| self.statistics_for(&row.track.key)),
                             playlist: Some(&old.data.title),
                             list_index: Some(index + 1),
                             list_total: Some(old.data.entries.len()),
