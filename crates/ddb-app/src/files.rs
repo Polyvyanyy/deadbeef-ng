@@ -41,11 +41,58 @@ pub(crate) fn open_playlist(
     player: &Player,
     path: &Path,
 ) -> io::Result<ddb_plugin_api::PlaylistId> {
+    let drive_roots = windows_drive_roots()?;
     #[cfg(all(feature = "gtk4", target_os = "linux"))]
-    return player
-        .open_playlist_with_metadata(path, crate::metadata_reload::hydrate_playlist_metadata);
+    return player.open_playlist_with_metadata_and_drives(
+        path,
+        &drive_roots,
+        crate::metadata_reload::hydrate_playlist_metadata,
+    );
     #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
-    player.open_playlist(path)
+    player.open_playlist_with_metadata_and_drives(path, &drive_roots, |_| Ok(()))
+}
+
+fn windows_drive_roots() -> io::Result<std::collections::BTreeMap<char, PathBuf>> {
+    let mut mapping = std::collections::BTreeMap::new();
+    let Some(path) = CUE_PREFERENCES.get().and_then(Option::as_ref) else {
+        return Ok(mapping);
+    };
+    let prefs = Preferences::load(path)?;
+    let Some(raw) = prefs
+        .components
+        .get("paths")
+        .and_then(|paths| paths.get("windows_drive_roots"))
+    else {
+        return Ok(mapping);
+    };
+    let object = raw
+        .as_object()
+        .ok_or_else(|| io::Error::other("Windows drive roots must be a map."))?;
+    for (key, value) in object {
+        let letter = key
+            .bytes()
+            .next()
+            .filter(|letter| key.len() == 1 && letter.is_ascii_alphabetic())
+            .ok_or_else(|| {
+                io::Error::other("Use a single drive letter for every Windows path mapping.")
+            })?;
+        let root = value
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                io::Error::other("Use an absolute Linux directory for every Windows drive root.")
+            })?;
+        if mapping
+            .insert(char::from(letter.to_ascii_uppercase()), root)
+            .is_some()
+        {
+            return Err(io::Error::other(
+                "A Windows drive root is specified more than once.",
+            ));
+        }
+    }
+    Ok(mapping)
 }
 
 pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
@@ -64,11 +111,16 @@ pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
         files.push(path);
     }
     if !files.is_empty() {
-        let result = ddb_core::import_media_paths(&files, &cue_options()?, &playback::probe)?;
+        let options = cue_options()?;
+        let result = ddb_core::import_media_paths(&files, &options, &playback::probe)?;
         for note in result.warnings.into_iter().take(12) {
             eprintln!("deadbeef-rs: {note}");
         }
-        tracks.extend(crate::chapters::expand(result.tracks));
+        tracks.extend(crate::chapters::expand_with_cue_priority(
+            result.tracks,
+            options.cue,
+            &files,
+        ));
     }
     Ok(tracks)
 }
@@ -101,6 +153,9 @@ fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
         .collect())
 }
 
+#[cfg(feature = "gtk4")]
+#[path = "files/batch_two.rs"]
+mod batch_two;
 #[cfg(feature = "gtk4")]
 #[path = "files/release.rs"]
 mod release;
@@ -143,6 +198,10 @@ pub struct GtkFiles {
     #[cfg(feature = "notifications")]
     notification_control: Option<crate::notification_policy::Control>,
     active_layout: Option<PathBuf>,
+    service_state_directory: Option<PathBuf>,
+    portable_root: Option<PathBuf>,
+    #[cfg(feature = "tray")]
+    tray_scroll: Option<std::sync::Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>>,
     migration: Option<crate::migration::Wizard>,
     #[cfg(feature = "sleep-inhibition")]
     sleep_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -187,6 +246,10 @@ impl GtkFiles {
             #[cfg(feature = "notifications")]
             notification_control: None,
             active_layout: None,
+            service_state_directory: None,
+            portable_root: None,
+            #[cfg(feature = "tray")]
+            tray_scroll: None,
             migration: None,
             #[cfg(feature = "sleep-inhibition")]
             sleep_enabled: None,
@@ -293,6 +356,25 @@ impl GtkFiles {
 
     pub fn with_migration(mut self, preferences: PathBuf) -> Self {
         self.migration = Some(crate::migration::Wizard::new(preferences));
+        self
+    }
+
+    pub(crate) fn with_service_paths(
+        mut self,
+        states: Option<PathBuf>,
+        portable: Option<PathBuf>,
+    ) -> Self {
+        self.service_state_directory = states;
+        self.portable_root = portable;
+        self
+    }
+
+    #[cfg(feature = "tray")]
+    pub(crate) fn with_tray_scroll(
+        mut self,
+        scroll: std::sync::Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>,
+    ) -> Self {
+        self.tray_scroll = Some(scroll);
         self
     }
 
@@ -1254,9 +1336,25 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         Delivery::PreparationFailed(reason) => format!("This DSP change did not apply live: {reason}. Restart to use saved settings."),
                         Delivery::Unavailable => "Live DSP was not confirmed; check Signal Path or restart to apply the saved order.".to_owned(),
                     });
-                    return Ok(FileReply::PreferencesSaved(
-                        saved.effects.footer(message.as_deref()),
-                    ));
+                    let mut footer = saved.effects.footer(message.as_deref());
+                    if target.status == ddb_core::PlaybackStatus::Stopped && target.entry.is_none()
+                    {
+                        if let Ok(status) = prefs.output_status(p) {
+                            if let Some(offer) = status.pending.filter(|offer| offer.can_apply) {
+                                let note = match prefs.apply_saved_output(p, offer.ticket) {
+                                    Ok(_) => "The saved output profile was activated.".to_owned(),
+                                    Err(error) => format!(
+                                        "The output profile was saved but not activated: {error}"
+                                    ),
+                                };
+                                if !footer.is_empty() {
+                                    footer.push(' ');
+                                }
+                                footer.push_str(&note);
+                            }
+                        }
+                    }
+                    return Ok(FileReply::PreferencesSaved(footer));
                 }
                 FileRequest::Inspect { tab } => {
                     return Ok(FileReply::Info {
@@ -1281,7 +1379,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 } => {
                     let plan = p.plan_open_media(tab, revision)?;
                     for path in &paths {
-                        if !path.is_absolute() || !std::fs::metadata(path)?.is_file() {
+                        if !path.is_absolute() || !ddb_vfs::local_metadata(path)?.is_file() {
                             return Err(io::Error::other("Open requires local music files"));
                         }
                         if path

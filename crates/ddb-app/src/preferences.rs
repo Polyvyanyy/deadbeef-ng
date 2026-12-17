@@ -3415,7 +3415,20 @@ mod gtk_settings {
                     Ok(choices)
                 }
                 #[cfg(feature = "alsa")]
-                Output::Alsa => alsa_choices(Path::new("/proc/asound")),
+                Output::Alsa => {
+                    use ddb_plugin_api::AudioOutput;
+                    crate::output_binding::policy_alsa_output(false)
+                        .devices()
+                        .map_err(io::Error::other)
+                        .map(|rows| {
+                            rows.into_iter()
+                                .map(|row| DeviceChoice {
+                                    id: row.id,
+                                    label: row.name,
+                                })
+                                .collect()
+                        })
+                }
                 #[cfg(feature = "null-output")]
                 Output::Null => Ok(vec![DeviceChoice {
                     id: "null".into(),

@@ -241,7 +241,7 @@ pub fn start(
     } else {
         (None, None, None, None)
     };
-    let output = output(
+    let (output, recovery) = crate::output_binding::controlled_playback_output(
         kind,
         &options,
         profile.profile().bit_perfect,
@@ -259,6 +259,9 @@ pub fn start(
         options
     };
     let mut audio = Playback::new(output, options);
+    if let Some(recovery) = recovery {
+        audio.attach_output_recovery(recovery);
+    }
     let pcm_rate_error = pcm_rate_policy
         .and_then(|policy| {
             audio
@@ -783,6 +786,7 @@ struct Observation {
     output: OutputDiagnostics,
     dsp: Option<SignalDsp>,
     alsa_route: Option<AlsaRoute>,
+    pcm_backend: Option<ddb_audio::PcmBackend>,
 }
 
 impl Observation {
@@ -840,6 +844,7 @@ impl Observation {
             output: audio.output_diagnostics(),
             dsp,
             alsa_route: audio.alsa_route(),
+            pcm_backend: audio.active_pcm_backend(),
         }
     }
 }
@@ -876,6 +881,11 @@ impl SignalReporter {
     }
 
     fn describe(&self, observed: Observation) -> SignalPath {
+        let actual_backend = match observed.pcm_backend {
+            Some(ddb_audio::PcmBackend::PipeWire) => Output::PipeWire,
+            Some(ddb_audio::PcmBackend::Alsa) => Output::Alsa,
+            None => self.backend,
+        };
         let is_dsd = observed
             .source
             .is_some_and(|fmt| fmt.encoding == Encoding::DsdMsb);
@@ -908,15 +918,17 @@ impl SignalReporter {
             source: observed.source,
             wire: observed.wire,
             output: observed.output,
-            backend: match self.backend {
+            backend: match actual_backend {
                 Output::PipeWire => SignalBackend::PipeWire,
                 Output::Alsa => SignalBackend::Alsa,
                 Output::Null => SignalBackend::Null,
             },
-            alsa_route: (self.backend == Output::Alsa && observed.wire.is_some())
+            alsa_route: (actual_backend == Output::Alsa && observed.wire.is_some())
                 .then_some(observed.alsa_route)
                 .flatten(),
-            requested_sink: self.device.clone(),
+            requested_sink: (actual_backend == self.backend)
+                .then(|| self.device.clone())
+                .flatten(),
             actual_sink,
             processing,
             dsp: observed.dsp,
@@ -1034,6 +1046,7 @@ fn drive(
     let mut consumed_cross_tail: Option<crate::cross_file_cue::Consumed> = None;
     let mut overlap: Option<pending_crossfade::Transition> = None;
     let mut consumed_overlap: Option<pending_crossfade::Consumed> = None;
+    let mut last_radio_poll = std::time::Instant::now();
     let mut deferred_cross_end = false;
     let mut recover_cross_seek = None;
     let mut applied_seek: Option<(u64, u64)> = None;
@@ -1047,6 +1060,10 @@ fn drive(
     let mut requested_resume: Option<BookmarkResume> = None;
     while !stop.load(Ordering::Acquire) {
         player.poll_sleep_timer();
+        if last_radio_poll.elapsed() >= Duration::from_millis(250) {
+            crate::network::poll_radio_metadata(player);
+            last_radio_poll = std::time::Instant::now();
+        }
         #[cfg(feature = "gtk4")]
         if let Some(updated) = track_eq_updates.as_ref().and_then(TrackEqUpdates::take) {
             graphic_eq = updated;
@@ -1255,6 +1272,7 @@ fn drive(
                                 output: OutputDiagnostics::default(),
                                 dsp: None,
                                 alsa_route: None,
+                                pcm_backend: None,
                             },
                         );
                     }
@@ -2174,6 +2192,7 @@ fn drive(
                         output: audio.last_output_failure_diagnostics(),
                         dsp: None,
                         alsa_route: None,
+                        pcm_backend: None,
                     },
                 );
             }
@@ -2771,6 +2790,7 @@ mod playback_start_tests {
             output: OutputDiagnostics::default(),
             dsp: None,
             alsa_route: None,
+            pcm_backend: None,
         });
         assert_eq!(unknown.source, source);
         assert_eq!(unknown.expected_dop_rate_hz, Some(176_400));
@@ -2784,6 +2804,7 @@ mod playback_start_tests {
             wire,
             dsp: None,
             alsa_route: None,
+            pcm_backend: None,
             output: OutputDiagnostics {
                 graph_rate_hz: Some(48_000),
                 sink_volume_unity: Some(false),
@@ -2802,6 +2823,7 @@ mod playback_start_tests {
             source,
             dsp: Some(SignalDsp::default()),
             alsa_route: None,
+            pcm_backend: None,
             wire: wire.map(|wire| WireFormat {
                 rate: 88_200,
                 encoding: WireEncoding::F32Le,

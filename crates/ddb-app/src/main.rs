@@ -17,6 +17,9 @@ mod cross_file_cue;
 #[cfg(feature = "gtk4")]
 mod cue_reload;
 #[cfg(feature = "gtk4")]
+#[path = "shortcuts/services.rs"]
+mod desktop_preferences;
+#[cfg(feature = "gtk4")]
 mod dsp_live;
 mod dsp_settings;
 mod files;
@@ -51,6 +54,7 @@ mod relocation;
 mod remote;
 #[cfg(feature = "gtk4")]
 mod replaygain_write;
+mod runtime_profile;
 mod session_exit;
 mod session_startup;
 #[cfg(feature = "hotkeys")]
@@ -73,7 +77,7 @@ mod visualization;
 
 use ddb_cli::{
     ipc::{Address, Reply, Server},
-    Invocation, Output, Request, Volume,
+    Invocation, Output, PlaylistSelector, RepeatSetting, Request, ShuffleSetting, Volume,
 };
 use ddb_core::{
     tf::{Context, Program},
@@ -84,7 +88,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     thread,
@@ -117,14 +121,13 @@ fn entry() -> io::Result<()> {
         Invocation::Help => print!("{}", ddb_cli::HELP),
         Invocation::Version => println!("deadbeef-rs {}", env!("CARGO_PKG_VERSION")),
         Invocation::ProbeAudio => audio_probe::print_inventory(),
-        Invocation::Client(mut request) => {
-            if let Request::Open { items, .. } = &mut request {
-                qualify(items)?;
-            }
-            receive(Address::current()?.send(request)?)?;
+        Invocation::Client(request) => {
+            send_client(request, ddb_plugin_api::PortableSelection::DetectMarker)?
         }
+        Invocation::PortableClient { request, portable } => send_client(request, portable)?,
         Invocation::Start {
             headless,
+            portable,
             output,
             device,
             mut paths,
@@ -132,7 +135,8 @@ fn entry() -> io::Result<()> {
         } => {
             let remote = prepare_remote(remote)?;
             qualify(&mut paths)?;
-            let addr = Address::current()?;
+            let portable_root = runtime_profile::portable_root(&portable, true)?;
+            let addr = runtime_profile::address(portable_root.as_deref())?;
             let server = match addr.listen() {
                 Ok(server) => server,
                 Err(e)
@@ -176,10 +180,23 @@ fn entry() -> io::Result<()> {
                 device,
                 paths,
                 remote,
+                portable_root,
             )?;
         }
     }
     Ok(())
+}
+
+fn send_client(
+    mut request: Request,
+    portable: ddb_plugin_api::PortableSelection,
+) -> io::Result<()> {
+    match &mut request {
+        Request::Open { items, .. } | Request::QueuePlaylist { items, .. } => qualify(items)?,
+        _ => {}
+    }
+    let root = runtime_profile::portable_root(&portable, false)?;
+    receive(runtime_profile::address(root.as_deref())?.send(request)?)
 }
 
 fn qualify(paths: &mut [String]) -> io::Result<()> {
@@ -255,6 +272,7 @@ fn run(
     device: Option<String>,
     inputs: Vec<String>,
     _remote: Option<PreparedRemote>,
+    portable_root: Option<PathBuf>,
 ) -> io::Result<()> {
     #[cfg(feature = "gtk4")]
     if !headless {
@@ -262,13 +280,31 @@ fn run(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let raise = Arc::new(AtomicBool::new(false));
-    let paths = ddb_core::config::Paths::resolve(None).ok();
+    let window_commands = Arc::new(AtomicU8::new(0));
+    let paths = if let Some(dir) = portable_root.as_deref() {
+        Some(ddb_core::config::Paths::resolve(Some(dir))?)
+    } else {
+        ddb_core::config::Paths::resolve(None).ok()
+    };
     let prefs = paths
         .as_ref()
         .map(|paths| ddb_core::config::Preferences::load(&paths.preferences))
         .transpose()?
         .unwrap_or_default();
     network::configure(&prefs);
+    output_binding::publish_output_recovery_policy(output_binding::load_output_recovery_policy(
+        &prefs,
+    ));
+    let service_state_directory = paths
+        .as_ref()
+        .and_then(|paths| paths.session.parent())
+        .map(Path::to_owned);
+    #[cfg(feature = "tray")]
+    let tray_scroll = Arc::new(std::sync::Mutex::new(
+        ddb_desktop::services::Settings::load(&prefs)
+            .unwrap_or_default()
+            .tray_scroll,
+    ));
     if let Some(path) = preferences::configured_soundfont(&prefs) {
         if let Err(error) = ddb_decoders::set_midi_soundfont(Some(path)) {
             eprintln!(
@@ -290,6 +326,21 @@ fn run(
         session_notice,
     ));
     let player = Arc::new(player);
+    let statistics = paths
+        .as_ref()
+        .map(|paths| {
+            runtime_profile::StatisticsWriter::start(
+                player.clone(),
+                paths.session.with_file_name("stats.json"),
+            )
+        })
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "deadbeef-rs: statistics unavailable; the existing data was not replaced: {error}"
+            );
+            None
+        });
     player.set_stop_after_policy(preferences::stop_after_policy(&prefs));
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
@@ -299,6 +350,34 @@ fn run(
         player.resume_saved(force_paused)?;
     }
 
+    #[cfg(feature = "scrobbling")]
+    let scrobbling = paths
+        .as_ref()
+        .zip(service_state_directory.as_ref())
+        .and_then(|(paths, states)| {
+            match ddb_desktop::scrobble::start(
+                player.clone(),
+                stop.clone(),
+                paths.preferences.clone(),
+                states.clone(),
+            ) {
+                Ok(service) => Some(service),
+                Err(error) => {
+                    eprintln!("deadbeef-rs: scrobbling unavailable: {error}");
+                    None
+                }
+            }
+        });
+    #[cfg(feature = "sleep-inhibition")]
+    let screen_lock = paths.as_ref().and_then(|paths| {
+        match sleep::start_screen_lock(player.clone(), stop.clone(), paths.preferences.clone()) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("deadbeef-rs: screen lock monitoring unavailable: {error}");
+                None
+            }
+        }
+    });
     #[cfg(feature = "notifications")]
     let notifications = (!headless).then(|| notification_policy::Control::from_preferences(&prefs));
     #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
@@ -307,6 +386,8 @@ fn run(
         stop.clone(),
         raise.clone(),
         headless,
+        #[cfg(feature = "tray")]
+        tray_scroll,
         #[cfg(feature = "notifications")]
         notifications.clone(),
     );
@@ -355,9 +436,18 @@ fn run(
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
     let ipc_player = player.clone();
+    let ipc_window_commands = (!headless).then(|| window_commands.clone());
     let ipc = thread::Builder::new()
         .name("local-control".into())
-        .spawn(move || serve(server, &ipc_player, &stop_ipc, &raise_ipc))?;
+        .spawn(move || {
+            serve(
+                server,
+                &ipc_player,
+                &stop_ipc,
+                &raise_ipc,
+                ipc_window_commands.as_deref(),
+            )
+        })?;
 
     #[cfg(feature = "remote-api")]
     let remote_worker =
@@ -391,7 +481,10 @@ fn run(
             let bookmark_available = playback.bookmarks.is_some();
             let front = files::GtkFiles::new(player.clone())
                 .with_startup_output(selected)
-                .with_session_exit(session_exit.clone());
+                .with_session_exit(session_exit.clone())
+                .with_service_paths(service_state_directory.clone(), portable_root.clone());
+            #[cfg(feature = "tray")]
+            let front = front.with_tray_scroll(tray_scroll.clone());
             let front = front
                 .with_live_visual(visual)
                 .with_abx(playback.abx)
@@ -444,7 +537,7 @@ fn run(
                 front
             };
             let front = Arc::new(front);
-            let code = ddb_gtk4::run_with_session_notice(
+            let code = ddb_gtk4::run_with_window_commands(
                 player.clone(),
                 stop.clone(),
                 raise,
@@ -459,6 +552,7 @@ fn run(
                         ddb_gtk4::SessionStartupNotice::LocationUnavailable
                     }
                 }),
+                window_commands,
             );
             if code.value() == 0 {
                 Ok(())
@@ -475,12 +569,25 @@ fn run(
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
     let _ = playback.audio.join();
+    if let Some(statistics) = statistics {
+        if let Err(error) = statistics.finish() {
+            eprintln!("deadbeef-rs: could not save play statistics: {error}");
+        }
+    }
     #[cfg(feature = "gtk4")]
     if let Some(worker) = visual_worker {
         let _ = worker.join();
     }
     #[cfg(feature = "sleep-inhibition")]
     if let Some(worker) = sleep_worker {
+        let _ = worker.join();
+    }
+    #[cfg(feature = "scrobbling")]
+    if let Some(service) = scrobbling {
+        service.join();
+    }
+    #[cfg(feature = "sleep-inhibition")]
+    if let Some(worker) = screen_lock {
         let _ = worker.join();
     }
     #[cfg(feature = "remote-api")]
@@ -526,13 +633,19 @@ fn run(
     }
 }
 
-fn serve(server: Server, player: &Player, stop: &AtomicBool, raise: &AtomicBool) {
+fn serve(
+    server: Server,
+    player: &Player,
+    stop: &AtomicBool,
+    raise: &AtomicBool,
+    window_commands: Option<&AtomicU8>,
+) {
     while !stop.load(Ordering::Acquire) {
         match server.accept() {
             Ok(Some(mut client)) => {
                 let reply = match client
                     .request()
-                    .and_then(|req| handle(player, req, stop, raise))
+                    .and_then(|req| handle(player, req, stop, raise, window_commands))
                 {
                     Ok(text) => Reply::Text(text),
                     Err(err) => Reply::Error(err.to_string()),
@@ -549,6 +662,7 @@ fn handle(
     request: Request,
     stop: &AtomicBool,
     raise: &AtomicBool,
+    window_commands: Option<&AtomicU8>,
 ) -> io::Result<String> {
     let state = player.snapshot();
     let head = state.playhead;
@@ -570,6 +684,82 @@ fn handle(
         Request::Quit => {
             stop.store(true, Ordering::Release);
             return Ok(String::new());
+        }
+        Request::StartStop => {
+            if head.status == PlaybackStatus::Stopped {
+                Command::Play
+            } else {
+                Command::Stop
+            }
+        }
+        Request::ResumeIfPaused => {
+            if head.status != PlaybackStatus::Paused {
+                return Ok(String::new());
+            }
+            Command::Play
+        }
+        Request::Hide | Request::ToggleWindow => {
+            let subject = window_commands.ok_or_else(|| error("No GTK window is running."))?;
+            subject.store(
+                if matches!(request, Request::Hide) {
+                    1
+                } else {
+                    2
+                },
+                Ordering::Release,
+            );
+            return Ok(String::new());
+        }
+        Request::RemoveFromQueue(position) => Command::EditPlaybackQueue {
+            expected: state.queue.clone(),
+            edit: ddb_core::QueueChange::Remove {
+                positions: vec![position],
+            },
+        },
+        Request::SelectPlaylist(selector) => {
+            let tab = selected_playlist(&state, &selector)?;
+            player.activate_playlist(tab.id)?;
+            return Ok(String::new());
+        }
+        Request::ActivePlaylist => {
+            let active = state
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(_, tab)| Some(tab.id) == state.active);
+            return Ok(active.map_or_else(String::new, |(index, tab)| {
+                format!("{}\t{}", index + 1, tab.title)
+            }));
+        }
+        Request::QueuePlaylist { playlist, items } => {
+            let tab = selected_playlist(&state, &playlist)?;
+            let tracks = read_input_tracks(items)?;
+            let entries = player.append_reviewed_tracks(tab.id, tab.revision, tracks)?;
+            let ids: Vec<_> = entries.into_iter().map(|entry| entry.id).collect();
+            if !ids.is_empty() {
+                player.enqueue(&ids)?;
+            }
+            return Ok(String::new());
+        }
+        Request::SetShuffle(setting) => {
+            use ddb_core::ShuffleMode;
+            Command::SetShuffle(match setting {
+                ShuffleSetting::Off => ShuffleMode::None,
+                ShuffleSetting::Tracks => ShuffleMode::Tracks,
+                ShuffleSetting::Albums => ShuffleMode::Albums,
+                ShuffleSetting::Folders => ShuffleMode::Folders,
+                ShuffleSetting::Random => ShuffleMode::RandomTracks,
+                ShuffleSetting::AllPlaylists => ShuffleMode::AllPlaylists,
+            })
+        }
+        Request::SetRepeat(setting) => {
+            use ddb_core::LoopMode;
+            Command::SetLoop(match setting {
+                RepeatSetting::Off => LoopMode::None,
+                RepeatSetting::Track => LoopMode::Track,
+                RepeatSetting::Album => LoopMode::Album,
+                RepeatSetting::Playlist => LoopMode::Playlist,
+            })
         }
         Request::Raise => {
             raise.store(true, Ordering::Release);
@@ -598,21 +788,19 @@ fn handle(
             }
         }
         Request::Volume(Volume::Read) => {
-            let percent = (head.linear_gain * 100.0).round();
-            let db = 20.0 * head.linear_gain.log10();
+            let percent = Volume::display_percent(head.linear_gain).round();
+            let db = ddb_dsp::linear_to_db(head.linear_gain);
             return Ok(format!("{percent:.0}% ({db:.2} dB)"));
         }
         Request::Volume(value) => {
             if !head.volume_writable {
                 return Err(error("gain is locked for this output"));
             }
-            let gain = match value {
-                Volume::Read => unreachable!(),
-                Volume::Percent(percent) => percent / 100.0,
-                Volume::OffsetPercent(percent) => head.linear_gain + percent / 100.0,
-                Volume::Decibels(db) => 10_f64.powf(db.min(0.0) / 20.0),
-            };
-            Command::SetGain(gain.clamp(0.0, 1.0))
+            let gain = value
+                .resolve(head.linear_gain)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| error("Invalid volume command."))?;
+            Command::SetGain(gain)
         }
         Request::NowPlaying(format) => {
             let Some(track) = state.playing.as_deref() else {
@@ -625,6 +813,12 @@ fn handle(
                 .unwrap_or(head.rate_hz);
             let context = Context {
                 track: Some(track),
+                statistics: Some(player.track_statistics(&track.key)),
+                bits_per_sample: head.source_format.map(|source| match source.encoding {
+                    ddb_plugin_api::Encoding::S32 { valid_bits } => valid_bits,
+                    ddb_plugin_api::Encoding::F32 => 32,
+                    ddb_plugin_api::Encoding::DsdMsb => 1,
+                }),
                 playing: head.status == PlaybackStatus::Playing,
                 paused: head.status == PlaybackStatus::Paused,
                 // The track range is still in source units even when audio
@@ -646,6 +840,30 @@ fn handle(
     };
     player.apply(command)?;
     Ok(String::new())
+}
+
+fn selected_playlist<'a>(
+    snapshot: &'a ddb_core::Snapshot,
+    selector: &PlaylistSelector,
+) -> io::Result<&'a ddb_core::TabSnapshot> {
+    match selector {
+        PlaylistSelector::Index(index) => snapshot
+            .tabs
+            .get(*index)
+            .ok_or_else(|| error("No playlist has that index.")),
+        PlaylistSelector::Name(name) => {
+            let mut hits = snapshot.tabs.iter().filter(|tab| tab.title == *name);
+            let first = hits
+                .next()
+                .ok_or_else(|| error("No playlist has that name."))?;
+            if hits.next().is_some() {
+                return Err(error(
+                    "More than one playlist has that name; enter the index.",
+                ));
+            }
+            Ok(first)
+        }
+    }
 }
 
 fn playlist(path: &Path) -> bool {
@@ -677,6 +895,11 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
     let plan = player
         .plan_incoming_playlist(policy.target, mode)?
         .with_derived_name();
+    plan.commit(read_input_tracks(paths)?)?;
+    Ok(())
+}
+
+fn read_input_tracks(paths: Vec<String>) -> io::Result<Vec<ddb_plugin_api::Track>> {
     let mut local = Vec::new();
     let mut remote = Vec::new();
     for uri in paths {
@@ -694,8 +917,7 @@ fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
     }
     let mut tracks = files::read_media_tracks(local)?;
     tracks.extend(remote);
-    plan.commit(tracks)?;
-    Ok(())
+    Ok(tracks)
 }
 
 #[cfg(any(feature = "mpris", feature = "tray", feature = "notifications"))]
@@ -704,6 +926,7 @@ fn start_desktop(
     stop: Arc<AtomicBool>,
     raise: Arc<AtomicBool>,
     _headless: bool,
+    #[cfg(feature = "tray")] tray_scroll: Arc<std::sync::Mutex<ddb_plugin_api::TrayScrollAction>>,
     #[cfg(feature = "notifications")] notifications: Option<notification_policy::Control>,
 ) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -719,11 +942,18 @@ fn start_desktop(
                 ddb_desktop::mpris::start(player.clone(), raise.clone(), quit.clone(), !_headless)
                     .ok();
             #[cfg(feature = "tray")]
-            let tray = if _headless || !ddb_desktop::tray::watcher_present() {
+            let mut last_scroll = *tray_scroll
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(feature = "tray")]
+            let tray = if _headless {
                 None
             } else {
-                ddb_desktop::tray::Service::start(player.clone(), Default::default(), raise, quit)
-                    .ok()
+                let settings = ddb_desktop::tray::Settings {
+                    scroll: last_scroll.into(),
+                    ..Default::default()
+                };
+                ddb_desktop::tray::Service::start(player.clone(), settings, raise, quit).ok()
             };
 
             #[cfg(feature = "notifications")]
@@ -759,6 +989,13 @@ fn start_desktop(
                 let _ = first;
                 #[cfg(feature = "tray")]
                 if let Some(tray) = &tray {
+                    let scroll = *tray_scroll
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if scroll != last_scroll {
+                        tray.set_scroll(scroll.into());
+                        last_scroll = scroll;
+                    }
                     if previous.playhead.status != next.playhead.status {
                         tray.set_playback(next.playhead.status);
                     }

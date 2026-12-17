@@ -5,7 +5,7 @@ use ddb_core::{
     Control,
 };
 use ddb_gtk4::files::{
-    ConversionRequest, FileRequest, MetadataRequest, ReleaseReply, ReleaseRequest,
+    BatchTwoRequest, ConversionRequest, FileRequest, MetadataRequest, ReleaseReply, ReleaseRequest,
     ReplayGainRequest,
 };
 use std::io;
@@ -18,11 +18,14 @@ pub(super) fn is_background(request: &FileRequest) -> bool {
                 ReplayGainRequest::Preview { .. }
             ))
             | FileRequest::Release(ReleaseRequest::Metadata(MetadataRequest::Preview { .. }))
+            | FileRequest::Release(ReleaseRequest::BatchTwo(
+                BatchTwoRequest::Browse { .. } | BatchTwoRequest::RunShellAction { .. }
+            ))
     )
 }
 
 impl GtkFiles {
-    fn release_profile(&self) -> io::Result<&crate::preferences::Settings> {
+    pub(super) fn release_profile(&self) -> io::Result<&crate::preferences::Settings> {
         self.preferences
             .as_ref()
             .ok_or_else(|| io::Error::other("No preferences profile is available."))
@@ -31,10 +34,9 @@ impl GtkFiles {
     pub(super) fn execute_release(&self, request: ReleaseRequest) -> io::Result<ReleaseReply> {
         let player = self.player.as_ref();
         match request {
-            ReleaseRequest::BatchTwo(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "This file operation is not available in this build.",
-            )),
+            ReleaseRequest::BatchTwo(request) => {
+                self.execute_batch_two(request).map(ReleaseReply::BatchTwo)
+            }
             ReleaseRequest::DecodersLoad => self.decoder_preferences().map(ReleaseReply::Decoders),
             ReleaseRequest::SoundFontSave(path) => {
                 self.release_profile()?.save_decoder_soundfont(path)?;
