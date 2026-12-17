@@ -6,6 +6,8 @@ const controls = document.getElementById("controls");
 const connect = document.getElementById("connect");
 const position = document.getElementById("position");
 const seek = document.getElementById("seek");
+const command = document.getElementById("command");
+const details = document.getElementById("details");
 let socket;
 let last = 0;
 
@@ -38,6 +40,10 @@ connect.onclick = () => {
       send("status");
     } else if (reply.error) {
       status.textContent = reply.error;
+    } else if (reply.nowplaying !== undefined) {
+      details.textContent = reply.nowplaying || "Nothing playing";
+    } else if (reply.playlists || reply.queue) {
+      details.textContent = JSON.stringify(reply.playlists || reply.queue, null, 2);
     } else {
       const show = (value) => typeof value === "number" ? value.toFixed(1) + " s" : "unknown";
       status.textContent = reply.state + " · " + show(reply.position) + " / " + show(reply.duration);
@@ -56,5 +62,11 @@ document.querySelectorAll("[data-command]").forEach((button) => {
 });
 seek.onclick = () => {
   if (position.value !== "" && position.checkValidity()) send("seek " + position.value);
+};
+document.getElementById("send-command").onclick = () => {
+  if (command.value.trim()) send(command.value.trim());
+};
+command.onkeydown = (event) => {
+  if (event.key === "Enter") document.getElementById("send-command").click();
 };
 setInterval(() => send("status"), 1500);

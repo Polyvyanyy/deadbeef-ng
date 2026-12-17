@@ -74,13 +74,38 @@ fn validate_playlists(playlists: &[ImportedPlaylist]) -> io::Result<()> {
 }
 
 impl Player {
+    /// Compare the playback modes reviewed by the user and publish both new
+    /// modes under one short lock, without changing the current track.
+    pub fn apply_reviewed_migration_modes(
+        &self,
+        expected: (ShuffleMode, LoopMode),
+        shuffle: Option<ShuffleMode>,
+        repeat: Option<LoopMode>,
+    ) -> io::Result<()> {
+        let mut state = self.lock();
+        Self::ensure_open(&state)?;
+        if (state.shuffle, state.loop_mode) != expected {
+            return Err(bad("playback modes changed after the legacy review"));
+        }
+        let next = (shuffle.unwrap_or(expected.0), repeat.unwrap_or(expected.1));
+        if next != expected {
+            state.shuffle = next.0;
+            state.loop_mode = next.1;
+            state.order.clear();
+            state.remember_playlist_modes();
+            state.invalidate_boundary();
+            state.changed();
+        }
+        Ok(())
+    }
+
     /// Install the playlists from an explicitly accepted migration plan in one
     /// in-memory transaction. Does not apply preferences or open any files.
     ///
     /// Recheck exact duplicates against live tabs; these are skipped without
     /// replacing tabs. The remaining tabs get fresh IDs, no save origin, and
-    /// empty selection. The active tab, playback, queue and edit history stay
-    /// unchanged. A batch is limited to 64 tabs and 100,000 tracks.
+    /// empty selection. Keep active tab, playback and queue unchanged; the
+    /// entire import becomes one Undo edit. Limit: 64 tabs and 100,000 tracks.
     /// Session persistence is a separate explicit operation.
     pub fn apply_migration_playlists(
         &self,
@@ -138,6 +163,7 @@ impl Player {
         if !tab_data.is_empty() {
             state.next_id = next_id;
             state.tabs.extend(tab_data);
+            state.remember_created_tabs(result.added.iter().map(|row| row.tab));
             state.changed();
         }
         Ok(result)

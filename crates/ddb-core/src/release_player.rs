@@ -107,7 +107,10 @@ impl State {
     }
 
     pub(super) fn wrap_repeat_at(&mut self, epoch: u64, generation: u64, frame: u64) -> bool {
-        if self.playhead.status != PlaybackStatus::Playing || generation != self.seek_generation() {
+        if self.playhead.status != PlaybackStatus::Playing
+            || generation != self.seek_generation()
+            || self.stop_after != StopAfter::Off
+        {
             return false;
         }
         let Some(range) = self.playback_controls.repeat_ab else {

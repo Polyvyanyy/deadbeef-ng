@@ -59,6 +59,10 @@ impl Volume {
     pub fn display_percent(gain: f64) -> f64 {
         ddb_dsp::linear_to_percent(gain.max(0.0))
     }
+
+    pub fn display_db(gain: f64) -> f64 {
+        ddb_dsp::linear_to_db(gain.max(0.0))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -26,7 +26,7 @@ impl PreferenceField {
         }
     }
 
-    fn target(self) -> (Option<&'static str>, &'static str) {
+    pub fn target(self) -> (Option<&'static str>, &'static str) {
         match self {
             Self::ResumePreviousSession => (None, "resume_previous_session"),
             Self::ResumeAlwaysPaused => (None, "resume_paused"),

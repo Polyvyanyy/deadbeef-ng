@@ -1,6 +1,6 @@
 use ddb_plugin_api::{Entry, EntryId, Track};
 use regex::{Regex, RegexBuilder};
-use std::io;
+use std::{borrow::Cow, io};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -16,6 +16,7 @@ struct Term {
     value: String,
     exact: bool,
     pattern: Option<Regex>,
+    fuzzy_target: Vec<char>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,11 +84,18 @@ impl Query {
                 }
                 _ => None,
             };
+            let value = value.to_lowercase();
+            let fuzzy_target = if mode == Mode::Fuzzy && !exact {
+                value.chars().take(64).collect()
+            } else {
+                Vec::new()
+            };
             terms.push(Term {
                 field,
-                value: value.to_lowercase(),
+                value,
                 pattern,
                 exact,
+                fuzzy_target,
             });
         }
         Ok(Self { mode, terms })
@@ -123,27 +131,36 @@ impl Query {
                 .find(value)
                 .map(|m| 100_u32.saturating_sub(m.start().min(80) as u32));
         }
-        let value = value.to_lowercase();
+        let value = if value.is_ascii() && !value.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            Cow::Borrowed(value)
+        } else {
+            Cow::Owned(value.to_lowercase())
+        };
         if value == term.value {
             return Some(200);
         }
         if let Some(at) = value.find(&term.value) {
             return Some(150_u32.saturating_sub(at.min(40) as u32));
         }
-        if self.mode != Mode::Fuzzy || term.exact || term.value.chars().count() < 3 {
+        if self.mode != Mode::Fuzzy || term.exact || term.fuzzy_target.len() < 3 {
             return None;
         }
-        let target: Vec<_> = term.value.chars().take(64).collect();
+        let target = &term.fuzzy_target;
         let allowed = if target.len() < 6 { 1 } else { 2 };
         value
             .split_whitespace()
             .take(512)
             .filter_map(|word| {
-                let word: Vec<_> = word.chars().take(65).collect();
-                if word.len().abs_diff(target.len()) > allowed {
+                let mut scratch = ['\0'; 65];
+                let mut len = 0;
+                for ch in word.chars().take(scratch.len()) {
+                    scratch[len] = ch;
+                    len += 1;
+                }
+                if len.abs_diff(target.len()) > allowed {
                     return None;
                 }
-                let cost = edit_distance(&target, &word);
+                let cost = edit_distance(target, &scratch[..len]);
                 (cost <= allowed).then_some(100_u32.saturating_sub(cost as u32 * 20))
             })
             .max()
@@ -162,7 +179,11 @@ impl Query {
 }
 
 fn edit_distance(a: &[char], b: &[char]) -> usize {
-    let mut row: Vec<_> = (0..=b.len()).collect();
+    debug_assert!(b.len() <= 65);
+    let mut row = [0usize; 66];
+    for (index, cell) in row.iter_mut().take(b.len() + 1).enumerate() {
+        *cell = index;
+    }
     for (i, left) in a.iter().enumerate() {
         let mut diag = row[0];
         row[0] = i + 1;

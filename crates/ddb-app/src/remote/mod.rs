@@ -1,12 +1,15 @@
 //! Opt-in browser control for a single explicitly bound local address.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ddb_core::{Command, Control, Player, SeekTarget};
+use ddb_cli::{Invocation, PlaylistSelector, RepeatSetting, Request, ShuffleSetting, Volume};
+use ddb_core::{
+    tf::{Context, Program},
+    Command, Control, LoopMode, PlaybackStatus, Player, QueueChange, SeekTarget, ShuffleMode,
+};
 use std::{
-    fs::File,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -52,22 +55,24 @@ impl Prepared {
         if !allowed_bind(options.bind.ip()) {
             return Err(input("remote bind requires one loopback or private LAN address; wildcard and public IPs are not allowed"));
         }
-        if !std::fs::symlink_metadata(&options.token_file)?.is_file() {
-            return Err(input("remote token path must name a regular private file"));
-        }
-        let input_file = File::open(options.token_file)?;
-        let metadata = input_file.metadata()?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        let path = if options.token_file.is_absolute() {
+            options.token_file
+        } else {
+            std::env::current_dir()?.join(options.token_file)
+        };
+        let file = ddb_vfs::GuardedLocalFile::read(&path, 66)?;
+        let metadata = file.open_metadata()?;
+        if metadata.permissions().mode() & 0o077 != 0 || metadata.nlink() != 1 {
             return Err(input(
-                "remote token must be a regular file with no group/other access (0600)",
+                "remote token must be a regular, unshared private file (0600)",
             ));
         }
-        if !(64..=66).contains(&metadata.len()) {
-            return Err(input("remote token must be exactly 64 hexadecimal digits, with an optional final newline"));
-        }
-        let mut data = String::new();
-        input_file.take(66).read_to_string(&mut data)?;
-        let token = data.trim_end_matches(['\n', '\r']);
+        let token = std::str::from_utf8(file.bytes())
+            .map_err(|_| input("remote token must contain 64 hexadecimal digits"))?;
+        let token = token
+            .strip_suffix("\r\n")
+            .or_else(|| token.strip_suffix('\n'))
+            .unwrap_or(token);
         let mut secret = [0; 32];
         hex::decode_to_slice(token, &mut secret).map_err(|_| {
             input("remote token must contain 32 random bytes as 64 hexadecimal digits")
@@ -370,44 +375,223 @@ fn control(ws: &mut WebSocket<TimedIo>, player: &Player, secret: &[u8; 32]) {
     let _ = ws.close(None);
 }
 
+fn cli(name: &str, argument: Option<&str>) -> io::Result<Request> {
+    let args = std::iter::once(name.to_owned()).chain(argument.map(str::to_owned));
+    match ddb_cli::parse(args) {
+        Ok(Invocation::Client(request)) => Ok(request),
+        _ => Err(input("invalid command argument")),
+    }
+}
+
+fn pos(value: &str) -> io::Result<usize> {
+    value
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .ok_or_else(|| input("expected a positive one-based index"))
+}
+
 fn command(player: &Player, text: &str) -> serde_json::Value {
-    let action = match text {
-        "status" => None,
-        "play" => Some(Command::Play),
-        "pause" => Some(Command::Pause),
-        "toggle" => Some(Command::Toggle),
-        "stop" => Some(Command::Stop),
-        "next" => Some(Command::Next),
-        "prev" => Some(Command::Prev),
-        _ if text.starts_with("seek ") => {
-            let seconds = text[5..]
+    run_command(player, text).unwrap_or_else(|error| serde_json::json!({"error":error.to_string()}))
+}
+
+fn run_command(player: &Player, text: &str) -> io::Result<serde_json::Value> {
+    use serde_json::json;
+    if text.len() > 4096 || text.chars().any(char::is_control) {
+        return Err(input("remote command exceeds limits"));
+    }
+    let (name, raw) = text
+        .split_once(' ')
+        .map_or((text, ""), |(name, argument)| (name, argument.trim()));
+    let snapshot = player.snapshot();
+    let head = snapshot.playhead;
+    let action = match (name, raw) {
+        ("status", "") => None,
+        ("play", "") => Some(Command::Play),
+        ("pause", "") => Some(Command::Pause),
+        ("toggle", "") => Some(Command::Toggle),
+        ("stop", "") => Some(Command::Stop),
+        ("next", "") => Some(Command::Next),
+        ("prev", "") => Some(Command::Prev),
+        ("seek", value) => {
+            let seconds = value
                 .parse::<f64>()
                 .ok()
-                .filter(|n| n.is_finite() && (0.0..=86_400.0).contains(n));
-            let head = player.snapshot().playhead;
-            let Some(seconds) = seconds.filter(|_| head.seekable && head.rate_hz != 0) else {
-                return serde_json::json!({"error":"not a valid seek"});
-            };
+                .filter(|n| n.is_finite() && n.abs() <= 86_400.0)
+                .filter(|_| head.seekable && head.rate_hz != 0)
+                .ok_or_else(|| input("not a valid seek"))?;
+            let frames = (seconds * f64::from(head.rate_hz)).round();
             Some(Command::Seek {
                 epoch: head.epoch,
-                target: SeekTarget::AbsoluteFrames(
-                    (seconds * f64::from(head.rate_hz)).round() as u64
-                ),
+                target: if value.starts_with(['+', '-']) {
+                    SeekTarget::RelativeFrames(frames as i64)
+                } else {
+                    SeekTarget::AbsoluteFrames(frames as u64)
+                },
             })
         }
-        _ => return serde_json::json!({"error":"unsupported command"}),
+        ("playlists", "") => {
+            let playlists = snapshot.tabs.iter().take(256).enumerate().map(|(i, tab)|
+                json!({"index":i+1,"name":tab.title.chars().take(256).collect::<String>(),"tracks":tab.entries.len(),"active":snapshot.active==Some(tab.id)})
+            ).collect::<Vec<_>>();
+            return Ok(json!({"playlists":playlists,"truncated":snapshot.tabs.len()>256}));
+        }
+        ("select-playlist", value) => {
+            let Request::SelectPlaylist(selector) = cli("--select-playlist", Some(value))? else {
+                return Err(input("invalid playlist"));
+            };
+            let target = match selector {
+                PlaylistSelector::Index(i) => snapshot.tabs.get(i),
+                PlaylistSelector::Name(name) => {
+                    let mut matching = snapshot.tabs.iter().filter(|tab| tab.title == name);
+                    let first = matching.next();
+                    if matching.next().is_some() {
+                        return Err(input("playlist name is ambiguous"));
+                    }
+                    first
+                }
+            }
+            .ok_or_else(|| input("playlist does not exist"))?;
+            player.activate_playlist(target.id)?;
+            None
+        }
+        ("queue", "") => {
+            return Ok(json!({"queue":snapshot.queue.iter().take(256).enumerate()
+            .map(|(i,id)| json!({"index":i+1,"entry":id.0})).collect::<Vec<_>>(),
+            "truncated":snapshot.queue.len()>256}))
+        }
+        ("queue-add", value) => {
+            let index = pos(value)?;
+            let tab = snapshot
+                .tabs
+                .iter()
+                .find(|tab| snapshot.active == Some(tab.id))
+                .ok_or_else(|| input("no active playlist"))?;
+            let row = tab
+                .entries
+                .get(index)
+                .ok_or_else(|| input("playlist row does not exist"))?;
+            player.edit_playback_queue(
+                tab.id,
+                tab.revision,
+                &[row.id],
+                ddb_core::PlaybackQueueEdit::PlayLater,
+            )?;
+            None
+        }
+        ("queue-remove", value) => Some(Command::EditPlaybackQueue {
+            expected: snapshot.queue.clone(),
+            edit: QueueChange::Remove {
+                positions: vec![pos(value)?],
+            },
+        }),
+        ("queue-move", value) => {
+            let mut fields = value.split_ascii_whitespace();
+            let from = fields
+                .next()
+                .map(pos)
+                .transpose()?
+                .ok_or_else(|| input("expected two queue positions"))?;
+            let to = fields
+                .next()
+                .map(pos)
+                .transpose()?
+                .ok_or_else(|| input("expected two queue positions"))?;
+            if fields.next().is_some() {
+                return Err(input("expected two queue positions"));
+            }
+            Some(Command::EditPlaybackQueue {
+                expected: snapshot.queue.clone(),
+                edit: QueueChange::Move { from, to },
+            })
+        }
+        ("queue-clear", "") => Some(Command::EditPlaybackQueue {
+            expected: snapshot.queue.clone(),
+            edit: QueueChange::Clear,
+        }),
+        ("shuffle", value) => match cli("--shuffle", Some(value))? {
+            Request::SetShuffle(value) => Some(Command::SetShuffle(match value {
+                ShuffleSetting::Off => ShuffleMode::None,
+                ShuffleSetting::Tracks => ShuffleMode::Tracks,
+                ShuffleSetting::Albums => ShuffleMode::Albums,
+                ShuffleSetting::Folders => ShuffleMode::Folders,
+                ShuffleSetting::Random => ShuffleMode::RandomTracks,
+                ShuffleSetting::AllPlaylists => ShuffleMode::AllPlaylists,
+            })),
+            _ => return Err(input("invalid shuffle mode")),
+        },
+        ("repeat", value) => match cli("--repeat", Some(value))? {
+            Request::SetRepeat(value) => Some(Command::SetLoop(match value {
+                RepeatSetting::Off => LoopMode::None,
+                RepeatSetting::Track => LoopMode::Track,
+                RepeatSetting::Album => LoopMode::Album,
+                RepeatSetting::Playlist => LoopMode::Playlist,
+            })),
+            _ => return Err(input("invalid repeat mode")),
+        },
+        ("volume", value) => {
+            let Request::Volume(volume) = cli("--volume", (!value.is_empty()).then_some(value))?
+            else {
+                return Err(input("invalid volume"));
+            };
+            volume
+                .resolve(head.linear_gain)
+                .map_err(io::Error::other)?
+                .map(Command::SetGain)
+        }
+        ("nowplaying", expression) => {
+            let track = snapshot.playing.as_deref().filter(|_| {
+                matches!(
+                    head.status,
+                    PlaybackStatus::Playing | PlaybackStatus::Paused
+                )
+            });
+            let text = if let Some(track) = track {
+                let format = if expression.is_empty() {
+                    "[%artist% - ]%title%"
+                } else {
+                    expression
+                };
+                Program::compile(format)?
+                    .render_with_observed_media(
+                        &Context {
+                            track: Some(track),
+                            statistics: Some(player.track_statistics(&track.key)),
+                            playing: head.status == PlaybackStatus::Playing,
+                            paused: head.status == PlaybackStatus::Paused,
+                            position_frames: Some(head.position_frames),
+                            rate: head.rate_hz,
+                            channels: head.source_format.map(|format| format.channels),
+                            playback_bitrate: head.source_file_kbps,
+                            ..Context::default()
+                        },
+                        head.source_codec,
+                    )?
+                    .text
+            } else {
+                String::new()
+            };
+            return Ok(json!({"nowplaying":text}));
+        }
+        _ => return Err(input("unsupported command")),
     };
-    if action.is_some_and(|action| player.apply(action).is_err()) {
-        return serde_json::json!({"error":"action unavailable"});
+    if let Some(action) = action {
+        player.apply(action)?;
     }
-    let head = player.snapshot().playhead;
+    let snapshot = player.snapshot();
+    let head = snapshot.playhead;
     let scale = f64::from(head.rate_hz);
     let position = (scale > 0.0).then(|| head.position_frames as f64 / scale);
     let duration = head
         .length_frames
         .filter(|_| scale > 0.0)
         .map(|len| len as f64 / scale);
-    serde_json::json!({"state": format!("{:?}", head.status), "position": position, "duration": duration, "seekable": head.seekable})
+    Ok(json!({
+        "state": format!("{:?}", head.status), "position":position, "duration":duration,
+        "seekable":head.seekable, "volume":Volume::display_percent(head.linear_gain),
+        "volume_writable":head.volume_writable, "shuffle":format!("{:?}",snapshot.shuffle),
+        "repeat":format!("{:?}",snapshot.loop_mode), "queue_count":snapshot.queue.len()
+    }))
 }
 
 #[cfg(test)]
