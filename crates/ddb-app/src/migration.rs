@@ -728,19 +728,23 @@ fn legacy_layout_update(
             settings.columns = preview
                 .playlist_columns
                 .iter()
+                // The old album/track artwork widgets have no one-to-one
+                // destination column. They are reported, not repurposed.
+                .filter(|legacy| !matches!(legacy.legacy_id, 8 | 10))
                 .map(|legacy| {
-                    let playing = legacy.legacy_id == 0 && legacy.format.is_none();
-                    let format = if playing {
-                        String::new()
-                    } else {
-                        legacy
+                    // Public DeaDBeeF pl_column_t IDs: 0 number, 1 playing.
+                    let playing = legacy.legacy_id == 1;
+                    let format = match legacy.legacy_id {
+                        0 => "%list_index%".to_owned(),
+                        1 => String::new(),
+                        _ => legacy
                             .format
                             .as_ref()
                             .filter(|format| format.syntax_accepted)
                             .map(|format| format.source.clone())
                             .ok_or_else(|| {
                                 err("This legacy column has no transferable title format.")
-                            })?
+                            })?,
                     };
                     let sort_format = legacy
                         .sort_format
@@ -861,6 +865,14 @@ fn dto(ticket: u64, preview: &Preview, paths: &[PathBuf]) -> MigrationPreview {
         })
         .collect();
     let mut review_only = Vec::new();
+    if preview
+        .playlist_columns
+        .iter()
+        .any(|column| matches!(column.legacy_id, 8 | 10))
+    {
+        review_only
+            .push("Legacy artwork columns have no matching destination and are skipped.".into());
+    }
     if prefs.repeat.is_some() || prefs.shuffle.is_some() {
         review_only.push(format!(
             "Repeat: {:?}; shuffle: {:?}.",

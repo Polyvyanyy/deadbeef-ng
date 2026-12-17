@@ -97,6 +97,12 @@ fn observed_dsd(params: &str) -> Option<&'static str> {
 pub fn label(text: &str) -> String {
     text.chars()
         .take(1024)
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect()
 }

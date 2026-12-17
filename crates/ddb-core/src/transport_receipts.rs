@@ -316,3 +316,52 @@ impl Player {
         Some(commit())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boundary_accepts_only_the_observed_marker_and_original_queue_intent() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: ["first.flac", "second.flac"]
+                .into_iter()
+                .map(ddb_playlist::uri_track)
+                .collect(),
+        })?;
+        let entries = player.snapshot().tabs[0].entries.clone();
+        player.apply(Command::PlayEntry(entries[0].id))?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 48_000, Some(48_000), true));
+        assert!(player.report_source_format(
+            epoch,
+            Format {
+                channels: 2,
+                rate: 48_000,
+                channel_mask: 0,
+                encoding: Encoding::F32,
+            }
+        ));
+        let kind = PlaybackBoundaryKind::Sequential {
+            next: entries[1].id,
+        };
+        let stale = player.prepare_playback_boundary(epoch, 41, kind).unwrap();
+        assert!(player.commit_playback_boundary(&stale, 40).is_none());
+        player.enqueue(&[entries[1].id])?;
+        assert!(player.remove_queue_position(0));
+        assert!(!player.allows_playback_boundary(&stale));
+        assert!(player.commit_playback_boundary(&stale, 41).is_none());
+        let exact = player.prepare_playback_boundary(epoch, 42, kind).unwrap();
+        assert_eq!(
+            player.commit_playback_boundary(&exact, 42).unwrap().epoch,
+            epoch.wrapping_add(1)
+        );
+        assert_eq!(player.snapshot().playhead.entry, Some(entries[1].id));
+        assert!(player.commit_playback_boundary(&exact, 42).is_none());
+        Ok(())
+    }
+}

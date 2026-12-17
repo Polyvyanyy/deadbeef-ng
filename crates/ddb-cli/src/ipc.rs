@@ -267,6 +267,33 @@ impl Connection {
 mod tests {
     use super::*;
     #[test]
+    fn release_commands_round_trip_without_losing_targeted_input() -> io::Result<()> {
+        use crate::{PlaylistSelector, RepeatSetting, ShuffleSetting};
+        let (mut caller, mut server) = UnixStream::pair()?;
+        for request in [
+            Request::QueuePlaylist {
+                playlist: PlaylistSelector::Name("A: music".into()),
+                items: vec![
+                    "/Music/--same song.flac".into(),
+                    "/Music/--same song.flac".into(),
+                ],
+            },
+            Request::RemoveFromQueue(5),
+            Request::SelectPlaylist(PlaylistSelector::Index(9)),
+            Request::SetShuffle(ShuffleSetting::AllPlaylists),
+            Request::SetRepeat(RepeatSetting::Album),
+            Request::NowPlaying("%artist% - %title%".into()),
+            Request::StartStop,
+            Request::ResumeIfPaused,
+            Request::ToggleWindow,
+        ] {
+            write_frame(&mut caller, &request)?;
+            assert_eq!(read_frame::<Request>(&mut server)?, request);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn socket_round_trip_and_single_owner() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("ddb-ipc-{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir)?;
