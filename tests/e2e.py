@@ -2,6 +2,7 @@
 """Exercise the real player and its CLI in a private desktop session."""
 
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 import zlib
@@ -412,6 +414,118 @@ def run_long_ipc(binary):
             session.cleanup()
 
 
+def run_network_import(binary):
+    with tempfile.TemporaryDirectory(prefix="ddb-network-import-") as tempdir:
+        root = Path(tempdir)
+        audio = root / "Remote exercise.wav"
+        make_audio(audio)
+        payload = audio.read_bytes()
+        waiting = threading.Event()
+        unblock = threading.Event()
+        requested_audio = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def send_body(self, status, mime, body, headers=()):
+                self.send_response(status)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def do_GET(self):
+                if self.path == "/playlist.m3u":
+                    self.send_body(302, "text/plain", b"", (("Location", "/nested/actual.m3u"),))
+                elif self.path == "/nested/actual.m3u":
+                    waiting.set()
+                    if unblock.wait(timeout=8):
+                        self.send_body(200, "audio/x-mpegurl",
+                                       b"#EXTM3U\n#EXTINF:10,Network IPC exercise\ntone.wav\n")
+                    else:
+                        self.send_error(504)
+                elif self.path == "/nested/tone.wav":
+                    requested_audio.set()
+                    limits = self.headers.get("Range", "").removeprefix("bytes=")
+                    if limits.endswith("-") and limits[:-1].isdigit():
+                        offset = int(limits[:-1])
+                        if offset >= len(payload):
+                            self.send_error(416)
+                            return
+                        self.send_body(206, "audio/wav", payload[offset:], (
+                            ("Accept-Ranges", "bytes"),
+                            ("Content-Range", f"bytes {offset}-{len(payload)-1}/{len(payload)}"),
+                        ))
+                    else:
+                        self.send_body(200, "audio/wav", payload, (("Accept-Ranges", "bytes"),))
+                elif self.path == "/unsafe.m3u":
+                    self.send_body(200, "audio/x-mpegurl", f"#EXTM3U\n{audio.as_uri()}\n".encode())
+                else:
+                    self.send_error(404)
+
+        session = Session(binary, root, True)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            http = threading.Thread(target=server.serve_forever, daemon=True)
+            http.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            pending = None
+            try:
+                session.start()
+                active = session.call("--active-playlist").stdout
+                pending = subprocess.Popen(session.command + [f"{origin}/playlist.m3u"],
+                                           env=session.environment, cwd=root,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                if not waiting.wait(timeout=5):
+                    raise AssertionError("HTTP playlist did not reach its redirected target")
+                # The import remains pending longer than the previous 600 ms
+                # reply budget. Other CLI commands must still be served.
+                time.sleep(0.8)
+                assert_equal(session.status(), "stopped")
+                assert_equal(session.call("--active-playlist").stdout, active)
+                if pending.poll() is not None:
+                    raise AssertionError(f"import returned before its commit: {pending.communicate()!r}")
+                unblock.set()
+                out, err = pending.communicate(timeout=8)
+                if pending.returncode:
+                    raise AssertionError(f"HTTP playlist import failed: {(out, err)!r}")
+                session.call("--play")
+                if not requested_audio.wait(timeout=5):
+                    raise AssertionError("relative item did not resolve against effective redirect URL")
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    if session.status() == "playing":
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("network playlist track did not start playing")
+                before = session.call("--active-playlist").stdout
+                denied = session.call(f"{origin}/unsafe.m3u", check=False)
+                if denied.returncode == 0 or "HTTP(S) media" not in denied.stderr:
+                    raise AssertionError(f"network playlist accepted a local file: {denied!r}")
+                assert_equal(session.call("--active-playlist").stdout, before)
+                session.call("--quit")
+                session.wait_clean()
+                print("HTTP import: slow redirect kept IPC responsive, relative audio played, local item rejected")
+            except Exception:
+                if session.log.exists():
+                    print(session.log.read_text(encoding="utf-8", errors="replace"))
+                raise
+            finally:
+                unblock.set()
+                if pending is not None and pending.poll() is None:
+                    pending.kill()
+                    pending.communicate()
+                session.cleanup()
+                server.shutdown()
+                http.join()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve(strict=True))
@@ -422,6 +536,8 @@ def main():
                         help="also verify painted and disk-cached waveform overview")
     parser.add_argument("--long-ipc", action="store_true",
                         help="also verify a long Unix runtime path and escaped file URI playlist")
+    parser.add_argument("--network-import", action="store_true",
+                        help="also verify a slow HTTP playlist, redirect and concurrent IPC")
     args = parser.parse_args()
     if args.headless and (args.album_artwork or args.waveform):
         parser.error("artwork and waveform tests require the graphical player")
@@ -435,6 +551,8 @@ def main():
         run_waveform(args.binary)
     if args.long_ipc:
         run_long_ipc(args.binary)
+    if args.network_import:
+        run_network_import(args.binary)
 
 
 if __name__ == "__main__":
