@@ -252,7 +252,7 @@ impl<'a> Importer<'a> {
         fallback: Option<&Path>,
         per_file: bool,
     ) -> io::Result<Vec<CueTrack>> {
-        let path = fs::canonicalize(path)?;
+        let path = ddb_vfs::canonicalize_local_path(path)?;
         let uri = display_path(&path)?;
         let sheet = self.sheet(&uri, self.options.encodings.get(&path).map(String::as_str))?;
         let mut tracks = self.resolve_local_sheet(&path, &sheet, fallback, per_file)?;
@@ -271,7 +271,7 @@ impl<'a> Importer<'a> {
             .paths
             .iter()
             .map(|(name, candidate)| {
-                let audio = display_path(&fs::canonicalize(candidate)?)?;
+                let audio = display_path(&ddb_vfs::canonicalize_local_path(candidate)?)?;
                 Ok((name.clone(), self.source(&audio)?))
             })
             .collect::<io::Result<_>>()?;
@@ -568,7 +568,7 @@ fn ordered_local_paths(paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, bool)>> {
     let mut pending = Vec::new();
     let mut direct = BTreeSet::new();
     for path in paths {
-        let path = fs::canonicalize(path)?;
+        let path = ddb_vfs::canonicalize_local_path(path)?;
         let kind = if path.is_dir() {
             Input::Folder
         } else {

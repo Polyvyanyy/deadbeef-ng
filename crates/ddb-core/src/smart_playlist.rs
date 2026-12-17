@@ -1,8 +1,8 @@
 //! Bounded, metadata-only predicates for smart playlists.
+use crate::TrackStatistics;
 use ddb_plugin_api::{Encoding, Format, TagMap, Track};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::io;
-use crate::TrackStatistics;
 
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_CLAUSES: usize = 16;
@@ -49,10 +49,20 @@ enum Predicate {
 pub struct Query(Vec<Predicate>, Option<Autoplaylist>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Autoplaylist { AllMusic, RecentlyAdded, RecentlyPlayed, MostPlayed }
+pub enum Autoplaylist {
+    AllMusic,
+    RecentlyAdded,
+    RecentlyPlayed,
+    MostPlayed,
+}
 
 impl Autoplaylist {
-    pub const ALL: [Self; 4] = [Self::AllMusic, Self::RecentlyAdded, Self::RecentlyPlayed, Self::MostPlayed];
+    pub const ALL: [Self; 4] = [
+        Self::AllMusic,
+        Self::RecentlyAdded,
+        Self::RecentlyPlayed,
+        Self::MostPlayed,
+    ];
 
     pub const fn expression(self) -> &'static str {
         match self {
@@ -124,7 +134,8 @@ impl Definition {
 
     pub fn builtin(kind: Autoplaylist) -> Self {
         Self {
-            name: kind.name().into(), expression: kind.expression().into(),
+            name: kind.name().into(),
+            expression: kind.expression().into(),
             query: Query(Vec::new(), Some(kind)),
         }
     }
@@ -169,9 +180,11 @@ impl Query {
     pub fn compile(source: &str) -> io::Result<Self> {
         if let Some(kind) = Autoplaylist::ALL.into_iter().find(|kind| {
             let mut supplied = source.split_ascii_whitespace();
-            kind.expression().split_ascii_whitespace()
-                .all(|word| supplied.next().is_some_and(|token| token.eq_ignore_ascii_case(word)))
-                && supplied.next().is_none()
+            kind.expression().split_ascii_whitespace().all(|word| {
+                supplied
+                    .next()
+                    .is_some_and(|token| token.eq_ignore_ascii_case(word))
+            }) && supplied.next().is_none()
         }) {
             return Ok(Self(Vec::new(), Some(kind)));
         }
@@ -217,18 +230,21 @@ impl Query {
             .or(sample_rate)
             .filter(|rate| *rate != 0);
 
-        self.1.is_none() && self.0.iter().all(|predicate| match predicate {
-            Predicate::Format(signal) => format.is_some_and(|format| {
-                (format.encoding == Encoding::DsdMsb) == (*signal == Signal::Dsd)
-            }),
-            Predicate::SampleRate(compare, threshold) => {
-                rate.is_some_and(|rate| compare.matches(rate, *threshold))
-            }
-            Predicate::Genre(wanted) => values(tags, "genre").any(|genre| fold(genre) == *wanted),
-            Predicate::Rating(compare, threshold) => values(tags, "rating")
-                .filter_map(|value| value.trim().parse::<u32>().ok())
-                .any(|stars| stars <= 5 && compare.matches(stars, *threshold)),
-        })
+        self.1.is_none()
+            && self.0.iter().all(|predicate| match predicate {
+                Predicate::Format(signal) => format.is_some_and(|format| {
+                    (format.encoding == Encoding::DsdMsb) == (*signal == Signal::Dsd)
+                }),
+                Predicate::SampleRate(compare, threshold) => {
+                    rate.is_some_and(|rate| compare.matches(rate, *threshold))
+                }
+                Predicate::Genre(wanted) => {
+                    values(tags, "genre").any(|genre| fold(genre) == *wanted)
+                }
+                Predicate::Rating(compare, threshold) => values(tags, "rating")
+                    .filter_map(|value| value.trim().parse::<u32>().ok())
+                    .any(|stars| stars <= 5 && compare.matches(stars, *threshold)),
+            })
     }
 }
 

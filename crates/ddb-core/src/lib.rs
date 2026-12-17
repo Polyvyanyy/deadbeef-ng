@@ -89,6 +89,8 @@ pub enum PlaylistSort {
     },
     /// Sort ascending by full legacy date (year/DATE), with missing values first.
     Date,
+    /// Compare canonical statistics timestamps without filesystem I/O.
+    DateAdded(SortDirection),
     /// Persist a one-time random permutation without changing playback shuffle.
     Random,
     /// Restore the playlist's saved manual order and turn off autosort.

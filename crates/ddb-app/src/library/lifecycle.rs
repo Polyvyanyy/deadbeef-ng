@@ -229,9 +229,18 @@ impl MediaLibrary {
                 if events.recv_timeout(Duration::from_millis(250)).is_ok()
                     && self.watch_scope_is(key)
                 {
-                    std::thread::sleep(Duration::from_millis(200));
-                    for _ in events.try_iter().take(8) {}
-                    if self.watch_scope_is(key) {
+                    // Wait for a quiet window, but never let sustained
+                    // downloads or tag edits starve the next rescan.
+                    let deadline = Instant::now() + Duration::from_millis(1_500);
+                    while self.watch_scope_is(key) && !stop.load(Ordering::Acquire) {
+                        let wait = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(200));
+                        if wait.is_zero() || events.recv_timeout(wait).is_err() {
+                            break;
+                        }
+                    }
+                    if self.watch_scope_is(key) && !stop.load(Ordering::Acquire) {
                         last_scan = Some(Instant::now());
                         self.scan_watched(key);
                     }

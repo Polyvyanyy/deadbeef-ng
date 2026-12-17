@@ -147,7 +147,10 @@ impl Player {
     /// Append to the reviewed destination without activating it. The
     /// returned rows have fresh IDs in their final visible order.
     pub fn append_reviewed_tracks(
-        &self, tab: PlaylistId, revision: u64, mut tracks: Vec<Track>,
+        &self,
+        tab: PlaylistId,
+        revision: u64,
+        mut tracks: Vec<Track>,
     ) -> io::Result<Vec<Entry>> {
         let mut state = self.lock();
         let value = state.editable(tab)?;
@@ -158,18 +161,29 @@ impl Player {
             return Err(bad("too many incoming tracks"));
         }
         if value.duplicate_filter {
-            let mut seen: HashSet<_> = value.data.entries.iter().map(|row| row.track.key.clone()).collect();
+            let mut seen: HashSet<_> = value
+                .data
+                .entries
+                .iter()
+                .map(|row| row.track.key.clone())
+                .collect();
             tracks.retain(|track| seen.insert(track.key.clone()));
         }
         if tracks.is_empty() {
             return Ok(Vec::new());
         }
         let lower = state.next_id;
-        lower.checked_add(tracks.len() as u64)
+        lower
+            .checked_add(tracks.len() as u64)
             .ok_or_else(|| io::Error::other("identifier space exhausted"))?;
         state.insert(tab, None, tracks, false)?;
-        let rows = state.tabs[&tab].data.entries.iter()
-            .filter(|row| row.id.0 >= lower).cloned().collect();
+        let rows = state.tabs[&tab]
+            .data
+            .entries
+            .iter()
+            .filter(|row| row.id.0 >= lower)
+            .cloned()
+            .collect();
         state.changed();
         Ok(rows)
     }
@@ -192,7 +206,10 @@ impl IncomingPlaylist<'_> {
 
     /// Atomically publish media and identify precisely the inserted
     /// occurrences for any subsequent Play or Enqueue UI intent.
-    pub fn commit_with_entries(self, mut tracks: Vec<Track>) -> io::Result<(IncomingPlaylistApplied, Vec<Entry>)> {
+    pub fn commit_with_entries(
+        self,
+        mut tracks: Vec<Track>,
+    ) -> io::Result<(IncomingPlaylistApplied, Vec<Entry>)> {
         if tracks.is_empty() {
             return Err(bad("no playable incoming tracks"));
         }
@@ -229,11 +246,14 @@ impl IncomingPlaylist<'_> {
             }
             if tracks.is_empty() {
                 // No new occurrences passed this tab's append filter.
-                return Ok((IncomingPlaylistApplied {
-                    tab: *id,
-                    created: false,
-                    inserted: 0,
-                }, Vec::new()));
+                return Ok((
+                    IncomingPlaylistApplied {
+                        tab: *id,
+                        created: false,
+                        inserted: 0,
+                    },
+                    Vec::new(),
+                ));
             }
         }
 
@@ -301,13 +321,21 @@ impl IncomingPlaylist<'_> {
         }
         state.startup_focus = None;
         state.changed();
-        let inserted_rows = state.tabs[&tab].data.entries.iter()
-            .filter(|row| row.id.0 >= lower).cloned().collect();
-        Ok((IncomingPlaylistApplied {
-            tab,
-            created,
-            inserted,
-        }, inserted_rows))
+        let inserted_rows = state.tabs[&tab]
+            .data
+            .entries
+            .iter()
+            .filter(|row| row.id.0 >= lower)
+            .cloned()
+            .collect();
+        Ok((
+            IncomingPlaylistApplied {
+                tab,
+                created,
+                inserted,
+            },
+            inserted_rows,
+        ))
     }
 }
 

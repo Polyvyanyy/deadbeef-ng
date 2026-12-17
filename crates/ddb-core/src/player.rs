@@ -3,6 +3,9 @@
 pub mod front_cover_write;
 #[path = "incoming_playlist.rs"]
 mod incoming_playlist;
+#[path = "playlist_organization.rs"]
+mod playlist_organization;
+use playlist_organization::date_order;
 #[path = "library_statistics.rs"]
 mod library_statistics;
 use library_statistics::Statistics;
@@ -153,6 +156,7 @@ struct Tab {
     sort: Option<Sort>,
     locked: bool,
     duplicate_filter: bool,
+    playback_modes: Option<(ShuffleMode, LoopMode)>,
     smart: Option<SmartTab>,
 }
 
@@ -179,6 +183,7 @@ impl Tab {
             sort: None,
             locked: false,
             duplicate_filter: false,
+            playback_modes: None,
             smart: None,
         }
     }
@@ -628,6 +633,8 @@ struct State {
     restoring_saved: bool,
     failed: BTreeSet<EntryId>,
     recent: VecDeque<HistoryEntry>,
+    recent_playlists: VecDeque<PathBuf>,
+    per_playlist_modes: bool,
     history_cursor: Option<usize>,
     history_from: Option<u64>,
     undo: VecDeque<Edit>,
@@ -691,6 +698,8 @@ impl State {
             restoring_saved: false,
             failed: BTreeSet::new(),
             recent: VecDeque::new(),
+            recent_playlists: VecDeque::new(),
+            per_playlist_modes: false,
             history_cursor: None,
             history_from: None,
             undo: VecDeque::new(),
@@ -725,6 +734,9 @@ impl State {
 
     fn changed(&mut self) {
         if self.view_active != self.active {
+            if self.playhead.status == PlaybackStatus::Stopped {
+                self.select_playlist_modes(self.active);
+            }
             self.view_active = self.active;
             self.note_view_intent();
         }
@@ -1126,7 +1138,9 @@ impl State {
                 let revision = current.data.revision;
                 let viewport = current.viewport;
                 let duplicate_filter = current.duplicate_filter;
+                let playback_modes = current.playback_modes;
                 *current = saved.clone();
+                current.playback_modes = playback_modes;
                 current.locked = false;
                 current.duplicate_filter = duplicate_filter;
                 current.origin = origin;
@@ -1293,6 +1307,7 @@ impl State {
                     .map(|(index, row)| {
                         let text = expression.render_sort_key(&crate::tf::Context {
                             track: Some(&row.track),
+                            statistics: Some(self.statistics_for(&row.track.key)),
                             playlist: Some(&old.data.title),
                             list_index: Some(index + 1),
                             list_total: Some(old.data.entries.len()),
@@ -1320,6 +1335,16 @@ impl State {
                     .collect::<io::Result<Vec<_>>>()?;
                 rows.sort_by(|(a, _), (b, _)| a.cmp(b));
                 rows.into_iter().map(|(_, row)| row).collect()
+            }
+            PlaylistSort::DateAdded(direction) => {
+                let mut rows = old.data.entries.to_vec();
+                rows.sort_by_cached_key(|row| {
+                    date_order(
+                        self.statistics_for(&row.track.key).added_unix_secs,
+                        *direction,
+                    )
+                });
+                rows
             }
             PlaylistSort::Random => {
                 let mut rows = old.data.entries.to_vec();
@@ -1438,6 +1463,7 @@ impl State {
         self.clear_queue_continuation();
         self.from_queue = false;
         self.active = tab;
+        self.select_playlist_modes(tab);
         self.play(entry, true);
         self.playhead.epoch
     }
@@ -2154,8 +2180,16 @@ impl State {
     }
 
     fn apply(&mut self, command: Command) -> io::Result<bool> {
-        if matches!(command, Command::Play | Command::Toggle | Command::Pause | Command::Stop
-            | Command::Next | Command::Prev | Command::Seek { .. }) {
+        if matches!(
+            command,
+            Command::Play
+                | Command::Toggle
+                | Command::Pause
+                | Command::Stop
+                | Command::Next
+                | Command::Prev
+                | Command::Seek { .. }
+        ) {
             self.transport_revision = self.transport_revision.wrapping_add(1);
             self.failed_http_attempts = 0;
         }
@@ -2306,13 +2340,20 @@ impl State {
                 }
                 self.playhead.linear_gain = gain;
             }
-            Command::SetLoop(mode) => self.loop_mode = mode,
+            Command::SetLoop(mode) => {
+                if self.loop_mode == mode {
+                    return Ok(false);
+                }
+                self.loop_mode = mode;
+                self.remember_playlist_modes();
+            }
             Command::SetShuffle(mode) => {
                 if self.shuffle == mode {
                     return Ok(false);
                 }
                 self.shuffle = mode;
                 self.order.clear();
+                self.remember_playlist_modes();
             }
             Command::SetStopAfter(mode) => {
                 if matches!(mode, StopAfter::Entry(id) if self.entry(id).is_none()) {
@@ -2692,7 +2733,7 @@ impl Player {
     }
 
     pub fn open_playlist(&self, path: &Path) -> io::Result<PlaylistId> {
-        self.open_playlist_path(std::fs::canonicalize(path)?)
+        self.open_playlist_path(ddb_vfs::canonicalize_local_path(path)?)
     }
 
     /// Read a fresh M3U/M3U8 and fill absent media metadata before publishing
@@ -2704,7 +2745,21 @@ impl Player {
     where
         F: FnOnce(&mut [Track]) -> io::Result<()>,
     {
-        let path = std::fs::canonicalize(path)?;
+        self.open_playlist_with_metadata_and_drives(path, &BTreeMap::new(), hydrate)
+    }
+
+    /// Open an M3U/M3U8 with optional explicit Windows drive-prefix maps.
+    /// Existing saved bindings still take precedence over re-import.
+    pub fn open_playlist_with_metadata_and_drives<F>(
+        &self,
+        path: &Path,
+        drive_roots: &BTreeMap<char, PathBuf>,
+        hydrate: F,
+    ) -> io::Result<PlaylistId>
+    where
+        F: FnOnce(&mut [Track]) -> io::Result<()>,
+    {
+        let path = ddb_vfs::canonicalize_local_path(path)?;
         let format = path
             .to_str()
             .and_then(|name| PlaylistFormat::from_name(name).ok());
@@ -2719,7 +2774,15 @@ impl Player {
             }
             PlaylistOpenScope::capture(&state)?
         };
-        let (mut tracks, file_version) = load_origin(&path)?;
+        #[cfg(target_os = "linux")]
+        let (mut tracks, file_version) =
+            ddb_playlist::load_guarded_with_drive_roots(&path, drive_roots)
+                .map(|(tracks, version)| (tracks, Some(version)))?;
+        #[cfg(not(target_os = "linux"))]
+        let (mut tracks, file_version) = {
+            let _ = drive_roots;
+            load_origin(&path)?
+        };
         let mut inspected = tracks.clone();
         hydrate(&mut inspected)?;
         for (track, enriched) in tracks.iter_mut().zip(inspected) {
@@ -2757,6 +2820,7 @@ impl Player {
                 .map(|_| *id)
         })?;
         state.active = id;
+        state.note_recent_playlist(path);
         state.changed();
         Some(id)
     }
@@ -2809,6 +2873,7 @@ impl Player {
         let entries = state.new_entries(tracks)?;
         tab.manual = entries.iter().map(|row| row.id).collect();
         tab.replace(entries);
+        state.note_recent_playlist(&path);
         tab.origin = Some(Origin {
             signature: tab.signature(),
             path,
@@ -3524,9 +3589,13 @@ impl Player {
             reason: reason.into(),
         });
         let failed_http = state.playing.as_ref().is_some_and(|row| {
-            row.track.key.uri.split_once(':').is_some_and(|(scheme, _)| {
-                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-            })
+            row.track
+                .key
+                .uri
+                .split_once(':')
+                .is_some_and(|(scheme, _)| {
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+                })
         });
         if failed_http {
             state.failed_http_attempts = state.failed_http_attempts.saturating_add(1);
@@ -3951,7 +4020,10 @@ impl Player {
         state.playhead.position_frames = position;
         if progressed {
             if frames == position {
-                let audible = state.playback_controls.repeat_ab.and_then(|range| range.b)
+                let audible = state
+                    .playback_controls
+                    .repeat_ab
+                    .and_then(|range| range.b)
                     .map_or(position, |b| b.min(position));
                 state.record_listen_progress(previous, audible);
             }

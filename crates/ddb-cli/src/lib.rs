@@ -40,10 +40,17 @@ impl Volume {
     pub fn resolve(&self, current: f64) -> Result<Option<f64>, ParseError> {
         let gain = match *self {
             Self::Read => return Ok(None),
-            Self::Percent(value) if value.is_finite() => ddb_dsp::percent_to_linear(value.clamp(0.0, 100.0)),
-            Self::OffsetPercent(value) if value.is_finite() && current.is_finite() =>
-                ddb_dsp::percent_to_linear((ddb_dsp::linear_to_percent(current.max(0.0)) + value).clamp(0.0, 100.0)),
-            Self::Decibels(value) if value.is_finite() => ddb_dsp::db_to_linear(value).clamp(0.0, 4.0),
+            Self::Percent(value) if value.is_finite() => {
+                ddb_dsp::percent_to_linear(value.clamp(0.0, 100.0))
+            }
+            Self::OffsetPercent(value) if value.is_finite() && current.is_finite() => {
+                ddb_dsp::percent_to_linear(
+                    (ddb_dsp::linear_to_percent(current.max(0.0)) + value).clamp(0.0, 100.0),
+                )
+            }
+            Self::Decibels(value) if value.is_finite() => {
+                ddb_dsp::db_to_linear(value).clamp(0.0, 4.0)
+            }
             _ => return Err(ParseError("invalid volume".into())),
         };
         Ok(Some(gain))
@@ -62,10 +69,22 @@ pub enum PlaylistSelector {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ShuffleSetting { Off, Tracks, Albums, Folders, Random, AllPlaylists }
+pub enum ShuffleSetting {
+    Off,
+    Tracks,
+    Albums,
+    Folders,
+    Random,
+    AllPlaylists,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum RepeatSetting { Off, Track, Album, Playlist }
+pub enum RepeatSetting {
+    Off,
+    Track,
+    Album,
+    Playlist,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Request {
@@ -85,13 +104,22 @@ pub enum Request {
     RemoveFromQueue(usize),
     SelectPlaylist(PlaylistSelector),
     ActivePlaylist,
-    QueuePlaylist { playlist: PlaylistSelector, items: Vec<String> },
+    QueuePlaylist {
+        playlist: PlaylistSelector,
+        items: Vec<String>,
+    },
     SetShuffle(ShuffleSetting),
     SetRepeat(RepeatSetting),
-    Seek { seconds: f64, relative: bool },
+    Seek {
+        seconds: f64,
+        relative: bool,
+    },
     Volume(Volume),
     NowPlaying(String),
-    Open { items: Vec<String>, enqueue: bool },
+    Open {
+        items: Vec<String>,
+        enqueue: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,7 +141,10 @@ pub enum Invocation {
     Version,
     ProbeAudio,
     Client(Request),
-    PortableClient { request: Request, portable: PortableSelection },
+    PortableClient {
+        request: Request,
+        portable: PortableSelection,
+    },
     Start {
         headless: bool,
         portable: PortableSelection,
@@ -180,13 +211,21 @@ pub fn qualify_inputs(cwd: &std::path::Path, inputs: &mut [String]) -> Result<()
 const DEFAULT_NOW_PLAYING: &str = "[%artist% - ]%title%";
 
 fn one_based(value: &str, what: &str) -> Result<usize, ParseError> {
-    value.parse::<usize>().ok().and_then(|number| number.checked_sub(1))
+    value
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
         .ok_or_else(|| ParseError(format!("{what} expects a positive one-based index")))
 }
 
 fn playlist_selector(arg: Option<String>) -> Result<PlaylistSelector, ParseError> {
-    let value = arg.filter(|value| !value.is_empty() && !value.starts_with("--")
-        && value.len() <= 4096 && !value.chars().any(char::is_control))
+    let value = arg
+        .filter(|value| {
+            !value.is_empty()
+                && !value.starts_with("--")
+                && value.len() <= 4096
+                && !value.chars().any(char::is_control)
+        })
         .ok_or_else(|| ParseError("playlist expects an index or exact name".into()))?;
     if value.bytes().all(|byte| byte.is_ascii_digit()) {
         one_based(&value, "playlist").map(PlaylistSelector::Index)
@@ -253,9 +292,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
                 };
                 continue;
             }
-            value if value.starts_with("--portable=") && portable == PortableSelection::DetectMarker => {
+            value
+                if value.starts_with("--portable=")
+                    && portable == PortableSelection::DetectMarker =>
+            {
                 let dir = &value["--portable=".len()..];
-                if dir.is_empty() { return Err(ParseError("--portable directory cannot be empty".into())); }
+                if dir.is_empty() {
+                    return Err(ParseError("--portable directory cannot be empty".into()));
+                }
                 portable = PortableSelection::Directory(PathBuf::from(dir));
                 continue;
             }
@@ -303,36 +347,55 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
             "--toggle-window" => Request::ToggleWindow,
             "--active-playlist" => Request::ActivePlaylist,
             "--select-playlist" => Request::SelectPlaylist(playlist_selector(args.next())?),
-            "--remove-from-queue" => Request::RemoveFromQueue(one_based(&args.next().unwrap_or_default(), "--remove-from-queue")?),
-            "--shuffle" => Request::SetShuffle(match args.next().as_deref() {
-                Some("off" | "none") => ShuffleSetting::Off,
-                Some("tracks") => ShuffleSetting::Tracks,
-                Some("albums") => ShuffleSetting::Albums,
-                Some("folders") => ShuffleSetting::Folders,
-                Some("random") => ShuffleSetting::Random,
-                Some("all-playlists") => ShuffleSetting::AllPlaylists,
-                _ => return Err(ParseError("--shuffle expects off, tracks, albums, folders, random or all-playlists".into())),
-            }),
+            "--remove-from-queue" => Request::RemoveFromQueue(one_based(
+                &args.next().unwrap_or_default(),
+                "--remove-from-queue",
+            )?),
+            "--shuffle" => {
+                Request::SetShuffle(match args.next().as_deref() {
+                    Some("off" | "none") => ShuffleSetting::Off,
+                    Some("tracks") => ShuffleSetting::Tracks,
+                    Some("albums") => ShuffleSetting::Albums,
+                    Some("folders") => ShuffleSetting::Folders,
+                    Some("random") => ShuffleSetting::Random,
+                    Some("all-playlists") => ShuffleSetting::AllPlaylists,
+                    _ => return Err(ParseError(
+                        "--shuffle expects off, tracks, albums, folders, random or all-playlists"
+                            .into(),
+                    )),
+                })
+            }
             "--repeat" => Request::SetRepeat(match args.next().as_deref() {
                 Some("off" | "none") => RepeatSetting::Off,
                 Some("track") => RepeatSetting::Track,
                 Some("album") => RepeatSetting::Album,
                 Some("playlist" | "all") => RepeatSetting::Playlist,
-                _ => return Err(ParseError("--repeat expects off, track, album or playlist".into())),
+                _ => {
+                    return Err(ParseError(
+                        "--repeat expects off, track, album or playlist".into(),
+                    ))
+                }
             }),
             "--queue" | "--enqueue" => {
                 let playlist = if args.peek().is_some_and(|arg| arg == "--playlist") {
                     args.next();
                     Some(playlist_selector(args.next())?)
-                } else { None };
-                if args.peek().is_some_and(|arg| arg == "--") { args.next(); }
+                } else {
+                    None
+                };
+                if args.peek().is_some_and(|arg| arg == "--") {
+                    args.next();
+                }
                 let items: Vec<_> = args.by_ref().collect();
                 if items.is_empty() {
                     return Err(ParseError("--queue requires at least one input".into()));
                 }
                 match playlist {
                     Some(playlist) => Request::QueuePlaylist { playlist, items },
-                    None => Request::Open { items, enqueue: true },
+                    None => Request::Open {
+                        items,
+                        enqueue: true,
+                    },
                 }
             }
             "--seek" => {
@@ -365,7 +428,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
             ),
             _ => return Err(ParseError(format!("unknown option: {arg}"))),
         };
-        if arg == "--nowplaying-tf" && nowplaying_plain
+        if arg == "--nowplaying-tf"
+            && nowplaying_plain
             && client == Some(Request::NowPlaying(DEFAULT_NOW_PLAYING.into()))
         {
             client = Some(request);
@@ -498,6 +562,31 @@ mod tests {
             panic!("explicit remote startup expected")
         };
         assert_eq!(remote.bind.to_string(), "127.0.0.1:8787");
+    }
+
+    #[test]
+    fn targeted_queue_and_portable_ipc_keep_their_exact_scope() {
+        assert_eq!(
+            p(&[
+                "--portable=/music-profile",
+                "--queue",
+                "--playlist",
+                "2",
+                "--",
+                "--song.flac"
+            ]),
+            Ok(Invocation::PortableClient {
+                portable: PortableSelection::Directory(PathBuf::from("/music-profile")),
+                request: Request::QueuePlaylist {
+                    playlist: PlaylistSelector::Index(1),
+                    items: vec!["--song.flac".into()]
+                },
+            })
+        );
+        assert_eq!(
+            p(&["--nowplaying", "--nowplaying-tf", "%artist%"]),
+            Ok(Invocation::Client(Request::NowPlaying("%artist%".into())))
+        );
     }
 
     #[test]

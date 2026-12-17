@@ -25,7 +25,8 @@ pub struct Drafts {
 
 fn evaluate(index: &Library, player: &Player, definition: &Definition) -> io::Result<SmartEntries> {
     if let Some(kind) = definition.query().autoplaylist() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
         let statistics = player.track_statistics_index();
         return Ok(index.ranked_smart_entries(LIMIT, |key| kind.rank(statistics.get(key), now)));
@@ -169,6 +170,7 @@ impl Reconciler {
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, &index))
         {
+            player.record_library_additions(index.track_keys());
             self.tabs.clear();
             self.index = Some(index.clone());
         }
@@ -177,16 +179,17 @@ impl Reconciler {
         let moved = self.cursor != cursor;
         self.cursor = cursor;
         let definitions = player.smart_tabs();
-        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        let day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() / 86_400);
         let stats = Some((player.statistics_revision(), day));
         let stats_changed = self.statistics_revision != stats;
         self.statistics_revision = stats;
         self.tabs.retain(|(token, _)| {
-            definitions
-                .iter()
-                .any(|definition| &definition.token == token
-                    && (!stats_changed || definition.definition.query().autoplaylist().is_none()))
+            definitions.iter().any(|definition| {
+                &definition.token == token
+                    && (!stats_changed || definition.definition.query().autoplaylist().is_none())
+            })
         });
         for current in definitions {
             if let Some((_, loaded)) = self.tabs.iter().find(|(token, _)| *token == current.token) {

@@ -783,16 +783,45 @@ impl Eval<'_, '_> {
                 let value = rate();
                 (value != 0).then(|| value.to_string())
             }
-            "play_count" => self.ctx.statistics.map(|stats| stats.play_count.to_string()).or_else(|| tag(&["play_count", "playcount"])),
-            "added" => self.ctx.statistics.and_then(|stats| stats.added_unix_secs).map(|seconds| seconds.to_string()).or_else(|| tag(&["added", "added_at"])),
-            "last_played" => self.ctx.statistics.and_then(|stats| stats.last_played_unix_secs).map(|seconds| seconds.to_string()).or_else(|| tag(&["last_played", "lastplayed"])),
-            "rating" => self.ctx.statistics.and_then(|stats| stats.rating).map(|rating| rating.to_string()).or_else(|| tag(&["rating"])),
+            "play_count" => self
+                .ctx
+                .statistics
+                .map(|stats| stats.play_count.to_string())
+                .or_else(|| tag(&["play_count", "playcount"])),
+            "added" => self
+                .ctx
+                .statistics
+                .and_then(|stats| stats.added_unix_secs)
+                .map(|seconds| seconds.to_string())
+                .or_else(|| tag(&["added", "added_at"])),
+            "last_played" => self
+                .ctx
+                .statistics
+                .and_then(|stats| stats.last_played_unix_secs)
+                .map(|seconds| seconds.to_string())
+                .or_else(|| tag(&["last_played", "lastplayed"])),
+            "rating" => self
+                .ctx
+                .statistics
+                .and_then(|stats| stats.rating)
+                .map(|rating| rating.to_string())
+                .or_else(|| tag(&["rating"])),
             "dr" => tag(&["dr", "dynamic_range", "dynamic range"]),
             "lufs" => tag(&["lufs", "integrated_lufs", "integrated lufs"]),
             "true_peak" => tag(&["true_peak", "true peak", "true_peak_dbtp"]),
             "encoder" => tag(&["encoder", "encoded by", "tenc", "encodedby"]),
-            "bits_per_sample" | "bitspersample" => self.ctx.bits_per_sample.map(|bits| bits.to_string())
-                .or_else(|| tag(&["bits_per_sample", "bits per sample", "bitspersample", ":bps"])),
+            "bits_per_sample" | "bitspersample" => self
+                .ctx
+                .bits_per_sample
+                .map(|bits| bits.to_string())
+                .or_else(|| {
+                    tag(&[
+                        "bits_per_sample",
+                        "bits per sample",
+                        "bitspersample",
+                        ":bps",
+                    ])
+                }),
             "station" => tag(&["station"]),
             "channels" => self.channels(),
             "bitrate" => tag(&["bitrate", ":bitrate"]),

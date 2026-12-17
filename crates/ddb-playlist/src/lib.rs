@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use url::Url;
 
@@ -241,7 +241,12 @@ fn text(data: &[u8], strict: bool) -> io::Result<String> {
     Ok(decoded.into_owned())
 }
 
-fn m3u(data: &[u8], origin: &str, strict: bool) -> io::Result<Vec<Track>> {
+fn m3u(
+    data: &[u8],
+    origin: &str,
+    strict: bool,
+    drive_roots: &BTreeMap<char, PathBuf>,
+) -> io::Result<Vec<Track>> {
     let text = text(data, strict)?;
     let mut items = Vec::new();
     let mut metadata = None;
@@ -249,7 +254,19 @@ fn m3u(data: &[u8], origin: &str, strict: bool) -> io::Result<Vec<Track>> {
         if let Some(info) = line.strip_prefix("#EXTINF:") {
             metadata = info.split_once(',');
         } else if !line.starts_with('#') {
-            let mut track = uri_track(resolve_uri(origin, line));
+            #[cfg(target_os = "linux")]
+            let translated = if line.starts_with("\\\\") {
+                Some(line.to_owned())
+            } else {
+                ddb_vfs::normalize_windows_playlist_path(line, drive_roots)
+                    .and_then(|path| path.to_str().map(|path| resolve_uri(origin, path)))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let translated: Option<String> = {
+                let _ = drive_roots;
+                None
+            };
+            let mut track = uri_track(translated.unwrap_or_else(|| resolve_uri(origin, line)));
             if let Some((duration, label)) = metadata.take() {
                 if let Ok(n) = duration.trim().parse::<u64>() {
                     add_tag(&mut track, "duration", n.to_string());
@@ -629,7 +646,7 @@ impl PlaylistFormat for Format {
                     })
                     .collect::<io::Result<_>>()?
             }
-            Self::M3u | Self::M3u8 => m3u(data, origin, *self == Self::M3u8)?,
+            Self::M3u | Self::M3u8 => m3u(data, origin, *self == Self::M3u8, &BTreeMap::new())?,
             Self::Pls => pls(data, origin)?,
             Self::Xspf => xspf(data, origin)?,
             Self::Dbpl => dbpl(data, origin)?,
@@ -820,7 +837,7 @@ struct PlaylistFileIdentity {
 #[cfg(target_os = "linux")]
 mod file_guard;
 #[cfg(target_os = "linux")]
-pub use file_guard::{load_guarded, GuardedPlaylistDestination};
+pub use file_guard::{load_guarded, load_guarded_with_drive_roots, GuardedPlaylistDestination};
 
 pub fn load(path: &Path) -> io::Result<Vec<Track>> {
     let path = fs::canonicalize(path)?;
@@ -832,6 +849,17 @@ pub fn load(path: &Path) -> io::Result<Vec<Track>> {
 }
 
 fn decode_file(path: &Path, bytes: &[u8]) -> io::Result<Vec<Track>> {
+    decode_file_with_drive_roots(path, bytes, &BTreeMap::new())
+}
+
+fn decode_file_with_drive_roots(
+    path: &Path,
+    bytes: &[u8],
+    drive_roots: &BTreeMap<char, PathBuf>,
+) -> io::Result<Vec<Track>> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("playlist exceeds size limit"));
+    }
     let filename = path
         .to_str()
         .ok_or_else(|| invalid("playlist path is not UTF-8"))?;
@@ -843,7 +871,15 @@ fn decode_file(path: &Path, bytes: &[u8]) -> io::Result<Vec<Track>> {
     } else {
         filename.to_owned()
     };
-    let tracks = format.import(bytes, &origin)?;
+    let tracks = if matches!(format, Format::M3u | Format::M3u8) {
+        let tracks = m3u(bytes, &origin, format == Format::M3u8, drive_roots)?;
+        if tracks.len() > MAX_TRACKS {
+            return Err(invalid("playlist exceeds track limit"));
+        }
+        tracks
+    } else {
+        format.import(bytes, &origin)?
+    };
     #[cfg(unix)]
     let tracks = if format == Format::Json {
         let mut tracks = tracks;
