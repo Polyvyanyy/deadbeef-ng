@@ -80,6 +80,7 @@ fn checked_tab_close_requires_explicit_discard_and_preserves_live_transport() ->
     let before = control.snapshot();
     let rev = tab(&before, target).revision;
     assert_eq!(before.active, Some(peer));
+    assert_eq!(before.queue.as_ref(), &[active_entry, queued, active_entry]);
     assert!(control.close_playlist_matching(target, rev, false).is_err());
     assert_eq!(control.snapshot(), before);
     control.close_playlist_matching(target, rev, true)?;
@@ -89,9 +90,14 @@ fn checked_tab_close_requires_explicit_discard_and_preserves_live_transport() ->
     assert_eq!(tab(&after, peer), tab(&before, peer));
     assert_eq!(after.playhead, before.playhead);
     assert_eq!(after.playing, before.playing);
-    assert_eq!(after.queue, before.queue);
+    assert_eq!(after.queue.as_ref(), &[queued]);
     assert!(control.close_playlist_matching(target, rev, true).is_err());
     assert_eq!(control.snapshot(), after);
+    // The peer has the same URI, but only its exact live ID can play next.
+    player.apply(Command::Next)?;
+    let next = control.snapshot();
+    assert_eq!(next.playhead.entry, Some(queued));
+    assert!(next.queue.is_empty());
     Ok(())
 }
 

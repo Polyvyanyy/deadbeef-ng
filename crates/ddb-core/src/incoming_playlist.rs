@@ -393,9 +393,12 @@ mod tests {
         assert_eq!(new_rows.entries[0].track.key.uri, "/test/new-first.flac");
         assert_eq!(after.playhead.entry, Some(new_rows.entries[0].id));
         assert_eq!(after.playhead.status, PlaybackStatus::Buffering);
-        assert_eq!(after.queue, before.queue);
+        // A deleted Inbox row is absent from the live queue, not replaced by
+        // the incoming row that just started. Undo restores its exact slot.
+        assert_eq!(after.queue.as_ref(), &[originals.entries[1].id]);
         player.apply(Command::Undo)?;
         assert_eq!(rows(&player, inbox).entries, appended.entries);
+        assert_eq!(player.snapshot().queue, before.queue);
         assert_eq!(rows(&player, first), originals);
         Ok(())
     }
