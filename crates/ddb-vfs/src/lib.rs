@@ -9,6 +9,12 @@ use std::{
 };
 use url::Url;
 
+mod deadline;
+mod paths;
+pub use paths::{normalize_windows_playlist_path, resolve_portable_directory};
+
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[cfg(target_os = "linux")]
 mod guarded_file;
 #[cfg(target_os = "linux")]
@@ -39,8 +45,76 @@ pub fn local_path(uri: &str) -> io::Result<PathBuf> {
 /// URL schemes other than file are rejected before any network or archive I/O.
 pub fn open_local_with_metadata(uri: &str) -> io::Result<(Box<dyn Media>, Metadata)> {
     let path = local_path(uri)?;
-    let (media, metadata) = Local::open_with_metadata(&path)?;
+    open_local_deadline(path, LOCAL_TIMEOUT)
+}
+
+fn path_error(path: &Path, error: io::Error) -> io::Error {
+    let label = match error.kind() {
+        io::ErrorKind::NotFound => "File not found on disk",
+        io::ErrorKind::PermissionDenied => "Permission denied reading media file",
+        io::ErrorKind::TimedOut => "Timed out waiting for media file",
+        _ => return error,
+    };
+    io::Error::new(error.kind(), format!("{label}: {}", path.display()))
+}
+
+fn open_local_deadline(path: PathBuf, timeout: Duration) -> io::Result<(Box<dyn Media>, Metadata)> {
+    let diagnostic = path.clone();
+    let (media, metadata) = deadline::file(timeout, move || Local::open_with_metadata(&path))
+        .map_err(|error| path_error(&diagnostic, error))?;
     Ok((Box::new(media), metadata))
+}
+
+/// Deadline-bounded stat for callers that need metadata without opening media.
+pub fn local_metadata(path: &Path) -> io::Result<Metadata> {
+    let owned = path.to_owned();
+    deadline::file(LOCAL_TIMEOUT, move || std::fs::metadata(owned))
+        .map_err(|error| path_error(path, error))
+}
+
+/// Deadline-bounded canonicalization of imported local paths.
+pub fn canonicalize_local_path(path: &Path) -> io::Result<PathBuf> {
+    let owned = path.to_owned();
+    deadline::file(LOCAL_TIMEOUT, move || std::fs::canonicalize(owned))
+        .map_err(|error| path_error(path, error))
+}
+
+#[derive(Debug)]
+pub struct LocalDirectoryEntry {
+    pub path: PathBuf,
+    pub name: std::ffi::OsString,
+    pub file_type: std::fs::FileType,
+}
+
+/// Read up to `limit` entries with descriptor-side file types. This never
+/// follows a directory entry symlink and never runs an unbounded dir scan
+/// on the caller. Ordering and presentation are the caller's responsibility.
+pub fn read_local_directory(path: &Path, limit: usize) -> io::Result<Vec<LocalDirectoryEntry>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let directory = path.to_path_buf();
+    deadline::file(LOCAL_TIMEOUT, move || {
+        std::fs::read_dir(directory)?
+            .take(limit.min(100_000))
+            .map(|entry| {
+                let entry = entry?;
+                Ok(LocalDirectoryEntry {
+                    path: entry.path(),
+                    name: entry.file_name(),
+                    file_type: entry.file_type()?,
+                })
+            })
+            .collect()
+    })
+    .map_err(|error| path_error(path, error))
+}
+
+fn open_zip_with_deadline(uri: &str, timeout: Duration) -> io::Result<Box<dyn Media>> {
+    let (path, name) = zip_parts(uri)?;
+    let diagnostic = path.clone();
+    deadline::file(timeout, move || open_zip(&path, &name))
+        .map_err(|error| path_error(&diagnostic, error))
 }
 
 /// Distinguishes an inadmissible source from an error opening a local one.
@@ -54,7 +128,7 @@ pub enum LocalMediaError {
 /// This entry point has no HTTP-capable VFS instance or fallback.
 pub fn open_local_or_zip(uri: &str) -> Result<Box<dyn Media>, LocalMediaError> {
     let result = match Url::parse(uri).as_ref().map(Url::scheme) {
-        Ok("zip") => open_zip(uri),
+        Ok("zip") => open_zip_with_deadline(uri, LOCAL_TIMEOUT),
         Ok("file") | Err(url::ParseError::RelativeUrlWithoutBase) => {
             open_local_with_metadata(uri).map(|(media, _)| media)
         }
@@ -92,10 +166,6 @@ struct Local {
     len: u64,
 }
 impl Local {
-    fn open(path: &Path) -> io::Result<Self> {
-        Self::open_with_metadata(path).map(|(media, _)| media)
-    }
-
     fn open_with_metadata(path: &Path) -> io::Result<(Self, Metadata)> {
         let (file, metadata) = open_regular_with_metadata(path)?;
         Ok((
@@ -240,6 +310,12 @@ fn regular_zip_file(entry: &zip::read::ZipFile<'_>) -> bool {
 }
 
 pub fn list_zip(path: &Path) -> io::Result<Vec<String>> {
+    let diagnostic = path.to_owned();
+    let path = path.to_owned();
+    deadline::file(LOCAL_TIMEOUT, move || list_zip_raw(&path))
+        .map_err(|error| path_error(&diagnostic, error))
+}
+fn list_zip_raw(path: &Path) -> io::Result<Vec<String>> {
     let mut zip = zip::ZipArchive::new(open_regular(path)?).map_err(zip_err)?;
     if zip.len() > ARCHIVE_ENTRIES {
         return Err(invalid("ZIP entry count exceeds limit"));
@@ -257,15 +333,14 @@ pub fn list_zip(path: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn open_zip(uri: &str) -> io::Result<Box<dyn Media>> {
-    let (path, name) = zip_parts(uri)?;
-    let file = open_regular(&path)?;
+fn open_zip(path: &Path, name: &str) -> io::Result<Box<dyn Media>> {
+    let file = open_regular(path)?;
     let file_len = file.metadata()?.len();
     let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
     if archive.len() > ARCHIVE_ENTRIES {
         return Err(invalid("ZIP entry count exceeds limit"));
     }
-    let mut entry = archive.by_name(&name).map_err(zip_err)?;
+    let mut entry = archive.by_name(name).map_err(zip_err)?;
     if !regular_zip_file(&entry) {
         return Err(unsupported("ZIP entry is not a regular file"));
     }
@@ -317,11 +392,18 @@ pub struct StreamMetadata {
     pub station: Option<String>,
     pub url: Option<String>,
     pub stream_title: Option<String>,
+    /// Distinguish an explicit empty StreamTitle from a stream that has not
+    /// delivered an in-band metadata packet yet.
+    pub title_received: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct StreamInfo(Arc<Mutex<StreamMetadata>>);
 impl StreamInfo {
+    pub fn media_is_open(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     pub fn snapshot(&self) -> StreamMetadata {
         self.0
             .lock()
@@ -356,7 +438,8 @@ impl Read for Icy {
                         .0
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner());
-                    info.stream_title = (!title.is_empty()).then(|| title.to_owned());
+                    info.stream_title = clean_stream_text(title);
+                    info.title_received = true;
                 }
             }
             self.left = self.interval;
@@ -377,6 +460,17 @@ struct Http {
     length: Option<u64>,
     seekable: bool,
     validator: Option<String>,
+    metadata_interval: Option<usize>,
+}
+
+fn clean_stream_text(value: &str) -> Option<String> {
+    let text: String = value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 fn response_err(e: ureq::Error) -> io::Error {
@@ -509,9 +603,10 @@ impl Http {
             .or_else(|| response.header("Last-Modified"))
             .map(str::to_owned);
         let metadata = StreamMetadata {
-            station: response.header("icy-name").map(str::to_owned),
-            url: response.header("icy-url").map(str::to_owned),
+            station: response.header("icy-name").and_then(clean_stream_text),
+            url: response.header("icy-url").and_then(clean_stream_text),
             stream_title: None,
+            title_received: false,
         };
         let info = StreamInfo(Arc::new(Mutex::new(metadata)));
         let input = response.into_reader();
@@ -537,6 +632,7 @@ impl Http {
             length,
             seekable,
             validator,
+            metadata_interval: interval,
         })
     }
 }
@@ -606,6 +702,7 @@ impl Media for Http {
     }
 }
 
+#[derive(Clone)]
 pub struct Vfs {
     timeout: Duration,
     user_agent: Option<String>,
@@ -660,8 +757,33 @@ impl Vfs {
     pub fn open(&self, uri: &str) -> io::Result<Box<dyn Media>> {
         <Self as VfsProvider>::open(self, uri)
     }
+    /// Open a separate bounded metadata-only sample without interrupting
+    /// current playback. Read at most the first ICY interval and its header.
+    pub fn refresh_stream_metadata(&self, uri: &str) -> io::Result<StreamMetadata> {
+        let options = self.clone();
+        let uri = uri.to_owned();
+        deadline::network(self.timeout, move || {
+            let mut http = Http::connect(&uri, &options)?;
+            if let Some(interval) = http.metadata_interval.filter(|n| *n <= 65_536) {
+                let mut scratch = [0; 4096];
+                let mut left = interval + 1;
+                while left > 0 {
+                    let limit = left.min(scratch.len());
+                    let n = http.read(&mut scratch[..limit])?;
+                    if n == 0 {
+                        break;
+                    }
+                    left -= n;
+                }
+            }
+            Ok(http.info.snapshot())
+        })
+    }
+
     pub fn stream(&self, uri: &str) -> io::Result<(Box<dyn Media>, StreamInfo)> {
-        let http = Http::connect(uri, self)?;
+        let options = self.clone();
+        let uri = uri.to_owned();
+        let http = deadline::network(self.timeout, move || Http::connect(&uri, &options))?;
         let info = http.info.clone();
         Ok((Box::new(http), info))
     }
@@ -676,9 +798,11 @@ impl VfsProvider for Vfs {
     fn open(&self, uri: &str) -> io::Result<Box<dyn Media>> {
         let url = Url::parse(uri).ok();
         match url.as_ref().map(Url::scheme) {
-            Some("zip") => open_zip(uri),
+            Some("zip") => open_zip_with_deadline(uri, self.timeout),
             Some("http" | "https") => self.stream(uri).map(|(media, _)| media),
-            Some("file") | None => Ok(Box::new(Local::open(&local_path(uri)?)?)),
+            Some("file") | None => {
+                open_local_deadline(local_path(uri)?, self.timeout).map(|(source, _)| source)
+            }
             _ => Err(unsupported("unsupported media scheme")),
         }
     }
