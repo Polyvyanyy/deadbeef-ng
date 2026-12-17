@@ -1,4 +1,5 @@
-use ddb_core::{Command, Control, PlaybackStatus};
+use ddb_core::{Command, Control, PlaybackStatus, SeekTarget};
+use ddb_plugin_api::TrayScrollAction;
 use ksni::{blocking, menu, MenuItem, Orientation, Tray};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -8,8 +9,19 @@ use std::sync::{
 #[derive(Clone, Copy, Debug)]
 pub enum Scroll {
     Volume,
+    Seek,
     Track,
     None,
+}
+
+impl From<TrayScrollAction> for Scroll {
+    fn from(value: TrayScrollAction) -> Self {
+        match value {
+            TrayScrollAction::Volume => Self::Volume,
+            TrayScrollAction::Seek => Self::Seek,
+            TrayScrollAction::PreviousNext => Self::Track,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,9 +118,21 @@ impl Tray for StatusItem {
             Scroll::Volume if matches!(orientation, Orientation::Vertical) => {
                 let head = self.control.snapshot().playhead;
                 if head.volume_writable {
-                    let gain =
-                        (head.linear_gain + f64::from(delta.signum()) * 0.02).clamp(0.0, 1.0);
+                    let percent = ddb_dsp::linear_to_percent(head.linear_gain);
+                    let gain = ddb_dsp::percent_to_linear(
+                        (percent + f64::from(delta.signum()) * 2.0).clamp(0.0, 100.0),
+                    );
                     let _ = self.control.try_command(Command::SetGain(gain));
+                }
+            }
+            Scroll::Seek => {
+                let head = self.control.snapshot().playhead;
+                if head.seekable && head.rate_hz != 0 {
+                    let frames = i64::from(head.rate_hz) * i64::from(delta.signum()) * 5;
+                    let _ = self.control.try_command(Command::Seek {
+                        epoch: head.epoch,
+                        target: SeekTarget::RelativeFrames(frames),
+                    });
                 }
             }
             Scroll::Track => self.invoke(if delta > 0 {
@@ -128,7 +152,14 @@ impl Tray for StatusItem {
                 menu::StandardItem {
                     label: match action {
                         Item::Show => "Show player",
-                        Item::Toggle if self.playback == PlaybackStatus::Playing => "Pause",
+                        Item::Toggle
+                            if matches!(
+                                self.playback,
+                                PlaybackStatus::Playing | PlaybackStatus::Buffering
+                            ) =>
+                        {
+                            "Pause"
+                        }
                         Item::Toggle => "Play",
                         Item::Previous => "Previous track",
                         Item::Next => "Next track",
@@ -180,6 +211,8 @@ impl Service {
         use blocking::TrayMethods;
         let has_watcher = Arc::new(AtomicBool::new(false));
         let playback = control.snapshot().playhead.status;
+        // Handlers stay registered while a compatible SNI watcher restarts.
+        // ksni updates the availability flag exclusively via D-Bus signals.
         let handle = StatusItem {
             control,
             raise,
@@ -197,6 +230,11 @@ impl Service {
 
     pub fn set_playback(&self, playback: PlaybackStatus) {
         self.handle.update(|tray| tray.playback = playback);
+    }
+
+    pub fn set_scroll(&self, scroll: TrayScrollAction) {
+        self.handle
+            .update(|tray| tray.settings.scroll = scroll.into());
     }
 
     pub fn watcher_available(&self) -> bool {

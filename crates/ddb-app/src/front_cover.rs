@@ -406,3 +406,135 @@ mod tests {
         Ok(())
     }
 }
+
+const MAX_ALBUM_ART: usize = 16 * 1024 * 1024;
+
+pub(crate) fn album_cover(
+    track: &Track,
+    settings: &ddb_desktop::services::Settings,
+) -> io::Result<ddb_desktop::artwork::Artwork> {
+    let track = gallery_media(track)?;
+    let path = Path::new(&track.key.uri);
+    let root = ddb_desktop::artwork::album_root(path).ok_or_else(gallery_path_error)?;
+    let priority = settings
+        .cover_priority
+        .map(ddb_desktop::artwork::Source::from);
+    ddb_desktop::artwork::resolve(path, root, &priority, || {
+        ddb_tags::read_artwork_path(path, 3).map(|art| art.map(|image| image.bytes))
+    })
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No album artwork was found"))
+}
+
+fn album_image(image: ddb_desktop::artwork::Artwork) -> io::Result<(Vec<u8>, &'static str)> {
+    let bytes = match image {
+        ddb_desktop::artwork::Artwork::LocalFile(path) => {
+            ddb_vfs::GuardedLocalFile::read(&path, MAX_ALBUM_ART as u64)?
+                .bytes()
+                .to_vec()
+        }
+        ddb_desktop::artwork::Artwork::Embedded(image) => image,
+    };
+    if bytes.len() > MAX_ALBUM_ART {
+        return Err(io::Error::other("Album artwork is too large"));
+    }
+    let extension = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "jpg"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else {
+        return Err(io::Error::other(
+            "Album artwork is not a supported JPEG, PNG or WebP image",
+        ));
+    };
+    Ok((bytes, extension))
+}
+
+fn publish_album_image(
+    folder: &Path,
+    name: &str,
+    bytes: &[u8],
+    recheck: impl FnOnce() -> bool,
+) -> io::Result<std::path::PathBuf> {
+    use std::{ffi::OsStr, io::Write};
+    let directory = ddb_vfs::GuardedLocalDirectory::open_absolute(folder)?;
+    let path = directory.child_path(OsStr::new(name))?;
+    let mut staged =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(gallery_path_error)?)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    if !recheck()
+        || ddb_vfs::GuardedLocalDirectory::open_absolute(folder)?.identity()?
+            != directory.identity()?
+    {
+        return Err(gallery_changed());
+    }
+    staged.persist_noclobber(&path)?;
+    Ok(folder.join(name))
+}
+
+pub(crate) fn save_album_artwork(
+    player: &Player,
+    target: &TrackActionTarget,
+    folder: &Path,
+    settings: &ddb_desktop::services::Settings,
+) -> io::Result<std::path::PathBuf> {
+    let scope = GalleryScope::capture(&player.snapshot(), target)?;
+    let (image, extension) = album_image(album_cover(&scope.track, settings)?)?;
+    publish_album_image(folder, &format!("cover.{extension}"), &image, || {
+        scope.still_current(&player.snapshot(), target)
+    })
+}
+
+/// Resolve a verified local image the GUI can open with the default viewer.
+/// Cache embedded images separately; the source audio is never changed.
+pub(crate) fn open_album_artwork(
+    player: &Player,
+    target: &TrackActionTarget,
+    cache: &Path,
+    settings: &ddb_desktop::services::Settings,
+) -> io::Result<std::path::PathBuf> {
+    let scope = GalleryScope::capture(&player.snapshot(), target)?;
+    let cover = album_cover(&scope.track, settings)?;
+    let path = match cover {
+        ddb_desktop::artwork::Artwork::LocalFile(path) => {
+            let _ = album_image(ddb_desktop::artwork::Artwork::LocalFile(path.clone()))?;
+            path
+        }
+        embedded => {
+            use std::{
+                hash::{DefaultHasher, Hash, Hasher},
+                os::unix::fs::DirBuilderExt,
+            };
+            let (image, extension) = album_image(embedded)?;
+            let mut hash = DefaultHasher::new();
+            image.hash(&mut hash);
+            let name = format!("cover-{:016x}-{}.{extension}", hash.finish(), image.len());
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(cache)?;
+            let path = cache.join(&name);
+            match publish_album_image(cache, &name, &image, || {
+                scope.still_current(&player.snapshot(), target)
+            }) {
+                Ok(path) => path,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = ddb_vfs::GuardedLocalFile::read(&path, MAX_ALBUM_ART as u64)?;
+                    if existing.bytes() != image {
+                        return Err(io::Error::other(
+                            "The cover cache contains a conflicting image",
+                        ));
+                    }
+                    path
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    if !scope.still_current(&player.snapshot(), target) {
+        return Err(gallery_changed());
+    }
+    Ok(path)
+}

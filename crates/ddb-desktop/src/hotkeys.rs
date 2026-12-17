@@ -56,6 +56,63 @@ enum Session {
     None,
 }
 
+/// The XDG shortcut spelling is LOGO. Accept familiar desktop names
+/// in configuration and use the same intent when searching the X11 map.
+pub fn normalize_trigger(trigger: &str) -> Option<String> {
+    let parts = trigger.split('+').map(str::trim).collect::<Vec<_>>();
+    let (key, modifiers) = parts.split_last()?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut output = Vec::new();
+    for modifier in modifiers {
+        let modifier = match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "CTRL",
+            "alt" => "ALT",
+            "shift" => "SHIFT",
+            "num" => "NUM",
+            "super" | "meta" | "logo" | "win" => "LOGO",
+            _ => return None,
+        };
+        if !seen.insert(modifier) {
+            return None;
+        }
+        output.push(modifier);
+    }
+    output.push(key);
+    Some(output.join("+"))
+}
+
+fn x11_keysym(trigger: &str) -> Option<u32> {
+    let key = trigger.rsplit('+').next()?;
+    if key.len() == 1 {
+        return Some(u32::from(key.as_bytes()[0].to_ascii_lowercase()));
+    }
+    if let Some(n) = key
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| (1..=35).contains(n))
+    {
+        return Some(0xffbd + n);
+    }
+    Some(match key {
+        "space" => 0x20,
+        "Return" => 0xff0d,
+        "Escape" => 0xff1b,
+        "Left" => 0xff51,
+        "Up" => 0xff52,
+        "Right" => 0xff53,
+        "Down" => 0xff54,
+        "XF86AudioPlay" => 0x1008ff14,
+        "XF86AudioStop" => 0x1008ff15,
+        "XF86AudioPrev" => 0x1008ff16,
+        "XF86AudioNext" => 0x1008ff17,
+        "XF86AudioPause" => 0x1008ff31,
+        _ => return None,
+    })
+}
+
 fn session(kind: Option<&str>, wayland: bool, x11: bool) -> Session {
     match kind {
         Some("wayland") => Session::Wayland,
@@ -107,10 +164,21 @@ async fn portal(bindings: &[Shortcut], player: &dyn Control, stop: &AtomicBool) 
     let session = service.create_session().await?;
     let stamp = zbus::zvariant::to_bytes(Context::new_dbus(LE, 0), &session)?;
     let (expected, _) = stamp.deserialize::<ObjectPath<'_>>()?;
+    let triggers = bindings
+        .iter()
+        .map(|binding| {
+            binding
+                .portal_trigger
+                .as_deref()
+                .and_then(normalize_trigger)
+        })
+        .collect::<Vec<_>>();
     let new: Vec<_> = bindings
         .iter()
-        .map(|b| {
-            NewShortcut::new(&b.id, &b.description).preferred_trigger(b.portal_trigger.as_deref())
+        .zip(&triggers)
+        .map(|(binding, trigger)| {
+            NewShortcut::new(&binding.id, &binding.description)
+                .preferred_trigger(trigger.as_deref())
         })
         .collect();
     let request = future::race(
@@ -133,17 +201,29 @@ async fn portal(bindings: &[Shortcut], player: &dyn Control, stop: &AtomicBool) 
     let by_id: HashMap<_, _> = bindings
         .iter()
         .filter(|binding| allowed.contains(binding.id.as_str()))
-        .map(|binding| (binding.id.as_str(), binding.action))
+        .map(|binding| (binding.id.as_str(), (binding.action, binding.repeat)))
         .collect();
-    let mut activations = service.receive_activated().await?;
+    let activations = service.receive_activated().await?.filter_map(|event| {
+        (event.session_handle() == expected).then(|| (event.shortcut_id().to_owned(), true))
+    });
+    let releases = service.receive_deactivated().await?.filter_map(|event| {
+        (event.session_handle() == expected).then(|| (event.shortcut_id().to_owned(), false))
+    });
+    let updates = futures_lite::stream::or(activations, releases);
+    futures_lite::pin!(updates);
     let mut closed = session.receive_closed().await?;
     future::race(
         async {
-            while let Some(activated) = activations.next().await {
-                if activated.session_handle() == expected {
-                    if let Some(action) = by_id.get(activated.shortcut_id()) {
-                        action.invoke(player);
+            let mut pressed = HashSet::new();
+            while let Some((id, down)) = updates.next().await {
+                if down {
+                    if let Some((action, repeat)) = by_id.get(id.as_str()) {
+                        if pressed.insert(id) || *repeat {
+                            action.invoke(player);
+                        }
                     }
+                } else {
+                    pressed.remove(&id);
                 }
             }
         },
@@ -160,6 +240,7 @@ fn x11(bindings: &[Shortcut], player: &dyn Control, stop: &AtomicBool) -> Result
     use x11rb::{
         connection::Connection,
         protocol::{
+            xkb::{BoolCtrl, ConnectionExt as XkbExt, PerClientFlag, ID},
             xproto::{ConnectionExt, GrabMode, ModMask},
             Event,
         },
@@ -169,7 +250,25 @@ fn x11(bindings: &[Shortcut], player: &dyn Control, stop: &AtomicBool) -> Result
     let setup = connection.setup();
     let root = setup.roots[screen].root;
     let min = setup.min_keycode;
-    let count = setup.max_keycode - min + 1;
+    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+    let repeat_flag = PerClientFlag::DETECTABLE_AUTO_REPEAT;
+    let detectable = connection
+        .xkb_use_extension(1, 0)
+        .ok()
+        .and_then(|request| request.reply().ok())
+        .is_some_and(|extension| extension.supported)
+        && connection
+            .xkb_per_client_flags(
+                u16::from(ID::USE_CORE_KBD),
+                repeat_flag,
+                repeat_flag,
+                BoolCtrl::default(),
+                BoolCtrl::default(),
+                BoolCtrl::default(),
+            )
+            .ok()
+            .and_then(|request| request.reply().ok())
+            .is_some_and(|reply| (reply.value & repeat_flag) == repeat_flag);
     let keyboard = connection.get_keyboard_mapping(min, count)?.reply()?;
     let width = usize::from(keyboard.keysyms_per_keycode);
     if width == 0 {
@@ -177,32 +276,81 @@ fn x11(bindings: &[Shortcut], player: &dyn Control, stop: &AtomicBool) -> Result
     }
     let mods = connection.get_modifier_mapping()?.reply()?;
     let mut lock_mask = u16::from(ModMask::LOCK);
+    let mut logo_mask = 0u16;
+    let mut meta_mask = 0u16;
     let per_group = mods.keycodes.len() / 8;
     if per_group > 0 {
         for (group, keys) in mods.keycodes.chunks(per_group).enumerate().take(8) {
-            if keys.iter().any(|key| {
-                let row = usize::from(key.saturating_sub(min));
-                *key >= min
-                    && keyboard
-                        .keysyms
-                        .get(row * width..(row + 1) * width)
-                        .is_some_and(|symbols| symbols.contains(&0xff7f))
-            }) {
-                lock_mask |= 1 << group;
+            for &key in keys {
+                if key < min {
+                    continue;
+                }
+                let row = usize::from(key - min);
+                let Some(symbols) = keyboard.keysyms.get(row * width..(row + 1) * width) else {
+                    continue;
+                };
+                if symbols.contains(&0xff7f) {
+                    lock_mask |= 1 << group;
+                }
+                if symbols
+                    .iter()
+                    .any(|symbol| matches!(*symbol, 0xffeb | 0xffec))
+                {
+                    logo_mask |= 1 << group;
+                }
+                if symbols
+                    .iter()
+                    .any(|symbol| matches!(*symbol, 0xffe7 | 0xffe8))
+                {
+                    meta_mask |= 1 << group;
+                }
             }
         }
     }
+    if logo_mask == 0 {
+        logo_mask = meta_mask;
+    }
+    let logo = if logo_mask == 0 {
+        0
+    } else {
+        1 << logo_mask.trailing_zeros()
+    };
     let mut actions = HashMap::new();
     for binding in bindings {
-        let Some(keysym) = binding.x11_keysym else {
+        let trigger = binding
+            .portal_trigger
+            .as_deref()
+            .and_then(normalize_trigger);
+        let Some(keysym) = binding
+            .x11_keysym
+            .or_else(|| trigger.as_deref().and_then(x11_keysym))
+        else {
             continue;
         };
+        let mut modifiers = binding.x11_modifiers & 0xff & !lock_mask;
+        if let Some(trigger) = trigger {
+            let parts = trigger.split('+').collect::<Vec<_>>();
+            for part in parts.iter().take(parts.len().saturating_sub(1)) {
+                modifiers |= match *part {
+                    "CTRL" => u16::from(ModMask::CONTROL),
+                    "SHIFT" => u16::from(ModMask::SHIFT),
+                    "ALT" => u16::from(ModMask::M1),
+                    "LOGO" if logo != 0 => logo,
+                    "LOGO" => {
+                        return Err(std::io::Error::other(
+                            "No Super/Meta key is available in the X11 modifier map",
+                        )
+                        .into())
+                    }
+                    _ => 0,
+                };
+            }
+        }
         for (row, symbols) in keyboard.keysyms.chunks_exact(width).enumerate() {
             if !symbols.contains(&keysym) {
                 continue;
             }
             let key = min + row as u8;
-            let modifiers = binding.x11_modifiers & 0xff & !lock_mask;
             if actions.insert((key, modifiers), binding).is_some() {
                 return Err(std::io::Error::other("duplicate X11 shortcut").into());
             }
@@ -243,18 +391,16 @@ fn x11(bindings: &[Shortcut], player: &dyn Control, stop: &AtomicBool) -> Result
                     }
                 }
             }
+            Some(Event::KeyRelease(event)) if detectable => {
+                pressed.remove(&event.detail);
+            }
             Some(Event::KeyRelease(event)) => {
                 if let Some((key, _)) = release.replace((event.detail, event.time)) {
                     pressed.remove(&key);
                 }
             }
             Some(_) => {}
-            None => {
-                if let Some((key, _)) = release.take() {
-                    pressed.remove(&key);
-                }
-                thread::sleep(Duration::from_millis(8));
-            }
+            None => thread::sleep(Duration::from_millis(8)),
         }
     }
     // The private X11 connection owns all passive grabs and releases them on close.
