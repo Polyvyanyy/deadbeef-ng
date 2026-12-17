@@ -759,7 +759,7 @@ pub fn start(
                                 *ep == epoch && *id == entry && *observed == key
                             })
                         {
-                            if active.into_iter().any(|enabled| *enabled) {
+                            if active.iter().any(|enabled| *enabled) {
                                 let _ = sender.try_send(Work {
                                     listen: listen.clone(),
                                     kind: Kind::Listen,
