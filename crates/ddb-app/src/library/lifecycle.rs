@@ -32,6 +32,73 @@ pub(crate) struct LibraryStatus {
 }
 
 impl MediaLibrary {
+    /// Persist only exact absolute folder keys under a configured root.
+    /// Filtered/transient tree branches should not be included by GTK.
+    fn checked_folder_expansion(&self, folders: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
+        const LIMIT: usize = 256;
+        if folders.len() > LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many expanded library folders",
+            ));
+        }
+        let scope = lock(&self.roots);
+        let mut result = std::collections::BTreeSet::new();
+        for folder in folders {
+            if !folder.is_absolute()
+                || folder.as_os_str().len() > 4096
+                || folder
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid expanded library folder",
+                ));
+            }
+            if scope.iter().any(|root| folder.starts_with(&root.path)) {
+                result.insert(folder);
+            }
+        }
+        Ok(result.into_iter().collect())
+    }
+
+    pub(crate) fn load_folder_expansion(&self) -> io::Result<Vec<PathBuf>> {
+        use std::io::Read;
+        let path = self.paths.session.with_file_name("library-expanded.json");
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        const MAX_BYTES: u64 = 6 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "library expansion file exceeds its limit",
+            ));
+        }
+        self.checked_folder_expansion(serde_json::from_slice(&bytes)?)
+    }
+
+    pub(crate) fn save_folder_expansion(&self, folders: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
+        use std::io::Write;
+        let folders = self.checked_folder_expansion(folders)?;
+        let path = self.paths.session.with_file_name("library-expanded.json");
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("no library expansion directory"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut file, &folders)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(&path)?;
+        Ok(folders)
+    }
+
     pub(crate) fn status(&self) -> LibraryStatus {
         let state = lock(&self.index);
         let scanning = self.scanning.load(Ordering::Acquire);

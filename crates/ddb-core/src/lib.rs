@@ -590,13 +590,14 @@ pub trait Control: Send + Sync {
             "playlist playback queue actions are unavailable",
         ))
     }
-    /// Rename exactly this writable playlist revision, even when inactive.
-    /// The title is trimmed, nonempty, control-free, and at most 256 UTF-8
-    /// bytes. A matching no-op does not make an Undo entry or publish a change.
+    /// Read a supported backend's playlist edit lock without any media I/O.
     fn is_playlist_locked(&self, _tab: PlaylistId) -> Option<bool> {
         None
     }
 
+    /// Rename exactly this writable playlist revision, even when inactive.
+    /// The title is trimmed, nonempty, control-free, and at most 256 UTF-8
+    /// bytes. A matching no-op does not make an Undo entry or publish a change.
     fn rename_playlist_matching(
         &self,
         _tab: PlaylistId,
@@ -675,7 +676,7 @@ mod recent_history;
 pub mod tf;
 
 #[cfg(target_os = "linux")]
-pub use player::session::{ExistingSessionSlot, FreshSessionSlot};
+pub use player::session::{ExistingSessionSlot, FreshSessionSlot, RecoverySessionBase};
 pub use player::session::{SessionCheckpointStale, SessionExitReview};
 pub use player::{
     CrossFileCueCompletion, HistoryEntry, IncomingPlaylist, IncomingPlaylistApplied,

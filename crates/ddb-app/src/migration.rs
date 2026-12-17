@@ -3,9 +3,10 @@ use crate::preferences::{set_window_title, window_title_value, window_titles};
 use ddb_core::{
     config::Preferences,
     migration::{
-        self, DbplInput, PreferenceField, Preview, PreviewOnly, Selection, Sources, Warning,
+        self, DbplInput, MigrationExtra, PreferenceField, Preview, PreviewOnly, Selection, Sources,
+        Warning,
     },
-    Control, Player,
+    Control, LoopMode, Player, ShuffleMode,
 };
 use ddb_gtk4::{
     files::{
@@ -40,6 +41,27 @@ struct Pending {
     ticket: u64,
     preview: Preview,
     titles: Option<TitleStage>,
+    config: Option<SourceWitness>,
+    playlist_sources: Vec<SourceWitness>,
+    equalizer_source: Option<SourceWitness>,
+    preferences: Option<Preferences>,
+    layout: Option<(PathBuf, Option<String>)>,
+    modes: Option<(ShuffleMode, LoopMode)>,
+    extras: std::collections::BTreeSet<MigrationExtra>,
+}
+
+struct SourceWitness {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl SourceWitness {
+    fn verify(&self, limit: usize) -> io::Result<()> {
+        if bounded(&self.path, limit)? != self.bytes {
+            return Err(err("The reviewed legacy file changed. Preview it again."));
+        }
+        Ok(())
+    }
 }
 
 struct TitleStage {
@@ -105,8 +127,8 @@ fn title_rows<'a>(
         .collect()
 }
 
-fn err(reason: impl Into<String>) -> io::Error {
-    io::Error::other(reason.into())
+fn err(reason: impl std::fmt::Display) -> io::Error {
+    io::Error::other(reason.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -192,12 +214,39 @@ impl Wizard {
         }
     }
 
+    #[cfg(test)]
     pub fn preview(&self, inputs: MigrationInputs) -> io::Result<MigrationPreview> {
+        self.preview_reviewed(inputs, &Player::new(), None)
+    }
+
+    pub fn preview_reviewed(
+        &self,
+        mut inputs: MigrationInputs,
+        player: &Player,
+        active_layout: Option<&Path>,
+    ) -> io::Result<MigrationPreview> {
         let mut stage = self
             .stage
             .lock()
             .map_err(|_| err("Migration preview is unavailable."))?;
         stage.pending = None;
+        if inputs.playlists.is_empty() {
+            if let Some(LegacyConfigSource::Profile(profile)) = &inputs.config {
+                match std::fs::read_dir(profile.join("playlists")) {
+                    Ok(files) => {
+                        for file in files.take(1024) {
+                            let file = file?;
+                            if file.file_type()?.is_file() && extension(&file.path(), "dbpl") {
+                                inputs.playlists.push(file.path());
+                            }
+                        }
+                        inputs.playlists.sort();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         if inputs.playlists.len() > PLAYLIST_LIMIT {
             return Err(err("Choose at most 64 legacy playlists at a time."));
         }
@@ -271,7 +320,7 @@ impl Wizard {
             .ok_or_else(|| err("Migration preview tickets are exhausted."))?;
         let mut response = dto(stage.next, &parsed, &inputs.playlists);
         let mut title_stage = None;
-        if let Some((path, bytes)) = config_path.zip(config) {
+        if let Some((path, bytes)) = config_path.clone().zip(config.clone()) {
             let mut rows = title_rows(&bytes, &parsed);
             if rows.iter().any(|(_, candidate)| candidate.is_some()) {
                 match Preferences::load(&self.preferences) {
@@ -303,10 +352,57 @@ impl Wizard {
             }
             response.window_titles = rows.into_iter().map(|(row, _)| row).collect();
         }
+        let preferences = Preferences::load(&self.preferences).ok();
+        let layout = active_layout.and_then(|path| {
+            ddb_core::config::load_active_layout(path)
+                .ok()
+                .map(|current| (path.to_owned(), current))
+        });
+        let current = player.snapshot();
+        let modes = Some((current.shuffle, current.loop_mode));
+        let mut extras = std::collections::BTreeSet::new();
+        if let Some((_, before)) = &layout {
+            for extra in [
+                MigrationExtra::PlaylistColumns,
+                MigrationExtra::PlaylistGrouping,
+            ] {
+                if legacy_layout_update(&parsed, before.as_deref(), extra).is_ok() {
+                    extras.insert(extra);
+                }
+            }
+        }
+        if parsed.eq_preset.is_some()
+            && preferences.as_ref().is_some_and(|value| {
+                ddb_core::track_eq::GlobalSuperEq::from_preferences(value).is_ok()
+            })
+        {
+            extras.insert(MigrationExtra::EqualizerPreset);
+        }
+        if parsed.preferences.shuffle.is_some() || parsed.preferences.repeat.is_some() {
+            extras.insert(MigrationExtra::PlaybackModes);
+        }
+        response.applicable_extras = extras.iter().copied().collect();
         stage.pending = Some(Pending {
             ticket: stage.next,
             preview: parsed,
             titles: title_stage,
+            config: config_path
+                .zip(config)
+                .map(|(path, bytes)| SourceWitness { path, bytes }),
+            playlist_sources: inputs
+                .playlists
+                .into_iter()
+                .zip(storage)
+                .map(|(path, bytes)| SourceWitness { path, bytes })
+                .collect(),
+            equalizer_source: inputs
+                .equalizer_preset
+                .zip(eq)
+                .map(|(path, bytes)| SourceWitness { path, bytes }),
+            preferences,
+            layout,
+            modes,
+            extras,
         });
         Ok(response)
     }
@@ -324,7 +420,15 @@ impl Wizard {
             .stage
             .lock()
             .map_err(|_| err("Migration preview is unavailable."))?;
-        let preview = &captured(&state, ticket)?.preview;
+        let reviewed = captured(&state, ticket)?;
+        for &index in &selected {
+            reviewed
+                .playlist_sources
+                .get(index)
+                .ok_or_else(|| err("Unknown reviewed playlist."))?
+                .verify(PLAYLIST_BYTES)?;
+        }
+        let preview = &reviewed.preview;
         let selection = Selection {
             playlists: selected.into_iter().collect(),
             ..Selection::default()
@@ -374,17 +478,136 @@ impl Wizard {
             ..Selection::default()
         };
         let current = Preferences::load(&self.preferences)?;
-        let plan = migration::plan(
-            &captured(&state, ticket)?.preview,
-            &selection,
-            &current,
-            &[],
-        )
-        .map_err(io::Error::other)?;
+        let reviewed = captured(&state, ticket)?;
+        reviewed
+            .config
+            .as_ref()
+            .ok_or_else(|| err("No reviewed legacy config."))?
+            .verify(CONFIG_BYTES)?;
+        let baseline = reviewed
+            .preferences
+            .as_ref()
+            .ok_or_else(|| err("Current preferences could not be reviewed."))?;
+        for &field in &selection.preferences {
+            let (component, key) = field.target();
+            let get = |value: &Preferences| -> Option<serde_json::Value> {
+                component
+                    .map_or_else(
+                        || value.core.get(key),
+                        |name| value.components.get(name).and_then(|table| table.get(key)),
+                    )
+                    .cloned()
+            };
+            if get(&current) != get(baseline) {
+                // Repeating a successfully applied scope is idempotent, but
+                // never overwrite a different destination edited after review.
+                let expected = migration::plan(&reviewed.preview, &selection, baseline, &[])
+                    .map_err(io::Error::other)?
+                    .preferences;
+                if get(&current) != get(&expected) {
+                    return Err(err("A selected preference changed after review."));
+                }
+            }
+        }
+        let plan = migration::plan(&reviewed.preview, &selection, &current, &[])
+            .map_err(io::Error::other)?;
         if !plan.changed_preferences.is_empty() {
             plan.preferences.save(&self.preferences)?;
         }
         Ok(plan.changed_preferences.len())
+    }
+
+    pub fn apply_reviewed_extra(
+        &self,
+        player: &Player,
+        ticket: u64,
+        extra: MigrationExtra,
+        active_layout: Option<&Path>,
+    ) -> io::Result<()> {
+        let mut state = self
+            .stage
+            .lock()
+            .map_err(|_| err("Migration preview is unavailable."))?;
+        let reviewed = captured(&state, ticket)?;
+        if !reviewed.extras.contains(&extra) {
+            return Err(err(
+                "This migration scope was not reviewed or was already applied.",
+            ));
+        }
+        match extra {
+            MigrationExtra::PlaylistColumns | MigrationExtra::PlaylistGrouping => {
+                reviewed
+                    .config
+                    .as_ref()
+                    .ok_or_else(|| err("No reviewed legacy config."))?
+                    .verify(CONFIG_BYTES)?;
+                let (path, before) = reviewed
+                    .layout
+                    .as_ref()
+                    .ok_or_else(|| err("No reviewed destination layout."))?;
+                if active_layout != Some(path.as_path())
+                    || ddb_core::config::load_active_layout(path)? != *before
+                {
+                    return Err(err("The destination layout changed after Preview."));
+                }
+                let bytes = legacy_layout_update(&reviewed.preview, before.as_deref(), extra)?;
+                ddb_core::config::save_active_layout(
+                    path,
+                    std::str::from_utf8(&bytes).map_err(err)?,
+                )?;
+                // A following, separately confirmed scope in this preview
+                // can build on the layout we just successfully published.
+                if let Some((_, baseline)) = state
+                    .pending
+                    .as_mut()
+                    .and_then(|pending| pending.layout.as_mut())
+                {
+                    *baseline = Some(String::from_utf8(bytes).map_err(err)?);
+                }
+            }
+            MigrationExtra::EqualizerPreset => {
+                reviewed
+                    .equalizer_source
+                    .as_ref()
+                    .ok_or_else(|| err("No reviewed EQ preset."))?
+                    .verify(PRESET_BYTES)?;
+                let baseline = reviewed
+                    .preferences
+                    .as_ref()
+                    .ok_or_else(|| err("No reviewed preferences."))?;
+                let mut live = Preferences::load(&self.preferences)?;
+                let live_eq = ddb_core::track_eq::GlobalSuperEq::from_preferences(&live)?;
+                if live_eq != ddb_core::track_eq::GlobalSuperEq::from_preferences(baseline)? {
+                    return Err(err("Current SuperEQ changed after Preview."));
+                }
+                let updated = ddb_core::track_eq::plan_legacy_super_eq(
+                    live_eq,
+                    &reviewed.preview,
+                    ddb_core::track_eq::LegacySuperEqSelection::PresetFile,
+                )?;
+                updated.write_preferences(&mut live)?;
+                live.save(&self.preferences)?;
+            }
+            MigrationExtra::PlaybackModes => {
+                reviewed
+                    .config
+                    .as_ref()
+                    .ok_or_else(|| err("No reviewed legacy config."))?
+                    .verify(CONFIG_BYTES)?;
+                let expected = reviewed
+                    .modes
+                    .ok_or_else(|| err("No reviewed playback modes."))?;
+                player.apply_reviewed_migration_modes(
+                    expected,
+                    reviewed.preview.preferences.shuffle,
+                    reviewed.preview.preferences.repeat,
+                )?;
+            }
+        }
+        if let Some(pending) = state.pending.as_mut() {
+            pending.extras.remove(&extra);
+        }
+        Ok(())
     }
 
     pub fn apply_window_titles(
@@ -457,6 +680,113 @@ impl Wizard {
     }
 }
 
+fn legacy_layout_update(
+    preview: &Preview,
+    before: Option<&str>,
+    extra: MigrationExtra,
+) -> io::Result<Vec<u8>> {
+    use ddb_gtk4::{
+        layout::{Kind, Layout, Node, Preset},
+        playlist::{Column, Grouping, PlaylistSettings},
+    };
+    fn find(node: &mut Node) -> Option<&mut Kind> {
+        match &mut node.kind {
+            Kind::Split { children, .. } => children.iter_mut().find_map(find),
+            Kind::Tabs { children } => children.iter_mut().find_map(find),
+            kind @ (Kind::Playlist | Kind::PlaylistColumns { .. }) => Some(kind),
+            _ => None,
+        }
+    }
+    let mut layout = before.map_or_else(
+        || Ok(Layout::preset(Preset::Classic)),
+        |json| Layout::from_json(json.as_bytes()).map_err(err),
+    )?;
+    let node =
+        find(&mut layout.root).ok_or_else(|| err("The destination layout has no playlist."))?;
+    let mut settings = match node {
+        Kind::PlaylistColumns { settings } => settings.clone(),
+        _ => PlaylistSettings::default(),
+    };
+    match extra {
+        MigrationExtra::PlaylistColumns => {
+            if preview.playlist_columns.is_empty()
+                || preview.warnings.iter().any(|warning| {
+                    matches!(
+                        warning,
+                        Warning::InvalidColumns("gtkui.columns.playlist")
+                            | Warning::InvalidColumn {
+                                group: "gtkui.columns.playlist",
+                                ..
+                            }
+                    )
+                })
+            {
+                return Err(err(
+                    "The reviewed legacy playlist columns are missing or invalid.",
+                ));
+            }
+            settings.columns = preview
+                .playlist_columns
+                .iter()
+                .map(|legacy| {
+                    let playing = legacy.legacy_id == 0 && legacy.format.is_none();
+                    let format = if playing {
+                        String::new()
+                    } else {
+                        legacy
+                            .format
+                            .as_ref()
+                            .filter(|format| format.syntax_accepted)
+                            .map(|format| format.source.clone())
+                            .ok_or_else(|| {
+                                err("This legacy column has no transferable title format.")
+                            })?
+                    };
+                    let sort_format = legacy
+                        .sort_format
+                        .as_ref()
+                        .map(|sort| {
+                            if sort.syntax_accepted {
+                                Ok(sort.source.clone())
+                            } else {
+                                Err(err("A reviewed legacy sort format is unsupported."))
+                            }
+                        })
+                        .transpose()?;
+                    Ok(Column {
+                        title: legacy.title.clone(),
+                        format,
+                        sort_format,
+                        playback_marker: playing,
+                        right_aligned: legacy.alignment == Some(1),
+                        center_aligned: legacy.alignment == Some(2),
+                        expand: false,
+                        width_chars: Some((legacy.width / 8).clamp(1, 64) as u8),
+                        lock_width: false,
+                        lock_sorting: false,
+                    })
+                })
+                .collect::<io::Result<_>>()?;
+        }
+        MigrationExtra::PlaylistGrouping => {
+            let tf = preview
+                .preferences
+                .playlist_group_by
+                .as_ref()
+                .filter(|tf| tf.syntax_accepted)
+                .ok_or_else(|| err("There is no transferable playlist grouping."))?;
+            settings.grouping = Some(Grouping {
+                key: tf.source.clone(),
+                label: tf.source.clone(),
+            });
+            settings.grouped = true;
+        }
+        _ => return Err(err("This is not a layout migration scope.")),
+    }
+    *node = Kind::PlaylistColumns { settings };
+    layout.to_json().map_err(err)
+}
+
 fn captured(state: &Stage, ticket: u64) -> io::Result<&Pending> {
     state
         .pending
@@ -508,7 +838,9 @@ fn dto(ticket: u64, preview: &Preview, paths: &[PathBuf]) -> MigrationPreview {
                 || prefs.playlist_group_by.is_some()
         })
         .map(|warning| match warning {
-            Warning::PreviewOnly(kind) => format!("{}: review only; not applied.", dtype(*kind)),
+            Warning::PreviewOnly(PreviewOnly::RawEqualizer) =>
+                "Raw legacy EQ calibration is review-only; a reviewed preset file can be transferred.".into(),
+            Warning::PreviewOnly(kind) => format!("{}: only the explicitly selected compatible settings can transfer.", dtype(*kind)),
             Warning::IgnoredConfigRows(count) => {
                 format!("{count} unsupported config rows were ignored.")
             }
@@ -582,6 +914,7 @@ fn dto(ticket: u64, preview: &Preview, paths: &[PathBuf]) -> MigrationPreview {
         window_titles: Vec::new(),
         warnings,
         review_only,
+        applicable_extras: Vec::new(),
     }
 }
 

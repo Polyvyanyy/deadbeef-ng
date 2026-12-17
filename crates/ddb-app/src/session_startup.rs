@@ -111,11 +111,25 @@ impl SessionStartup {
             return Self::temporary(Notice::LocationUnavailable);
         };
         match load_session(&path) {
-            Ok((player, target)) => Self {
-                player,
-                save_target: Some(target),
-                notice: None,
-            },
+            Ok((player, target)) => {
+                #[cfg(target_os = "linux")]
+                let player = match Player::load_session_recovery(&path) {
+                    Ok(Some(recovered)) => {
+                        eprintln!("deadbeef-rs: recovered the last background session checkpoint");
+                        recovered
+                    }
+                    Ok(None) => player,
+                    Err(error) => {
+                        eprintln!("deadbeef-rs: ignored an unreadable recovery file: {error}");
+                        player
+                    }
+                };
+                Self {
+                    player,
+                    save_target: Some(target),
+                    notice: None,
+                }
+            }
             Err(err) => {
                 eprintln!(
                     "deadbeef-rs: session wasn't loaded: {err}; session autosave is disabled"
@@ -131,6 +145,60 @@ impl SessionStartup {
             save_target: None,
             notice: Some(notice),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SessionAutosave {
+    stop: std::sync::mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl SessionAutosave {
+    /// Only the profile owner should start this worker. The final guarded
+    /// save stays independent, and making a checkpoint never blocks GTK.
+    pub(crate) fn start(path: PathBuf, player: std::sync::Arc<Player>) -> io::Result<Self> {
+        use ddb_core::{Control, RecoverySessionBase};
+        use std::{sync::mpsc, time::Duration};
+        let base = RecoverySessionBase::observe(&path)?;
+        let (stop, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("session-autosave".into())
+            .spawn(move || {
+                let mut saved = player.snapshot().version;
+                loop {
+                    match receiver.recv_timeout(Duration::from_secs(30)) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                    let version = player.snapshot().version;
+                    if version == saved {
+                        continue;
+                    }
+                    match player.save_session_recovery(&path, &base) {
+                        Ok(()) => saved = version,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && RecoverySessionBase::observe(&path).ok().as_ref()
+                                    != Some(&base) =>
+                        {
+                            break
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) if player.session_mutations_closed() => break,
+                        Err(error) => {
+                            eprintln!("deadbeef-rs: recovery checkpoint unavailable: {error}")
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { stop, worker })
+    }
+
+    pub(crate) fn finish(self) {
+        let _ = self.stop.send(());
+        let _ = self.worker.join();
     }
 }
 

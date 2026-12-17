@@ -296,12 +296,11 @@ impl IncomingPlaylist<'_> {
             CommitTarget::Create(title) => {
                 let id = PlaylistId(state.id()?);
                 let entries = state.new_entries(tracks)?;
-                let empty = Tab::new(id, title);
-                let mut filled = empty.clone();
+                let mut filled = Tab::new(id, title);
                 filled.manual = entries.iter().map(|row| row.id).collect();
                 filled.replace(entries);
                 state.tabs.insert(id, filled);
-                state.remember([(id, empty)]);
+                state.remember_created_tabs([id]);
                 id
             }
         };

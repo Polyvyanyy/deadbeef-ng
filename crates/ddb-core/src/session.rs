@@ -133,6 +133,50 @@ fn decode_repeat(value: u8) -> LoopMode {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecoverySessionBase {
+    identity: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl RecoverySessionBase {
+    pub fn observe(original: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = match fs::symlink_metadata(original) {
+            Ok(meta) if meta.is_file() => Some((
+                meta.dev(),
+                meta.ino(),
+                meta.size(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )),
+            Ok(_) => {
+                return Err(bad(
+                    "a recovery checkpoint requires an ordinary session file",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { identity })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+struct RecoveryEnvelope {
+    base: RecoverySessionBase,
+    session: Session,
+}
+
+#[cfg(target_os = "linux")]
+fn recovery_path(original: &Path) -> PathBuf {
+    original.with_file_name("session.recovery.json")
+}
+
 fn pack_tracks(tracks: &[Track]) -> io::Result<serde_json::Value> {
     serde_json::from_slice(&ddb_playlist::Format::Json.export(tracks, "", false)?)
         .map_err(io::Error::other)
@@ -143,6 +187,57 @@ fn unpack_tracks(value: &serde_json::Value) -> io::Result<Vec<Track>> {
 }
 
 impl Player {
+    /// Save a rolling recovery point off-thread without consuming the exact
+    /// authoritative session slot reserved for final Save/Quit.
+    #[cfg(target_os = "linux")]
+    pub fn save_session_recovery(
+        &self,
+        original: &Path,
+        base: &RecoverySessionBase,
+    ) -> io::Result<()> {
+        let check_base = || {
+            if RecoverySessionBase::observe(original)? != *base {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the original session changed",
+                ));
+            }
+            Ok(())
+        };
+        check_base()?;
+        let envelope = RecoveryEnvelope {
+            base: base.clone(),
+            session: self.session_checkpoint()?,
+        };
+        write_atomic_checked(
+            &recovery_path(original),
+            |file| stream_session_json(file, &envelope, SESSION_LIMIT),
+            || {
+                check_base()?;
+                self.try_admit_session_write()
+            },
+            drop,
+        )
+    }
+
+    /// Recover only if the authoritative file still has the exact original
+    /// identity captured before the checkpoint. Any clean save wins.
+    #[cfg(target_os = "linux")]
+    pub fn load_session_recovery(original: &Path) -> io::Result<Option<Self>> {
+        let base = RecoverySessionBase::observe(original)?;
+        let path = recovery_path(original);
+        let input = match ddb_vfs::GuardedLocalFile::read(&path, SESSION_LIMIT) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let saved: RecoveryEnvelope = serde_json::from_slice(input.bytes())?;
+        if saved.base != base || RecoverySessionBase::observe(original)? != base {
+            return Ok(None);
+        }
+        Self::restore_session(saved.session).map(Some)
+    }
+
     pub fn save_session(&self, path: &Path) -> io::Result<()> {
         let session = self.session_checkpoint()?;
         write_atomic_checked(

@@ -292,6 +292,13 @@ impl Player {
         self.lock().route_intent_is_current(receipt)
     }
 
+    pub fn live_route_position(&self, receipt: &LiveRouteIntent) -> Option<u64> {
+        let state = self.lock();
+        state
+            .route_intent_is_current(receipt)
+            .then_some(state.playhead.position_frames)
+    }
+
     /// Final short publication check. Closure MUST publish only an already
     /// prepared in-memory result, without I/O or calling back into Player.
     /// The final live position may have advanced while preparation ran.

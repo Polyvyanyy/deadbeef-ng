@@ -442,6 +442,7 @@ struct Edit {
     before: BTreeMap<PlaylistId, Tab>,
     after: BTreeMap<PlaylistId, Tab>,
     relocates_media: bool,
+    created_active: Option<PlaylistId>,
 }
 
 #[derive(Clone, Debug)]
@@ -1083,6 +1084,30 @@ impl State {
             before,
             after,
             relocates_media,
+            created_active: None,
+        });
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.redo.clear();
+        self.order_dirty = true;
+    }
+
+    fn remember_created_tabs(&mut self, ids: impl IntoIterator<Item = PlaylistId>) {
+        let after: BTreeMap<_, _> = ids
+            .into_iter()
+            .filter_map(|id| self.tabs.get(&id).map(|tab| (id, tab.clone())))
+            .collect();
+        if after.is_empty() {
+            return;
+        }
+        self.note_view_intent();
+        self.invalidate_boundary();
+        self.undo.push_back(Edit {
+            before: BTreeMap::new(),
+            after,
+            relocates_media: false,
+            created_active: Some(self.active),
         });
         if self.undo.len() > UNDO_LIMIT {
             self.undo.pop_front();
@@ -1100,6 +1125,7 @@ impl State {
         if pending.is_some_and(|edit| {
             edit.before
                 .keys()
+                .chain(edit.after.keys())
                 .any(|id| self.tabs.get(id).is_some_and(|tab| tab.locked))
         }) {
             return Err(bad(
@@ -1114,16 +1140,65 @@ impl State {
                 "stop playback before undoing or redoing relocation",
             ));
         }
+        if !redo
+            && pending.is_some_and(|edit| {
+                edit.created_active.is_some()
+                    && (self.tabs.len() <= edit.after.len()
+                        || self.playhead.entry.is_some_and(|id| {
+                            self.entry(id)
+                                .is_some_and(|(tab, _)| edit.after.contains_key(&tab))
+                        }))
+            })
+        {
+            return Err(bad(
+                "stop playback or keep another playlist before undoing this import",
+            ));
+        }
+        if redo
+            && pending.is_some_and(|edit| {
+                edit.created_active.is_some()
+                    && self.tabs.len().saturating_add(edit.after.len()) > session::MAX_SESSION_TABS
+            })
+        {
+            return Err(bad("redo would exceed the session playlist limit"));
+        }
         let transaction = if redo {
             self.redo.pop_back()
         } else {
             self.undo.pop_back()
         };
-        let Some(transaction) = transaction else {
+        let Some(mut transaction) = transaction else {
             return Ok(());
         };
         self.note_view_intent();
         self.invalidate_boundary();
+        if let Some(previous_active) = transaction.created_active {
+            if redo {
+                for (&id, saved) in &mut transaction.after {
+                    saved.data.revision = saved.data.revision.wrapping_add(1);
+                    self.tabs.insert(id, saved.clone());
+                }
+                self.undo.push_back(transaction);
+            } else {
+                for id in transaction.after.keys() {
+                    self.tabs.remove(id);
+                }
+                if !self.tabs.contains_key(&self.active) {
+                    self.active = if self.tabs.contains_key(&previous_active) {
+                        previous_active
+                    } else {
+                        *self
+                            .tabs
+                            .keys()
+                            .next()
+                            .ok_or_else(|| bad("no remaining playlist"))?
+                    };
+                }
+                self.redo.push_back(transaction);
+            }
+            self.order_dirty = true;
+            return Ok(());
+        }
         let changes = if redo {
             &transaction.after
         } else {
@@ -2741,8 +2816,10 @@ impl Player {
                 .next()
                 .ok_or_else(|| bad("no remaining playlist"))?;
         }
-        state.undo.retain(|edit| !edit.before.contains_key(&id));
-        state.redo.retain(|edit| !edit.before.contains_key(&id));
+        let unrelated =
+            |edit: &Edit| !edit.before.contains_key(&id) && !edit.after.contains_key(&id);
+        state.undo.retain(unrelated);
+        state.redo.retain(unrelated);
         state.order_dirty = true;
         state.changed();
         Ok(())

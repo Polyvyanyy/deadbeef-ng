@@ -150,6 +150,26 @@ pub enum EqualizerPresetFormat {
     Foobar2000,
 }
 
+/// An independently reviewed, single-destination legacy import.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MigrationExtra {
+    PlaylistColumns,
+    PlaylistGrouping,
+    EqualizerPreset,
+    PlaybackModes,
+}
+
+impl MigrationExtra {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PlaylistColumns => "Playlist columns",
+            Self::PlaylistGrouping => "Playlist grouping",
+            Self::EqualizerPreset => "SuperEQ preset",
+            Self::PlaybackModes => "Repeat and shuffle modes",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreviewOnly {
     RepeatAndShuffle,
