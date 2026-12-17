@@ -59,6 +59,7 @@ pub enum Preset {
     Compact,
     Library,
     Audiophile,
+    Minimal,
 }
 
 impl Layout {
@@ -91,6 +92,11 @@ impl Layout {
                     settings: crate::playlist::PlaylistSettings::compact(),
                 },
             ),
+            Preset::Minimal => {
+                let mut settings = crate::playlist::PlaylistSettings::compact();
+                settings.columns.retain(|column| column.title == "Title");
+                node(1, PlaylistColumns { settings })
+            }
             Preset::Library => split(
                 1,
                 false,

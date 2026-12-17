@@ -5,6 +5,7 @@ mod abx;
 pub mod abx_control;
 mod appearance;
 mod artwork;
+mod batch_three_ui;
 mod batch_two_ui;
 mod bookmarks;
 mod chrome;
@@ -30,6 +31,7 @@ mod keyboard_nav;
 pub mod layout;
 mod library;
 mod live_visual;
+mod lyrics;
 mod migration;
 mod modal;
 pub mod model;
@@ -270,7 +272,15 @@ pub fn run_with_window_commands(
             .map(|service| presentation::Runtime::install(&window, service.clone()))
             .unwrap_or_default();
         queue_manager::install(&window, control.clone());
-        panel.append(&chrome::menu(&window, &control, files.as_deref()));
+        let recent = files
+            .as_ref()
+            .map(|service| batch_three_ui::install_recent(&window, service.clone(), &notice));
+        panel.append(&chrome::menu(
+            &window,
+            &control,
+            files.as_deref(),
+            recent.as_ref(),
+        ));
         if let Some(notice) = session_notice {
             panel.append(&session_notice_banner(notice));
         }
@@ -317,6 +327,9 @@ pub fn run_with_window_commands(
         playback_flags.add_css_class("accent");
         playback_flags.set_visible(false);
         status_bar.append(&playback_flags);
+        if let Some(service) = &files {
+            status_bar.append(&release_rack::install_named(&window, service.clone()));
+        }
         let signal_path = signal_path::SignalPathView::new(&window);
         status_bar.append(&signal_path.button);
         status_bar.append(&notice);

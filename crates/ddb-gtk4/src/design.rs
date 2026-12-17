@@ -890,7 +890,13 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             view.notice.upgrade().as_ref(),
         )
         .upcast(),
-        Kind::TrackProperties | Kind::Lyrics => {
+        Kind::Lyrics => match (&view.files, view.window.upgrade()) {
+            (Some(files), Some(window)) => {
+                crate::lyrics::panel(&window, files.clone(), view.player.clone()).upcast()
+            }
+            _ => gtk::Label::new(Some("Lyrics service is unavailable.")).upcast(),
+        },
+        Kind::TrackProperties => {
             let label = gtk::Label::builder()
                 .xalign(0.0)
                 .yalign(0.0)
@@ -898,7 +904,6 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 .wrap(true)
                 .build();
             let weak = label.downgrade();
-            let kind = node.kind.clone();
             let player = view.player.clone();
             let mut version = None;
             glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
@@ -910,40 +915,18 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                     return glib::ControlFlow::Continue;
                 }
                 version = Some(state.version);
-                let text = match kind {
-                    Kind::PlaylistBrowser => state
-                        .tabs
-                        .iter()
-                        .map(|tab| format!("{} ({})", tab.title, tab.entries.len()))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Kind::TrackProperties => state
-                        .playing
-                        .as_ref()
-                        .map(|track| {
-                            track
-                                .tags
-                                .iter()
-                                .map(|(key, value)| format!("{key}: {}", value.join("\n")))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default(),
-                    Kind::Lyrics => state
-                        .playing
-                        .as_ref()
-                        .and_then(|track| {
-                            ["lyrics", "unsynced lyrics"].iter().find_map(|name| {
-                                track
-                                    .tags
-                                    .iter()
-                                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                                    .map(|(_, values)| values.join("\n"))
-                            })
-                        })
-                        .unwrap_or_default(),
-                    _ => String::new(),
-                };
+                let text = state
+                    .playing
+                    .as_ref()
+                    .map(|track| {
+                        track
+                            .tags
+                            .iter()
+                            .map(|(key, value)| format!("{key}: {}", value.join("\n")))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_else(|| "Start playing a track to view its metadata.".into());
                 label.set_label(&text);
                 glib::ControlFlow::Continue
             });
@@ -963,12 +946,10 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             (Some(hub), Some(kind)) => hub.add(kind),
             _ => gtk::Label::new(Some("Live PCM analysis is unavailable.")).upcast(),
         },
-        _ => gtk::Label::builder()
-            .label(node.kind.label())
-            .hexpand(true)
-            .vexpand(true)
-            .build()
-            .upcast(),
+        Kind::Log => {
+            crate::classic_chrome::log_panel(view.player.clone(), view.notice.upgrade().as_ref())
+                .upcast()
+        }
     }
 }
 
@@ -976,6 +957,102 @@ fn button(row: &gtk::Box, title: &str, f: impl Fn() + 'static) {
     let button = gtk::Button::with_label(title);
     button.connect_clicked(move |_| f());
     row.append(&button);
+}
+
+fn layout_setup(view: &Rc<View>, reset: bool) {
+    let (Some(parent), Some(_guard)) = (view.window.upgrade(), view.file_work.start()) else {
+        return;
+    };
+    let current = view.editor.borrow().layout().clone();
+    let weak = Rc::downgrade(view);
+    glib::spawn_future_local(async move {
+        let _guard = _guard;
+        let choices = [
+            (
+                "Classic",
+                "Five traditional playlist columns and a clean workspace.",
+                Preset::Classic,
+            ),
+            (
+                "Compact",
+                "Title and duration, with less horizontal clutter.",
+                Preset::Compact,
+            ),
+            (
+                "Media Library",
+                "A library tree with playlist and album-grid tabs.",
+                Preset::Library,
+            ),
+            (
+                "Audiophile",
+                "A playlist above six switchable live visualization panels.",
+                Preset::Audiophile,
+            ),
+            (
+                "Minimal",
+                "A single title column. The main transport stays available.",
+                Preset::Minimal,
+            ),
+        ];
+        let dialog = crate::modal::Modal::new(
+            &parent,
+            if reset {
+                "Reset to Classic?"
+            } else {
+                "Layout Quick Setup"
+            },
+            560,
+            210,
+        );
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog.add_button(
+            if reset {
+                "Reset to Classic"
+            } else {
+                "Apply Layout"
+            },
+            gtk::ResponseType::Apply,
+        );
+        let area = dialog.content_area();
+        area.set_margin_top(12);
+        area.set_margin_start(12);
+        area.set_margin_end(12);
+        area.append(&crate::release_ui::selected_label(
+            "This replaces the panel arrangement and column layout. Your tracks and playlists are not changed. Design Mode → Undo restores the previous layout.",
+        ));
+        let picker = gtk::DropDown::from_strings(&choices.map(|(name, _, _)| name));
+        if !reset {
+            area.append(&picker);
+            let details = crate::release_ui::selected_label(choices[0].1);
+            let update = details.clone();
+            picker.connect_selected_notify(move |picker| {
+                if let Some((_, description, _)) = choices.get(picker.selected() as usize) {
+                    update.set_label(description);
+                }
+            });
+            area.append(&details);
+        }
+        let answer = dialog.run_future().await;
+        dialog.destroy();
+        if answer != gtk::ResponseType::Apply {
+            return;
+        }
+        let Some(view) = weak.upgrade() else {
+            return;
+        };
+        if view.editor.borrow().layout() != &current {
+            view.notice("The layout changed while the chooser was open. Open Quick Setup again to review it.");
+            return;
+        }
+        let preset = if reset {
+            Preset::Classic
+        } else {
+            choices
+                .get(picker.selected() as usize)
+                .map_or(Preset::Classic, |(_, _, p)| *p)
+        };
+        view.edit(|editor, _| editor.apply(Layout::preset(preset)));
+    });
 }
 
 pub(crate) fn surface(
@@ -1284,6 +1361,40 @@ pub(crate) fn surface(
             );
         });
     }
+    if let Some(service) = &view.files {
+        for (name, direction) in [
+            ("sort-playlist-mtime", ddb_core::SortDirection::Ascending),
+            (
+                "sort-playlist-mtime-newest",
+                ddb_core::SortDirection::Descending,
+            ),
+        ] {
+            let (service, player, notice) =
+                (service.clone(), view.player.clone(), view.notice.clone());
+            chrome::action(window, name, move || {
+                let state = player.snapshot();
+                let Some(tab) = state.tabs.iter().find(|tab| Some(tab.id) == state.active) else {
+                    return;
+                };
+                let request = crate::files::BatchThreeRequest::SortPlaylistFileMtime {
+                    tab: tab.id,
+                    revision: tab.revision,
+                    direction,
+                };
+                let (service, notice) = (service.clone(), notice.clone());
+                glib::spawn_future_local(async move {
+                    let reply = crate::batch_three_ui::ask(service, request).await;
+                    if let Some(notice) = notice.upgrade() {
+                        match reply {
+                            Ok(crate::files::BatchThreeReply::Done) => notice.set_text(""),
+                            Err(message) => notice.set_text(&message),
+                            _ => notice.set_text("The file modification sort was not confirmed."),
+                        }
+                    }
+                });
+            });
+        }
+    }
     let selected_tracks = {
         let weak = Rc::downgrade(&view);
         move || {
@@ -1436,6 +1547,27 @@ pub(crate) fn surface(
     view.rebuild();
     view.restore_layout();
 
+    let quick = Rc::downgrade(&view);
+    chrome::action(window, "layout-quick-setup", move || {
+        let Some(view) = quick.upgrade() else {
+            return;
+        };
+        layout_setup(&view, false);
+    });
+    let reset = Rc::downgrade(&view);
+    chrome::action(window, "layout-reset-classic", move || {
+        let Some(view) = reset.upgrade() else {
+            return;
+        };
+        layout_setup(&view, true);
+    });
+    let tools = window.downgrade();
+    button(&actions, "Quick Setup…", move || {
+        if let Some(window) = tools.upgrade() {
+            let _ =
+                gtk::prelude::WidgetExt::activate_action(&window, "win.layout-quick-setup", None);
+        }
+    });
     let choice_view = view.clone();
     let preset = gio::SimpleAction::new("layout-preset", Some(glib::VariantTy::STRING));
     preset.connect_activate(move |_, value| match value.and_then(|value| value.str()) {
@@ -1450,6 +1582,9 @@ pub(crate) fn surface(
         }
         Some("audiophile") => {
             choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Audiophile)))
+        }
+        Some("minimal") => {
+            choice_view.edit(|editor, _| editor.apply(Layout::preset(Preset::Minimal)))
         }
         _ => {}
     });

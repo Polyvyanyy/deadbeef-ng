@@ -635,6 +635,18 @@ fn dialog(
         .default_width(710)
         .default_height(545)
         .build();
+    let escape = gtk::EventControllerKey::new();
+    let owner = window.downgrade();
+    escape.connect_key_pressed(move |_, key, _, _| {
+        if key != gtk::gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(window) = owner.upgrade() {
+            window.close();
+        }
+        glib::Propagation::Stop
+    });
+    window.add_controller(escape);
     let write_in_flight = Rc::new(Cell::new(false));
     // Check before the close handlers that release the other panes.
     let close_guard = write_in_flight.clone();

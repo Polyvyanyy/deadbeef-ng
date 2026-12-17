@@ -70,7 +70,13 @@ pub(crate) fn append_sort(parent: &gio::Menu) {
         options.append_item(&item);
     }
     for (caption, action) in [
-        ("Date", "win.sort-playlist-date"),
+        ("Date Added (Oldest First)", "win.sort-playlist-date"),
+        ("Date Added (Newest First)", "win.sort-playlist-date-newest"),
+        ("File Modified (Oldest First)", "win.sort-playlist-mtime"),
+        (
+            "File Modified (Newest First)",
+            "win.sort-playlist-mtime-newest",
+        ),
         ("Random", "win.sort-playlist-random"),
         ("Custom…", "win.sort-playlist-custom"),
     ] {
@@ -275,7 +281,14 @@ pub(crate) fn install(
         });
     }
     for (name, sort) in [
-        ("sort-playlist-date", PlaylistSort::Date),
+        (
+            "sort-playlist-date",
+            PlaylistSort::DateAdded(SortDirection::Ascending),
+        ),
+        (
+            "sort-playlist-date-newest",
+            PlaylistSort::DateAdded(SortDirection::Descending),
+        ),
         ("sort-playlist-random", PlaylistSort::Random),
     ] {
         let notice = notice.downgrade();

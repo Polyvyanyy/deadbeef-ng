@@ -1606,6 +1606,11 @@ pub trait FileControl: Send + Sync {
     /// Called off the GTK main thread. Successful replies indicate completed work.
     fn execute(&self, request: FileRequest) -> Result<FileReply, String>;
 
+    /// Cached policy and verified StatusNotifier watcher. Must not perform I/O.
+    fn close_to_tray_available(&self) -> bool {
+        false
+    }
+
     /// Reports whether the normal Quit path has an authoritative checkpoint owner.
     /// Must not do I/O. Standalone frontends without profile storage return false.
     fn supports_session_exit(&self) -> bool {
@@ -2268,13 +2273,20 @@ pub(crate) fn install(
             let runtime_notice = runtime_notice.clone();
             glib::MainContext::default().spawn_local(async move {
                 let _job = job;
-                let outcome = operate(operation, window, control, service, relative).await;
+                let outcome = operate(operation, window.clone(), control, service, relative).await;
                 if matches!(operation, Operation::OpenMedia | Operation::OpenPlaylist) {
                     runtime_notice.open_finished(outcome);
                     return;
                 }
                 match outcome {
-                    Ok(true) => notice.set_label(""),
+                    Ok(true) => {
+                        notice.set_label("");
+                        let _ = gtk::prelude::WidgetExt::activate_action(
+                            &window,
+                            "win.reload-recent-playlists",
+                            None,
+                        );
+                    }
                     Ok(false) => {}
                     Err(message) => notice.set_label(&message),
                 }

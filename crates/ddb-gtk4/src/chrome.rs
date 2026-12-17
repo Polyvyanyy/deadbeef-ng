@@ -219,6 +219,7 @@ pub fn menu(
     window: &gtk::ApplicationWindow,
     control: &Arc<dyn Control>,
     files: Option<&dyn crate::files::FileControl>,
+    recent: Option<&gio::Menu>,
 ) -> gtk::PopoverMenuBar {
     let can_convert = files.is_some_and(|service| service.can_convert());
     let playlist_clipboard = files.is_some();
@@ -228,7 +229,9 @@ pub fn menu(
     let weak = window.downgrade();
     action(window, "quit-player", move || {
         if let Some(window) = weak.upgrade() {
-            window.close();
+            if gtk::prelude::WidgetExt::activate_action(&window, "win.exit-player", None).is_err() {
+                window.close();
+            }
         }
     });
     for (name, cmd) in [
@@ -394,6 +397,9 @@ pub fn menu(
             ("Close playlist", "win.close-playlist"),
         ],
     );
+    if let Some(recent) = recent {
+        file.append_submenu(Some("Recent Playlists"), recent);
+    }
     if window.lookup_action("relocate-playlist").is_some() {
         section(&file, &[("Relocate…", "win.relocate-playlist")]);
     }
@@ -410,7 +416,7 @@ pub fn menu(
     if legacy_migration {
         section(&file, &[("Import from DeaDBeeF…", "win.legacy-migration")]);
     }
-    section(&file, &[("Quit", "win.quit-player")]);
+    section(&file, &[("Exit", "win.quit-player")]);
     let edit = gio::Menu::new();
     section(
         &edit,
@@ -501,6 +507,7 @@ pub fn menu(
         ("Compact", "compact"),
         ("Media Library", "library"),
         ("Audiophile", "audiophile"),
+        ("Minimal", "minimal"),
     ] {
         choose(&layout, label, "win.layout-preset", value);
     }
@@ -508,8 +515,10 @@ pub fn menu(
     section(
         &view,
         &[
-            ("Open layout…", "win.open-layout"),
-            ("Export layout…", "win.export-layout"),
+            ("Layout Quick Setup…", "win.layout-quick-setup"),
+            ("Open Layout…", "win.open-layout"),
+            ("Export Layout…", "win.export-layout"),
+            ("Reset to Classic…", "win.layout-reset-classic"),
         ],
     );
     let playback = gio::Menu::new();
@@ -525,6 +534,9 @@ pub fn menu(
     );
     playback.append_submenu(Some("Repeat"), &mode_menu("win.repeat", REPEAT_OPTIONS));
     playback.append_submenu(Some("Shuffle"), &mode_menu("win.shuffle", SHUFFLE_OPTIONS));
+    if files.is_some() {
+        section(&playback, &[("DSP Rack Presets…", "win.named-dsp-racks")]);
+    }
     let repeat_ab = gio::Menu::new();
     section(
         &repeat_ab,
@@ -633,7 +645,27 @@ impl Transport {
     pub fn new(player: Arc<dyn Control>) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         widget.add_css_class("ddb-transport");
-        playback_buttons(&player, &widget);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        buttons.set_halign(gtk::Align::Start);
+        let sliders = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        sliders.set_hexpand(true);
+        widget.append(&buttons);
+        widget.append(&sliders);
+        widget.add_tick_callback(|toolbar, _| {
+            let width = toolbar.allocated_width();
+            if width > 0 {
+                let orientation = if width < 760 {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                };
+                if toolbar.orientation() != orientation {
+                    toolbar.set_orientation(orientation);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        playback_buttons(&player, &buttons);
         let repeat = gtk::MenuButton::builder()
             .icon_name("media-playlist-repeat-symbolic")
             .tooltip_text("Repeat")
@@ -644,8 +676,8 @@ impl Transport {
             .tooltip_text("Shuffle")
             .menu_model(&mode_menu("win.shuffle", SHUFFLE_OPTIONS))
             .build();
-        widget.append(&repeat);
-        widget.append(&shuffle);
+        buttons.append(&repeat);
+        buttons.append(&shuffle);
         for (label, action, tip) in [
             ("A", "win.repeat-set-a", "Set A–B start"),
             ("B", "win.repeat-set-b", "Set A–B end"),
@@ -657,7 +689,7 @@ impl Transport {
                 .tooltip_text(tip)
                 .build();
             button.update_property(&[gtk::accessible::Property::Label(tip)]);
-            widget.append(&button);
+            buttons.append(&button);
         }
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.001);
         seek.add_css_class(crate::appearance::palette::SEEK_BAR_CLASS);
@@ -667,7 +699,7 @@ impl Transport {
         let time = gtk::Label::builder().label("0:00").width_chars(10).build();
         time.add_css_class("numeric");
         let speaker = gtk::Image::from_icon_name("audio-volume-high-symbolic");
-        let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
         volume.add_css_class(crate::appearance::palette::VOLUME_BAR_CLASS);
         volume.update_property(&[gtk::accessible::Property::Label("Volume")]);
         volume.set_draw_value(false);
@@ -678,7 +710,7 @@ impl Transport {
             speaker.upcast(),
             volume.clone().upcast(),
         ] {
-            widget.append(&child);
+            sliders.append(&child);
         }
         let updating = Rc::new(Cell::new(false));
         let in_update = updating.clone();
@@ -702,7 +734,8 @@ impl Transport {
         let volume_update = updating.clone();
         volume.connect_value_changed(move |slider| {
             if !volume_update.get() && player.snapshot().playhead.volume_writable {
-                let _ = player.try_command(Command::SetGain(slider.value()));
+                let _ = player
+                    .try_command(Command::SetGain(ddb_dsp::percent_to_linear(slider.value())));
             }
         });
         Self {
@@ -765,7 +798,8 @@ impl Transport {
                 .map_or(0.0, |frames| head.position_frames as f64 / frames as f64),
         );
         self.volume.set_sensitive(head.volume_writable);
-        self.volume.set_value(head.linear_gain.clamp(0.0, 1.0));
+        self.volume
+            .set_value(ddb_dsp::linear_to_percent(head.linear_gain));
         self.volume.set_tooltip_text(Some(if head.volume_writable {
             "Volume"
         } else {
@@ -799,7 +833,27 @@ pub fn reflect_modes(window: &gtk::ApplicationWindow, snapshot: &Snapshot) {
         .tabs
         .iter()
         .any(|tab| Some(tab.id) == snapshot.active && tab.selected.len() == 1);
+    let status = playback.playhead.status;
+    let has_tracks = snapshot
+        .tabs
+        .iter()
+        .any(|tab| Some(tab.id) == snapshot.active && !tab.entries.is_empty());
+    let seekable = playback.playhead.seekable;
     for (name, enabled) in [
+        ("play", has_tracks || playback.playhead.entry.is_some()),
+        (
+            "pause",
+            matches!(status, PlaybackStatus::Playing | PlaybackStatus::Buffering),
+        ),
+        ("stop", status != PlaybackStatus::Stopped),
+        ("previous", has_tracks || playback.playhead.entry.is_some()),
+        ("next", has_tracks || !snapshot.queue.is_empty()),
+        ("seek-minus-5", seekable),
+        ("seek-plus-5", seekable),
+        ("seek-minus-30", seekable),
+        ("seek-plus-30", seekable),
+        ("seek-minus-60", seekable),
+        ("seek-plus-60", seekable),
         ("repeat-set-a", playback.playhead.seekable),
         (
             "repeat-set-b",

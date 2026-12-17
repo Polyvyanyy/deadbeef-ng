@@ -487,3 +487,65 @@ mod tests {
         parent.close();
     }
 }
+
+/// A bounded embedded log of notices and player failures, independent of the log dialog.
+pub(crate) fn log_panel(
+    player: Arc<dyn ddb_core::Control>,
+    notice: Option<&gtk::Label>,
+) -> gtk::ScrolledWindow {
+    use std::collections::VecDeque;
+    let text = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&text)
+        .build();
+    let text = text.downgrade();
+    let notice = notice.map(gtk::Label::downgrade);
+    let events = player.subscribe(32);
+    let mut entries = VecDeque::<String>::new();
+    let mut last = String::new();
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+        let Some(text) = text.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        let mut changed = false;
+        if let Some(notice) = notice.as_ref().and_then(gtk::glib::WeakRef::upgrade) {
+            let current = notice.text().to_string();
+            if current != last {
+                last = current.clone();
+                if !current.trim().is_empty() && entries.back() != Some(&current) {
+                    entries.push_back(current);
+                    changed = true;
+                }
+            }
+        }
+        for event in events.try_iter().take(32) {
+            if let ddb_core::Event::Failure { reason, .. } = event {
+                let message = reason.to_string();
+                if entries.back() != Some(&message) {
+                    entries.push_back(message);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            while entries.len() > 150 {
+                entries.pop_front();
+            }
+            text.buffer().set_text(
+                &entries
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+    scroll
+}

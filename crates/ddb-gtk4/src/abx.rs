@@ -21,6 +21,7 @@ pub(crate) struct Actions {
     notice: glib::WeakRef<gtk::Label>,
     service: Arc<dyn AbxControl>,
     shown: glib::WeakRef<gtk::Window>,
+    choosing: Cell<bool>,
 }
 
 fn source(rows: Result<Vec<TrackActionTarget>, String>) -> Result<AbxSource, String> {
@@ -55,10 +56,11 @@ impl Actions {
             notice: notice.downgrade(),
             service,
             shown: glib::WeakRef::new(),
+            choosing: Cell::new(false),
         })
     }
 
-    pub(crate) fn open(&self, rows: Result<Vec<TrackActionTarget>, String>) {
+    pub(crate) fn open(self: &Rc<Self>, rows: Result<Vec<TrackActionTarget>, String>) {
         if let Some(window) = self.shown.upgrade().filter(|window| window.is_visible()) {
             window.present();
             return;
@@ -70,14 +72,130 @@ impl Actions {
         }) else {
             return;
         };
-        if let Some(parent) = self.window.upgrade() {
-            let (window, body) =
-                Dialog::build(Some(parent.upcast_ref()), self.service.clone(), source);
-            self.shown.set(Some(&window));
-            window.present();
-            body.check_capabilities();
+        let Some(parent) = self.window.upgrade() else {
+            return;
+        };
+        if let AbxSource::Peq(target) = &source {
+            if self.choosing.replace(true) {
+                return;
+            }
+            let service = self.service.clone();
+            let (owner, target) = (Rc::downgrade(self), target.clone());
+            glib::spawn_future_local(async move {
+                let options = gio::spawn_blocking(move || service.preset_names()).await;
+                let chosen = match options {
+                    Ok(Ok((peq, racks))) if peq.len() >= 2 || racks.len() >= 2 => {
+                        choose_source(parent.upcast_ref(), target, peq, racks).await
+                    }
+                    _ => Some(source),
+                };
+                if let Some(owner) = owner.upgrade() {
+                    owner.choosing.set(false);
+                    if let Some(source) = chosen {
+                        owner.show(&parent, source);
+                    }
+                }
+            });
+        } else {
+            self.show(&parent, source);
         }
     }
+
+    fn show(&self, parent: &gtk::ApplicationWindow, source: AbxSource) {
+        let (window, body) = Dialog::build(Some(parent.upcast_ref()), self.service.clone(), source);
+        self.shown.set(Some(&window));
+        window.present();
+        body.check_capabilities();
+    }
+}
+
+async fn choose_source(
+    parent: &gtk::Window,
+    target: TrackActionTarget,
+    peq: Vec<String>,
+    racks: Vec<String>,
+) -> Option<AbxSource> {
+    let dialog = crate::modal::Modal::new(parent, "Blind Comparison Sources", 480, 310);
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Continue", gtk::ResponseType::Accept);
+    let form = dialog.content_area();
+    form.set_margin_start(12);
+    form.set_margin_end(12);
+    form.set_margin_top(12);
+    let mut modes = vec![("Active Parametric EQ vs Bypass", 0)];
+    if peq.len() >= 2 {
+        modes.push(("Two Parametric EQ Presets", 1));
+    }
+    if racks.len() >= 2 {
+        modes.push(("Two DSP Rack Presets", 2));
+    }
+    let chooser =
+        gtk::DropDown::from_strings(&modes.iter().map(|(label, _)| *label).collect::<Vec<_>>());
+    form.append(&chooser);
+    let presets = gtk::StringList::new(&[]);
+    let a = gtk::DropDown::new(Some(presets.clone()), None::<gtk::Expression>);
+    let b = gtk::DropDown::new(Some(presets.clone()), None::<gtk::Expression>);
+    let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    fields.set_visible(false);
+    fields.append(&note("Preset A"));
+    fields.append(&a);
+    fields.append(&note("Preset B"));
+    fields.append(&b);
+    form.append(&fields);
+    let feedback = note("");
+    form.append(&feedback);
+    let mode_data = (modes.clone(), peq.clone(), racks.clone());
+    let (first, second) = (a.clone(), b.clone());
+    chooser.connect_selected_notify(move |chooser| {
+        let mode = mode_data
+            .0
+            .get(chooser.selected() as usize)
+            .map_or(0, |(_, id)| *id);
+        fields.set_visible(mode != 0);
+        while presets.n_items() != 0 {
+            presets.remove(0);
+        }
+        for label in if mode == 1 {
+            &mode_data.1
+        } else {
+            &mode_data.2
+        } {
+            presets.append(label);
+        }
+        first.set_selected(0);
+        second.set_selected(1);
+    });
+    let chosen = loop {
+        if dialog.run_future().await != gtk::ResponseType::Accept {
+            break None;
+        }
+        let mode = modes
+            .get(chooser.selected() as usize)
+            .map_or(0, |(_, mode)| *mode);
+        if mode == 0 {
+            break Some(AbxSource::Peq(target));
+        }
+        let source = if mode == 1 { &peq } else { &racks };
+        let [left, right] = [
+            source.get(a.selected() as usize),
+            source.get(b.selected() as usize),
+        ];
+        let (Some(left), Some(right)) = (left, right) else {
+            continue;
+        };
+        if left == right {
+            feedback.set_label("Choose two different presets.");
+            continue;
+        }
+        let presets = [left.clone(), right.clone()];
+        break Some(if mode == 1 {
+            AbxSource::PeqPresets { target, presets }
+        } else {
+            AbxSource::DspRacks { target, presets }
+        });
+    };
+    dialog.destroy();
+    chosen
 }
 
 fn note(text: &str) -> gtk::Label {
@@ -130,6 +248,8 @@ struct Listening {
     state: gtk::Label,
     eligibility: gtk::Label,
     score: gtk::Label,
+    copy: gtk::Button,
+    report: Rc<RefCell<Option<String>>>,
     status: gtk::Label,
     elapsed: gtk::Label,
     lanes: [(AbxLane, gtk::Button); 4],
@@ -150,6 +270,8 @@ impl Dialog {
         setup.append(&group_text(match &source {
             AbxSource::Tracks(_) => "Compare two marked tracks",
             AbxSource::Peq(_) => "Compare active parametric EQ with bypass",
+            AbxSource::PeqPresets { .. } => "Compare two parametric EQ presets",
+            AbxSource::DspRacks { .. } => "Compare two DSP rack presets",
         }));
         setup.append(&note(
             "The comparison uses the same excerpt length and a common listening position. It requires local, seekable mono or stereo PCM at matching native sample rates and channel layouts. No conversion or resampling is performed.",
@@ -627,6 +749,19 @@ impl Listening {
         let score = note("");
         score.set_visible(false);
         container.append(&score);
+        let copy = gtk::Button::builder()
+            .label("Copy Report")
+            .halign(gtk::Align::Start)
+            .visible(false)
+            .build();
+        let report = Rc::new(RefCell::new(None::<String>));
+        let text = report.clone();
+        copy.connect_clicked(move |button| {
+            if let Some(report) = text.borrow().as_deref() {
+                button.clipboard().set_text(report);
+            }
+        });
+        container.append(&copy);
         let status = note("");
         container.append(&status);
         Self {
@@ -635,6 +770,8 @@ impl Listening {
             state,
             eligibility,
             score,
+            copy,
+            report,
             status,
             elapsed,
             lanes,
@@ -732,6 +869,13 @@ impl Listening {
                 && (0.0..=1.0).contains(&score.p_value)
         });
         self.score.set_visible(score.is_some());
+        self.copy.set_visible(score.is_some());
+        self.report.replace(score.map(|score| {
+            format!(
+                "ABX Test\nTrials: {}\nCorrect: {}\nExact binomial p-value: {:.12e}",
+                score.trials, score.correct, score.p_value,
+            )
+        }));
         if let Some(score) = score {
             let probability = if score.p_value < 0.0001 {
                 format!("{:.3e}", score.p_value)

@@ -858,7 +858,43 @@ mod tests {
     }
 }
 
-/// Cover panel positioned on the current track and using exact artwork requests.
+static ARTWORK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn invalidate_album_cover() {
+    ARTWORK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn album_target(snapshot: &ddb_core::Snapshot) -> Option<TrackActionTarget> {
+    if let Some((entry, track)) = snapshot
+        .tabs
+        .iter()
+        .find(|tab| Some(tab.id) == snapshot.active)
+        .and_then(|tab| {
+            let [id] = tab.selected.as_ref() else {
+                return None;
+            };
+            Some((
+                *id,
+                &tab.entries.iter().find(|entry| entry.id == *id)?.track,
+            ))
+        })
+    {
+        return Some(TrackActionTarget {
+            entry,
+            key: track.key.clone(),
+        });
+    }
+    snapshot
+        .playhead
+        .entry
+        .zip(snapshot.playing.as_ref())
+        .map(|(entry, track)| TrackActionTarget {
+            entry,
+            key: track.key.clone(),
+        })
+}
+
+/// Exact selected occurrence first; fall back to the playing track only if no single row is selected.
 pub(crate) fn album_panel(
     window: &gtk::ApplicationWindow,
     player: Arc<dyn ddb_core::Control>,
@@ -879,7 +915,7 @@ pub(crate) fn album_panel(
         .alternative_text("Current album cover")
         .build();
     root.append(&cover);
-    let status = release_ui::selected_label("No track is playing.");
+    let status = release_ui::selected_label("Select a track to show its album artwork.");
     root.append(&status);
     let export = gtk::Button::with_label("Save Album Art to Folder…");
     export.set_sensitive(false);
@@ -891,21 +927,18 @@ pub(crate) fn album_panel(
     let caption = status.downgrade();
     let save = export.downgrade();
     let mut last = None;
+    let commands_player = player.clone();
+    let owner = player.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(220), move || {
         let Some(image) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        let snapshot = player.snapshot();
-        let current =
-            snapshot
-                .playhead
-                .entry
-                .zip(snapshot.playing.as_ref())
-                .map(|(entry, track)| TrackActionTarget {
-                    entry,
-                    key: track.key.clone(),
-                });
-        let state = (current.clone(), image.scale_factor());
+        let current = album_target(&player.snapshot());
+        let state = (
+            current.clone(),
+            image.scale_factor(),
+            ARTWORK_GENERATION.load(std::sync::atomic::Ordering::Relaxed),
+        );
         if last.as_ref() == Some(&state) {
             return glib::ControlFlow::Continue;
         }
@@ -917,65 +950,87 @@ pub(crate) fn album_panel(
         }
         let Some(track) = current else {
             if let Some(label) = caption.upgrade() {
-                label.set_text("No track is playing.");
+                label.set_text("Select a track to show its album artwork.");
             }
             return glib::ControlFlow::Continue;
         };
         if let Some(label) = caption.upgrade() {
             label.set_text("Loading cover…");
         }
+        let generation = ARTWORK_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
         let (live, image, caption, loader) =
             (live.clone(), weak.clone(), caption.clone(), loader.clone());
+        let player = player.clone();
         glib::spawn_future_local(async move {
-            let result = ask(
+            use crate::files::{BatchThreeReply, BatchThreeRequest};
+            let size = image
+                .upgrade()
+                .map_or(256, |picture| 256 * picture.scale_factor().max(1))
+                .min(1024);
+            let result = crate::batch_three_ui::ask(
                 loader,
-                FileRequest::ListEmbeddedArtwork {
+                BatchThreeRequest::ResolveAlbumArtwork {
                     target: track.clone(),
                 },
             )
             .await;
+            let (decoded, detail) = match result {
+                Ok(BatchThreeReply::AlbumArtwork(Some(bytes))) => {
+                    let decoded = gio::spawn_blocking(move || {
+                        let stream =
+                            gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+                        gdk_pixbuf::Pixbuf::from_stream_at_scale(
+                            &stream,
+                            size,
+                            size,
+                            true,
+                            None::<&gio::Cancellable>,
+                        )
+                        .map(|image| gdk::Texture::for_pixbuf(&image))
+                    })
+                    .await;
+                    match decoded {
+                        Ok(Ok(image)) => (Some(image), String::new()),
+                        _ => (None, "The album artwork image could not be decoded.".into()),
+                    }
+                }
+                Ok(BatchThreeReply::AlbumArtwork(None)) => {
+                    (None, "No album artwork was found.".into())
+                }
+                Err(message) => (None, message),
+                _ => (
+                    None,
+                    "The file service did not return album artwork.".into(),
+                ),
+            };
             let (Some(image), Some(label)) = (image.upgrade(), caption.upgrade()) else {
                 return;
             };
-            if live.borrow().as_ref() != Some(&track) {
+            if live.borrow().as_ref() != Some(&track)
+                || album_target(&player.snapshot()).as_ref() != Some(&track)
+                || (256 * image.scale_factor().max(1)).min(1024) != size
+                || generation != ARTWORK_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return;
             }
-            let texture = match result {
-                Ok(FileReply::EmbeddedArtwork(artwork)) => artwork
-                    .pictures
-                    .iter()
-                    .filter_map(|picture| {
-                        picture
-                            .thumbnail
-                            .as_ref()
-                            .map(|thumb| (picture.picture_type, thumb))
-                    })
-                    .min_by_key(|(kind, _)| *kind != 3)
-                    .and_then(|(_, thumb)| {
-                        bounded_texture(thumb, 256.0 * f64::from(image.scale_factor().max(1)))
-                    }),
-                _ => None,
-            };
-            image.set_paintable(texture.as_ref());
-            label.set_text(if texture.is_some() {
-                ""
-            } else {
-                "No embedded cover preview. Middle-click to open the available album artwork."
-            });
+            image.set_paintable(decoded.as_ref());
+            label.set_text(&detail);
         });
         glib::ControlFlow::Continue
     });
     let click = gtk::GestureClick::builder().button(2).build();
     let (copy, parent, note, commands) = (
-        target.clone(),
+        commands_player,
         window.downgrade(),
         status.downgrade(),
         service.clone(),
     );
     click.connect_released(move |_, _, _, _| {
-        let (Some(parent), Some(note), Some(target)) =
-            (parent.upgrade(), note.upgrade(), copy.borrow().clone())
-        else {
+        let (Some(parent), Some(note), Some(target)) = (
+            parent.upgrade(),
+            note.upgrade(),
+            album_target(&copy.snapshot()),
+        ) else {
             return;
         };
         let commands = commands.clone();
@@ -992,7 +1047,8 @@ pub(crate) fn album_panel(
     cover.add_controller(click);
     let parent = window.downgrade();
     export.connect_clicked(move |_| {
-        let (Some(parent), Some(target)) = (parent.upgrade(), target.borrow().clone()) else {
+        let (Some(parent), Some(target)) = (parent.upgrade(), album_target(&owner.snapshot()))
+        else {
             return;
         };
         let service = service.clone();
@@ -1029,4 +1085,213 @@ pub(crate) fn album_panel(
         });
     });
     root
+}
+
+#[cfg(test)]
+mod selected_cover_regression {
+    use super::*;
+    use crate::files::{BatchThreeReply, BatchThreeRequest, ReleaseReply, ReleaseRequest};
+    use ddb_core::{BusyOrClosed, Command, Control, Event, RequestId, Snapshot, TabSnapshot};
+    use ddb_plugin_api::{Entry, EntryId, PlaylistId, Track, TrackKey, TrackRange};
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    struct Selection(Mutex<Arc<Snapshot>>);
+
+    impl Selection {
+        fn select(&self, entry: EntryId) {
+            let current = self.snapshot();
+            let mut next = (*current).clone();
+            let mut tab = next.tabs[0].clone();
+            tab.selected = vec![entry].into();
+            next.tabs = vec![tab].into();
+            next.version += 1;
+            *self.0.lock().unwrap() = Arc::new(next);
+        }
+    }
+
+    impl Control for Selection {
+        fn try_command(&self, _: Command) -> Result<RequestId, BusyOrClosed> {
+            Err(BusyOrClosed::Closed)
+        }
+        fn snapshot(&self) -> Arc<Snapshot> {
+            self.0.lock().unwrap().clone()
+        }
+        fn subscribe(&self, _: usize) -> mpsc::Receiver<Event> {
+            mpsc::channel().1
+        }
+    }
+
+    struct ResolvedFixtures {
+        preset: AtomicUsize,
+        artwork: [Arc<[u8]>; 4],
+        defer_original: AtomicBool,
+        old_started: AtomicBool,
+        old_returned: AtomicBool,
+        unblock: AtomicBool,
+    }
+
+    impl FileControl for ResolvedFixtures {
+        fn execute(&self, request: FileRequest) -> Result<FileReply, String> {
+            let FileRequest::Release(ReleaseRequest::BatchThree(
+                BatchThreeRequest::ResolveAlbumArtwork { target },
+            )) = request
+            else {
+                return Err("Expected an exact album artwork request.".into());
+            };
+            assert_eq!(
+                target.key.uri,
+                format!("/test/song-{}.flac", target.entry.0)
+            );
+            let choice = if target.entry == EntryId(1) {
+                self.preset.load(Ordering::Acquire)
+            } else {
+                3
+            };
+            if target.entry == EntryId(1) && self.defer_original.swap(false, Ordering::AcqRel) {
+                self.old_started.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !self.unblock.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                self.old_returned.store(true, Ordering::Release);
+            }
+            Ok(FileReply::Release(ReleaseReply::BatchThree(
+                BatchThreeReply::AlbumArtwork(Some(self.artwork[choice].clone())),
+            )))
+        }
+    }
+
+    fn png(color: u32) -> Arc<[u8]> {
+        let pixbuf = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 24, 24).unwrap();
+        pixbuf.fill(color);
+        pixbuf.save_to_bufferv("png", &[]).unwrap().into()
+    }
+
+    fn rendered_pixel(
+        window: &gtk::ApplicationWindow,
+        root: &gtk::Box,
+        picture: &gtk::Picture,
+    ) -> Option<[u8; 4]> {
+        if !root.is_mapped() || !picture.is_mapped() || picture.paintable().is_none() {
+            return None;
+        }
+        let renderer = window.renderer()?;
+        let viewport =
+            gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
+        let snapshot = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(root)).snapshot(
+            &snapshot,
+            f64::from(root.width()),
+            f64::from(root.height()),
+        );
+        let image = renderer.render_texture(snapshot.to_node()?, Some(&viewport));
+        let mut pixels = gdk::TextureDownloader::new(&image);
+        pixels.set_format(gdk::MemoryFormat::R8g8b8a8);
+        let (pixels, stride) = pixels.download_bytes();
+        let area = picture.compute_bounds(root)?;
+        let x = (area.x() + area.width() * 0.5).floor().max(0.0) as usize;
+        let y = (area.y() + area.height() * 0.5).floor().max(0.0) as usize;
+        let at = y * stride + x * 4;
+        pixels.as_ref().get(at..at + 4)?.try_into().ok()
+    }
+
+    fn drive(mut ready: impl FnMut() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        panic!("The GTK cover did not reach the expected rendered state.");
+    }
+
+    #[test]
+    fn selected_album_cover_renders_resolved_priority_without_stale_pixels() {
+        if std::env::var_os("DDB_TEST_GTK").is_none() {
+            return;
+        }
+        gtk::init().expect("run the GTK regression under Xvfb");
+        let tab = TabSnapshot {
+            id: PlaylistId(1),
+            revision: 1,
+            title: "Art test".into(),
+            entries: [EntryId(1), EntryId(2)]
+                .into_iter()
+                .map(|id| Entry {
+                    id,
+                    track: Arc::new(Track {
+                        key: TrackKey {
+                            uri: format!("/test/song-{}.flac", id.0),
+                            stream: None,
+                            range: TrackRange::default(),
+                        },
+                        sample_rate: None,
+                        tags: Default::default(),
+                        cue: None,
+                    }),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            selected: vec![EntryId(1)].into(),
+        };
+        let selection = Arc::new(Selection(Mutex::new(Arc::new(Snapshot {
+            active: Some(tab.id),
+            tabs: vec![tab].into(),
+            ..Snapshot::default()
+        }))));
+        // The integrated resolver independently verifies actual embedded,
+        // directory, and parent lookup; here distinct fixtures verify that
+        // the resolved bytes reach the mapped GTK surface in the same order.
+        let (embedded, directory, parent, other) = (0xf02020ff, 0x20e020ff, 0x2020f0ff, 0xf0d020ff);
+        let service = Arc::new(ResolvedFixtures {
+            preset: AtomicUsize::new(0),
+            artwork: [embedded, directory, parent, other].map(png),
+            defer_original: AtomicBool::new(false),
+            old_started: AtomicBool::new(false),
+            old_returned: AtomicBool::new(false),
+            unblock: AtomicBool::new(false),
+        });
+        let window = gtk::ApplicationWindow::builder()
+            .default_width(420)
+            .default_height(330)
+            .build();
+        let panel = album_panel(&window, selection.clone(), service.clone());
+        let picture = panel
+            .first_child()
+            .and_downcast::<gtk::Picture>()
+            .expect("the album picture");
+        window.set_child(Some(&panel));
+        window.present();
+        for (index, expected) in [embedded, directory, parent].into_iter().enumerate() {
+            service.preset.store(index, Ordering::Release);
+            invalidate_album_cover();
+            drive(|| rendered_pixel(&window, &panel, &picture) == Some(expected.to_be_bytes()));
+        }
+        service.preset.store(0, Ordering::Release);
+        service.defer_original.store(true, Ordering::Release);
+        invalidate_album_cover();
+        drive(|| service.old_started.load(Ordering::Acquire));
+        selection.select(EntryId(2));
+        drive(|| rendered_pixel(&window, &panel, &picture) == Some(other.to_be_bytes()));
+        service.unblock.store(true, Ordering::Release);
+        drive(|| service.old_returned.load(Ordering::Acquire));
+        let through = Instant::now() + Duration::from_millis(420);
+        drive(|| Instant::now() >= through);
+        assert_eq!(
+            rendered_pixel(&window, &panel, &picture),
+            Some(other.to_be_bytes())
+        );
+        window.close();
+    }
 }

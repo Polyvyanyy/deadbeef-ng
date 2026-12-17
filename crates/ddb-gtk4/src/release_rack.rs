@@ -635,3 +635,194 @@ async fn dialog(
     }
     dialog.destroy();
 }
+
+pub(crate) fn install_named(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+) -> gtk::Button {
+    let parent = window.downgrade();
+    let current = glib::WeakRef::<gtk::Window>::new();
+    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+    crate::chrome::action(window, "named-dsp-racks", move || {
+        if let Some(dialog) = current.upgrade() {
+            dialog.present();
+            return;
+        }
+        let Some(parent) = parent.upgrade() else {
+            return;
+        };
+        if pending.replace(true) {
+            return;
+        }
+        let (service, current, pending) = (service.clone(), current.clone(), pending.clone());
+        glib::spawn_future_local(async move {
+            named_dialog(parent.upcast(), service, current).await;
+            pending.set(false);
+        });
+    });
+    gtk::Button::builder()
+        .label("DSP Presets…")
+        .action_name("win.named-dsp-racks")
+        .build()
+}
+
+async fn named_dialog(
+    parent: gtk::Window,
+    service: Arc<dyn FileControl>,
+    active: glib::WeakRef<gtk::Window>,
+) {
+    use crate::batch_three_ui::ask as batch;
+    use crate::files::{BatchThreeReply as Reply, BatchThreeRequest as Request};
+    let mut presets = match batch(service.clone(), Request::RackPresets).await {
+        Ok(Reply::RackPresets(items)) => items,
+        Err(error) => {
+            report(&parent, "Named DSP Racks", error).await;
+            return;
+        }
+        _ => {
+            report(
+                &parent,
+                "Named DSP Racks",
+                "The current rack preset inventory was not returned.".into(),
+            )
+            .await;
+            return;
+        }
+    };
+    let dialog = Modal::new(&parent, "Named DSP Rack Presets", 470, 240);
+    let child = dialog.window();
+    active.set(Some(&child));
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog.add_button("Apply Preset", gtk::ResponseType::Apply);
+    dialog.add_button("Delete Preset…", gtk::ResponseType::Other(1));
+    dialog.add_button("Save Current Rack…", gtk::ResponseType::Other(2));
+    let area = dialog.content_area();
+    decorate(&area);
+    let names = gtk::StringList::new(&[]);
+    let inventory = gtk::DropDown::new(Some(names.clone()), None::<gtk::Expression>);
+    area.append(&selected_label("Saved PCM DSP racks"));
+    area.append(&inventory);
+    let status = selected_label("");
+    area.append(&status);
+    let apply = dialog.downgrade();
+    inventory.connect_selected_notify(move |list| {
+        if let Some(dialog) = apply.upgrade() {
+            let enabled = list.selected() != gtk::INVALID_LIST_POSITION;
+            dialog.set_response_sensitive(gtk::ResponseType::Apply, enabled);
+            dialog.set_response_sensitive(gtk::ResponseType::Other(1), enabled);
+        }
+    });
+    let mut refill = true;
+    loop {
+        if refill {
+            while names.n_items() > 0 {
+                names.remove(0);
+            }
+            for item in &presets {
+                names.append(&item.name);
+            }
+            inventory.set_selected(if presets.is_empty() {
+                gtk::INVALID_LIST_POSITION
+            } else {
+                0
+            });
+            dialog.set_response_sensitive(gtk::ResponseType::Apply, !presets.is_empty());
+            dialog.set_response_sensitive(gtk::ResponseType::Other(1), !presets.is_empty());
+            refill = false;
+        }
+        let answer = dialog.run_future().await;
+        let saved = presets
+            .get(inventory.selected() as usize)
+            .map(|preset| preset.name.clone());
+        let request = match (answer, saved) {
+            (gtk::ResponseType::Apply, Some(name)) => Request::ApplyRackPreset { name },
+            (gtk::ResponseType::Other(1), Some(name)) => {
+                if !crate::release_ui::table(
+                    &child,
+                    "Delete DSP Rack Preset?",
+                    &[],
+                    vec![vec![name.clone()]],
+                    Some(("Delete Preset", true)),
+                )
+                .await
+                {
+                    continue;
+                }
+                Request::RemoveRackPreset { name }
+            }
+            (gtk::ResponseType::Other(2), _) => {
+                let name_dialog = Modal::new(&child, "Save Current DSP Rack", 420, 140);
+                name_dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                name_dialog.add_button("Save", gtk::ResponseType::Accept);
+                let name = gtk::Entry::builder()
+                    .placeholder_text("Preset name")
+                    .max_length(120)
+                    .build();
+                name_dialog.content_area().append(&name);
+                let answer = name_dialog.run_future().await;
+                name_dialog.destroy();
+                if answer != gtk::ResponseType::Accept {
+                    continue;
+                }
+                let name = name.text().trim().to_owned();
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    status.set_text("Enter a non-empty preset name.");
+                    continue;
+                }
+                let replace = presets.iter().any(|preset| preset.name == name);
+                if replace
+                    && !crate::release_ui::table(
+                        &child,
+                        "Replace DSP Rack Preset?",
+                        &[],
+                        vec![vec![name.clone()]],
+                        Some(("Replace Preset", true)),
+                    )
+                    .await
+                {
+                    continue;
+                }
+                let rack =
+                    match crate::release_ui::request(service.clone(), ReleaseRequest::DspRackLoad)
+                        .await
+                    {
+                        Ok(ReleaseReply::DspRack(rack)) => rack,
+                        Err(error) => {
+                            status.set_text(&error);
+                            continue;
+                        }
+                        _ => {
+                            status.set_text("The active DSP rack was not returned.");
+                            continue;
+                        }
+                    };
+                Request::SaveRackPreset {
+                    preset: ddb_plugin_api::NamedPcmRackPreset { name, rack },
+                    replace,
+                }
+            }
+            _ => break,
+        };
+        match batch(service.clone(), request).await {
+            Ok(Reply::RackPresets(updated)) => {
+                presets = updated;
+                refill = true;
+                status.set_text("Preset inventory updated.");
+            }
+            Ok(Reply::RackApplied(_)) => status.set_text("Preset selected for PCM playback."),
+            Ok(Reply::Done) => match batch(service.clone(), Request::RackPresets).await {
+                Ok(Reply::RackPresets(updated)) => {
+                    presets = updated;
+                    refill = true;
+                    status.set_text("Preset inventory updated.");
+                }
+                Err(error) => status.set_text(&error),
+                _ => status.set_text("The service did not return the updated presets."),
+            },
+            Err(error) => status.set_text(&error),
+            _ => status.set_text("The DSP preset operation was not confirmed."),
+        }
+    }
+    active.set(None);
+    dialog.destroy();
+}
