@@ -37,19 +37,29 @@ pub(crate) fn incoming_policy() -> io::Result<crate::incoming::Settings> {
     }
 }
 
+#[cfg(feature = "gtk4")]
 pub(crate) fn open_playlist(
     player: &Player,
     path: &Path,
 ) -> io::Result<ddb_plugin_api::PlaylistId> {
+    open_playlist_checked(player, path, || Ok(()))
+}
+
+pub(crate) fn open_playlist_checked(
+    player: &Player,
+    path: &Path,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
+) -> io::Result<ddb_plugin_api::PlaylistId> {
+    checkpoint()?;
     let drive_roots = windows_drive_roots()?;
-    #[cfg(all(feature = "gtk4", target_os = "linux"))]
-    return player.open_playlist_with_metadata_and_drives(
-        path,
-        &drive_roots,
-        crate::metadata_reload::hydrate_playlist_metadata,
-    );
-    #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
-    player.open_playlist_with_metadata_and_drives(path, &drive_roots, |_| Ok(()))
+    player.open_playlist_with_metadata_and_drives(path, &drive_roots, |tracks| {
+        checkpoint()?;
+        #[cfg(all(feature = "gtk4", target_os = "linux"))]
+        crate::metadata_reload::hydrate_playlist_metadata(tracks)?;
+        #[cfg(not(all(feature = "gtk4", target_os = "linux")))]
+        let _ = tracks;
+        checkpoint()
+    })
 }
 
 fn windows_drive_roots() -> io::Result<std::collections::BTreeMap<char, PathBuf>> {
@@ -99,47 +109,42 @@ pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
     read_media_tracks_checked(paths, |_| Ok(()))
 }
 
-fn read_media_tracks_checked(
+pub(crate) fn read_media_tracks_checked(
     paths: Vec<PathBuf>,
     mut progress: impl FnMut(ddb_core::ImportStep<'_>) -> io::Result<()>,
 ) -> io::Result<Vec<Track>> {
-    let mut files = Vec::new();
-    let mut tracks = Vec::new();
-    for path in paths {
-        progress(ddb_core::ImportStep::Discover(&path))?;
-        #[cfg(feature = "dsd")]
-        if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
-        {
-            let area = CUE_PREFERENCES
-                .get()
-                .and_then(Option::as_ref)
-                .map(|path| Preferences::load(path))
-                .transpose()?
-                .as_ref()
-                .map(crate::preferences::sacd_area)
-                .unwrap_or_default();
-            tracks.extend(sacd(&path, area)?);
-            continue;
-        }
-        files.push(path);
+    if paths.is_empty() {
+        return Ok(Vec::new());
     }
-    if !files.is_empty() {
-        let options = cue_options()?;
-        let result = ddb_core::import_media_paths_checked(&files, &options, &playback::probe, &mut progress)?;
-        for note in result.warnings.into_iter().take(12) {
-            eprintln!("deadbeef-rs: {note}");
-        }
-        tracks.extend(crate::chapters::expand_with_cue_priority_checked(
-            result.tracks,
-            options.cue,
-            &files,
-            || progress(ddb_core::ImportStep::ExpandChapters),
-        )?);
+    let options = cue_options()?;
+    #[cfg(feature = "dsd")]
+    let area = CUE_PREFERENCES
+        .get()
+        .and_then(Option::as_ref)
+        .map(|path| Preferences::load(path))
+        .transpose()?
+        .as_ref()
+        .map(crate::preferences::sacd_area)
+        .unwrap_or_default();
+    let result = ddb_core::import_media_paths_with_container(
+        &paths, &options, &playback::probe, &mut progress,
+        |path| {
+            #[cfg(feature = "dsd")]
+            if path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            {
+                return Some(sacd(path, area));
+            }
+            let _ = path;
+            None
+        },
+    )?;
+    for note in result.warnings.into_iter().take(12) {
+        eprintln!("deadbeef-rs: {note}");
     }
-    Ok(tracks)
+    crate::chapters::expand_with_cue_priority_checked(
+        result.tracks, options.cue, &paths, || progress(ddb_core::ImportStep::ExpandChapters),
+    )
 }
 
 #[cfg(feature = "dsd")]
@@ -1235,7 +1240,33 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .preferences
                         .as_ref()
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
-                    return Ok(FileReply::PreferencesOutputStatus(prefs.output_status(p)?));
+                    let mut status = prefs.output_status(p)?;
+                    let live = p.snapshot();
+                    if let Some(active) = live.signal_path.as_deref().filter(|signal| signal.wire.is_some()) {
+                        use ddb_core::SignalBackend;
+                        use ddb_gtk4::files::AudioBackend;
+                        status.current_backend = match active.backend {
+                            SignalBackend::PipeWire => AudioBackend::PipeWire,
+                            SignalBackend::Alsa => AudioBackend::Alsa,
+                            SignalBackend::Null => AudioBackend::Null,
+                            SignalBackend::Unknown => AudioBackend::Auto,
+                        };
+                        status.current_device = active.actual_sink.clone();
+                    } else if let Some(failed) = live.signal_path_failure.as_ref()
+                        .filter(|failure| {
+                            failure.attempted.epoch == live.playhead.epoch
+                                || (live.playhead.status == ddb_core::PlaybackStatus::Stopped
+                                    && failure.attempted.epoch.wrapping_add(1) == live.playhead.epoch)
+                        })
+                    {
+                        return Err(io::Error::other(format!("No active audio output: {}", failed.reason)));
+                    } else {
+                        // An unopened preference is a selection, not a
+                        // verified active backend. Keep available Apply offers.
+                        status.current_backend = ddb_gtk4::files::AudioBackend::Auto;
+                        status.current_device = None;
+                    }
+                    return Ok(FileReply::PreferencesOutputStatus(status));
                 }
                 FileRequest::ApplySavedOutput { ticket } => {
                     let prefs = self

@@ -1,8 +1,12 @@
 use ddb_core::{config::Preferences, Control};
 use ddb_desktop::hotkeys::{Action, Shortcut};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::{
+    sync::{atomic::AtomicBool, Arc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
-pub fn start(prefs: &Preferences, player: Arc<dyn Control>, stop: Arc<AtomicBool>) {
+pub fn start(prefs: &Preferences, player: Arc<dyn Control>, stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
     let bindings: Vec<_> = prefs
         .components
         .get("desktop")
@@ -44,13 +48,36 @@ pub fn start(prefs: &Preferences, player: Arc<dyn Control>, stop: Arc<AtomicBool
         })
         .collect();
     if bindings.is_empty() {
-        return;
+        return None;
     }
-    let _ = std::thread::Builder::new()
+    match thread::Builder::new()
         .name("desktop-shortcuts".into())
         .spawn(move || {
             if let Err(error) = ddb_desktop::hotkeys::run(&bindings, player, stop) {
                 eprintln!("deadbeef-rs: global shortcuts unavailable: {error}");
             }
-        });
+        })
+    {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            eprintln!("deadbeef-rs: could not start global shortcuts: {error}");
+            None
+        }
+    }
+}
+
+pub fn join(worker: JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if worker.is_finished() {
+        if worker.join().is_err() {
+            eprintln!("deadbeef-rs: global shortcuts worker stopped unexpectedly");
+        }
+    } else {
+        // Wayland is cancellable including portal startup and cleanup. A
+        // dead X server may instead be stuck in its synchronous socket setup.
+        eprintln!("deadbeef-rs: global shortcuts did not acknowledge shutdown");
+    }
 }

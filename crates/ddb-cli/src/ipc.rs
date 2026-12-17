@@ -12,6 +12,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     os::unix::{
+        ffi::OsStrExt,
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
@@ -22,6 +23,9 @@ use std::{
 const VERSION: u8 = 1;
 const LIMIT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_millis(600);
+// A bulk media import can take tens of seconds. Only its reply gets a
+// larger budget; authentication and input framing retain the short timeout.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Serialize, Deserialize)]
 struct Envelope<T> {
@@ -75,13 +79,26 @@ impl Address {
             return Err(invalid("runtime directory must be absolute"));
         }
         ensure_private_directory(runtime)?;
-        let directory = runtime.join(name);
+        let preferred = runtime.join(name);
+        let fallback = !socket_path_fits(&preferred.join("control.sock"));
+        let directory = if fallback {
+            let mut key = DefaultHasher::new();
+            (runtime, name).hash(&mut key);
+            Path::new("/tmp").join(format!(
+                "ddb-rs-{}-{:016x}", geteuid().as_raw(), key.finish()
+            ))
+        } else {
+            preferred
+        };
         match DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
         ensure_private_directory(&directory)?;
+        if fallback && fs::symlink_metadata(&directory)?.mode() & 0o777 != 0o700 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe IPC fallback directory mode"));
+        }
         Ok(Self {
             socket: directory.join("control.sock"),
             lock: directory.join("instance.lock"),
@@ -95,10 +112,10 @@ impl Address {
     pub fn send(&self, request: Request) -> io::Result<Reply> {
         let mut stream = UnixStream::connect(&self.socket)?;
         prepare(&stream)?;
-        let timeout = if matches!(&request, Request::SelectOutput { .. }) {
-            Duration::from_secs(15)
-        } else {
-            TIMEOUT
+        let timeout = match request {
+            Request::SelectOutput { .. } => Duration::from_secs(15),
+            Request::Open { .. } | Request::QueuePlaylist { .. } => IMPORT_TIMEOUT,
+            _ => TIMEOUT,
         };
         write_frame(&mut stream, request)?;
         read_frame_timeout(&mut stream, timeout)
@@ -160,6 +177,14 @@ impl Address {
         server.listener.set_nonblocking(true)?;
         Ok(server)
     }
+}
+
+fn socket_path_fits(path: &Path) -> bool {
+    // sockaddr_un::sun_path also needs its terminating NUL. Byte length,
+    // not Unicode character count, is the kernel's relevant bound.
+    const SIZE: usize = std::mem::size_of::<nix::libc::sockaddr_un>()
+        - std::mem::offset_of!(nix::libc::sockaddr_un, sun_path);
+    path.as_os_str().as_bytes().len() < SIZE
 }
 
 fn ensure_private_directory(path: &Path) -> io::Result<()> {
@@ -301,6 +326,38 @@ mod tests {
             assert_eq!(read_frame::<Request>(&mut server)?, request);
         }
         Ok(())
+    }
+
+    #[test]
+    fn long_runtime_uses_private_short_socket_and_refuses_symlink_fallback() -> io::Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("ddb-long-ipc-{}-{nonce}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let runtime = root.join("д".repeat(70));
+        DirBuilder::new().mode(0o700).create(&runtime)?;
+        let server_address = Address::under(&runtime)?;
+        let client_address = Address::under(&runtime)?;
+        assert_eq!(server_address.path(), client_address.path());
+        assert!(socket_path_fits(server_address.path()));
+        let directory = server_address.path().parent().unwrap().to_owned();
+        assert_eq!(fs::symlink_metadata(&directory)?.mode() & 0o777, 0o700);
+        let server = server_address.listen()?;
+        let recv = std::thread::spawn(move || -> io::Result<()> {
+            loop {
+                if let Some(mut client) = server.accept()? {
+                    assert_eq!(client.request()?, Request::Status);
+                    return client.reply(Reply::Text("short".into()));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(client_address.send(Request::Status)?, Reply::Text("short".into()));
+        recv.join().unwrap()?;
+        fs::remove_dir_all(&directory)?;
+        std::os::unix::fs::symlink(&root, &directory)?;
+        assert!(matches!(Address::under(&runtime), Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        fs::remove_file(directory)?;
+        fs::remove_dir_all(root)
     }
 
     #[test]

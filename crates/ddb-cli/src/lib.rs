@@ -10,10 +10,10 @@ use std::{fmt, path::PathBuf};
 
 pub const HELP: &str =
     "Usage: deadbeef-rs [--headless|--daemon] [--portable[=DIR]] [--output pipewire|alsa|null] [--device ID] [FILE|URI ...]
-       deadbeef-rs [--status|--play|--pause|--play-pause|--stop|--next|--prev|--quit]
+       deadbeef-rs [--status|--play|--pause|--play-pause|--toggle-pause|--stop|--next|--prev|--quit]
        deadbeef-rs --queue|--enqueue [--playlist N|NAME] [--] FILE|URI ...
        deadbeef-rs --select-playlist N|NAME | --active-playlist | --remove-from-queue N
-       deadbeef-rs --start-stop | --resume-if-paused | --hide | --toggle-window
+       deadbeef-rs --start-stop | --resume-if-paused | --raise | --hide | --toggle-window
        deadbeef-rs --shuffle off|tracks|albums|folders|random|all-playlists
        deadbeef-rs --repeat off|track|album|playlist
        deadbeef-rs --volume [PERCENT|+PERCENT|-PERCENT|DECIBELSdB]
@@ -195,11 +195,9 @@ fn volume(s: &str) -> Result<Volume, ParseError> {
 /// Resolve local paths in the caller's directory, not in the server's.
 pub fn qualify_inputs(cwd: &std::path::Path, inputs: &mut [String]) -> Result<(), ParseError> {
     for item in inputs {
-        if item.starts_with("file:")
-            || item.starts_with("http:")
-            || item.starts_with("https:")
-            || item.starts_with("zip:")
-        {
+        if item.split_once(':').is_some_and(|(scheme, _)| {
+            ["file", "http", "https", "zip"].iter().any(|known| scheme.eq_ignore_ascii_case(known))
+        }) {
             continue;
         }
         let path = PathBuf::from(&*item);
@@ -337,6 +335,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Parse
                     })?;
                 device = Some(id);
                 continue;
+            }
+            "--device" | "--remote-bind" | "--remote-token-file" => {
+                return Err(ParseError(format!("specify {arg} once")))
             }
             "--status" => Request::Status,
             "--play" => Request::Play,
@@ -508,6 +509,18 @@ mod tests {
 
     fn p(values: &[&str]) -> Result<Invocation, ParseError> {
         parse(values.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn documented_aliases_and_duplicate_startup_flags_are_explicit() {
+        assert!(HELP.contains("--raise") && HELP.contains("--toggle-pause"));
+        for (flag, value) in [
+            ("--device", "hw:2"),
+            ("--remote-bind", "127.0.0.1:9999"),
+            ("--remote-token-file", "/tmp/token"),
+        ] {
+            assert_eq!(p(&[flag, value, flag, value]).unwrap_err().0, format!("specify {flag} once"));
+        }
     }
 
     #[test]

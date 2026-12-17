@@ -351,10 +351,19 @@ fn control(ws: &mut WebSocket<TimedIo>, player: &Player, secret: &[u8; 32]) {
             }
             Ok(Message::Text(text)) => {
                 let now = Instant::now();
-                if last
-                    .is_some_and(|at: Instant| now.duration_since(at) < Duration::from_millis(200))
-                {
-                    break;
+                const MIN_INTERVAL: Duration = Duration::from_millis(200);
+                if let Some(remaining) = last.and_then(|at: Instant| MIN_INTERVAL.checked_sub(now.duration_since(at))).filter(|left| !left.is_zero()) {
+                    let response = serde_json::json!({
+                        "error": "Command rate limit exceeded; wait before trying again.",
+                        "code": "rate_limit",
+                        "retry_after_ms": remaining.as_millis().max(1),
+                    });
+                    if ws.send(Message::Text(response.to_string())).is_err() {
+                        break;
+                    }
+                    // A throttled line neither executes nor resets the rate
+                    // timer, auth deadline, or fixed maximum session lifetime.
+                    continue;
                 }
                 last = Some(now);
                 if ws
@@ -597,6 +606,45 @@ fn run_command(player: &Player, text: &str) -> io::Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authenticated_burst_gets_json_and_can_continue_on_the_same_socket() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let (stream, _) = listener.accept()?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let io = TimedIo {
+                stream,
+                stop: Arc::new(AtomicBool::new(false)),
+                deadline: Instant::now() + Duration::from_secs(3),
+                remaining: 4096,
+            };
+            let mut peer = WebSocket::from_raw_socket(io, Role::Server, None);
+            control(&mut peer, &Player::new(), &[0x45; 32]);
+            Ok(())
+        });
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let mut peer = WebSocket::from_raw_socket(stream, Role::Client, None);
+        let recv = |peer: &mut WebSocket<TcpStream>| -> io::Result<serde_json::Value> {
+            let line = peer.read().map_err(io::Error::other)?.into_text().map_err(io::Error::other)?;
+            serde_json::from_str(&line).map_err(io::Error::other)
+        };
+        peer.send(Message::Text(format!("auth {}", "45".repeat(32)))).map_err(io::Error::other)?;
+        assert_eq!(recv(&mut peer)?["authenticated"], true);
+        peer.send(Message::Text("status".into())).map_err(io::Error::other)?;
+        peer.send(Message::Text("status".into())).map_err(io::Error::other)?;
+        assert_eq!(recv(&mut peer)?["state"], "Stopped");
+        assert_eq!(recv(&mut peer)?["code"], "rate_limit");
+        thread::sleep(Duration::from_millis(210));
+        peer.send(Message::Text("status".into())).map_err(io::Error::other)?;
+        assert_eq!(recv(&mut peer)?["state"], "Stopped");
+        let _ = peer.close(None);
+        worker.join().unwrap()?;
+        Ok(())
+    }
 
     #[test]
     fn protocol_key_matches_the_rfc_and_token_is_required() {

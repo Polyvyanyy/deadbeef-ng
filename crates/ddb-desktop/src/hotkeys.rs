@@ -141,9 +141,18 @@ pub fn run(bindings: &[Shortcut], player: Arc<dyn Control>, stop: Arc<AtomicBool
         env::var_os("WAYLAND_DISPLAY").is_some(),
         env::var_os("DISPLAY").is_some(),
     ) {
-        Session::Wayland => {
-            futures_lite::future::block_on(portal(bindings, player.as_ref(), stop.as_ref()))
-        }
+        Session::Wayland => futures_lite::future::block_on(futures_lite::future::race(
+            portal(bindings, player.as_ref(), stop.as_ref()),
+            async {
+                // Cancel startup, subscriptions and cleanup as well as Bind.
+                // Give the normal worker a short chance to close its session.
+                while !stop.load(Ordering::Acquire) {
+                    async_io::Timer::after(Duration::from_millis(50)).await;
+                }
+                async_io::Timer::after(Duration::from_millis(200)).await;
+                Ok(())
+            },
+        )),
         Session::X11 => x11(bindings, player.as_ref(), stop.as_ref()),
         Session::None => Ok(()),
     }

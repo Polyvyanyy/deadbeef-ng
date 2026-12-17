@@ -78,7 +78,7 @@ mod trash_backend;
 mod visualization;
 
 use ddb_cli::{
-    ipc::{Reply, Server},
+    ipc::{Connection, Reply, Server},
     Invocation, Output, PlaylistSelector, RepeatSetting, Request, ShuffleSetting, Volume,
 };
 use ddb_core::{
@@ -86,12 +86,13 @@ use ddb_core::{
     Command, Control, PlaybackStatus, Player, SeekTarget,
 };
 use std::{
-    env, io,
+    env,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread,
     time::Duration,
@@ -413,9 +414,11 @@ fn run(
         notifications.clone(),
     );
     #[cfg(feature = "hotkeys")]
-    if !headless {
-        shortcuts::start(&prefs, player.clone(), stop.clone());
-    }
+    let hotkeys = if headless {
+        None
+    } else {
+        shortcuts::start(&prefs, player.clone(), stop.clone())
+    };
     #[cfg(feature = "gtk4")]
     let (visual, visual_feed, visual_worker) = if headless {
         (None, None, None)
@@ -470,6 +473,9 @@ fn run(
         });
     #[cfg(not(feature = "gtk4"))]
     let local_output: Option<Box<LocalOutputSelector>> = None;
+    let (import_sender, import_worker) = start_local_imports(
+        player.clone(), stop.clone(), raise.clone(),
+    )?;
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
     let ipc_player = player.clone();
@@ -484,6 +490,7 @@ fn run(
                 &raise_ipc,
                 ipc_window_commands.as_deref(),
                 local_output.as_deref(),
+                &import_sender,
             )
         })?;
 
@@ -609,6 +616,11 @@ fn run(
 
     stop.store(true, Ordering::Release);
     let _ = ipc.join();
+    join_local_imports(import_worker);
+    #[cfg(feature = "hotkeys")]
+    if let Some(hotkeys) = hotkeys {
+        shortcuts::join(hotkeys);
+    }
     let _ = playback.audio.join();
     if let Some(statistics) = statistics {
         if let Err(error) = statistics.finish() {
@@ -679,6 +691,99 @@ fn run(
 
 type LocalOutputSelector = dyn Fn(&Player, Option<Output>, &str) -> io::Result<()> + Send + Sync;
 
+struct ImportWork {
+    client: Connection,
+    action: ImportAction,
+}
+
+enum ImportAction {
+    Open {
+        items: Vec<String>,
+        enqueue: bool,
+        active: Option<(ddb_plugin_api::PlaylistId, u64)>,
+    },
+    Queue {
+        tab: ddb_plugin_api::PlaylistId,
+        revision: u64,
+        items: Vec<String>,
+    },
+}
+
+fn active_revision(state: &ddb_core::Snapshot) -> Option<(ddb_plugin_api::PlaylistId, u64)> {
+    state.tabs.iter().find(|tab| Some(tab.id) == state.active).map(|tab| (tab.id, tab.revision))
+}
+
+fn import_checkpoint(stop: &AtomicBool) -> io::Result<()> {
+    if stop.load(Ordering::Acquire) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "Player is shutting down; import cancelled."))
+    } else {
+        Ok(())
+    }
+}
+
+fn start_local_imports(
+    player: Arc<Player>, stop: Arc<AtomicBool>, raise: Arc<AtomicBool>,
+) -> io::Result<(mpsc::SyncSender<ImportWork>, thread::JoinHandle<()>)> {
+    let (sender, work) = mpsc::sync_channel::<ImportWork>(2);
+    let worker = thread::Builder::new().name("local-media-import".into()).spawn(move || {
+        while let Ok(ImportWork { mut client, action }) = work.recv() {
+            let result = (|| {
+                import_checkpoint(&stop)?;
+                match action {
+                    ImportAction::Open { items, enqueue, active } => {
+                        if active_revision(&player.snapshot()) != active {
+                            return Err(error("The active playlist changed before import; send the files again."));
+                        }
+                        open_with_checkpoint(&player, items, enqueue, || import_checkpoint(&stop))?;
+                        if !enqueue { raise.store(true, Ordering::Release); }
+                    }
+                    ImportAction::Queue { tab, revision, items } => {
+                        queue_import(&player, tab, revision, items, || import_checkpoint(&stop))?;
+                    }
+                }
+                Ok(String::new())
+            })();
+            let _ = client.reply(command_reply(result));
+        }
+    })?;
+    Ok((sender, worker))
+}
+
+fn join_local_imports(worker: thread::JoinHandle<()>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !worker.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if worker.is_finished() {
+        let _ = worker.join();
+    } else {
+        // A stalled filesystem call cannot be cancelled by Rust. The worker
+        // sees shutdown at the next checkpoint and must not publish new work.
+        eprintln!("deadbeef-rs: media import has not acknowledged shutdown");
+    }
+}
+
+fn command_reply(result: io::Result<String>) -> Reply {
+    match result {
+        Ok(text) => Reply::Text(text),
+        Err(error) => Reply::Error(error.to_string()),
+    }
+}
+
+fn enqueue_import(mut client: Connection, action: ImportAction, imports: &mpsc::SyncSender<ImportWork>) {
+    match imports.try_send(ImportWork { client, action }) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(work)) => {
+            client = work.client;
+            let _ = client.reply(Reply::Error("The media import queue is full; try again shortly.".into()));
+        }
+        Err(mpsc::TrySendError::Disconnected(work)) => {
+            client = work.client;
+            let _ = client.reply(Reply::Error("The media import service has stopped.".into()));
+        }
+    }
+}
+
 fn serve(
     server: Server,
     player: &Player,
@@ -686,19 +791,30 @@ fn serve(
     raise: &AtomicBool,
     window_commands: Option<&AtomicU8>,
     local_output: Option<&LocalOutputSelector>,
+    imports: &mpsc::SyncSender<ImportWork>,
 ) {
     while !stop.load(Ordering::Acquire) {
         match server.accept() {
-            Ok(Some(mut client)) => {
-                let reply = match client
-                    .request()
-                    .and_then(|req| handle(player, req, stop, raise, window_commands, local_output))
-                {
-                    Ok(text) => Reply::Text(text),
-                    Err(err) => Reply::Error(err.to_string()),
-                };
-                let _ = client.reply(reply);
-            }
+            Ok(Some(mut client)) => match client.request() {
+                Ok(Request::Open { items, enqueue }) => {
+                    let active = active_revision(&player.snapshot());
+                    enqueue_import(client, ImportAction::Open { items, enqueue, active }, imports);
+                }
+                Ok(Request::QueuePlaylist { playlist, items }) => {
+                    let state = player.snapshot();
+                    match selected_playlist(&state, &playlist) {
+                        Ok(tab) => enqueue_import(client, ImportAction::Queue {
+                            tab: tab.id, revision: tab.revision, items,
+                        }, imports),
+                        Err(error) => { let _ = client.reply(Reply::Error(error.to_string())); }
+                    }
+                }
+                Ok(request) => {
+                    let reply = command_reply(handle(player, request, stop, raise, window_commands, local_output));
+                    let _ = client.reply(reply);
+                }
+                Err(error) => { let _ = client.reply(Reply::Error(error.to_string())); }
+            },
             Ok(None) | Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -785,15 +901,8 @@ fn handle(
                 format!("{}\t{}", index + 1, tab.title)
             }));
         }
-        Request::QueuePlaylist { playlist, items } => {
-            let tab = selected_playlist(&state, &playlist)?;
-            let tracks = read_input_tracks(items)?;
-            let entries = player.append_reviewed_tracks(tab.id, tab.revision, tracks)?;
-            let ids: Vec<_> = entries.into_iter().map(|entry| entry.id).collect();
-            if !ids.is_empty() {
-                player.enqueue(&ids)?;
-            }
-            return Ok(String::new());
+        Request::QueuePlaylist { .. } | Request::Open { .. } => {
+            return Err(error("Media imports must use the background import service."));
         }
         Request::SetShuffle(setting) => {
             use ddb_core::ShuffleMode;
@@ -817,13 +926,6 @@ fn handle(
         }
         Request::Raise => {
             raise.store(true, Ordering::Release);
-            return Ok(String::new());
-        }
-        Request::Open { items, enqueue } => {
-            open(player, items, enqueue)?;
-            if !enqueue {
-                raise.store(true, Ordering::Release);
-            }
             return Ok(String::new());
         }
         Request::Seek { seconds, relative } => {
@@ -920,57 +1022,148 @@ fn selected_playlist<'a>(
     }
 }
 
+fn is_file_uri(uri: &str) -> bool {
+    uri.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+fn local_input(uri: &str) -> io::Result<PathBuf> {
+    let path = if is_file_uri(uri) { ddb_vfs::local_path(uri)? } else { PathBuf::from(uri) };
+    if !path.is_absolute() { return Err(error("expected an absolute media path")); }
+    Ok(path)
+}
+
+fn playlist_format(path: &Path) -> Option<ddb_playlist::Format> {
+    ddb_playlist::Format::from_name(path.to_str()?).ok()
+}
+
+#[cfg(feature = "gtk4")]
 fn playlist(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["json", "m3u", "m3u8", "pls", "xspf", "dbpl"]
-                .iter()
-                .any(|name| ext.eq_ignore_ascii_case(name))
-        })
+    playlist_format(path).is_some()
 }
 
 fn open(player: &Player, paths: Vec<String>, enqueue: bool) -> io::Result<()> {
-    if paths.is_empty() {
-        return Err(error("no input files"));
-    }
-    if !enqueue && paths.len() == 1 && playlist(Path::new(&paths[0])) {
-        let autoplay = files::incoming_policy()?
-            .autoplay_playlist_on_open
-            .unwrap_or(true);
-        let tab = files::open_playlist(player, Path::new(&paths[0]))?;
-        if autoplay {
-            player.play_first_entry_of_playlist(tab)?;
-        }
-        return Ok(());
-    }
+    open_with_checkpoint(player, paths, enqueue, || Ok(()))
+}
+
+fn open_with_checkpoint(
+    player: &Player, paths: Vec<String>, enqueue: bool, mut checkpoint: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    use ddb_core::{IncomingPlaylistMode, IncomingPlaylistTarget};
+
+    checkpoint()?;
+    let [first, ..] = paths.as_slice() else { return Err(error("no input files")); };
     let policy = files::incoming_policy()?;
+    if !enqueue && paths.len() == 1 {
+        let autoplay = policy.autoplay_playlist_on_open.unwrap_or(true);
+        if network::is_radio_uri(first) {
+            if let Ok(format) = ddb_playlist::Format::from_name(first) {
+                let plan = player.plan_incoming_playlist(
+                    IncomingPlaylistTarget::New,
+                    if autoplay { IncomingPlaylistMode::ReplaceAndPlay } else { IncomingPlaylistMode::Append },
+                )?.with_derived_name();
+                let tracks = read_http_playlist(first, format, &mut checkpoint)?;
+                checkpoint()?;
+                plan.commit(tracks)?;
+                return Ok(());
+            }
+        } else if !first.starts_with("zip:") {
+            let path = local_input(first)?;
+            if playlist_format(&path).is_some() {
+                let tab = files::open_playlist_checked(player, &path, &mut checkpoint)?;
+                checkpoint()?;
+                if autoplay { player.play_first_entry_of_playlist(tab)?; }
+                return Ok(());
+            }
+        }
+    }
     let mode = policy.mode(enqueue);
-    let plan = player
-        .plan_incoming_playlist(policy.target, mode)?
-        .with_derived_name();
-    plan.commit(read_input_tracks(paths)?)?;
+    let plan = player.plan_incoming_playlist(policy.target, mode)?.with_derived_name();
+    let tracks = read_input_tracks(paths, &mut checkpoint)?;
+    checkpoint()?;
+    plan.commit(tracks)?;
     Ok(())
 }
 
-fn read_input_tracks(paths: Vec<String>) -> io::Result<Vec<ddb_plugin_api::Track>> {
+fn queue_import(
+    player: &Player, tab: ddb_plugin_api::PlaylistId, revision: u64, items: Vec<String>,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let tracks = read_input_tracks(items, &mut checkpoint)?;
+    checkpoint()?;
+    let entries = player.append_reviewed_tracks(tab, revision, tracks)?;
+    let ids: Vec<_> = entries.into_iter().map(|entry| entry.id).collect();
+    if !ids.is_empty() { player.enqueue(&ids)?; }
+    Ok(())
+}
+
+fn read_http_playlist(
+    uri: &str, format: ddb_playlist::Format, checkpoint: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<ddb_plugin_api::Track>> {
+    use ddb_plugin_api::PlaylistFormat;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_TRACKS: usize = 50_000;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let (mut media, origin) = network::open_http_playlist(uri)?;
+    if media.byte_len().is_some_and(|length| length > MAX_BYTES as u64) {
+        return Err(error("Network playlist exceeds the download size limit."));
+    }
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        checkpoint()?;
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Network playlist download timed out."));
+        }
+        let got = match media.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if got == 0 { break; }
+        if bytes.len() + got > MAX_BYTES {
+            return Err(error("Network playlist exceeds the download size limit."));
+        }
+        bytes.extend_from_slice(&buffer[..got]);
+    }
+    if matches!(format, ddb_playlist::Format::M3u8)
+        && bytes.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"#EXT-X-"))
+    {
+        // HLS is one stream, not a list of independent media segments.
+        return Ok(vec![ddb_playlist::uri_track(uri)]);
+    }
+    let tracks = format.import(&bytes, &origin)?;
+    if tracks.len() > MAX_TRACKS { return Err(error("Network playlist exceeds the track limit.")); }
+    if tracks.iter().any(|track| {
+        ddb_vfs::Vfs::validate_http_uri(&track.key.uri).is_err()
+            || track.cue.as_ref().is_some_and(|cue| ddb_vfs::Vfs::validate_http_uri(&cue.sheet_uri).is_err())
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Network playlists may only reference HTTP(S) media.",
+        ));
+    }
+    Ok(tracks)
+}
+
+fn read_input_tracks(
+    paths: Vec<String>, checkpoint: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<ddb_plugin_api::Track>> {
+    if paths.is_empty() { return Err(error("no input files")); }
     let mut local = Vec::new();
-    let mut remote = Vec::new();
+    let mut tracks = Vec::new();
     for uri in paths {
-        if uri.starts_with("file:") {
-            local.push(ddb_vfs::local_path(&uri)?);
-        } else if uri.starts_with("http:") || uri.starts_with("https:") || uri.starts_with("zip:") {
-            remote.push(ddb_playlist::uri_track(uri));
-        } else {
-            let path = PathBuf::from(&uri);
-            if !path.is_absolute() {
-                return Err(error("expected an absolute media path"));
+        checkpoint()?;
+        if network::is_radio_uri(&uri) || uri.starts_with("zip:") {
+            tracks.extend(files::read_media_tracks_checked(std::mem::take(&mut local), |_| checkpoint())?);
+            if let Some(format) = network::is_radio_uri(&uri).then(|| ddb_playlist::Format::from_name(&uri).ok()).flatten() {
+                tracks.extend(read_http_playlist(&uri, format, checkpoint)?);
+            } else {
+                tracks.push(ddb_playlist::uri_track(uri));
             }
-            local.push(path);
+        } else {
+            local.push(local_input(&uri)?);
         }
     }
-    let mut tracks = files::read_media_tracks(local)?;
-    tracks.extend(remote);
+    tracks.extend(files::read_media_tracks_checked(local, |_| checkpoint())?);
     Ok(tracks)
 }
 
@@ -1205,4 +1398,58 @@ fn start_desktop(
                 previous = next;
             }
         })
+}
+
+#[cfg(test)]
+mod incoming_uri_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn file_playlist_uri_is_decoded_before_format_detection() -> io::Result<()> {
+        let path = local_input("file:///tmp/music%20%C3%A9.m3u8")?;
+        assert_eq!(path, Path::new("/tmp/music é.m3u8"));
+        assert_eq!(playlist_format(&path), Some(ddb_playlist::Format::M3u8));
+        Ok(())
+    }
+
+    #[test]
+    fn network_playlist_uses_redirect_origin_and_never_accepts_local_references() -> io::Result<()> {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let origin = format!("http://{}", server.local_addr()?);
+        let worker = thread::spawn(move || -> io::Result<()> {
+            for (expected, body) in [
+                ("/entry.m3u", None),
+                ("/library/list.m3u", Some("#EXTM3U\nsong.flac\n")),
+                ("/private.m3u", Some("#EXTM3U\nfile:///tmp/private.flac\n")),
+            ] {
+                let (mut socket, _) = server.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = BufReader::new(&socket);
+                let mut line = String::new();
+                request.read_line(&mut line)?;
+                assert!(line.starts_with(&format!("GET {expected} ")), "{line}");
+                while {
+                    line.clear();
+                    request.read_line(&mut line)? != 0 && !line.trim().is_empty()
+                } {}
+                if let Some(body) = body {
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+                } else {
+                    socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /library/list.m3u\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                }
+            }
+            Ok(())
+        });
+        let tracks = read_http_playlist(&format!("{origin}/entry.m3u"), ddb_playlist::Format::M3u, &mut || Ok(()))?;
+        assert_eq!(tracks[0].key.uri, format!("{origin}/library/song.flac"));
+        assert!(matches!(read_http_playlist(
+            &format!("{origin}/private.m3u"), ddb_playlist::Format::M3u, &mut || Ok(()),
+        ), Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        worker.join().unwrap()?;
+        Ok(())
+    }
 }
