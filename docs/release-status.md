@@ -44,6 +44,38 @@ checks remain due in Batch 3.
 - **GTK statistics:** Track Properties shows measured values when available;
   persistent Play Count is a Batch 2 feature, not inferred from history.
 
+## Batch 2: integrated, not full parity
+
+Code through `e8eff37` passed the Fedora 45 locked, offline workspace
+build and the workspace test gate: **970 passed, 0 failed, 36 ignored,
+1 filtered** (`live_pipewire`). The built command still reported
+`deadbeef-rs 0.1.1`; the release version bump belongs to Batch 3.
+
+Batch 2 adds portable profiles and scoped CLI IPC, persisted track
+statistics, automatic library queries, output recovery policies,
+opt-in desktop services, and GTK4 file/queue/preferences workflows.
+The green software gate does not verify the following:
+
+- Live PipeWire/ALSA fallback and hotplug on physical devices. Explicit
+  profile activation is stopped-only; a running instance does not accept
+  a new named CLI device selection. Exact PCM and raw DSD never auto-fallback.
+- Wayland/X11 portal and shortcut behavior, actual scrobbling providers or
+  tray hosts. Late tray-host registration at initial startup is not covered,
+  and the stored close-to-tray option is not yet a working close action.
+- Several UX edges: empty-space actions are currently limited to an empty
+  playlist, some contextual actions open a chooser, inline artwork uses
+  embedded art while save/open use the configurable order, and the full
+  sort/recent UI and restart persistence of expanded library branches
+  are not established.
+- VFS deadlines bound open/stat/canonicalization/directory listing and
+  HTTP connection/explicit metadata sampling, not every subsequent read.
+  A Linux kernel-blocked filesystem call can retain one of the bounded
+  worker slots. Windows UNC/device paths are not mounted by the Linux app.
+- Native Matroska AAC/Vorbis seek replays from the beginning; irregular
+  editions and the Ogg chained chapter verifier still have limitations.
+  Batch 1's A–B, gapless crossfade, long seek, and WavPack VFS acceptance
+  items remain open for the requirements below.
+
 ### Batch 3 additional acceptance criteria
 
 These supplement Batch 3 features #61–90. They do not replace existing
