@@ -47,6 +47,23 @@ pub(crate) async fn import(
     }
 }
 
+pub(crate) async fn import_with_progress(
+    window: &gtk::Window,
+    service: Arc<dyn FileControl>,
+    target: MediaImportTarget,
+    paths: Vec<PathBuf>,
+    disposition: BrowserImportDisposition,
+) -> Result<Option<(usize, Option<String>)>, String> {
+    match release_ui::run_job(window, "Adding media", service, move |job| {
+        ReleaseRequest::BatchThree(BatchThreeRequest::ImportMedia { target, paths, disposition, job })
+    }).await? {
+        ReleaseReply::BatchThree(BatchThreeReply::MediaImported { entries, post_action_error, .. }) =>
+            Ok(Some((entries.len(), post_action_error))),
+        ReleaseReply::BatchThree(BatchThreeReply::ImportCancelled) => Ok(None),
+        _ => Err("The file service did not confirm the imported tracks.".into()),
+    }
+}
+
 pub(crate) fn file_drop(
     widget: &impl IsA<gtk::Widget>,
     accept: impl Fn(Vec<PathBuf>) -> bool + 'static,
@@ -72,14 +89,22 @@ pub(crate) fn start_import(
     disposition: BrowserImportDisposition,
     notice: &gtk::Label,
 ) {
+    let parent = notice.root().and_downcast::<gtk::Window>().map(|window| window.downgrade());
     let notice = notice.downgrade();
     glib::spawn_future_local(async move {
-        let outcome = import(service, target, paths, disposition).await;
+        let outcome = if let Some(window) = parent.and_then(|weak| weak.upgrade()) {
+            import_with_progress(&window, service, MediaImportTarget::Reviewed(target), paths, disposition).await
+        } else {
+            import(service, target, paths, disposition).await.map(|count| Some((count, None)))
+        };
         let Some(notice) = notice.upgrade() else {
             return;
         };
         match outcome {
-            Ok(_) => notice.set_text(""),
+            Ok(Some((count, Some(error)))) => notice.set_text(&format!("Added {count} tracks. {error}")),
+            Ok(Some((0, None))) => notice.set_text("No tracks were added."),
+            Ok(Some((_, None))) => notice.set_text(""),
+            Ok(None) => notice.set_text("Import cancelled; no tracks were added."),
             Err(error) => notice.set_text(&error),
         }
     });

@@ -62,15 +62,16 @@ fn progress(parent: &gtk::Window, title: &str) -> (Modal, FileJob, glib::SourceI
                     meter.set_fraction(
                         ((update.completed as f64 + item) / update.total as f64).min(1.0),
                     );
+                    meter.set_text(Some(&format!(
+                        "{}/{}  {}",
+                        update.completed,
+                        update.total,
+                        update.current.as_deref().unwrap_or("")
+                    )));
                 } else {
                     meter.pulse();
+                    meter.set_text(update.current.as_deref());
                 }
-                meter.set_text(Some(&format!(
-                    "{}/{}  {}",
-                    update.completed,
-                    update.total,
-                    update.current.as_deref().unwrap_or("")
-                )));
             } else if meter.fraction() == 0.0 {
                 meter.pulse();
             }
@@ -832,23 +833,9 @@ pub(crate) fn converter(
                         sanitize_filenames: active(7),
                     };
                     status.set_text("Checking output paths…");
-                    let guard = gtk::Window::builder()
-                        .transient_for(&window)
-                        .modal(true)
-                        .title("Checking output paths")
-                        .default_width(260)
-                        .deletable(false)
-                        .build();
-                    let spinner = gtk::Spinner::new();
-                    spinner.start();
-                    guard.set_child(Some(&spinner));
-                    guard.present();
-                    let reply = request(
-                        service.clone(),
-                        ReleaseRequest::Conversion(ConversionRequest::Preview(options)),
-                    )
-                    .await;
-                    guard.destroy();
+                    let reply = run_job(&window, "Checking output paths", service.clone(), |job| {
+                        ReleaseRequest::Conversion(ConversionRequest::Preview { options, job })
+                    }).await;
                     match reply {
                         Ok(ReleaseReply::ConversionPreview { ticket, outputs }) => {
                             status.set_text("");
@@ -908,6 +895,9 @@ pub(crate) fn converter(
                                 )
                                 .await;
                             }
+                        }
+                        Ok(ReleaseReply::ConversionPreviewCancelled) => {
+                            status.set_text("Preview cancelled; no output files were written.");
                         }
                         Err(error) => status.set_text(&error),
                         _ => status

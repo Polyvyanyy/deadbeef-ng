@@ -233,7 +233,10 @@ impl super::Converter {
                 codecs::remove(store, &id)?;
                 Ok(ReleaseReply::ConversionPresets(codecs::load(store)?))
             }
-            ConversionRequest::Preview(options) => {
+            ConversionRequest::Preview { options, job } => {
+                if checkpoint(&job).is_err() {
+                    return Ok(ReleaseReply::ConversionPreviewCancelled);
+                }
                 let (ticket, preset) = {
                     let mut state = self.release.lock().map_err(|_| expired())?;
                     state.next = state.next.checked_add(1).ok_or_else(expired)?;
@@ -258,7 +261,12 @@ impl super::Converter {
                 } else {
                     None
                 };
-                let prepared = Plan::preview(player, options, preset.codec, dsp)?;
+                let prepared = match Plan::preview(player, options, preset.codec, dsp, &job) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        return Ok(ReleaseReply::ConversionPreviewCancelled);
+                    }
+                    result => result?,
+                };
                 let outputs = prepared
                     .files
                     .iter()
@@ -267,6 +275,9 @@ impl super::Converter {
                 let mut state = self.release.lock().map_err(|_| expired())?;
                 if state.next != ticket {
                     return Err(expired());
+                }
+                if checkpoint(&job).is_err() {
+                    return Ok(ReleaseReply::ConversionPreviewCancelled);
                 }
                 state.pending = Some(prepared);
                 Ok(ReleaseReply::ConversionPreview { ticket, outputs })
@@ -298,7 +309,9 @@ impl Plan {
         options: CodecConversionOptions,
         codec: ConversionCodec,
         settings: Option<DspSnapshot>,
+        job: &FileJob,
     ) -> io::Result<Self> {
+        checkpoint(job)?;
         if options.rows.is_empty() || options.rows.len() > MAX_ROWS {
             return Err(io::Error::other("Select between 1 and 256 playlist rows"));
         }
@@ -318,13 +331,14 @@ impl Plan {
         let paths = tracks
             .iter()
             .map(|row| {
+                checkpoint(job)?;
                 let path = ddb_vfs::local_path(&row.track.key.uri)?;
                 if !path.is_absolute() {
                     return Err(io::Error::other(
                         "Converter needs a local absolute media path",
                     ));
                 }
-                path.canonicalize()
+                ddb_vfs::canonicalize_local_path(&path)
             })
             .collect::<io::Result<Vec<_>>>()?;
         let directories = if options.preserve_structure {
@@ -335,8 +349,16 @@ impl Plan {
         let mut sources = Vec::with_capacity(rows.len());
         let mut formats = Vec::with_capacity(rows.len());
         let mut names = Vec::with_capacity(rows.len());
-        for ((row, path), directory) in tracks.into_iter().zip(&paths).zip(directories) {
-            let meta = fs::metadata(path)?;
+        let total = paths.len();
+        for (completed, ((row, path), directory)) in tracks.into_iter().zip(&paths).zip(directories).enumerate() {
+            checkpoint(job)?;
+            job.publish(FileProgress {
+                completed,
+                total,
+                current: path.file_name().map(|name| name.to_string_lossy().into_owned()),
+                item_permille: None,
+            });
+            let meta = ddb_vfs::local_metadata(path)?;
             if !meta.is_file() {
                 return Err(io::Error::other("Converter needs a regular media file"));
             }

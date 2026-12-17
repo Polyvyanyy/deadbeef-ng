@@ -1999,7 +1999,12 @@ async fn operate(
             if paths.is_empty() {
                 return Err("Select local music files".into());
             }
-            ask(service, FileRequest::Add(paths)).await?;
+            if crate::batch_two_ui::import_with_progress(
+                window.upcast_ref(), service, MediaImportTarget::Preferred,
+                paths, BrowserImportDisposition::Add,
+            ).await?.is_none() {
+                return Ok(false);
+            }
         }
         Operation::AddFolder => {
             let dialog = gtk::FileDialog::builder()
@@ -2010,7 +2015,12 @@ async fn operate(
                 return Ok(false);
             };
             let path = file.path().ok_or("Select a local folder")?;
-            ask(service, FileRequest::Add(vec![path])).await?;
+            if crate::batch_two_ui::import_with_progress(
+                window.upcast_ref(), service, MediaImportTarget::Preferred,
+                vec![path], BrowserImportDisposition::Add,
+            ).await?.is_none() {
+                return Ok(false);
+            }
         }
         Operation::OpenPlaylist => {
             let dialog = gtk::FileDialog::builder()

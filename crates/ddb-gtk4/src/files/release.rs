@@ -41,6 +41,7 @@ pub enum ReleaseReply {
     BatchTwo(BatchTwoReply),
     BatchThree(BatchThreeReply),
     ConversionPresets(Vec<CodecPreset>),
+    ConversionPreviewCancelled,
     ConversionPreview {
         ticket: u64,
         outputs: Vec<PathBuf>,
@@ -162,7 +163,7 @@ pub enum ConversionRequest {
     Presets,
     SavePreset(CodecPresetEdit),
     RemovePreset { id: String },
-    Preview(CodecConversionOptions),
+    Preview { options: CodecConversionOptions, job: FileJob },
     Run { ticket: u64, job: FileJob },
     Discard { ticket: u64 },
 }

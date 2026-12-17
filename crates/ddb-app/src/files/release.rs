@@ -23,6 +23,7 @@ pub(super) fn is_background(request: &FileRequest) -> bool {
     matches!(
         request,
         FileRequest::Release(ReleaseRequest::Conversion(ConversionRequest::Run { .. }))
+            | FileRequest::Release(ReleaseRequest::Conversion(ConversionRequest::Preview { .. }))
             | FileRequest::Release(ReleaseRequest::ReplayGain(
                 ReplayGainRequest::Preview { .. }
             ))
