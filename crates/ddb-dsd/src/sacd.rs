@@ -512,7 +512,7 @@ impl Sacd {
                 break;
             }
             let p = self.packets.pop_front().unwrap();
-            if p.lsn - last > 1 || p.data.is_empty() {
+            if p.lsn.checked_sub(last).is_some_and(|distance| distance > 1) || p.data.is_empty() {
                 return Err(invalid("missing SACD DST continuation data"));
             }
             if self.encoded.len() + p.data.len() > MAX_DST_BYTES {

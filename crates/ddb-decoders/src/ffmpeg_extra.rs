@@ -135,7 +135,9 @@ fn plan_seek(stream: AudioStream, frame: u64) -> io::Result<Option<SeekPlan>> {
     let rate = u64::from(stream.format.rate);
     if frame < 8 * rate { return Ok(None); }
     let unavailable = || err(ErrorKind::Unsupported, "FFmpeg stream has no reliable timestamp clock for a distant seek");
-    let clock = stream.clock.ok_or_else(unavailable)?;
+    // Without a time base the accelerated position cannot be verified.
+    // Let the caller trim from the beginning by counting actual samples.
+    let Some(clock) = stream.clock else { return Ok(None); };
     let source_start = i128::from(clock.start_pts) * i128::from(clock.numer);
     let clock_den = i128::from(clock.denom);
     let origin_us = nearest(source_start * 1_000_000, clock_den);
@@ -432,7 +434,10 @@ impl Ffmpeg {
         self.buf[..n].copy_from_slice(&self.prefetched);
         self.prefetched.clear();
         while n < self.buf.len() {
-            let got = required_stdio(&mut self.proc)?.read(&mut self.buf[n..])?;
+            let got = match required_stdio(&mut self.proc)?.read(&mut self.buf[n..]) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if got == 0 {
                 self.eof = true;
                 if !self.proc.0.wait()?.success() {
@@ -541,6 +546,20 @@ mod fast_seek_tests {
     use super::*;
 
     #[test]
+    fn distant_seek_without_time_base_uses_exact_sample_trim() -> io::Result<()> {
+        let stream = AudioStream {
+            index: 0,
+            format: Format { rate: 48_000, channels: 1, channel_mask: 4, encoding: Encoding::S32 { valid_bits: 16 } },
+            source_codec: Some(SourceCodec::Wav),
+            bitrate: None,
+            clock: None,
+        };
+        assert!(plan_seek(stream, u64::from(stream.format.rate) * 8)?.is_none());
+        assert!(plan_seek(stream, u64::from(stream.format.rate) * 200 + 37)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn distant_ffmpeg_seek_keeps_the_exact_unrounded_sample_window() -> io::Result<()> {
         if !available() { return Ok(()); }
         let path = std::env::temp_dir().join(format!("ddb-ffmpeg-seek-{}.wav", std::process::id()));
@@ -565,14 +584,26 @@ mod fast_seek_tests {
         let meta = audio_streams(&path)?[0];
         let plan = plan_seek(meta, target)?.unwrap();
         assert_eq!(plan.input_seconds, "28.000000");
-        let mut sought = open_local(&path, None)?;
-        sought.seek(target)?;
-        let mut actual = [0; 257];
-        assert_eq!(sought.read(AudioMut::S32(&mut actual))?, actual.len());
-        for (i, actual) in actual.into_iter().enumerate() {
-            let frame = target as u32 + i as u32;
-            let expected = (frame.wrapping_mul(7919) as i16) ^ 0x5132;
-            assert_eq!(actual, i32::from(expected) << 16);
+        let fallback = AudioStream { clock: None, ..meta };
+        let mut sought = Ffmpeg {
+            path: path.clone(),
+            metadata: fallback,
+            proc: decode(&path, fallback, 0)?,
+            pos: 0,
+            total: None,
+            eof: false,
+            buf: Vec::new(),
+            prefetched: Vec::new(),
+        };
+        for decoder in [&mut *open_local(&path, None)?, &mut sought as &mut dyn Decoder] {
+            decoder.seek(target)?;
+            let mut actual = [0; 257];
+            assert_eq!(decoder.read(AudioMut::S32(&mut actual))?, actual.len());
+            for (i, actual) in actual.into_iter().enumerate() {
+                let frame = target as u32 + i as u32;
+                let expected = (frame.wrapping_mul(7919) as i16) ^ 0x5132;
+                assert_eq!(actual, i32::from(expected) << 16);
+            }
         }
         Ok(())
     }

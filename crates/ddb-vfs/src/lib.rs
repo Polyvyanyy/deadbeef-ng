@@ -191,6 +191,30 @@ impl Seek for Local {
 fn wv_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wv"))
 }
+// Look only for exact sibling names, never a case-insensitive directory
+// scan. Prefer the source's extension case and keep accepting the historic
+// trailing lowercase "c" spelling when present.
+fn open_wvc_sibling<T>(
+    path: &Path,
+    mut open: impl FnMut(PathBuf) -> io::Result<T>,
+) -> io::Result<T> {
+    let extensions: &[&str] = match path.extension().and_then(std::ffi::OsStr::to_str) {
+        Some("WV") => &["WVC", "WVc", "wvc"],
+        Some("Wv") => &["Wvc", "WVC", "wvc"],
+        Some("wV") => &["wVc", "WVC", "wvc"],
+        Some("wv") => &["wvc", "WVC"],
+        _ => return Err(unsupported("WavPack correction requires a .wv source")),
+    };
+    let mut missing = io::Error::from(io::ErrorKind::NotFound);
+    for extension in extensions {
+        match open(path.with_extension(extension)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing = error,
+            result => return result,
+        }
+    }
+    Err(missing)
+}
+
 fn optional_correction(opened: io::Result<Box<dyn Media>>) -> io::Result<Option<Box<dyn Media>>> {
     match opened {
         Ok(media) => Ok(Some(media)),
@@ -211,11 +235,12 @@ impl Media for Local {
             let path = if path.is_absolute() { path } else { std::env::current_dir()?.join(path) };
             let parent = path.parent().ok_or_else(|| invalid("missing WavPack parent directory"))?;
             let directory = GuardedLocalDirectory::open_absolute(parent)?;
-            let mut name = path.file_name().ok_or_else(|| invalid("missing WavPack filename"))?.to_os_string();
-            name.push("c");
-            let correction = directory.open_regular(&name)?;
-            let len = correction.metadata()?.len();
-            Ok(Box::new(Local { file: correction, path: parent.join(name), len }) as Box<dyn Media>)
+            let name = path.file_name().ok_or_else(|| invalid("missing WavPack filename"))?;
+            open_wvc_sibling(Path::new(name), |candidate| {
+                let correction = directory.open_regular(candidate.as_os_str())?;
+                let len = correction.metadata()?.len();
+                Ok(Box::new(Local { file: correction, path: parent.join(candidate), len }) as Box<dyn Media>)
+            })
         }))
     }
     fn is_seekable(&self) -> bool {
@@ -263,8 +288,13 @@ impl Media for Section {
     fn wavpack_correction(&self) -> io::Result<Option<Box<dyn Media>>> {
         if !wv_extension(Path::new(&self.entry)) { return Ok(None); }
         let path = self.archive.clone();
-        let name = format!("{}c", self.entry);
-        optional_correction(deadline::file(LOCAL_TIMEOUT, move || open_zip(&path, &name)))
+        let entry = self.entry.clone();
+        optional_correction(deadline::file(LOCAL_TIMEOUT, move || {
+            open_wvc_sibling(Path::new(&entry), |candidate| {
+                let name = candidate.to_str().ok_or_else(|| invalid("non-UTF-8 ZIP correction name"))?;
+                open_zip(&path, name)
+            })
+        }))
     }
     fn is_seekable(&self) -> bool {
         true
@@ -1027,6 +1057,56 @@ mod tests {
             open_local_or_zip(absent.to_str().unwrap()),
             Err(LocalMediaError::Open(error)) if error.kind() == io::ErrorKind::NotFound
         ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uppercase_local_wavpack_prefers_uppercase_correction() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let main = dir.path().join("TRACK.WV");
+        let upper = dir.path().join("TRACK.WVC");
+        std::fs::write(&main, b"main")?;
+        std::fs::write(&upper, b"upper correction")?;
+        std::fs::write(dir.path().join("TRACK.wvc"), b"lower correction")?;
+        let source = Vfs::default().open(main.to_str().unwrap())?;
+        let mut payload = Vec::new();
+        source.wavpack_correction()?.unwrap().read_to_end(&mut payload)?;
+        assert_eq!(payload, b"upper correction");
+        std::fs::remove_file(&upper)?;
+        payload.clear();
+        source.wavpack_correction()?.unwrap().read_to_end(&mut payload)?;
+        assert_eq!(payload, b"lower correction");
+
+        // Finding an unsafe preferred name is not a reason to follow it or
+        // disguise rejection by silently selecting a different sibling.
+        symlink(&main, upper)?;
+        assert!(source.wavpack_correction().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn uppercase_zip_wavpack_correction_stays_in_its_directory() -> io::Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let mut archive = zip::ZipWriter::new(temp.reopen()?);
+        for (entry, payload) in [
+            ("album/TRACK.WV", &b"main"[..]),
+            ("album/TRACK.WVC", &b"upper correction"[..]),
+            ("album/TRACK.wvc", &b"lower correction"[..]),
+            ("other/TRACK.WVC", &b"unrelated correction"[..]),
+            ("other2/TRACK.WV", &b"no sibling"[..]),
+        ] {
+            archive.start_file(entry, zip::write::FileOptions::default()).map_err(zip_err)?;
+            archive.write_all(payload)?;
+        }
+        archive.finish().map_err(zip_err)?;
+        let vfs = Vfs::default();
+        let source = vfs.open(&zip_uri(temp.path(), "album/TRACK.WV")?)?;
+        let mut payload = Vec::new();
+        source.wavpack_correction()?.unwrap().read_to_end(&mut payload)?;
+        assert_eq!(payload, b"upper correction");
+        assert!(vfs.open(&zip_uri(temp.path(), "other2/TRACK.WV")?)?.wavpack_correction()?.is_none());
         Ok(())
     }
 
