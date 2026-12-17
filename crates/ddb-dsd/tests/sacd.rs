@@ -163,7 +163,7 @@ fn incomplete_2054_sector_fails_before_a_partial_frame() {
 }
 
 #[test]
-fn compressed_six_channel_area_is_listed_but_not_decoded() {
+fn malformed_compressed_six_channel_area_is_listed_but_rejected() {
     let (mut logical, _, _) = synthetic_disc();
     page(&mut logical, 524)[21] = 0;
     let image = wrap_sectors(&logical, 2054, 6);
@@ -176,8 +176,8 @@ fn compressed_six_channel_area_is_listed_but_not_decoded() {
         .open(Box::new(Bytes(Cursor::new(image.clone()))), Some(65537))
         .err()
         .unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert_eq!(error.to_string(), "DST-compressed multichannel SACD track");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "SACD sector coding differs from its area");
     assert!(SacdFactory
         .open(Box::new(Bytes(Cursor::new(image))), Some(1))
         .is_ok());
@@ -320,7 +320,7 @@ fn dst_errors_do_not_advance_position_or_poison_a_valid_seek() {
 }
 
 #[test]
-fn dst_routes_arithmetic_frames_and_refuses_other_profiles() {
+fn dst_routes_arithmetic_frames_and_rejects_malformed_mapping() {
     let (mut logical, _, _) = synthetic_disc();
     let area = page(&mut logical, 520);
     area[21] = 0;
@@ -339,13 +339,14 @@ fn dst_routes_arithmetic_frames_and_refuses_other_profiles() {
     assert_eq!(d.read(AudioMut::Dsd(&mut out)).unwrap(), 37_632);
     assert_eq!(out, [0xaa; 9408]);
 
-    // A different mapping is outside the shared native decoder's subset.
+    // Changing the mapping bit without supplying the matching table data
+    // makes this frame malformed even when alternate mappings are supported.
     page(&mut logical, 540)[7] = 0xf8;
     let err = SacdFactory
         .open(Box::new(Bytes(Cursor::new(logical))), None)
         .err()
         .unwrap();
-    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
