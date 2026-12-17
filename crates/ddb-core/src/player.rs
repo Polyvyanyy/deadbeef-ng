@@ -2584,9 +2584,7 @@ impl Player {
         let id = PlaylistId(state.id()?);
         state.tabs.insert(id, Tab::new(id, title.into()));
         state.active = id;
-        if state.playing.is_none() {
-            state.order.clear();
-        }
+        state.order_dirty = true;
         state.changed();
         Ok(id)
     }
@@ -2795,9 +2793,7 @@ impl Player {
         });
         state.tabs.insert(id, tab);
         state.active = id;
-        if state.playing.is_none() {
-            state.order.clear();
-        }
+        state.order_dirty = true;
         state.changed();
         Ok(id)
     }
@@ -2869,7 +2865,7 @@ impl Player {
 
     pub fn set_all_tabs(&self, enabled: bool) {
         let mut state = self.lock();
-        if state.closed {
+        if state.closed || state.all_tabs == enabled {
             return;
         }
         state.all_tabs = enabled;

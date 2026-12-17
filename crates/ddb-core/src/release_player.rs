@@ -391,6 +391,12 @@ impl Player {
         true
     }
 
+    /// Read the current lock state without coupling it to selection or
+    /// changing the playlist revision.
+    pub fn playlist_locked(&self, tab: PlaylistId) -> Option<bool> {
+        self.lock().tabs.get(&tab).map(|value| value.locked)
+    }
+
     /// Start the first live row of an opened playlist. Do nothing when the
     /// playlist is empty; explicit queue occurrences remain queued.
     pub fn play_first_entry_of_playlist(&self, tab: PlaylistId) -> io::Result<bool> {
@@ -555,5 +561,55 @@ impl Player {
             state.changed();
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn repeat_is_epoch_bound_and_does_not_consume_sleep_track() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![
+                ddb_playlist::uri_track("track.flac"),
+                ddb_playlist::uri_track("next.flac"),
+            ],
+        })?;
+        player.apply(Command::Play)?;
+        let epoch = player.snapshot().playhead.epoch;
+        assert!(player.report_ready(epoch, 100, Some(500), true));
+        player.apply(Command::StartSleepTimer(SleepTimerSpec {
+            limit: SleepTimerLimit::Tracks(NonZeroU32::new(1).unwrap()),
+            action: SleepTimerAction::Stop,
+        }))?;
+        player.apply(Command::SetRepeatA { epoch, frame: 100 })?;
+        player.apply(Command::SetRepeatB { epoch, frame: 400 })?;
+        assert!(player.wrap_repeat_ab(epoch, 0, 400));
+        assert!(!player.wrap_repeat_ab(epoch, 0, 400));
+        assert_eq!(player.latest_seek(epoch), Some((1, 100)));
+        assert_eq!(
+            player
+                .snapshot()
+                .playback_controls
+                .sleep_timer
+                .unwrap()
+                .remaining,
+            SleepTimerRemaining::Tracks(1)
+        );
+        player.apply(Command::ClearRepeatAB { epoch })?;
+        assert!(player.report_ended(epoch));
+        let snapshot = player.snapshot();
+        assert_eq!(snapshot.playhead.status, PlaybackStatus::Stopped);
+        assert_eq!(snapshot.playback_controls.sleep_timer, None);
+        assert!(player
+            .apply(Command::SetRepeatA { epoch, frame: 100 })
+            .is_err());
+        Ok(())
     }
 }
