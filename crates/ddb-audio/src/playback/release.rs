@@ -27,6 +27,7 @@ pub struct PreparedPlaybackSettings {
     pub bit_perfect: bool,
     pub dither: DitherMode,
     pub pcm_dsp_chain: PcmDspChain,
+    pub pcm_buffering: ddb_plugin_api::PcmBufferPreferences,
     pub graphic_equalizer: Option<EqPreset>,
 }
 
@@ -63,6 +64,7 @@ impl PreparedPlayback {
         playback.set_bit_perfect(settings.bit_perfect)?;
         playback.set_dither_mode(settings.dither)?;
         playback.configure_pcm_dsp_chain(settings.pcm_dsp_chain)?;
+        playback.set_pcm_buffer_preferences(settings.pcm_buffering)?;
         playback.configure_global_equalizer(settings.graphic_equalizer)?;
         Ok(Self(playback))
     }

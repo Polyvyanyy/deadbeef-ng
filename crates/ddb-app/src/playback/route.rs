@@ -98,6 +98,7 @@ pub(crate) struct Facts {
     pub chain: PcmDspChain,
     pub global_eq: Option<EqPreset>,
     pub track_eq: TrackEqOverrides,
+    pub buffering: ddb_plugin_api::PcmBufferPreferences,
     #[cfg(feature = "dsd")]
     pub dsd_pcm_fir: Option<ddb_dsd::PcmPlaybackOptions>,
 }
@@ -138,6 +139,7 @@ impl PreparedRoute {
             chain,
             global_eq,
             track_eq,
+            buffering,
             #[cfg(feature = "dsd")]
             dsd_pcm_fir,
         } = facts;
@@ -190,6 +192,7 @@ impl PreparedRoute {
             bit_perfect: false,
             dither,
             pcm_dsp_chain: chain,
+            pcm_buffering: buffering,
             graphic_equalizer: global_eq,
         };
         let audio = PreparedPlayback::prepare(options.clone(), settings, || {
@@ -691,6 +694,7 @@ mod tests {
                 chain: PcmDspChain::default(),
                 global_eq: None,
                 track_eq: TrackEqOverrides::default(),
+                buffering: ddb_plugin_api::PcmBufferPreferences::default(),
                 #[cfg(feature = "dsd")]
                 dsd_pcm_fir: Some(ddb_dsd::PcmPlaybackOptions {
                     divisor: 32,

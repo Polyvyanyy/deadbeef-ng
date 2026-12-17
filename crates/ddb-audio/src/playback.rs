@@ -1,15 +1,16 @@
 use crate::{
     pcm_dsp_chain::PcmDspOrder, timeline, AudioProducer, AudioRender, LivePcmDspUpdate,
     PcmDspChain, PcmDspSnapshot, PcmPlanFormat, PcmPostEqChain, PcmPostEqSnapshot, PcmPrecision,
-    PcmPrecisionPolicy, PcmRatePolicy, PcmStageKind, PcmStageSpec, VisualRead,
+    PcmPrecisionPolicy, PcmRatePolicy, PcmStageKind, PcmStageSpec, PreparedPcmRack, VisualRead,
 };
 use ddb_dsp::{
     Bs2bCrossfeed, Bs2bPreset, DitherMode, EqPreset, FirConvolver, FirImpulse, IntegerDither,
     ParametricEq, PeqPreset, PitchTempo, ReplayGain, ReplayGainAdjustment, SincResampler, SuperEq,
 };
 use ddb_plugin_api::{
-    AlsaRoute, AudioMut, AudioOutput, BitOrder, Decoder, DsdWord, Dsp, Encoding, EntryId, Format,
-    OutputDevice, OutputDiagnostics, OutputError, TagMap, TrackRange, WireEncoding, WireFormat,
+    AlsaRoute, AudioMut, AudioOutput, BitOrder, CrossfadeCurve, Decoder, DsdWord, Dsp, Encoding,
+    EntryId, Format, OutputDevice, OutputDiagnostics, OutputError, PcmBufferPreferences,
+    PcmRackDither, TagMap, TrackRange, WireEncoding, WireFormat,
 };
 use std::{
     collections::BTreeMap,
@@ -526,6 +527,7 @@ pub struct LivePcmDspPreparation {
     peq: LiveStageEdit<PeqPreset, ()>,
     fir: LiveStageEdit<FirImpulse, ()>,
     bs2b: LiveStageEdit<Bs2bPreset, ()>,
+    full: Option<(PcmDspChain, EqPreset)>,
 }
 
 /// Prepared, single-use request for the same transport and rack revision.
@@ -535,6 +537,7 @@ pub struct PreparedLivePcmDspChange {
     peq: LiveStageEdit<PeqPreset, ParametricEq>,
     fir: LiveStageEdit<FirImpulse, FirConvolver>,
     bs2b: LiveStageEdit<Bs2bPreset, Bs2bCrossfeed>,
+    full: Option<(PreparedPcmRack, PcmDspChain)>,
 }
 
 impl LivePcmDspPreparation {
@@ -544,6 +547,13 @@ impl LivePcmDspPreparation {
         let source = self.token.source;
         Ok(PreparedLivePcmDspChange {
             token: self.token,
+            full: self
+                .full
+                .map(|(chain, preset)| {
+                    let prepared = PreparedPcmRack::prepare(&chain, source, Some(preset))?;
+                    Ok::<_, io::Error>((prepared, chain))
+                })
+                .transpose()?,
             peq: self.peq.prepare(|preset| {
                 let mut stage = ParametricEq::new(preset.clone())?;
                 stage.prepare(source)?;
@@ -563,6 +573,41 @@ impl LivePcmDspPreparation {
     }
 }
 
+struct PcmOverlap {
+    next: EntryId,
+    start: u64,
+    frames: usize,
+    samples: Vec<f32>,
+    curve: CrossfadeCurve,
+    replaygain: ReplayGainAdjustment,
+    mixed: usize,
+}
+
+impl PcmOverlap {
+    fn blend(&self, outgoing: f64, absolute: u64, channel: usize, channels: usize) -> f64 {
+        let Some(index) = absolute
+            .checked_sub(self.start)
+            .and_then(|frame| usize::try_from(frame).ok())
+            .filter(|frame| *frame < self.frames)
+        else {
+            return outgoing;
+        };
+        let blend = index as f64 / (self.frames - 1) as f64;
+        let (fade_out, fade_in) = match self.curve {
+            CrossfadeCurve::Linear => (1.0 - blend, blend),
+            CrossfadeCurve::EqualPower => {
+                let (sin, cos) = (blend * std::f64::consts::FRAC_PI_2).sin_cos();
+                (cos, sin)
+            }
+        };
+        outgoing * fade_out
+            + self
+                .replaygain
+                .apply(f64::from(self.samples[index * channels + channel]))
+                * fade_in
+    }
+}
+
 struct Session {
     decoder: Box<dyn Decoder>,
     source: Format,
@@ -571,6 +616,7 @@ struct Session {
     written_gaps: Vec<AuthoredPregap>,
     paused_pregap: Option<AuthoredPregap>,
     outgoing_tail: Option<OutgoingTail>,
+    overlap: Option<PcmOverlap>,
     paused_tail: Option<TailCheckpoint>,
     gap_seen: Option<usize>,
     gap_pending: u64,
@@ -601,6 +647,7 @@ struct Session {
     peq: Option<ParametricEq>,
     bs2b: Option<Bs2bCrossfeed>,
     convolver: Option<FirConvolver>,
+    full_rack: Option<PreparedPcmRack>,
     dsp_order: PcmDspOrder,
     live_dsp_boundary: Option<DspOrderBoundary>,
     dsp_edit_transport: Arc<()>,
@@ -638,17 +685,42 @@ impl Session {
             as usize;
         let (producer, render) = timeline(wire, frames, epoch)?;
         let samples = BLOCK * usize::from(source.channels);
-        let buffering_frames = frames / 2;
+        let buffering_frames = effects.buffering.prebuffer_ms.map_or(frames / 2, |ms| {
+            (u64::from(wire.rate) * u64::from(ms))
+                .div_ceil(1_000)
+                .min(frames as u64) as usize
+        });
+        let full_chain = effects
+            .full_chain
+            .as_ref()
+            .filter(|_| !wire.is_passthrough() && !effects.bit_perfect);
+        let full_rack = full_chain
+            .map(|chain| PreparedPcmRack::prepare(chain, source, Some(effects.eq_default)))
+            .transpose()?;
+        let processed = full_rack
+            .as_ref()
+            .map_or(source, PreparedPcmRack::output_format);
+        let rack_dither = full_rack.as_ref().and_then(PreparedPcmRack::dither);
+        let dither_setting = match rack_dither {
+            Some(PcmRackDither::Tpdf) => DitherMode::Tpdf,
+            Some(PcmRackDither::NoiseShaped) => DitherMode::NoiseShaped,
+            None if full_rack.is_some() => DitherMode::Off,
+            None => effects.dither,
+        };
         let mut eq = None;
         let mut eq_delay = 0;
-        if effects.needs_eq() && !wire.is_passthrough() && !effects.bit_perfect {
+        if full_rack.is_none()
+            && effects.needs_eq()
+            && !wire.is_passthrough()
+            && !effects.bit_perfect
+        {
             let mut filter = SuperEq::new(EqPreset::default());
             filter.keep_latency(true);
             filter.prepare(source)?;
             eq_delay = filter.latency_frames();
             eq = Some(filter);
         }
-        let peq = if !wire.is_passthrough() && !effects.bit_perfect {
+        let peq = if full_rack.is_none() && !wire.is_passthrough() && !effects.bit_perfect {
             effects
                 .peq
                 .as_ref()
@@ -661,7 +733,7 @@ impl Session {
         } else {
             None
         };
-        let convolver = if !wire.is_passthrough() && !effects.bit_perfect {
+        let convolver = if full_rack.is_none() && !wire.is_passthrough() && !effects.bit_perfect {
             effects
                 .convolver
                 .as_ref()
@@ -677,7 +749,10 @@ impl Session {
         let bs2b = effects
             .bs2b
             .filter(|_| {
-                !wire.is_passthrough() && !effects.bit_perfect && Bs2bCrossfeed::supports(source)
+                full_rack.is_none()
+                    && !wire.is_passthrough()
+                    && !effects.bit_perfect
+                    && Bs2bCrossfeed::supports(source)
             })
             .map(|preset| {
                 let mut stage = Bs2bCrossfeed::new(preset);
@@ -685,32 +760,35 @@ impl Session {
                 Ok::<_, io::Error>(stage)
             })
             .transpose()?;
-        let resampler = if !wire.is_passthrough() && wire.rate != source.rate {
+        let resampler = if !wire.is_passthrough() && wire.rate != processed.rate {
             Some(SincResampler::new(
-                source.rate,
+                processed.rate,
                 wire.rate,
-                source.channels.into(),
+                processed.channels.into(),
             )?)
         } else {
             None
         };
-        let tempo = if wire.is_passthrough() || effects.bit_perfect {
+        let tempo = if full_rack.is_some() || wire.is_passthrough() || effects.bit_perfect {
             None
         } else {
             effects.tempo
         };
         let dither = integer_wire_bits(wire.encoding)
-            .filter(|_| !effects.bit_perfect && effects.dither != DitherMode::Off)
+            .filter(|_| !effects.bit_perfect && dither_setting != DitherMode::Off)
             .map(|bits| {
                 IntegerDither::new(
-                    effects.dither,
+                    dither_setting,
                     bits,
-                    usize::from(source.channels),
+                    usize::from(wire.channels),
                     0x0123_4567_89ab_cdef ^ epoch,
                 )
             })
             .transpose()?;
-        let tempo_ratio = tempo.map_or(1.0, |setting| setting.0);
+        let tempo_ratio = full_chain.map_or_else(
+            || tempo.map_or(1.0, |setting| setting.0),
+            PcmDspChain::tempo_ratio,
+        );
         let tempo = tempo
             .map(|(speed, semitones)| {
                 PitchTempo::new(source.rate, source.channels.into(), speed, semitones)
@@ -724,6 +802,7 @@ impl Session {
             written_gaps: Vec::new(),
             paused_pregap: None,
             outgoing_tail: None,
+            overlap: None,
             paused_tail: None,
             gap_seen: None,
             gap_pending: 0,
@@ -744,7 +823,7 @@ impl Session {
                 Vec::new()
             },
             dsd: DsdPacking::new(source.channels),
-            dither_mode: dither.as_ref().map(|_| effects.dither),
+            dither_mode: dither.as_ref().map(|_| dither_setting),
             dither,
             output_dithered: false,
             first_dithered_frame: None,
@@ -756,11 +835,16 @@ impl Session {
             peq,
             bs2b,
             convolver,
+            full_rack,
             dsp_order: effects.dsp_order,
             live_dsp_boundary: None,
             dsp_edit_transport: Arc::new(()),
             dsp_edit_revision: 0,
-            eq_preset: EqPreset::default(),
+            eq_preset: if full_chain.is_some() {
+                effects.eq_default
+            } else {
+                EqPreset::default()
+            },
             eq_delay,
             resampler,
             tempo,
@@ -781,7 +865,8 @@ impl Session {
     }
 
     fn float_processing(&self) -> bool {
-        self.eq.is_some()
+        self.full_rack.is_some()
+            || self.eq.is_some()
             || self.peq.is_some()
             || self.bs2b.is_some()
             || self.convolver.is_some()
@@ -789,16 +874,33 @@ impl Session {
             || self.tempo.is_some()
     }
 
+    fn full_has(&self, kind: PcmStageKind) -> bool {
+        self.full_rack
+            .as_ref()
+            .is_some_and(|rack| rack.has_stage(kind))
+    }
+
     fn prepared_dsp_order<const N: usize>(
         &self,
         stages: &[PcmStageKind],
     ) -> [Option<PcmStageKind>; N] {
+        if let Some(rack) = &self.full_rack {
+            let mut prepared = [None; N];
+            for (slot, kind) in prepared.iter_mut().zip(rack.active_stages().filter(|kind| {
+                // The legacy snapshot has room for these original slots.
+                stages.contains(kind)
+            })) {
+                *slot = Some(kind);
+            }
+            return prepared;
+        }
         let mut prepared = [None; N];
         let actual = stages.iter().copied().filter(|kind| match kind {
             PcmStageKind::GraphicEq => self.eq.is_some(),
             PcmStageKind::ParametricEq => self.peq.is_some(),
             PcmStageKind::Fir => self.convolver.is_some(),
             PcmStageKind::Bs2b => self.bs2b.is_some(),
+            _ => false,
         });
         for (slot, kind) in prepared.iter_mut().zip(actual) {
             *slot = Some(kind);
@@ -823,6 +925,25 @@ impl Session {
     }
 
     fn prepared_post_eq(&self) -> [Option<PcmStageKind>; 3] {
+        if let Some(rack) = &self.full_rack {
+            let mut stages = [None; 3];
+            let mut after_eq = !rack.has_graphic_eq();
+            let mut kinds = rack.active_stages().filter(|kind| {
+                if *kind == PcmStageKind::GraphicEq {
+                    after_eq = true;
+                    return false;
+                }
+                after_eq
+                    && matches!(
+                        kind,
+                        PcmStageKind::ParametricEq | PcmStageKind::Fir | PcmStageKind::Bs2b
+                    )
+            });
+            for (slot, kind) in stages.iter_mut().zip(&mut kinds) {
+                *slot = Some(kind);
+            }
+            return stages;
+        }
         let after_eq = self.dsp_order.graphic_index.map_or(0, |i| i + 1);
         self.prepared_dsp_order(&self.dsp_order.stages[after_eq..])
     }
@@ -851,6 +972,7 @@ impl Session {
         if self.segments.len() != 1
             || self.pregaps.iter().any(|&frames| frames != 0)
             || self.outgoing_tail.is_some()
+            || self.overlap.is_some()
             || self.finalized
             || self.tempo.is_some()
             || self.resampler.is_some()
@@ -911,11 +1033,11 @@ impl Session {
 
     fn pcm_processing(&self, epoch: u64) -> PcmProcessingSnapshot {
         let prepared = PcmStages {
-            parametric_eq: self.peq.is_some(),
-            bs2b: self.bs2b.is_some(),
-            fir_convolver: self.convolver.is_some(),
-            pitch_tempo: self.tempo.is_some(),
-            resampler: self.resampler.is_some(),
+            parametric_eq: self.peq.is_some() || self.full_has(PcmStageKind::ParametricEq),
+            bs2b: self.bs2b.is_some() || self.full_has(PcmStageKind::Bs2b),
+            fir_convolver: self.convolver.is_some() || self.full_has(PcmStageKind::Fir),
+            pitch_tempo: self.tempo.is_some() || self.full_has(PcmStageKind::Tempo),
+            resampler: self.resampler.is_some() || self.full_has(PcmStageKind::Resampler),
             dither: self.dither_mode,
         };
         let submitted_order = self.submitted_dsp_stages();
@@ -1165,15 +1287,37 @@ impl Session {
         };
         let ramp = 1.0 / (f64::from(self.source.rate) * 0.012).max(1.0);
         let volume_adjusted = !effects.bit_perfect && (*gain != 1.0 || requested_gain != 1.0);
-        let modified = volume_adjusted || !replay.is_identity();
+        let modified = volume_adjusted
+            || !replay.is_identity()
+            || self.overlap.is_some()
+            || (effects.buffering.force_f32_before_soft_volume
+                && !effects.bit_perfect
+                && !self.wire.is_passthrough());
         let float_processing = self.float_processing();
         let mut observe_replaygain = !float_processing
             && self.dither.is_none()
+            && self.overlap.is_none()
             && self.first_replaygain_frame.is_none()
             && replay.has_nonunity_gain();
         let (source_encoding, wire_encoding) = (self.source.encoding, self.wire.encoding);
-        let mut apply_gain = |original: f64, volume: f64, frame_index: usize| {
-            let scaled = replay.apply(original) * volume;
+        let mut apply_gain = |original: f64, volume: f64, frame_index: usize, channel: usize| {
+            let before_volume = replay.apply(original);
+            let before_volume = self.overlap.as_ref().map_or(before_volume, |overlap| {
+                overlap.blend(
+                    before_volume,
+                    self.next + frame_index as u64,
+                    channel,
+                    channels,
+                )
+            });
+            let scaled = if effects.buffering.force_f32_before_soft_volume
+                && !effects.bit_perfect
+                && !self.wire.is_passthrough()
+            {
+                f64::from((before_volume as f32) * (volume as f32))
+            } else {
+                before_volume * volume
+            };
             if observe_replaygain
                 && changed_by_replaygain(original * volume, scaled, source_encoding, wire_encoding)
             {
@@ -1208,8 +1352,12 @@ impl Session {
                     let volume = volume();
                     for (channel, &value) in frame.iter().enumerate() {
                         if float_processing || modified || narrowing {
-                            let scaled =
-                                apply_gain(f64::from(value) / 2_147_483_648.0, volume, frame_index);
+                            let scaled = apply_gain(
+                                f64::from(value) / 2_147_483_648.0,
+                                volume,
+                                frame_index,
+                                channel,
+                            );
                             if float_processing {
                                 self.pcm.push(scaled as f32);
                             } else {
@@ -1241,7 +1389,7 @@ impl Session {
                             self.output.extend_from_slice(&value.to_le_bytes());
                             continue;
                         }
-                        let scaled = apply_gain(f64::from(value), volume, frame_index);
+                        let scaled = apply_gain(f64::from(value), volume, frame_index, channel);
                         if float_processing {
                             self.pcm.push(scaled as f32);
                         } else if self.wire.encoding == WireEncoding::F32Le {
@@ -1263,20 +1411,36 @@ impl Session {
             }
         }
         if float_processing {
-            if let Some(eq) = &mut self.eq {
+            if self.eq.is_some()
+                || self
+                    .full_rack
+                    .as_ref()
+                    .is_some_and(PreparedPcmRack::has_graphic_eq)
+            {
                 let preset = effects
                     .eq_per_track
                     .get(&entry)
                     .copied()
                     .unwrap_or(effects.eq_default);
                 if preset != self.eq_preset {
-                    eq.set_preset(preset)?;
+                    if let Some(eq) = &mut self.eq {
+                        eq.set_preset(preset)?;
+                    }
+                    if let Some(rack) = &mut self.full_rack {
+                        rack.set_graphic_eq(preset)?;
+                    }
                     self.eq_preset = preset;
                 }
             }
             self.process_float()?;
         }
         self.next = self.next.saturating_add(count as u64);
+        if let Some(overlap) = &mut self.overlap {
+            overlap.mixed = self
+                .next
+                .saturating_sub(overlap.start)
+                .min(overlap.frames as u64) as usize;
+        }
         // The decoder contract returns source bits; if an unaligned request
         // at a track boundary read ahead, restore the exact starting bit.
         if self.decoder.position() != self.next {
@@ -1329,6 +1493,21 @@ impl Session {
     }
 
     fn process_float(&mut self) -> io::Result<()> {
+        if let Some(rack) = &mut self.full_rack {
+            rack.push(&self.pcm, &mut self.tempo_samples)?;
+            Self::feed_float(
+                &self.tempo_samples,
+                &mut self.resampler,
+                &mut self.converted,
+                &mut self.output,
+                self.wire,
+                &mut self.dither,
+            )?;
+            self.output_dithered |= self.dither.is_some();
+            self.pcm.clear();
+            self.tempo_samples.clear();
+            return Ok(());
+        }
         self.process_float_from(0)
     }
 
@@ -1361,6 +1540,7 @@ impl Session {
                         bs2b.process(valid);
                     }
                 }
+                _ => {}
             }
         }
         let valid = &mut self.pcm[skip_samples..];
@@ -1386,6 +1566,19 @@ impl Session {
 
     fn finish(&mut self) -> io::Result<()> {
         self.dsd.finish(self.wire, &mut self.output);
+        if let Some(rack) = &mut self.full_rack {
+            rack.finish(&mut self.tempo_samples)?;
+            Self::feed_float(
+                &self.tempo_samples,
+                &mut self.resampler,
+                &mut self.converted,
+                &mut self.output,
+                self.wire,
+                &mut self.dither,
+            )?;
+            self.output_dithered |= self.dither.is_some();
+            self.tempo_samples.clear();
+        }
         if let (Some(eq), Some(graphic_index)) = (&self.eq, self.dsp_order.graphic_index) {
             // Drain only the delay introduced by SuperEQ. Fabricating input
             // for earlier stages would leak their tail into the media and
@@ -1430,7 +1623,15 @@ impl Session {
         effects: &Effects,
         allow_tail: &mut impl FnMut(OutgoingPcmTail) -> bool,
     ) -> Result<(), PlaybackError> {
-        for _ in 0..16 {
+        // Supply equivalent wall-clock audio at high source rates, rather
+        // than assuming a 4096-frame read lasts as long as at 48 kHz.
+        let block_budget = (16 * u64::from(self.source.rate).div_ceil(48_000)).clamp(16, 64);
+        let block_budget = if self.wire.is_passthrough() {
+            16
+        } else {
+            block_budget
+        };
+        for _ in 0..block_budget {
             if self.output_sent < self.output.len() {
                 let first = self.producer.written_frames();
                 let written = self.producer.write(&self.output[self.output_sent..]);
@@ -1479,6 +1680,8 @@ struct Effects {
     peq: Option<PeqPreset>,
     bs2b: Option<Bs2bPreset>,
     convolver: Option<FirImpulse>,
+    full_chain: Option<PcmDspChain>,
+    buffering: PcmBufferPreferences,
     dsp_order: PcmDspOrder,
     dither: DitherMode,
     replaygain: BTreeMap<EntryId, ReplayGainAdjustment>,
@@ -1529,7 +1732,10 @@ pub struct Playback {
     format_preroll_ms: u32,
     last_started_wire: Option<WireFormat>,
     drained_outgoing_tail_epoch: Option<u64>,
+    drained_crossfade: Option<(u64, EntryId, u64)>,
     effects: Effects,
+    pending_full_chain: Option<PcmDspChain>,
+    pending_buffering: Option<PcmBufferPreferences>,
     visualization_enabled: bool,
 }
 
@@ -1550,9 +1756,51 @@ impl Playback {
             format_preroll_ms: 0,
             last_started_wire: None,
             drained_outgoing_tail_epoch: None,
+            drained_crossfade: None,
             effects: Effects::default(),
+            pending_full_chain: None,
+            pending_buffering: None,
             visualization_enabled: false,
         }
+    }
+
+    /// Configure PCM buffering; the ring geometry changes on the next open.
+    pub fn set_pcm_buffer_preferences(
+        &mut self,
+        preferences: PcmBufferPreferences,
+    ) -> Result<(), PlaybackError> {
+        self.validate_buffering(preferences)?;
+        self.effects.buffering = preferences;
+        Ok(())
+    }
+
+    fn validate_buffering(&self, preferences: PcmBufferPreferences) -> Result<(), PlaybackError> {
+        let buffer = preferences.buffer_ms.unwrap_or(self.options.buffer_ms);
+        if !(10..=30_000).contains(&buffer)
+            || preferences.prebuffer_ms.is_some_and(|ms| ms > buffer)
+        {
+            return Err(invalid(
+                "audio buffer must be 10–30000 ms, with prebuffer no longer than the buffer",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn stage_pcm_rack_with_buffering(
+        &mut self,
+        chain: PcmDspChain,
+        preferences: PcmBufferPreferences,
+    ) -> Result<(), PlaybackError> {
+        self.validate_buffering(preferences)?;
+        self.pending_buffering = Some(preferences);
+        self.stage_pcm_rack_for_next_track(chain);
+        Ok(())
+    }
+
+    /// Keep an already validated rack for the next normally opened track, even
+    /// when the current stream cannot accept a live geometry or timing change.
+    pub fn stage_pcm_rack_for_next_track(&mut self, chain: PcmDspChain) {
+        self.pending_full_chain = Some(chain);
     }
 
     /// Configure 0–1000 ms of transport silence for future accepted rate or
@@ -1628,6 +1876,13 @@ impl Playback {
         Some(session.pcm_dsp_snapshot(self.current.epoch))
     }
 
+    pub fn active_pcm_rack_stages(&self) -> Option<impl Iterator<Item = PcmStageKind> + '_> {
+        if self.released {
+            return None;
+        }
+        Some(self.session.as_ref()?.full_rack.as_ref()?.active_stages())
+    }
+
     /// Prepared and submitted stages following the graphic EQ anchor. Raw transports
     /// and released sessions have no snapshot. Strict PCM stages are empty.
     pub fn pcm_post_eq_snapshot(&self) -> Option<PcmPostEqSnapshot> {
@@ -1667,13 +1922,31 @@ impl Playback {
         pcm_plan_format: Option<PcmPlanFormat>,
     ) -> Result<WireFormat, OutputError> {
         let mut unsupported = None;
+        let mut input = input;
+        let explicit_rack_rate = !self.effects.bit_perfect
+            && self.effects.full_chain.as_ref().is_some_and(|chain| {
+                chain
+                    .stages()
+                    .iter()
+                    .any(|stage| matches!(stage, PcmStageSpec::Resampler { .. }))
+            });
+        if !self.effects.bit_perfect {
+            if let Some(chain) = &self.effects.full_chain {
+                input = PreparedPcmRack::geometry(chain, input)
+                    .map_err(|error| OutputError::Backend(error.to_string()))?;
+            }
+        }
         let rate = pcm_plan_format.map_or(self.pcm_rate_policy, PcmPlanFormat::rate);
         let precision = pcm_plan_format.map_or(self.pcm_precision_policy, |p| {
             p.precision_on(self.pcm_precision_policy)
         });
         let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
             Format {
-                rate: rate.target_hz(input.rate),
+                rate: if explicit_rack_rate && pcm_plan_format.is_none() {
+                    input.rate
+                } else {
+                    rate.target_hz(input.rate)
+                },
                 ..input
             }
         } else {
@@ -1851,6 +2124,12 @@ impl Playback {
             decoder.seek(absolute)?;
         }
         self.stop()?;
+        if let Some(buffering) = self.pending_buffering.take() {
+            self.set_pcm_buffer_preferences(buffering)?;
+        }
+        if let Some(chain) = self.pending_full_chain.take() {
+            self.configure_pcm_dsp_chain(chain)?;
+        }
         let source = decoder.format();
         let wire = self
             .negotiate(source, pcm_plan_format)
@@ -1869,7 +2148,10 @@ impl Playback {
             pregaps,
             wire,
             epoch,
-            self.options.buffer_ms,
+            self.effects
+                .buffering
+                .buffer_ms
+                .unwrap_or(self.options.buffer_ms),
             &self.effects,
         ) {
             Ok(session) => session,
@@ -1963,6 +2245,167 @@ impl Playback {
     /// extent, the output acknowledged drain, and stop succeeded.
     pub fn outgoing_pcm_tail_drained(&self, epoch: u64) -> bool {
         self.drained_outgoing_tail_epoch == Some(epoch)
+    }
+
+    /// Nonzero PCM-only crossfade configured for this output route.
+    pub fn pcm_crossfade_enabled(&self) -> bool {
+        self.crossfade_settings().is_some()
+            && self.session.as_ref().is_some_and(|session| {
+                !session.wire.is_passthrough() && session.source.encoding != Encoding::DsdMsb
+            })
+    }
+
+    fn crossfade_settings(&self) -> Option<(u32, CrossfadeCurve)> {
+        if self.effects.bit_perfect {
+            return None;
+        }
+        self.effects
+            .full_chain
+            .as_ref()?
+            .stages()
+            .iter()
+            .find_map(|stage| match stage {
+                PcmStageSpec::Crossfade { duration_ms, curve } if *duration_ms != 0 => {
+                    Some((*duration_ms, *curve))
+                }
+                _ => None,
+            })
+    }
+
+    /// Prepare the incoming prefix on the non-RT control worker before the
+    /// outgoing range reaches the overlap. Eligible transitions must be
+    /// sequential ordinary PCM, same exact source geometry, and not gapless.
+    pub fn arm_pcm_crossfade(
+        &mut self,
+        next: EntryId,
+        incoming: &mut dyn Decoder,
+        range: TrackRange,
+        replaygain: ReplayGainAdjustment,
+    ) -> io::Result<bool> {
+        let Some((duration, curve)) = self.crossfade_settings() else {
+            return Ok(false);
+        };
+        let Some(session) = &mut self.session else {
+            return Ok(false);
+        };
+        let Some(end) = session
+            .range()
+            .end
+            .or_else(|| session.decoder.total_frames())
+        else {
+            return Ok(false);
+        };
+        let Some(incoming_end) = range.end.or_else(|| incoming.total_frames()) else {
+            return Ok(false);
+        };
+        if session.wire.is_passthrough()
+            || session.source.encoding == Encoding::DsdMsb
+            || session.source != incoming.format()
+            || session.segments.len() != 1
+            || session.outgoing_tail.is_some()
+            || session.pregaps[0] != 0
+            || session.finalized
+            || session.overlap.is_some()
+        {
+            return Ok(false);
+        }
+        let channels = usize::from(session.source.channels);
+        let budget = (64 * 1024 * 1024) / (channels * std::mem::size_of::<f32>());
+        let wanted = (u64::from(session.source.rate) * u64::from(duration)).div_ceil(1_000);
+        let extent = end
+            .saturating_sub(session.next)
+            .min(incoming_end.saturating_sub(range.start) / 2)
+            .min(wanted)
+            .min(budget as u64);
+        if extent < 2 {
+            return Ok(false);
+        }
+        let frames = extent as usize;
+        if incoming.position() != range.start {
+            incoming.seek(range.start)?;
+        }
+        let mut samples = vec![0.0; frames * channels];
+        let mut pcm = vec![0; BLOCK * channels];
+        let mut at = 0;
+        while at < frames {
+            let count = (frames - at).min(BLOCK);
+            let target = &mut samples[at * channels..(at + count) * channels];
+            let read = match session.source.encoding {
+                Encoding::F32 => incoming.read(AudioMut::F32(target))?,
+                Encoding::S32 { .. } => {
+                    let read = incoming.read(AudioMut::S32(&mut pcm[..target.len()]))?;
+                    if read > count {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incoming PCM returned too many frames",
+                        ));
+                    }
+                    for (sample, int) in target.iter_mut().zip(&pcm[..read * channels]) {
+                        *sample = (*int as f64 / 2_147_483_648.0) as f32;
+                    }
+                    read
+                }
+                Encoding::DsdMsb => return Ok(false),
+            };
+            if read == 0 {
+                return Ok(false);
+            }
+            if read > count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incoming PCM returned too many frames",
+                ));
+            }
+            at += read;
+        }
+        session.overlap = Some(PcmOverlap {
+            next,
+            start: end - extent,
+            frames,
+            samples,
+            curve,
+            replaygain,
+            mixed: 0,
+        });
+        Ok(true)
+    }
+
+    /// Cancel an uncommitted overlap if the Core successor changed.
+    pub fn cancel_uncommitted_pcm_crossfade(&mut self) {
+        if let Some(session) = &mut self.session {
+            if session
+                .overlap
+                .as_ref()
+                .is_some_and(|overlap| overlap.mixed == 0)
+            {
+                session.overlap = None;
+            }
+        }
+    }
+
+    /// Once output has drained, frames of this incoming occurrence have
+    /// already played and may be skipped at its normal track handoff.
+    pub fn drained_pcm_crossfade(&self, epoch: u64, next: EntryId) -> Option<u64> {
+        self.drained_crossfade
+            .filter(|(owner, entry, _)| *owner == epoch && *entry == next)
+            .map(|(_, _, frames)| frames)
+    }
+
+    /// Service the producer more often when low buffers or Hi-Res sinks
+    /// consume small transport quanta. This is not called from a callback.
+    pub fn producer_service_interval(&self) -> Duration {
+        let buffer_ms = self
+            .effects
+            .buffering
+            .buffer_ms
+            .unwrap_or(self.options.buffer_ms);
+        let high_resolution = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.wire.is_passthrough() && session.wire.rate >= 176_400);
+        Duration::from_millis(u64::from(
+            (buffer_ms / 4).clamp(2, if high_resolution { 4 } else { 10 }),
+        ))
     }
 
     pub fn poll(&mut self) -> Result<PlaybackPosition, PlaybackError> {
@@ -2065,6 +2508,11 @@ impl Playback {
             {
                 self.drained_outgoing_tail_epoch = Some(self.current.epoch);
             }
+            self.drained_crossfade = session
+                .overlap
+                .as_ref()
+                .filter(|overlap| overlap.mixed == overlap.frames)
+                .map(|overlap| (self.current.epoch, overlap.next, overlap.frames as u64));
             self.session = None;
             self.current.status = PlaybackStatus::Stopped;
             self.current.ended = true;
@@ -2152,6 +2600,7 @@ impl Playback {
         self.current.epoch = self.current.epoch.wrapping_add(1);
         self.current.status = PlaybackStatus::Stopped;
         self.drained_outgoing_tail_epoch = None;
+        self.drained_crossfade = None;
         if resume_tail.is_none() || decoder.position() != absolute {
             decoder.seek(absolute)?;
         }
@@ -2176,7 +2625,10 @@ impl Playback {
             old.pregaps,
             wire,
             self.current.epoch,
-            self.options.buffer_ms,
+            self.effects
+                .buffering
+                .buffer_ms
+                .unwrap_or(self.options.buffer_ms),
             &self.effects,
         ) {
             Ok(session) => session,
@@ -2221,6 +2673,7 @@ impl Playback {
         let epoch = self.current.epoch.wrapping_add(1);
         self.session = None;
         self.drained_outgoing_tail_epoch = None;
+        self.drained_crossfade = None;
         self.last_output_failure = OutputDiagnostics::default();
         self.paused_at = None;
         self.released = false;
@@ -2384,11 +2837,14 @@ impl Playback {
         {
             return Ok(GlobalEqualizerUpdate::Bypassed);
         }
-        if !self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.eq.is_some() && !session.finalized)
-        {
+        if !self.session.as_ref().is_some_and(|session| {
+            (session.eq.is_some()
+                || session
+                    .full_rack
+                    .as_ref()
+                    .is_some_and(PreparedPcmRack::has_graphic_eq))
+                && !session.finalized
+        }) {
             return Ok(GlobalEqualizerUpdate::NeedsNewPlan);
         }
         self.store_global_equalizer(preset)?;
@@ -2420,10 +2876,9 @@ impl Playback {
         }
         if !self.effects.bit_perfect
             && self.effects.needs_eq()
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.eq.is_none() && !s.wire.is_passthrough())
+            && self.session.as_ref().is_some_and(|s| {
+                s.eq.is_none() && s.full_rack.is_none() && !s.wire.is_passthrough()
+            })
         {
             self.seek(self.current.absolute_frames)?;
         }
@@ -2471,6 +2926,15 @@ impl Playback {
                 "stop playback before configuring the next PCM DSP chain",
             ));
         }
+        if chain.is_full() {
+            PreparedPcmRack::validate(&chain)?;
+            self.effects.full_chain = Some(chain);
+            self.effects.peq = None;
+            self.effects.convolver = None;
+            self.effects.bs2b = None;
+            return Ok(());
+        }
+        self.effects.full_chain = None;
         let order = chain.order();
         let (mut peq, mut convolver, mut bs2b) = (None, None, None);
         for stage in chain.into_stages() {
@@ -2479,6 +2943,7 @@ impl Playback {
                 PcmStageSpec::GraphicEq | PcmStageSpec::ParametricEq(_) => {}
                 PcmStageSpec::Fir(impulse) => convolver = Some(impulse),
                 PcmStageSpec::Bs2b(preset) => bs2b = Some(preset),
+                _ => {}
             }
         }
         self.effects.peq = peq;
@@ -2575,6 +3040,41 @@ impl Playback {
     ) -> Result<LivePcmDspPreparation, LivePcmDspUpdate> {
         use LivePcmDspUpdate as Update;
         let session = self.live_membership_session(epoch, source, wire)?;
+        if chain.is_full() {
+            let output =
+                PreparedPcmRack::geometry(&chain, source).map_err(|_| Update::NeedsNewPlan)?;
+            if output.rate != wire.rate
+                || output.channels != wire.channels
+                || output.channel_mask != wire.channel_mask
+                || session.tempo_ratio != chain.tempo_ratio()
+                || session.eq.is_some()
+                || session.dither.is_some()
+                || chain
+                    .stages()
+                    .iter()
+                    .any(|stage| matches!(stage, PcmStageSpec::Dither(_)))
+                || session.safe_live_order_boundary().is_none()
+            {
+                return Err(Update::NeedsNewPlan);
+            }
+            return Ok(LivePcmDspPreparation {
+                token: LiveDspToken {
+                    transport: Arc::clone(&session.dsp_edit_transport),
+                    epoch,
+                    revision: session.dsp_edit_revision,
+                    source,
+                    wire,
+                    order: session.dsp_order,
+                },
+                peq: LiveStageEdit::Keep,
+                fir: LiveStageEdit::Keep,
+                bs2b: LiveStageEdit::Keep,
+                full: Some((chain, session.eq_preset)),
+            });
+        }
+        if session.full_rack.is_some() {
+            return Err(Update::NeedsNewPlan);
+        }
         let order = chain.order();
         let old = session.dsp_order;
         let prefix = old.graphic_index.map_or(0, |i| i + 1);
@@ -2591,6 +3091,7 @@ impl Playback {
                 PcmStageSpec::GraphicEq | PcmStageSpec::ParametricEq(_) => {}
                 PcmStageSpec::Fir(impulse) => fir = Some(impulse),
                 PcmStageSpec::Bs2b(preset) => bs2b = Some(preset),
+                _ => {}
             }
         }
         let peq = LiveStageEdit::plan(&self.effects.peq, peq)?;
@@ -2604,6 +3105,7 @@ impl Playback {
             PcmStageKind::ParametricEq => !matches!(&peq, LiveStageEdit::Keep),
             PcmStageKind::Fir => !matches!(&fir, LiveStageEdit::Keep),
             PcmStageKind::Bs2b => !matches!(&bs2b, LiveStageEdit::Keep),
+            _ => false,
         }) {
             return Err(Update::NeedsNewPlan);
         }
@@ -2631,6 +3133,7 @@ impl Playback {
             peq,
             fir,
             bs2b,
+            full: None,
         })
     }
 
@@ -2659,6 +3162,23 @@ impl Playback {
         let Some(session) = self.session.as_mut() else {
             return Update::NeedsNewPlan;
         };
+        if let Some((mut full, chain)) = change.full {
+            if let Some(current) = &mut session.full_rack {
+                if !full.inherit_live_prefix(current) {
+                    return Update::NeedsNewPlan;
+                }
+            }
+            session.begin_live_dsp_change(token.order, first_output_frame);
+            session.full_rack = Some(full);
+            session.peq = None;
+            session.convolver = None;
+            session.bs2b = None;
+            self.effects.full_chain = Some(chain);
+            self.effects.peq = None;
+            self.effects.convolver = None;
+            self.effects.bs2b = None;
+            return Update::Staged { first_output_frame };
+        }
         session.begin_live_dsp_change(token.order, first_output_frame);
         change.peq.apply(&mut self.effects.peq, &mut session.peq);
         change
@@ -2691,9 +3211,9 @@ impl Playback {
             || self.released
             // Legacy setters can change a dormant option without replacing
             // the transport, e.g. stereo BS2B on an active mono plan.
-            || self.effects.peq.is_some() != session.peq.is_some()
+            || (session.full_rack.is_none() && (self.effects.peq.is_some() != session.peq.is_some()
             || self.effects.convolver.is_some() != session.convolver.is_some()
-            || self.effects.bs2b.is_some() != session.bs2b.is_some()
+            || self.effects.bs2b.is_some() != session.bs2b.is_some()))
         {
             return Err(Update::NeedsNewPlan);
         }
@@ -5365,7 +5885,7 @@ mod tests {
         let stage = |kind| match kind {
             Fir => PcmStageSpec::Fir(impulse.clone()),
             Bs2b => PcmStageSpec::Bs2b(Bs2bPreset::Default),
-            PcmStageKind::GraphicEq | PcmStageKind::ParametricEq => unreachable!(),
+            _ => unreachable!(),
         };
         let format = Format {
             rate: 48_000,
@@ -5387,7 +5907,7 @@ mod tests {
                         bs2b.prepare(format).unwrap();
                         bs2b.process(&mut samples);
                     }
-                    PcmStageKind::GraphicEq | PcmStageKind::ParametricEq => unreachable!(),
+                    _ => unreachable!(),
                 }
             }
             samples

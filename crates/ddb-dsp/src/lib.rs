@@ -341,6 +341,8 @@ mod tests {
 mod spectrum;
 pub use spectrum::Spectrum;
 
+mod limiter;
+pub use limiter::PeakLimiter;
 mod tempo;
 pub use tempo::PitchTempo;
 

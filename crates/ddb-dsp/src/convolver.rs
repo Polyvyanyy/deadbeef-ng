@@ -59,6 +59,35 @@ impl FirImpulse {
     }
 
     /// Read a bounded little-endian RIFF waveform containing PCM 16/24/32 or
+    /// Resample the impulse off the render thread, retaining its channel layout.
+    pub fn at_rate(&self, rate: u32) -> io::Result<Self> {
+        if rate == self.rate {
+            return Ok(self.clone());
+        }
+        let frames = (self.frames() as u64 * u64::from(rate)).div_ceil(u64::from(self.rate));
+        if frames == 0 || frames > MAX_FIR_FRAMES as u64 {
+            return Err(bad_format(
+                "resampled FIR impulse exceeds the supported size",
+            ));
+        }
+        let mut resampler = crate::SincResampler::new(self.rate, rate, usize::from(self.channels))?;
+        let mut output = Vec::new();
+        resampler.push(&self.samples, &mut output)?;
+        resampler.finish(&mut output)?;
+        let compensation = self.rate as f32 / rate as f32;
+        for sample in &mut output {
+            *sample *= compensation;
+        }
+        if output.is_empty() || output.iter().any(|sample| !sample.is_finite()) {
+            return Err(bad_format("resampled FIR impulse is invalid"));
+        }
+        Ok(Self {
+            rate,
+            channels: self.channels,
+            samples: output.into(),
+        })
+    }
+
     /// IEEE float32, including their mono/stereo WAVE extensible forms.
     pub fn from_wav(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < 12

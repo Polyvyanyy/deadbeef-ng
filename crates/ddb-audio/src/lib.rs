@@ -6,6 +6,8 @@ mod abx_playback;
 mod abx_prepare;
 mod live_visual;
 mod pcm_dsp_chain;
+mod prepared_pcm_rack;
+pub use prepared_pcm_rack::PreparedPcmRack;
 mod pcm_plan_format;
 mod pcm_precision;
 mod pcm_rate;

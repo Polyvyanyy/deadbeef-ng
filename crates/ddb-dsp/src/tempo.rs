@@ -146,10 +146,23 @@ pub struct PitchTempo {
 
 impl PitchTempo {
     pub fn new(rate: u32, channels: usize, tempo: f64, semitones: f64) -> io::Result<Self> {
+        if !(0.5..=2.0).contains(&tempo) || !(-12.0..=12.0).contains(&semitones) {
+            return Err(invalid());
+        }
+        Self::with_combined_controls(rate, channels, tempo, semitones)
+    }
+
+    /// Effective time/pitch ratios after combining the independent rate control.
+    pub fn with_combined_controls(
+        rate: u32,
+        channels: usize,
+        tempo: f64,
+        semitones: f64,
+    ) -> io::Result<Self> {
         if !(8_000..=768_000).contains(&rate)
             || !(1..=32).contains(&channels)
-            || !(0.5..=2.0).contains(&tempo)
-            || !(-12.0..=12.0).contains(&semitones)
+            || !(0.25..=4.0).contains(&tempo)
+            || !(-24.0..=24.0).contains(&semitones)
         {
             return Err(invalid());
         }

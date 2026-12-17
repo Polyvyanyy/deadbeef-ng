@@ -1,6 +1,6 @@
 //! Ordered PCM effects before the fixed timing and output stages.
 use ddb_dsp::{Bs2bPreset, FirImpulse, PeqPreset};
-use ddb_plugin_api::WireFormat;
+use ddb_plugin_api::{CrossfadeCurve, PcmRackDither, WireFormat};
 use std::io;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,6 +9,12 @@ pub enum PcmStageKind {
     ParametricEq,
     Fir,
     Bs2b,
+    Limiter,
+    ChannelMatrix,
+    Tempo,
+    Resampler,
+    Dither,
+    Crossfade,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +25,36 @@ pub enum PcmStageSpec {
     ParametricEq(PeqPreset),
     Fir(FirImpulse),
     Bs2b(Bs2bPreset),
+    Bs2bCustom {
+        cutoff_hz: f32,
+        feed_db: f32,
+    },
+    FirMix {
+        impulse: FirImpulse,
+        wet: f32,
+    },
+    Limiter {
+        threshold_dbfs: f32,
+        release_ms: f32,
+    },
+    ChannelMatrix {
+        input_channels: u16,
+        output_channels: u16,
+        coefficients: Vec<f32>,
+    },
+    Tempo {
+        tempo_percent: f32,
+        pitch_semitones: f32,
+        rate_percent: f32,
+    },
+    Resampler {
+        rate_hz: u32,
+    },
+    Dither(PcmRackDither),
+    Crossfade {
+        duration_ms: u32,
+        curve: CrossfadeCurve,
+    },
 }
 
 impl PcmStageSpec {
@@ -26,8 +62,14 @@ impl PcmStageSpec {
         match self {
             Self::GraphicEq => PcmStageKind::GraphicEq,
             Self::ParametricEq(_) => PcmStageKind::ParametricEq,
-            Self::Fir(_) => PcmStageKind::Fir,
-            Self::Bs2b(_) => PcmStageKind::Bs2b,
+            Self::Fir(_) | Self::FirMix { .. } => PcmStageKind::Fir,
+            Self::Bs2b(_) | Self::Bs2bCustom { .. } => PcmStageKind::Bs2b,
+            Self::Limiter { .. } => PcmStageKind::Limiter,
+            Self::ChannelMatrix { .. } => PcmStageKind::ChannelMatrix,
+            Self::Tempo { .. } => PcmStageKind::Tempo,
+            Self::Resampler { .. } => PcmStageKind::Resampler,
+            Self::Dither(_) => PcmStageKind::Dither,
+            Self::Crossfade { .. } => PcmStageKind::Crossfade,
         }
     }
 }
@@ -58,11 +100,11 @@ impl Default for PcmDspOrder {
 /// runs only its listed effects. Omitting GraphicEq bypasses both global and
 /// per-entry SuperEQ without changing those saved settings.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PcmDspChain(Vec<PcmStageSpec>);
+pub struct PcmDspChain(Vec<PcmStageSpec>, bool);
 
 impl Default for PcmDspChain {
     fn default() -> Self {
-        Self(vec![PcmStageSpec::GraphicEq])
+        Self(vec![PcmStageSpec::GraphicEq], false)
     }
 }
 
@@ -73,13 +115,15 @@ pub struct PcmPostEqChain(Vec<PcmStageSpec>);
 
 impl PcmPostEqChain {
     pub fn new(stages: Vec<PcmStageSpec>) -> io::Result<Self> {
-        if stages
-            .iter()
-            .any(|stage| stage.kind() == PcmStageKind::GraphicEq)
-        {
+        if stages.iter().any(|stage| {
+            !matches!(
+                stage,
+                PcmStageSpec::ParametricEq(_) | PcmStageSpec::Bs2b(_) | PcmStageSpec::Fir(_)
+            )
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the legacy post-EQ chain cannot reposition SuperEQ",
+                "extended stages and SuperEQ require the full PCM chain",
             ));
         }
         Ok(Self(PcmDspChain::new(stages)?.into_stages()))
@@ -98,16 +142,16 @@ impl From<PcmPostEqChain> for PcmDspChain {
     fn from(chain: PcmPostEqChain) -> Self {
         let mut stages = chain.into_stages();
         stages.insert(0, PcmStageSpec::GraphicEq);
-        Self(stages)
+        Self(stages, false)
     }
 }
 
 impl PcmDspChain {
     pub fn new(stages: Vec<PcmStageSpec>) -> io::Result<Self> {
-        if stages.len() > DEFAULT_ORDER.len() {
+        if stages.len() > 10 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "at most four PCM stage kinds are supported",
+                "at most ten PCM stage kinds are supported",
             ));
         }
         for (index, stage) in stages.iter().enumerate() {
@@ -124,7 +168,46 @@ impl PcmDspChain {
                 preset.validate()?;
             }
         }
-        Ok(Self(stages))
+        let full = stages.iter().any(|spec| {
+            !matches!(
+                spec,
+                PcmStageSpec::GraphicEq
+                    | PcmStageSpec::ParametricEq(_)
+                    | PcmStageSpec::Fir(_)
+                    | PcmStageSpec::Bs2b(_)
+            )
+        });
+        let chain = Self(stages, full);
+        if full {
+            crate::PreparedPcmRack::validate(&chain)?;
+        }
+        Ok(chain)
+    }
+
+    /// Explicit full-rack recipe, including a recipe containing only legacy effects.
+    pub fn new_full(stages: Vec<PcmStageSpec>) -> io::Result<Self> {
+        let mut chain = Self::new(stages)?;
+        chain.1 = true;
+        crate::PreparedPcmRack::validate(&chain)?;
+        Ok(chain)
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.1
+    }
+
+    pub(crate) fn tempo_ratio(&self) -> f64 {
+        self.0
+            .iter()
+            .find_map(|stage| match stage {
+                PcmStageSpec::Tempo {
+                    tempo_percent,
+                    rate_percent,
+                    ..
+                } => Some(f64::from(*tempo_percent) * f64::from(*rate_percent) / 10_000.0),
+                _ => None,
+            })
+            .unwrap_or(1.0)
     }
 
     pub fn stages(&self) -> &[PcmStageSpec] {
@@ -143,7 +226,11 @@ impl PcmDspChain {
                 .position(|stage| stage.kind() == PcmStageKind::GraphicEq),
             ..PcmDspOrder::default()
         };
-        let listed = self.0.iter().map(PcmStageSpec::kind);
+        let listed = self
+            .0
+            .iter()
+            .map(PcmStageSpec::kind)
+            .filter(|kind| DEFAULT_ORDER.contains(kind));
         // The tail holds inactive effects and keeps existing individual
         // PEQ/FIR/BS2B setters deterministic if they later enable a kind.
         // An unlisted SuperEQ slot is never prepared.

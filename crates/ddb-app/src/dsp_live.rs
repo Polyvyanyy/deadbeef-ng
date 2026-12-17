@@ -6,7 +6,7 @@ use ddb_audio::{
     PeqPreset, Playback, PreparedLivePcmDspChange,
 };
 use ddb_core::{Control, PlaybackStatus, Player};
-use ddb_plugin_api::{EntryId, Format, WireFormat};
+use ddb_plugin_api::{EntryId, Format, PcmBufferPreferences, WireFormat};
 use std::{
     io,
     sync::{
@@ -157,10 +157,15 @@ impl Scope {
 type Transport = (u64, Format, WireFormat);
 type Reply = mpsc::SyncSender<Delivery>;
 
+enum RackEdit {
+    Legacy(Replacement),
+    Full(PcmDspChain, Option<PcmBufferPreferences>),
+}
+
 struct Edit {
     revision: u64,
     scope: Option<Scope>,
-    replacement: Replacement,
+    replacement: RackEdit,
     reply: Reply,
 }
 
@@ -207,6 +212,34 @@ impl Sender {
         core_epoch: u64,
         entry: Option<EntryId>,
         replacement: Replacement,
+    ) -> mpsc::Receiver<Delivery> {
+        self.submit_edit(core_epoch, entry, RackEdit::Legacy(replacement))
+    }
+
+    pub(crate) fn submit_pcm_rack(
+        &self,
+        core_epoch: u64,
+        entry: Option<EntryId>,
+        chain: PcmDspChain,
+    ) -> mpsc::Receiver<Delivery> {
+        self.submit_edit(core_epoch, entry, RackEdit::Full(chain, None))
+    }
+
+    pub(crate) fn submit_pcm_rack_with_buffering(
+        &self,
+        core_epoch: u64,
+        entry: Option<EntryId>,
+        chain: PcmDspChain,
+        buffering: PcmBufferPreferences,
+    ) -> mpsc::Receiver<Delivery> {
+        self.submit_edit(core_epoch, entry, RackEdit::Full(chain, Some(buffering)))
+    }
+
+    fn submit_edit(
+        &self,
+        core_epoch: u64,
+        entry: Option<EntryId>,
+        replacement: RackEdit,
     ) -> mpsc::Receiver<Delivery> {
         let (reply, received) = mpsc::sync_channel(1);
         let Some(player) = self.player.upgrade() else {
@@ -437,9 +470,11 @@ impl Worker {
 
         if self.flight.is_some() {
             if let Some(edit) = pending.edit.take_if(|edit| {
-                edit.scope
-                    .and_then(|scope| scope.transport(player, audio, runtime))
-                    .is_none()
+                !matches!(&edit.replacement, RackEdit::Full(..))
+                    && edit
+                        .scope
+                        .and_then(|scope| scope.transport(player, audio, runtime))
+                        .is_none()
             }) {
                 let _ = edit.reply.try_send(Delivery::RestartRequired);
             }
@@ -448,6 +483,18 @@ impl Worker {
         let Some(edit) = pending.edit.take() else {
             return;
         };
+        if let RackEdit::Full(chain, buffering) = &edit.replacement {
+            if let Some(buffering) = buffering {
+                if let Err(error) = audio.stage_pcm_rack_with_buffering(chain.clone(), *buffering) {
+                    let _ = edit
+                        .reply
+                        .try_send(Delivery::PreparationFailed(error.to_string()));
+                    return;
+                }
+            } else {
+                audio.stage_pcm_rack_for_next_track(chain.clone());
+            }
+        }
         match self.start(
             player,
             audio,
@@ -477,7 +524,7 @@ impl Worker {
         runtime: Option<Runtime>,
         scope: Option<Scope>,
         revision: u64,
-        replacement: Replacement,
+        replacement: RackEdit,
     ) -> Result<(Scope, Transport), Delivery> {
         let scope = scope.ok_or(Delivery::RestartRequired)?;
         let transport = scope
@@ -487,9 +534,12 @@ impl Worker {
         if self.bit_perfect || wire.is_passthrough() {
             return Err(Delivery::Bypassed);
         }
-        let chain = replacement
-            .chain(self.peq.as_ref())
-            .map_err(|error| Delivery::PreparationFailed(error.to_string()))?;
+        let chain = match replacement {
+            RackEdit::Legacy(replacement) => replacement
+                .chain(self.peq.as_ref())
+                .map_err(|error| Delivery::PreparationFailed(error.to_string()))?,
+            RackEdit::Full(chain, _) => chain,
+        };
         let preparation = audio
             .plan_live_pcm_dsp_change(epoch, source, wire, chain)
             .map_err(Delivery::from)?;
