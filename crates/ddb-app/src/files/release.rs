@@ -31,6 +31,10 @@ impl GtkFiles {
     pub(super) fn execute_release(&self, request: ReleaseRequest) -> io::Result<ReleaseReply> {
         let player = self.player.as_ref();
         match request {
+            ReleaseRequest::BatchTwo(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This file operation is not available in this build.",
+            )),
             ReleaseRequest::DecodersLoad => self.decoder_preferences().map(ReleaseReply::Decoders),
             ReleaseRequest::SoundFontSave(path) => {
                 self.release_profile()?.save_decoder_soundfont(path)?;

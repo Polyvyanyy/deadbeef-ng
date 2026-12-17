@@ -1,6 +1,8 @@
 //! GTK-independent payloads transported by the asynchronous file service.
 use super::{ConversionRow, DitherSetting, TrackActionTarget, TrackGainBatchTarget, WavePreset};
 use ddb_plugin_api::{PcmRackPreferences, TagMap};
+mod batch_two;
+pub use batch_two::*;
 use std::{
     path::PathBuf,
     sync::{
@@ -12,6 +14,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum ReleaseRequest {
+    BatchTwo(BatchTwoRequest),
     Conversion(ConversionRequest),
     ReplayGain(ReplayGainRequest),
     Metadata(MetadataRequest),
@@ -32,6 +35,7 @@ pub enum ReleaseRequest {
 
 #[derive(Clone, Debug)]
 pub enum ReleaseReply {
+    BatchTwo(BatchTwoReply),
     ConversionPresets(Vec<CodecPreset>),
     ConversionPreview {
         ticket: u64,

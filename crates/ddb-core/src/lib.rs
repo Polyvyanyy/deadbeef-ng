@@ -41,6 +41,8 @@ pub use ddb_plugin_api::SourceCodec;
 
 mod release_controls;
 pub use release_controls::*;
+mod batch_two;
+pub use batch_two::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Playhead {
@@ -141,6 +143,11 @@ pub enum Command {
     SetGain(f64),
     SetLoop(LoopMode),
     SetShuffle(ShuffleMode),
+    /// Queue indices refer to this exact ordered list of live occurrences.
+    EditPlaybackQueue {
+        expected: Arc<[EntryId]>,
+        edit: QueueChange,
+    },
     /// Arm or clear Stop After without starting or interrupting playback.
     SetStopAfter(StopAfter),
     SetPlaybackFollowsCursor(bool),
@@ -471,6 +478,12 @@ pub enum Event {
     },
     Ended {
         epoch: u64,
+    },
+    /// Emits once per qualifying play, after 50 percent of the track or 240 seconds.
+    ListenQualified {
+        epoch: u64,
+        entry: EntryId,
+        key: TrackKey,
     },
     Shutdown,
 }

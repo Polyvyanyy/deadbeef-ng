@@ -4,11 +4,13 @@
 mod dsp;
 mod media;
 mod output;
+mod preferences;
 mod track;
 
 pub use dsp::*;
 pub use media::*;
 pub use output::*;
+pub use preferences::*;
 pub use track::*;
 
 /// Centers in hertz, in the same low-to-high order as native SuperEQ presets.

@@ -541,6 +541,7 @@ dependencies = [
 name = "ddb-cli"
 version = "0.1.1"
 dependencies = [
+ "ddb-dsp",
  "nix 0.29.0",
  "serde",
  "serde_json",
@@ -605,10 +606,14 @@ dependencies = [
  "ashpd",
  "async-io",
  "ddb-core",
+ "ddb-dsp",
  "ddb-plugin-api",
  "futures-lite",
  "futures-util",
  "ksni",
+ "md-5",
+ "serde_json",
+ "ureq",
  "x11rb",
  "zbus",
 ]
@@ -637,6 +642,7 @@ version = "0.1.1"
 dependencies = [
  "ddb-core",
  "ddb-desktop",
+ "ddb-dsp",
  "ddb-plugin-api",
  "gtk4",
  "serde",

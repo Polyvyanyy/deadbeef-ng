@@ -266,6 +266,22 @@ impl From<&Snapshot> for PlaybackControlsView {
     }
 }
 
+/// Queue rows are ordered occurrences; duplicate entry identities are meaningful.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlaybackQueueView {
+    pub ordered: std::sync::Arc<[EntryId]>,
+    pub playing: Option<EntryId>,
+}
+
+impl From<&Snapshot> for PlaybackQueueView {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            ordered: snapshot.queue.clone(),
+            playing: snapshot.playhead.entry,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

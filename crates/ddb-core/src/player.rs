@@ -2311,6 +2311,12 @@ impl State {
             | Command::RemoveDuplicates { .. }
             | Command::SetPlaylistLocked { .. }
             | Command::AddEntriesToPlaylist { .. }) => return self.apply_release_command(cmd),
+            Command::EditPlaybackQueue { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Queue editing is not available in this build.",
+                ));
+            }
             Command::SortPlaylist { tab, sort } => {
                 self.sort_playlist(tab, &sort)?;
             }
