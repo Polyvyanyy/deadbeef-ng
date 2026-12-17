@@ -124,3 +124,33 @@ features or relax their acceptance tests.
    working route if prepare or reopen fails. An incompatible geometry or
    unauthorised raw route must be rejected; DSD/DoP must never silently
    fall back to PCM. Cover successful and failed transactions in tests.
+
+### Batch 3 scope and remaining boundaries
+
+- Software-frame tests exercise A–B `[A,B)` and a compatible crossfade
+  through the same open PCM sink. Exact A–B needs a seekable, unchanged
+  local source, a bounded prefetch that is ready before B is queued,
+  and a matching frame clock; a late B cannot revoke already queued
+  samples. The legacy non-seamless repeat remains available when the exact
+  path is not eligible. Resampled, time-stretched, strict/bit-perfect,
+  incompatible, and raw DSD/DoP paths do not take the new PCM seams.
+- Active output profile switching is limited to a seekable, exact local
+  compatible PCM occurrence. Explicit prepare/commit and failed-open
+  rollback are covered with a software sink. Raw DSD/DoP and transitional
+  CUE/ABX routes are rejected in this path rather than silently converted.
+  Live physical DAC hotplug and actual ALSA/PipeWire endpoint timing were
+  not verified by these mocks.
+- Native indexed Opus and FFmpeg trim behavior are exercised with
+  synthetic long seeks, not a full codec corpus. Native Opus has bounded
+  preroll and tolerances for codec state; untrusted or irregular
+  timestamps, missing indexes and complex editions can fall outside the
+  fast path. The indexed tests do not prove gapless for every file.
+- WavPack's native PCM reader handles ZIP and seekable HTTP range sources.
+  Correction is an exact related source, not an arbitrary path or
+  redirect; inaccessible correction is not reported as lossless. The
+  regression suite includes a non-seekable case.
+- The graphical smoke isolates X11 with Xvfb; it does not validate Wayland
+  portal behavior, a real tray host, or commercial scrobbling accounts.
+  Arch's Bash syntax is checked on Fedora; building the PKGBUILD on Arch
+  is a separate test. Rust 1.82 dependency metadata is checked, not a
+  rebuild on an installed Rust 1.82 compiler.
