@@ -328,11 +328,16 @@ pub fn run_with_window_commands(
         playback_flags.add_css_class("accent");
         playback_flags.set_visible(false);
         status_bar.append(&playback_flags);
+        let status_actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        status_actions.set_margin_start(8);
         if let Some(service) = &files {
-            status_bar.append(&release_rack::install_named(&window, service.clone()));
+            let presets = release_rack::install_named(&window, service.clone());
+            presets.add_css_class("flat");
+            status_actions.append(&presets);
         }
         let signal_path = signal_path::SignalPathView::new(&window);
-        status_bar.append(&signal_path.button);
+        status_actions.append(&signal_path.button);
+        status_bar.append(&status_actions);
         status_bar.append(&notice);
         panel.append(&status_bar);
         classic_chrome::install(&window, &status_bar, &notice, files.clone());

@@ -131,7 +131,13 @@ fn stop_after_text(mode: StopAfter) -> Option<&'static str> {
 fn repeat_ab_command(player: &dyn Control, marker: char) {
     let snapshot = player.snapshot();
     let head = snapshot.playhead;
-    if !head.seekable {
+    if match marker {
+        'A' | 'B' => !head.seekable,
+        _ => snapshot
+            .playback_controls
+            .repeat_ab
+            .is_none_or(|range| range.epoch != head.epoch),
+    } {
         return;
     }
     let command = match marker {
@@ -437,24 +443,29 @@ pub fn menu(
     );
     crate::playlist_edit::append_selection(&edit, playlist_clipboard);
     crate::playlist_edit::append_sort(&edit);
-    if files.is_some_and(|service| service.can_edit_legacy_replaygain()) {
-        let replaygain = gio::Menu::new();
-        replaygain.append(
-            Some(crate::track_gain_batch::SCAN_UNSCANNED),
-            Some("win.legacy-scan-unscanned"),
-        );
-        replaygain.append(
-            Some(crate::track_gain_batch::REMOVE_INFORMATION),
-            Some("win.legacy-remove-replaygain"),
-        );
-        edit.append_submenu(Some("ReplayGain"), &replaygain);
-    }
-    if files.is_some() {
+    if let Some(service) = files {
         let replaygain = gio::Menu::new();
         for (name, label, _) in crate::release_ui::RG_ACTIONS {
             replaygain.append(Some(label), Some(&format!("win.{name}")));
         }
-        edit.append_submenu(Some("ReplayGain Scanner"), &replaygain);
+        if service.can_edit_legacy_replaygain() {
+            let legacy = gio::Menu::new();
+            section(
+                &legacy,
+                &[
+                    (
+                        crate::track_gain_batch::SCAN_UNSCANNED,
+                        "win.legacy-scan-unscanned",
+                    ),
+                    (
+                        crate::track_gain_batch::REMOVE_INFORMATION,
+                        "win.legacy-remove-replaygain",
+                    ),
+                ],
+            );
+            replaygain.append_submenu(Some("Legacy commands"), &legacy);
+        }
+        edit.append_submenu(Some("ReplayGain"), &replaygain);
         section(
             &edit,
             &[
@@ -463,19 +474,20 @@ pub fn menu(
             ],
         );
     }
-    let mut track_actions = vec![
-        ("Track Properties…", "win.track-properties"),
-        ("Track Spectrogram…", "win.track-spectrogram"),
-    ];
+    let track_actions = gio::Menu::new();
+    track_actions.append(Some("Track Properties…"), Some("win.track-properties"));
+    track_actions.append(Some("Track Spectrogram…"), Some("win.track-spectrogram"));
     if can_convert {
-        track_actions.push(("Convert…", "win.convert-selection"));
-        track_actions.push(("Convert to WAV (classic)…", "win.convert-wav-classic"));
+        let convert = gio::Menu::new();
+        convert.append(Some("Choose format…"), Some("win.convert-selection"));
+        convert.append(Some("WAV (classic)…"), Some("win.convert-wav-classic"));
+        track_actions.append_submenu(Some("Convert"), &convert);
     }
     if blind_comparison {
-        track_actions.push(("Blind Comparison…", "win.blind-comparison"));
+        track_actions.append(Some("Blind Comparison…"), Some("win.blind-comparison"));
     }
-    track_actions.push(("Preferences…", "win.preferences"));
-    section(&edit, &track_actions);
+    track_actions.append(Some("Preferences…"), Some("win.preferences"));
+    edit.append_section(None, &track_actions);
     section(
         &edit,
         &[(crate::trash::MENU_LABEL, "win.move-files-to-trash")],
@@ -552,7 +564,7 @@ pub fn menu(
         &[
             ("Scroll follows playback", "win.scroll-follows-playback"),
             ("Cursor follows playback", "win.cursor-follows-playback"),
-            ("Playback Follows Cursor", "win.playback-follows-cursor"),
+            ("Playback follows cursor", "win.playback-follows-cursor"),
             ("Sleep Timer…", "win.sleep-timer"),
         ],
     );
@@ -636,6 +648,7 @@ pub struct Transport {
     markers: Cell<Option<(u64, u64, Option<u64>)>>,
     repeat: gtk::MenuButton,
     shuffle: gtk::MenuButton,
+    clear_repeat_ab: gtk::Button,
     volume: gtk::Scale,
     time: gtk::Label,
     updating: Rc<Cell<bool>>,
@@ -678,19 +691,24 @@ impl Transport {
             .build();
         buttons.append(&repeat);
         buttons.append(&shuffle);
-        for (label, action, tip) in [
-            ("A", "win.repeat-set-a", "Set A–B start"),
-            ("B", "win.repeat-set-b", "Set A–B end"),
-            ("×", "win.repeat-clear-ab", "Clear A–B repeat"),
-        ] {
+        let repeat_button = |label: &str, action: &str, tip: &str| {
             let button = gtk::Button::builder()
                 .label(label)
                 .action_name(action)
                 .tooltip_text(tip)
                 .build();
             button.update_property(&[gtk::accessible::Property::Label(tip)]);
-            buttons.append(&button);
+            button
+        };
+        for (label, action, tip) in [
+            ("A", "win.repeat-set-a", "Set A–B start"),
+            ("B", "win.repeat-set-b", "Set A–B end"),
+        ] {
+            buttons.append(&repeat_button(label, action, tip));
         }
+        let clear_repeat_ab = repeat_button("×", "win.repeat-clear-ab", "Clear A–B repeat");
+        clear_repeat_ab.set_sensitive(false);
+        buttons.append(&clear_repeat_ab);
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.001);
         seek.add_css_class(crate::appearance::palette::SEEK_BAR_CLASS);
         seek.update_property(&[gtk::accessible::Property::Label("Seek position")]);
@@ -704,6 +722,7 @@ impl Transport {
         volume.update_property(&[gtk::accessible::Property::Label("Volume")]);
         volume.set_draw_value(false);
         volume.set_width_request(86);
+        volume.set_margin_end(6);
         for child in [
             seek.clone().upcast::<gtk::Widget>(),
             time.clone().upcast(),
@@ -744,6 +763,7 @@ impl Transport {
             markers: Cell::new(None),
             repeat,
             shuffle,
+            clear_repeat_ab,
             volume,
             time,
             updating,
@@ -753,16 +773,16 @@ impl Transport {
     pub fn refresh(&self, state: &Snapshot) {
         let playback = crate::model::PlaybackControlsView::from(state);
         let head = playback.playhead;
+        let range = playback
+            .controls
+            .repeat_ab
+            .filter(|range| range.epoch == head.epoch);
+        self.clear_repeat_ab.set_sensitive(range.is_some());
         let markers = head
             .length_frames
             .filter(|length| *length > 0)
-            .and_then(|length| {
-                let range = playback
-                    .controls
-                    .repeat_ab
-                    .filter(|range| range.epoch == head.epoch)?;
-                Some((length, range.a, range.b))
-            });
+            .zip(range)
+            .map(|(length, range)| (length, range.a, range.b));
         if self.markers.replace(markers) != markers {
             self.seek.clear_marks();
             if let Some((length, a, b)) = markers {

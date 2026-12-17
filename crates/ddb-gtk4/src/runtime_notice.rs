@@ -38,6 +38,7 @@ impl RuntimeNotice {
         row.append(&message);
         row.append(&dismiss);
         let banner = gtk::Revealer::builder()
+            .visible(false)
             .transition_type(gtk::RevealerTransitionType::None)
             .child(&row)
             .build();
@@ -69,6 +70,7 @@ impl RuntimeNotice {
 
     fn hide(&self) {
         self.banner.set_reveal_child(false);
+        self.banner.set_visible(false);
         self.message.set_label("");
         self.message.set_tooltip_text(None);
     }
@@ -88,6 +90,7 @@ impl RuntimeNotice {
         } else {
             self.message.set_label(reason);
             self.message.set_tooltip_text(Some(reason));
+            self.banner.set_visible(true);
             self.banner.set_reveal_child(true);
         }
     }
@@ -96,6 +99,7 @@ impl RuntimeNotice {
         match result {
             Ok(false) => {} // Cancel, dismiss or empty native file selection.
             Ok(true) => {
+                self.hide();
                 if let Some(notice) = self.notice.upgrade() {
                     notice.set_label("");
                 }

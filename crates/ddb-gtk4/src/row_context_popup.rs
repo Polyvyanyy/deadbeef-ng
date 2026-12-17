@@ -48,13 +48,28 @@ fn popup_anchor(left: i32, row_top: i32, window: (i32, i32), menu: (i32, i32)) -
     (x, top + menu.1 / 2)
 }
 
-pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box) {
+pub(super) fn is_open(list: &gtk::ListView) -> bool {
+    let mut child = list.first_child();
+    while let Some(widget) = child {
+        if widget.is::<gtk::Popover>() && widget.has_css_class(CLASS) {
+            return true;
+        }
+        child = widget.next_sibling();
+    }
+    false
+}
+
+pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box, list: &gtk::ListView) {
     popup.set_has_arrow(false);
     // With no arrow, place the popup directly to the right of the list edge.
     // This avoids centering its width on the pointer's x coordinate.
     popup.set_position(gtk::PositionType::Right);
     popup.add_css_class(CLASS);
-    style(&cells.display());
+    style(&list.display());
+    // Parenting to selected cells makes both this popup and its submenus
+    // inherit the row's selection foreground on a popover background.
+    // Parent to the list instead and translate the same visual anchor below.
+    popup.set_parent(list);
 
     let mut child = menu.first_child();
     while let Some(widget) = child {
@@ -81,19 +96,16 @@ pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box) {
         .and_downcast::<gtk::Window>()
         .and_then(|window| {
             let row = cells.compute_bounds(&window)?;
-            let list = cells
-                .ancestor(gtk::ListView::static_type())
-                .and_downcast::<gtk::ListView>()?;
             let list_bounds = list.compute_bounds(&window)?;
             let viewport = list
                 .ancestor(gtk::ScrolledWindow::static_type())
                 .and_then(|view| view.compute_bounds(&window));
             let left = viewport.map_or(list_bounds.x(), |view| list_bounds.x().max(view.x()));
             let row_top = viewport.map_or(row.y(), |view| row.y().max(view.y()));
-            Some((window, row, left, row_top))
+            Some((window, list_bounds, left, row_top))
         });
     let (x, y) = match geometry {
-        Some((window, row, left, row_top)) => {
+        Some((window, list_bounds, left, row_top)) => {
             let size = (window.width(), window.height());
             let max_width = (size.0 - 2 * EDGE - CONTENT_INSET).max(1);
             let max_height = (size.1 - 2 * EDGE - CONTENT_INSET).max(1);
@@ -110,9 +122,17 @@ pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box) {
             let panel = (width + CONTENT_INSET, height + CONTENT_INSET);
             let (x, y) = popup_anchor(left.round() as i32, row_top.round() as i32, size, panel);
             // GTK's popup reference rectangle uses coordinates of its parent.
-            (x - row.x().round() as i32 - 1, y - row.y().round() as i32)
+            (
+                x - list_bounds.x().round() as i32 - 1,
+                y - list_bounds.y().round() as i32,
+            )
         }
-        None => (0, cells.height() / 2),
+        None => cells.compute_bounds(list).map_or((0, 0), |row| {
+            (
+                row.x().round() as i32,
+                (row.y() + row.height() / 2.0).round() as i32,
+            )
+        }),
     };
     popup.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
 }
