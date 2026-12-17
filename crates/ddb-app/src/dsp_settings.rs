@@ -1,4 +1,5 @@
 //! Opt-in PCM DSP choices. FIR parsing is bounded before the audio worker starts.
+mod full_rack;
 #[cfg(feature = "gtk4")]
 pub(crate) mod named;
 mod rack;
@@ -7,6 +8,11 @@ use ddb_core::{
     config::Preferences,
     track_eq::{GlobalSuperEq, SuperEqPreset, TrackEqOverrides},
 };
+#[cfg(feature = "gtk4")]
+#[allow(unused_imports)]
+pub(crate) use full_rack::store_pcm_rack;
+#[allow(unused_imports)] // Used by the release app glue.
+pub(crate) use full_rack::{load_pcm_rack, prepare_pcm_rack, resolved_pcm_rack};
 pub(crate) use rack::{Rack, RackStage};
 use std::{
     io::{self, Read},
@@ -18,6 +24,7 @@ pub(crate) struct Effects {
     pub fir: io::Result<Option<FirImpulse>>,
     pub graphic_eq: io::Result<GraphicEq>,
     pub rack: io::Result<Option<Rack>>,
+    pub full_pcm_rack: io::Result<Option<ddb_plugin_api::PcmRackPreferences>>,
 }
 
 #[derive(Default)]
@@ -36,6 +43,7 @@ pub(crate) fn eq_preset(preset: SuperEqPreset) -> ddb_audio::EqPreset {
 impl Effects {
     pub fn with_graphic_eq(mut self, prefs: &Preferences) -> Self {
         self.rack = Rack::load(prefs);
+        self.full_pcm_rack = load_pcm_rack(prefs);
         self.graphic_eq = (|| {
             Ok(GraphicEq {
                 global: GlobalSuperEq::from_preferences(prefs)?,
@@ -77,6 +85,7 @@ impl Settings {
             fir: self.fir_wav.as_deref().map(parse_impulse).transpose(),
             graphic_eq: Ok(GraphicEq::default()),
             rack: Ok(None),
+            full_pcm_rack: Ok(None),
         }
     }
 }
@@ -86,6 +95,7 @@ pub(crate) struct PreparedRouteDsp {
     pub(crate) chain: ddb_audio::PcmDspChain,
     pub(crate) global_eq: Option<ddb_audio::EqPreset>,
     pub(crate) track_eq: TrackEqOverrides,
+    pub(crate) buffering: ddb_plugin_api::PcmBufferPreferences,
 }
 
 /// Prepare the saved DSP recipe for a new, already resolved output route.
@@ -95,6 +105,21 @@ pub(crate) fn prepare_output_route(
     prefs: &Preferences,
     profile: &ddb_core::device_profiles::ResolvedProfile,
 ) -> io::Result<PreparedRouteDsp> {
+    if let Some(rack) = load_pcm_rack(prefs)? {
+        let peq = profile
+            .profile()
+            .peq
+            .as_ref()
+            .map(crate::playback::peq_preset);
+        return Ok(PreparedRouteDsp {
+            chain: prepare_pcm_rack(&rack, peq.as_ref())?,
+            global_eq: GlobalSuperEq::from_preferences(prefs)?
+                .active_preset()
+                .map(eq_preset),
+            track_eq: TrackEqOverrides::from_preferences(prefs)?,
+            buffering: rack.buffering,
+        });
+    }
     let rack = Rack::load(prefs)?;
     let listed = |stage| {
         rack.as_ref()
@@ -145,6 +170,7 @@ pub(crate) fn prepare_output_route(
         chain,
         global_eq: graphic_eq.global.active_preset().map(eq_preset),
         track_eq: graphic_eq.tracks,
+        buffering: ddb_plugin_api::PcmBufferPreferences::default(),
     })
 }
 

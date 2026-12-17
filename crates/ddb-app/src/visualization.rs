@@ -197,62 +197,65 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
         .name("visual-analysis".into())
         .spawn(move || {
             let mut analysis = LiveVisualizer::new(LiveViews::default());
-            let mut last_published = None;
-            let mut last_refresh = Instant::now();
+            let mut current_stamp = None;
+            let mut dirty = None;
+            let mut next_tick = Instant::now();
             while !stop.load(Ordering::Acquire) {
-                let mut packet = match receiver.recv_timeout(INTERVAL) {
-                    Ok(packet) => packet,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                if consumer.request.load(Ordering::Acquire) != packet.request
-                    || consumer.sequence.load(Ordering::Acquire) != packet.sequence
-                {
-                    if let Some(buffer) = packet.buffer.take() {
-                        let _ = free.try_send(buffer);
+                let timeout = next_tick.saturating_duration_since(Instant::now());
+                match receiver.recv_timeout(timeout) {
+                    Ok(mut packet) => {
+                        if consumer.request.load(Ordering::Acquire) == packet.request
+                            && consumer.sequence.load(Ordering::Acquire) == packet.sequence
+                        {
+                            let stamp = (packet.request, packet.sequence);
+                            if current_stamp != Some(stamp) {
+                                analysis.set_views(audio_views(packet.request));
+                                analysis.clear();
+                                current_stamp = Some(stamp);
+                                next_tick = Instant::now();
+                            }
+                            let analyzed = analysis
+                                .consume(packet.read, packet.buffer.as_deref().unwrap_or(&[]))
+                                .is_ok();
+                            dirty = Some((stamp, Presentation::from(packet.read), analyzed));
+                        }
+                        if let Some(buffer) = packet.buffer.take() {
+                            let _ = free.try_send(buffer);
+                        }
                     }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let now = Instant::now();
+                if now < next_tick {
                     continue;
                 }
-                let stamp = (packet.request, packet.sequence);
-                let transitioned = last_published != Some(stamp);
-                if transitioned {
-                    analysis.set_views(audio_views(packet.request));
-                    analysis.clear();
-                }
-                let had_analysis = analysis
-                    .consume(packet.read, packet.buffer.as_deref().unwrap_or(&[]))
-                    .is_ok();
-                if let Some(buffer) = packet.buffer.take() {
-                    let _ = free.try_send(buffer);
-                }
-                if !transitioned && last_refresh.elapsed() < INTERVAL {
+                // The UI clock does not depend on PipeWire quantum, ALSA
+                // period, output FIFO settings, or arrival of the next packet.
+                next_tick = now + INTERVAL;
+                let Some(((request, sequence), presentation, analyzed)) = dirty.take() else {
                     continue;
-                }
-                let state = match Presentation::from(packet.read) {
+                };
+                let state = match presentation {
                     Presentation::Idle => LiveVisualState::Idle,
                     Presentation::Raw(epoch, format) => {
                         LiveVisualState::RawUnsupported { epoch, format }
                     }
-                    Presentation::Pcm(epoch, format) => {
-                        if had_analysis {
-                            analysis.snapshot().map(data).map_or(
-                                LiveVisualState::Pending { epoch, format },
-                                LiveVisualState::Data,
-                            )
-                        } else {
-                            LiveVisualState::Pending { epoch, format }
-                        }
+                    Presentation::Pcm(epoch, format) if analyzed => {
+                        analysis.snapshot().map(data).map_or(
+                            LiveVisualState::Pending { epoch, format },
+                            LiveVisualState::Data,
+                        )
                     }
+                    Presentation::Pcm(epoch, format) => LiveVisualState::Pending { epoch, format },
                 };
                 if let Ok(mut current) = consumer.latest.lock() {
                     *current = Some(Published {
-                        request: packet.request,
-                        sequence: packet.sequence,
+                        request,
+                        sequence,
                         state: Arc::new(state),
                     });
                 }
-                last_published = Some(stamp);
-                last_refresh = Instant::now();
             }
         })?;
     let feed = Feed {

@@ -29,20 +29,19 @@ struct Response {
 }
 
 impl Response {
-    fn for_preset(preset: Bs2bPreset, rate: u32) -> Self {
+    fn new(cutoff: f64, feed_db: f64, rate: u32) -> Self {
         // BS2B's two first-order responses: low-pass to the opposite ear
         // and high shelf in the original ear, normalized at stereo-mono DC.
-        let (cutoff, feed_db) = preset.parameters();
         let direct_loss_db = (18.0 - feed_db) / 6.0;
         let cross_attenuation_db = direct_loss_db + feed_db;
         let direct_dc = db_to_linear(-direct_loss_db);
         let cross_gain = db_to_linear(-cross_attenuation_db);
         let direct_low_loss = 1.0 - direct_dc;
-        let direct_cutoff = f64::from(cutoff)
-            * 2_f64.powf((-cross_attenuation_db - 20.0 * direct_low_loss.log10()) / 12.0);
+        let direct_cutoff =
+            cutoff * 2_f64.powf((-cross_attenuation_db - 20.0 * direct_low_loss.log10()) / 12.0);
         let pole = |hz: f64| (-TAU * hz / f64::from(rate)).exp();
         Self {
-            cross_pole: pole(f64::from(cutoff)),
+            cross_pole: pole(cutoff),
             direct_pole: pole(direct_cutoff),
             cross_gain,
             direct_low_loss,
@@ -77,7 +76,8 @@ impl Ear {
 /// Headphone crossfeed for ordinary stereo PCM only. The filters operate in
 /// place with independent state for both ears and no allocations in processing.
 pub struct Bs2bCrossfeed {
-    preset: Bs2bPreset,
+    cutoff: f64,
+    feed_db: f64,
     response: Option<Response>,
     left: Ear,
     right: Ear,
@@ -85,12 +85,28 @@ pub struct Bs2bCrossfeed {
 
 impl Bs2bCrossfeed {
     pub fn new(preset: Bs2bPreset) -> Self {
+        let (cutoff, feed_db) = preset.parameters();
         Self {
-            preset,
+            cutoff: f64::from(cutoff),
+            feed_db,
             response: None,
             left: Ear::default(),
             right: Ear::default(),
         }
+    }
+
+    pub fn with_parameters(cutoff: f32, feed_db: f32) -> io::Result<Self> {
+        if !(200.0..=2_000.0).contains(&cutoff) || !(1.0..=15.0).contains(&feed_db) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BS2B cutoff must be 200–2000 Hz and feed 1–15 dB",
+            ));
+        }
+        Ok(Self {
+            cutoff: f64::from(cutoff),
+            feed_db: f64::from(feed_db),
+            ..Self::new(Bs2bPreset::Default)
+        })
     }
 
     pub fn supports(format: Format) -> bool {
@@ -109,7 +125,7 @@ impl Dsp for Bs2bCrossfeed {
                 "BS2B crossfeed requires stereo PCM",
             ));
         }
-        self.response = Some(Response::for_preset(self.preset, format.rate));
+        self.response = Some(Response::new(self.cutoff, self.feed_db, format.rate));
         self.reset();
         Ok(())
     }
