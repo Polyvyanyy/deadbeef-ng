@@ -32,12 +32,22 @@ dbus-run-session -- python3 tests/e2e.py --headless target/release/deadbeef-rs
 cargo build --offline --locked --release --features ffmpeg-extra
 cargo build --offline --locked --release
 xvfb-run -a dbus-run-session -- env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
-    python3 tests/e2e.py target/release/deadbeef-rs
+    python3 tests/e2e.py target/release/deadbeef-rs --album-artwork
 ```
 
-The smoke test isolates configuration and runtime paths, drives the actual binary over local IPC, and checks exit and restart. It does not verify the Wayland desktop, an exposed PipeWire clock, or physical DSD/DoP delivery. Those require a separate live session or hardware.
+The smoke test uses isolated config and state, drives the actual binary over
+local IPC, and checks exit and restart. The album-artwork check needs system
+FFmpeg with FLAC encoding and X11 capture. It gives a synthetic track three
+different covers (embedded, next to the track, and one folder up), checks
+the painted pixels of the inline Cover pane for each configured priority,
+then advances to a track without artwork and checks that the old image is
+cleared. This does not substitute cover-grid, notification, or MPRIS output
+for the inline pane.
 
-Before marking desktop parity complete, run the separate [visual and interaction acceptance gate](gtk4-acceptance.md) against the pinned DeaDBeeF reference. Keep paired screenshots and the discrepancy report with their build revisions.
+The Linux 1.0.0 release gate does not require a comparison with the reference
+player. The separate [visual comparison guide](gtk4-acceptance.md) can help
+investigate discrepancies, but neither test establishes Wayland desktop
+behavior, physical DSD/DoP delivery, or real PipeWire device recovery.
 
 To exercise native PipeWire with no physical hardware, install the PipeWire daemon/client programs, WirePlumber, and `dbus-run-session`. Run:
 
