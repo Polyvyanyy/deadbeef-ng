@@ -14,9 +14,12 @@ const MAX_PACKET_BYTES: usize = 65_535;
 const UNSET_GRANULE: u64 = u64::MAX;
 
 pub(super) struct OpusLayout {
+    #[cfg(any(feature = "ffmpeg-extra", test))]
     pub channels: u16,
     pub frames: u64,
+    #[cfg(feature = "ffmpeg-extra")]
     pub serial: u32,
+    #[cfg(feature = "ffmpeg-extra")]
     pub comments: Vec<u8>,
 }
 
@@ -82,6 +85,7 @@ pub(super) fn scan(
     let mut seq = 1;
     let mut pending = Vec::new();
     let mut tags_done = false;
+    #[cfg(feature = "ffmpeg-extra")]
     let mut comments = Vec::new();
     let mut duration = 0u64;
     let mut last_granule = 0;
@@ -127,7 +131,10 @@ pub(super) fn scan(
                     return Err(bad("Opus audio shares a comment-header page"));
                 }
                 validate_tags(&pending)?;
-                comments = std::mem::take(&mut pending);
+                #[cfg(feature = "ffmpeg-extra")]
+                {
+                    comments = std::mem::take(&mut pending);
+                }
                 tags_done = true;
             } else {
                 duration = duration
@@ -154,9 +161,12 @@ pub(super) fn scan(
                 return Err(bad("invalid Ogg Opus final granule position"));
             }
             return Ok(OpusLayout {
+                #[cfg(any(feature = "ffmpeg-extra", test))]
                 channels,
                 frames: page.granule - skip,
+                #[cfg(feature = "ffmpeg-extra")]
                 serial: stream,
+                #[cfg(feature = "ffmpeg-extra")]
                 comments,
             });
         } else if complete == 0 {

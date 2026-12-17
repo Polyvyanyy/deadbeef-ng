@@ -139,7 +139,6 @@ impl SessionExit {
         }
     }
 
-    #[cfg(feature = "gtk4")]
     pub(crate) fn has_target(&self) -> bool {
         self.target.is_some()
     }

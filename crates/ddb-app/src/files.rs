@@ -1,7 +1,7 @@
 use crate::playback;
-use ddb_core::{
-    config::Preferences, cue_preferences::CueImportPreferences, Control, ImportOptions, Player,
-};
+#[cfg(feature = "gtk4")]
+use ddb_core::Control;
+use ddb_core::{config::Preferences, cue_preferences::CueImportPreferences, ImportOptions, Player};
 use ddb_plugin_api::Track;
 use std::{
     io,
