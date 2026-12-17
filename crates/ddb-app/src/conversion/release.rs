@@ -760,7 +760,7 @@ impl Plan {
 
     fn metadata(&self, index: usize, output: &Path) -> io::Result<()> {
         let source = &self.sources[index].input;
-        let tags = if self.options.copy_tags {
+        let tags: ddb_plugin_api::TagMap = if self.options.copy_tags {
             source
                 .track
                 .tags

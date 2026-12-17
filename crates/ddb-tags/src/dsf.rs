@@ -13,13 +13,9 @@ use std::{
 use {
     super::{
         guarded_audio::{LocalAudio, Stamp},
-        invalid, item_key, Artwork, TagSource, MAX_COVER_BYTES,
+        id3_metadata::rewrite_tag,
+        invalid, TagSource,
     },
-    id3::{
-        frame::{ExtendedText, Picture, PictureType},
-        TagLike, Version,
-    },
-    lofty::tag::TagType,
     std::io::Write,
 };
 
@@ -284,85 +280,6 @@ pub(crate) fn plan_guarded_edit(
     at.checked_add(bytes.len() as u64)
         .ok_or_else(|| invalid_dsf("DSF file size overflow"))?;
     Ok(Some((at, bytes)))
-}
-
-#[cfg(target_os = "linux")]
-fn rewrite_tag(
-    tag: &mut Tag,
-    fields: &[(&str, &[String])],
-    artwork: Option<&[Artwork]>,
-) -> io::Result<Vec<u8>> {
-    for &(key, values) in fields {
-        if key.eq_ignore_ascii_case("rating") {
-            tag.remove("POPM");
-            if let Some(value) = values.first() {
-                if values.len() != 1 {
-                    return Err(invalid("rating accepts one value"));
-                }
-                let rating = value
-                    .parse::<u8>()
-                    .ok()
-                    .and_then(super::stars_to_popm)
-                    .ok_or_else(|| invalid("rating must be an integer from zero to five"))?;
-                tag.add_frame(id3::frame::Popularimeter {
-                    user: "deadbeef-rs".into(),
-                    rating,
-                    counter: 0,
-                });
-            }
-            continue;
-        }
-        let id = item_key(TagType::Id3v2, key);
-        let mapped = id
-            .map_key(TagType::Id3v2, false)
-            .filter(|id| id.len() == 4 && id.starts_with('T'));
-        let upper = key.to_uppercase();
-        if let Some(id) = mapped {
-            tag.remove(id);
-            if !values.is_empty() {
-                tag.set_text_values(id, values.iter().cloned());
-            }
-        } else {
-            let matching: Vec<_> = tag
-                .extended_texts()
-                .filter(|text| text.description.eq_ignore_ascii_case(&upper))
-                .map(|text| text.description.clone())
-                .collect();
-            for name in matching {
-                tag.remove_extended_text(Some(&name), None);
-            }
-            if !values.is_empty() {
-                tag.add_frame(ExtendedText {
-                    description: upper,
-                    value: values.join("\0"),
-                });
-            }
-        }
-    }
-    if let Some(art) = artwork {
-        tag.remove_all_pictures();
-        for picture in art {
-            if picture.bytes.len() > MAX_COVER_BYTES {
-                return Err(invalid("cover image exceeds size limit"));
-            }
-            let checked =
-                lofty::picture::Picture::from_reader(&mut io::Cursor::new(&picture.bytes))
-                    .map_err(super::error)?;
-            let mime = checked
-                .mime_type()
-                .map(|kind| kind.as_str().to_owned())
-                .ok_or_else(|| invalid("missing artwork MIME type"))?;
-            tag.add_frame(Picture {
-                mime_type: mime,
-                picture_type: PictureType::Undefined(picture.picture_type),
-                description: picture.description.clone().unwrap_or_default(),
-                data: checked.into_data(),
-            });
-        }
-    }
-    let mut bytes = Vec::new();
-    tag.write_to(&mut bytes, Version::Id3v24).map_err(id3_err)?;
-    Ok(bytes)
 }
 
 #[cfg(all(test, target_os = "linux"))]

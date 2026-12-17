@@ -330,6 +330,7 @@ struct Review {
     revision: u64,
     rows: Vec<(EntryId, Arc<Track>)>,
     files: BTreeMap<PathBuf, ReviewedFile>,
+    options: Options,
 }
 
 fn review_changed() -> io::Error {
@@ -499,6 +500,7 @@ impl TagEditor {
                     revision: tab.revision,
                     rows: entries.iter().copied().zip(rows.iter().cloned()).collect(),
                     files,
+                    options: options.clone(),
                 })
                 .filter(|review| review.check(player).is_ok());
             let ticket = if let Some(review) = review {
@@ -569,7 +571,13 @@ impl TagEditor {
                     result.failures.push(error.to_string());
                     break;
                 }
-                match reviewed_tags::write(path, file.stamp, &edit, || review.check(player)) {
+                match reviewed_tags::write_with_options(
+                    path,
+                    file.stamp,
+                    &edit,
+                    &review.options,
+                    || review.check(player),
+                ) {
                     Ok(receipt) => {
                         result.files_written += usize::from(receipt.written);
                         match receipt.refreshed {
