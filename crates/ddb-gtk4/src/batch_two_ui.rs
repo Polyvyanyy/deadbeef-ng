@@ -667,29 +667,37 @@ pub(crate) fn install_track_actions(
                 let action = actions.get(dropdown.selected() as usize);
                 chooser.destroy();
                 if let Some(action) = action.filter(|_| confirmed) {
-                    let id = action.id.clone();
-                    let result = release_ui::run_job(&parent, &action.label, service, |job| {
-                        ReleaseRequest::BatchTwo(BatchTwoRequest::RunShellAction {
-                            id,
-                            targets,
-                            job,
-                        })
-                    })
-                    .await;
-                    match result {
-                        Ok(ReleaseReply::BatchTwo(BatchTwoReply::Done)) => {}
-                        Err(error) => release_ui::report(&parent, "ShellExec", error).await,
-                        _ => {
-                            release_ui::report(
-                                &parent,
-                                "ShellExec",
-                                "The command did not return a verified result.".into(),
-                            )
-                            .await
-                        }
-                    }
+                    run_shell_action(parent, service, action.clone(), targets).await;
                 }
             });
         });
+    }
+}
+
+pub(crate) async fn run_shell_action(
+    parent: gtk::Window,
+    service: Arc<dyn FileControl>,
+    action: ShellAction,
+    targets: Vec<TrackActionTarget>,
+) {
+    match release_ui::run_job(&parent, &action.label, service, |job| {
+        ReleaseRequest::BatchTwo(BatchTwoRequest::RunShellAction {
+            id: action.id,
+            targets,
+            job,
+        })
+    })
+    .await
+    {
+        Ok(ReleaseReply::BatchTwo(BatchTwoReply::Done)) => {}
+        Err(error) => release_ui::report(&parent, "ShellExec", error).await,
+        _ => {
+            release_ui::report(
+                &parent,
+                "ShellExec",
+                "The command did not return a verified result.".into(),
+            )
+            .await
+        }
     }
 }
