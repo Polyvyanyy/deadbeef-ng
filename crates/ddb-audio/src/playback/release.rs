@@ -37,6 +37,13 @@ pub struct PreparedPlaybackSettings {
 pub struct PreparedPlayback(Playback);
 
 impl PreparedPlayback {
+    pub fn with_output_recovery(mut self, control: Option<crate::OutputRecoveryControl>) -> Self {
+        if let Some(control) = control {
+            self.0.attach_output_recovery(control);
+        }
+        self
+    }
+
     /// The factory must construct a fresh backend which owns no open stream.
     /// The audio trait cannot attest to an opaque factory's hardware state.
     /// Preparation and install never call the backend's devices/open/start

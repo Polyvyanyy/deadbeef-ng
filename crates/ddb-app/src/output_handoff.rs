@@ -312,6 +312,95 @@ impl OutputHandoff {
         })
     }
 
+    /// Route a freshly saved Sound selection in-process when the playback
+    /// owner is idle. Calling code must be on the file/control worker and
+    /// must not hold the preferences writer lock while waiting for the owner.
+    pub(crate) fn apply_saved_when_stopped(
+        &self,
+        player: &Player,
+        path: &Path,
+        prefs: &Preferences,
+    ) -> io::Result<bool> {
+        if !self.offer_saved(prefs)? {
+            return Ok(false);
+        }
+        let head = player.snapshot().playhead;
+        if head.status != PlaybackStatus::Stopped || head.entry.is_some() {
+            return Ok(false);
+        }
+        let Some(ticket) = self.status(true)?.pending.map(|offer| offer.ticket) else {
+            return Ok(false);
+        };
+        self.apply(player, path, ticket)?;
+        Ok(true)
+    }
+
+    /// A CLI selector can use the same exact-device/DoP policy and stopped
+    /// route receipt without overwriting the saved desktop selection.
+    pub(crate) fn select_explicit_when_stopped(
+        &self,
+        player: &Player,
+        prefs: &Preferences,
+        backend: Output,
+        device: &str,
+    ) -> io::Result<()> {
+        let head = player.snapshot().playhead;
+        if head.status != PlaybackStatus::Stopped || head.entry.is_some() {
+            return Err(unavailable(
+                "Stop playback before changing the output device.",
+            ));
+        }
+        let (backend, options, profile, binding) =
+            preferences::runtime_audio_setup(Some(backend), Some(device), prefs)?;
+        let dsp = dsp_settings::prepare_output_route(prefs, &profile)?;
+        let revision = self.publisher.mark_saved()?;
+        let prepared = PreparedRoute::prepare(
+            &revision,
+            Facts {
+                explicit_backend: Some(backend),
+                options,
+                binding,
+                profile,
+                dither: preferences::dither_mode(prefs),
+                pcm_rate: preferences::pcm_rate_policy(prefs)?,
+                pcm_precision: preferences::pcm_precision_policy(prefs)?,
+                chain: dsp.chain,
+                global_eq: dsp.global_eq,
+                track_eq: dsp.track_eq,
+                buffering: dsp.buffering,
+                #[cfg(feature = "dsd")]
+                dsd_pcm_fir: preferences::dsd_pcm_fir(prefs)?,
+            },
+        )?;
+        let current = self
+            .publisher
+            .request(&revision, head.epoch, prepared)?
+            .recv()
+            .map_err(|_| unavailable("The player did not confirm the selected output."))?
+            .map_err(io::Error::other)?;
+        let mut state = self.offers()?;
+        if !Arc::ptr_eq(&current, &self.publisher.current()?) {
+            return Err(unavailable(
+                "The output changed before this request was confirmed.",
+            ));
+        }
+        // A later Save could have published a new offer while this request
+        // was in flight. Only retire the offer displaced by this CLI route.
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !self.publisher.is_current_saved(&pending.revision))
+        {
+            state.pending = None;
+        }
+        state.applied = Some(Applied {
+            owner: current,
+            preferences: Arc::new(prefs.clone()),
+            dsp_receipt_current: false,
+        });
+        Ok(())
+    }
+
     pub(crate) fn apply(
         &self,
         player: &Player,

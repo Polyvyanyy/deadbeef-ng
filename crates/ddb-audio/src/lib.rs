@@ -52,3 +52,8 @@ pub use playback::{
 
 mod fallback;
 pub use fallback::FallbackOutput;
+
+mod output_recovery;
+pub use output_recovery::{
+    OutputPolicyControl, OutputRecoveryControl, PcmBackend, RecoveringOutput,
+};

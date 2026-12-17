@@ -14,7 +14,7 @@ use ddb_plugin_api::{
 use std::{
     ffi::CString,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc,
     },
@@ -42,6 +42,10 @@ pub struct AlsaOutput {
     active_route: Option<AlsaRoute>,
     /// Require a direct kernel PCM for all formats, not only Native DSD and DoP.
     pub hardware_only: bool,
+    filter_real_devices: Option<Arc<AtomicBool>>,
+    resampling: Option<Arc<AtomicBool>>,
+    resampling_override: Option<Arc<AtomicU8>>,
+    resampling_applied: Option<Arc<AtomicU8>>,
 }
 
 struct Opened {
@@ -49,6 +53,7 @@ struct Opened {
     format: WireFormat,
     period_frames: usize,
     route: Option<AlsaRoute>,
+    exact: bool,
 }
 
 fn observed_route(kind: alsa::Result<Type>) -> Option<AlsaRoute> {
@@ -125,7 +130,12 @@ fn verify_hardware_pcm(name: &str, kind: alsa::Result<Type>) -> Result<(), Outpu
     }
 }
 
-fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opened, OutputError> {
+fn open_pcm_configured(
+    name: &str,
+    format: WireFormat,
+    hardware_only: bool,
+    allow_resample: bool,
+) -> Result<Opened, OutputError> {
     let unsupported = || OutputError::Unsupported(format);
     let raw = format_alsa(format.encoding).ok_or_else(unsupported)?;
     if format.rate == 0 || format.channels == 0 {
@@ -154,7 +164,8 @@ fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opene
         let preserve_busy = !strict && name.starts_with("hw:CARD=") && matches!(kind, Ok(Type::Hw));
         let constraint = |error| pcm_constraint_error(error, format, preserve_busy);
         hw.set_access(Access::RWInterleaved).map_err(constraint)?;
-        hw.set_rate_resample(false).map_err(constraint)?;
+        hw.set_rate_resample(!strict && allow_resample)
+            .map_err(constraint)?;
         hw.set_format(raw).map_err(constraint)?;
         hw.set_channels(format.channels as u32)
             .map_err(constraint)?;
@@ -200,27 +211,108 @@ fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opene
         format,
         period_frames,
         route: observed_route(kind),
+        exact: strict,
     })
 }
 
-fn recover(pcm: &PCM, e: alsa::Error) -> Result<(), OutputError> {
+#[cfg(test)]
+fn open_pcm(name: &str, format: WireFormat, hardware_only: bool) -> Result<Opened, OutputError> {
+    open_pcm_configured(name, format, hardware_only, false)
+}
+
+fn recover(pcm: &PCM, e: alsa::Error, raw: bool) -> Result<bool, OutputError> {
+    if pcm.state() == State::Disconnected {
+        return Err(OutputError::Unavailable("ALSA output disconnected".into()));
+    }
     match e.errno() {
-        libc::EAGAIN | libc::EINTR => Ok(()),
-        libc::EPIPE => pcm.prepare().map_err(device_error),
+        libc::EAGAIN | libc::EINTR => Ok(false),
+        libc::EPIPE | libc::ESTRPIPE if raw => Err(OutputError::Unavailable(
+            "Raw ALSA stream interrupted; reopen the exact output to continue".into(),
+        )),
+        libc::EPIPE => {
+            pcm.prepare().map_err(device_error)?;
+            Ok(true)
+        }
         libc::ESTRPIPE => match pcm.resume() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             // Suspend recovery must remain interruptible by stop.
             Err(e) if e.errno() == libc::EAGAIN => {
                 thread::sleep(Duration::from_millis(DEVICE_WAIT_MS.into()));
-                Ok(())
+                Ok(false)
             }
-            Err(_) => pcm.prepare().map_err(device_error),
+            Err(_) => {
+                pcm.prepare().map_err(device_error)?;
+                Ok(true)
+            }
         },
         _ => Err(device_error(e)),
     }
 }
 
+fn silence_period(
+    data: &mut [u8],
+    cursor: &mut usize,
+    valid: &mut usize,
+    fade_left: &mut usize,
+    fade_frames: usize,
+) {
+    data.fill(0);
+    *cursor = 0;
+    *valid = data.len();
+    *fade_left = fade_frames;
+}
+
+fn fade_in(data: &mut [u8], format: WireFormat, remaining: &mut usize, total: usize) {
+    let width = format.frame_bytes() / usize::from(format.channels);
+    for frame in data.chunks_exact_mut(format.frame_bytes()).take(*remaining) {
+        let gain = (total - *remaining) as f64 / total as f64;
+        for sample in frame.chunks_exact_mut(width) {
+            match format.encoding {
+                WireEncoding::S16Le => {
+                    let value = i16::from_le_bytes([sample[0], sample[1]]);
+                    sample.copy_from_slice(&((f64::from(value) * gain) as i16).to_le_bytes());
+                }
+                WireEncoding::S24PackedLe => {
+                    let sign = if sample[2] & 0x80 == 0 { 0 } else { 255 };
+                    let value = i32::from_le_bytes([sample[0], sample[1], sample[2], sign]);
+                    sample.copy_from_slice(&((f64::from(value) * gain) as i32).to_le_bytes()[..3]);
+                }
+                WireEncoding::S24Le | WireEncoding::S32Le => {
+                    let value = i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                    sample.copy_from_slice(&((f64::from(value) * gain) as i32).to_le_bytes());
+                }
+                WireEncoding::F32Le => {
+                    let value = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                    sample.copy_from_slice(
+                        &(if value.is_finite() {
+                            value * gain as f32
+                        } else {
+                            0.0
+                        })
+                        .to_le_bytes(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        *remaining -= 1;
+    }
+}
+
 impl AlsaOutput {
+    pub fn set_policy_flags(
+        &mut self,
+        filter_real_devices: Arc<AtomicBool>,
+        resampling: Arc<AtomicBool>,
+        override_flag: Arc<AtomicU8>,
+        applied_flag: Arc<AtomicU8>,
+    ) {
+        self.filter_real_devices = Some(filter_real_devices);
+        self.resampling = Some(resampling);
+        self.resampling_override = Some(override_flag);
+        self.resampling_applied = Some(applied_flag);
+    }
+
     fn control(&self, signal: impl FnOnce(Reply) -> Control) -> Result<(), OutputError> {
         let Some(channel) = &self.control else {
             return Ok(());
@@ -244,6 +336,7 @@ fn run(
         pcm,
         format,
         period_frames,
+        exact,
         ..
     } = opened;
     let frame_bytes = format.frame_bytes();
@@ -253,6 +346,9 @@ fn run(
     let mut eof = false;
     let mut active = true;
     let mut draining: Option<(Instant, Reply)> = None;
+    let fade_frames = usize::try_from((format.rate / 200).max(1)).unwrap_or(1);
+    let mut fade_left = 0;
+    let raw = exact || format.is_passthrough();
     loop {
         let message = if !active || (eof && cursor == valid) {
             control
@@ -316,7 +412,16 @@ fn run(
         match pcm.wait(Some(DEVICE_WAIT_MS)) {
             Ok(false) => continue,
             Err(e) => {
-                recover(&pcm, e)?;
+                if recover(&pcm, e, raw)? {
+                    delay.store(0, Ordering::Relaxed);
+                    silence_period(
+                        &mut data,
+                        &mut cursor,
+                        &mut valid,
+                        &mut fade_left,
+                        fade_frames,
+                    );
+                }
                 continue;
             }
             Ok(true) => {}
@@ -329,6 +434,9 @@ fn run(
             cursor = 0;
             valid = report.output_frames * frame_bytes;
             eof = report.eof;
+            if fade_left != 0 {
+                fade_in(&mut data[..valid], format, &mut fade_left, fade_frames);
+            }
             if valid == 0 {
                 continue;
             }
@@ -336,7 +444,18 @@ fn run(
         match pcm.io_bytes().writei(&data[cursor..valid]) {
             Ok(n) if n <= (valid - cursor) / frame_bytes => cursor += n * frame_bytes,
             Ok(_) => return Err(OutputError::Backend("invalid ALSA write size".into())),
-            Err(e) => recover(&pcm, e)?,
+            Err(e) => {
+                if recover(&pcm, e, raw)? {
+                    delay.store(0, Ordering::Relaxed);
+                    silence_period(
+                        &mut data,
+                        &mut cursor,
+                        &mut valid,
+                        &mut fade_left,
+                        fade_frames,
+                    );
+                }
+            }
         }
     }
 }
@@ -351,7 +470,13 @@ impl AudioOutput for AlsaOutput {
             }
             let Some(id) = hint.name else { continue };
             let hardware = id.starts_with("hw:");
-            if self.hardware_only && !hardware {
+            let filtered = self
+                .filter_real_devices
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            if (self.hardware_only && !hardware)
+                || (filtered && !hardware && !id.starts_with("plughw:"))
+            {
                 continue;
             }
             if result.iter().any(|device: &OutputDevice| device.id == id) {
@@ -372,7 +497,28 @@ impl AudioOutput for AlsaOutput {
     fn open(&mut self, device: Option<&str>, requested: WireFormat) -> Result<(), OutputError> {
         self.stop()?;
         let name = device.unwrap_or("default");
-        self.opened = Some(open_pcm(name, requested, self.hardware_only)?);
+        let resampling = match self
+            .resampling_override
+            .as_ref()
+            .map_or(0, |flag| flag.load(Ordering::Acquire))
+        {
+            1 => false,
+            2 => true,
+            _ => self
+                .resampling
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire)),
+        };
+        self.opened = Some(open_pcm_configured(
+            name,
+            requested,
+            self.hardware_only,
+            resampling,
+        )?);
+        if let Some(flag) = &self.resampling_applied {
+            let enabled = resampling && !self.hardware_only && !requested.is_passthrough();
+            flag.store(if enabled { 2 } else { 1 }, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -415,13 +561,25 @@ impl AudioOutput for AlsaOutput {
     }
 
     fn stop(&mut self) -> Result<(), OutputError> {
-        // A later open can be polled before start creates its fault channel.
-        self.faults = None;
-        self.active_route = None;
         if let Some(channel) = self.control.take() {
             let _ = channel.send(Control::Stop);
         }
+        // Never join indefinitely after a driver/plugin failure. A timed
+        // out worker retains ownership, preventing a second PCM from opening.
+        if let Some(worker) = &self.worker {
+            let stop = Instant::now();
+            while !worker.is_finished() {
+                if stop.elapsed() >= CONTROL_TIMEOUT {
+                    return Err(OutputError::Busy(
+                        "ALSA worker has not acknowledged stop".into(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
         self.opened = None;
+        self.faults = None;
+        self.active_route = None;
         self.delay.store(0, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             worker

@@ -1736,6 +1736,9 @@ pub struct Playback {
     effects: Effects,
     pending_full_chain: Option<PcmDspChain>,
     pending_buffering: Option<PcmBufferPreferences>,
+    output_recovery: Option<crate::OutputRecoveryControl>,
+    alsa_resampling_applied: Option<bool>,
+    alsa_resampling_refused: Option<bool>,
     visualization_enabled: bool,
 }
 
@@ -1760,8 +1763,77 @@ impl Playback {
             effects: Effects::default(),
             pending_full_chain: None,
             pending_buffering: None,
+            output_recovery: None,
+            alsa_resampling_applied: None,
+            alsa_resampling_refused: None,
             visualization_enabled: false,
         }
+    }
+
+    /// Attach the control belonging to this already constructed PCM wrapper.
+    pub fn attach_output_recovery(&mut self, control: crate::OutputRecoveryControl) {
+        control.set_exact_pcm(self.effects.bit_perfect);
+        self.output_recovery = Some(control);
+    }
+
+    pub fn active_pcm_backend(&self) -> Option<crate::PcmBackend> {
+        self.output_recovery.as_ref()?.active_backend()
+    }
+
+    /// A rejected ALSA setting leaves the last accepted setting active and
+    /// is observable by the app rather than silently reopening every poll.
+    pub fn refused_alsa_resampling(&self) -> Option<bool> {
+        self.alsa_resampling_refused
+    }
+
+    fn note_output_policy(&mut self) {
+        self.alsa_resampling_applied = self.output_recovery.as_ref().and_then(|control| {
+            (control.active_backend() == Some(crate::PcmBackend::Alsa))
+                .then(|| control.observed_resampling())
+                .flatten()
+        });
+        self.alsa_resampling_refused = None;
+    }
+
+    fn can_rebuild_ordinary_pcm(&self) -> bool {
+        !self.effects.bit_perfect
+            && self.options.dsd_mode == DsdMode::Auto
+            && self.session.as_ref().is_some_and(|session| {
+                !session.wire.is_passthrough()
+                    && session.source.encoding != Encoding::DsdMsb
+                    && session.outgoing_tail.is_none()
+                    && session.overlap.is_none()
+                    && session.gap_pending == 0
+            })
+    }
+
+    fn service_alsa_resampling(&mut self) -> Result<(), PlaybackError> {
+        let Some(control) = self.output_recovery.clone() else {
+            return Ok(());
+        };
+        if !self.can_rebuild_ordinary_pcm()
+            || self.paused_at.is_some()
+            || self.current.ended
+            || control.active_backend() != Some(crate::PcmBackend::Alsa)
+        {
+            return Ok(());
+        }
+        let Some(prior) = self.alsa_resampling_applied else {
+            self.note_output_policy();
+            return Ok(());
+        };
+        let requested = control.policy().alsa_resampling;
+        if requested == prior {
+            self.alsa_resampling_refused = None;
+            return Ok(());
+        }
+        if self.alsa_resampling_refused == Some(requested) {
+            return Ok(());
+        }
+        let target = self.current.absolute_frames;
+        self.gain = 0.0;
+        self.seek_inner_reconfigure(target, None, None, Some((control, prior)))?;
+        Ok(())
     }
 
     /// Configure PCM buffering; the ring geometry changes on the next open.
@@ -1940,12 +2012,33 @@ impl Playback {
         let precision = pcm_plan_format.map_or(self.pcm_precision_policy, |p| {
             p.precision_on(self.pcm_precision_policy)
         });
+        // A normal ALSA route can stay on its established hardware rate
+        // and let the PCM producer resample. The explicit reopen preference
+        // instead follows the next source rate; a deliberately fixed rate or
+        // an explicit DSP resampler always takes precedence.
+        let stable_alsa_rate = self.output_recovery.as_ref().and_then(|control| {
+            let policy = control.policy();
+            (control.preferred_backend() == crate::PcmBackend::Alsa
+                && !policy.reopen_alsa_on_rate_change
+                && policy.alsa_resampling
+                && rate == PcmRatePolicy::Original
+                && pcm_plan_format.is_none()
+                && !explicit_rack_rate)
+                .then_some(self.last_started_wire)
+                .flatten()
+                .filter(|wire| {
+                    !wire.is_passthrough()
+                        && wire.channels == input.channels
+                        && wire.channel_mask == input.channel_mask
+                })
+                .map(|wire| wire.rate)
+        });
         let input = if input.encoding != Encoding::DsdMsb && !self.effects.bit_perfect {
             Format {
                 rate: if explicit_rack_rate && pcm_plan_format.is_none() {
                     input.rate
                 } else {
-                    rate.target_hz(input.rate)
+                    stable_alsa_rate.unwrap_or_else(|| rate.target_hz(input.rate))
                 },
                 ..input
             }
@@ -2169,6 +2262,7 @@ impl Playback {
             .set_visualization_enabled(self.visualization_enabled);
         self.arm_format_preroll(&mut session);
         self.session = Some(session);
+        self.note_output_policy();
         Ok(())
     }
 
@@ -2426,7 +2520,21 @@ impl Playback {
         mut allow: impl FnMut(u64, OutgoingPcmTail) -> bool,
     ) -> Result<PlaybackPosition, PlaybackError> {
         let epoch = self.current.epoch;
-        let result = self.poll_inner(&mut |tail| allow(epoch, tail));
+        let mut result = self.poll_inner(&mut |tail| allow(epoch, tail));
+        if result.is_err()
+            && self.can_rebuild_ordinary_pcm()
+            && self.paused_at.is_none()
+            && self
+                .output_recovery
+                .as_ref()
+                .is_some_and(crate::OutputRecoveryControl::accept_backend_retry)
+        {
+            let absolute = self.current.absolute_frames;
+            self.gain = 0.0;
+            result = self.seek_inner(absolute, None, None).map(|()| self.current);
+        } else if result.is_ok() {
+            result = self.service_alsa_resampling().map(|()| self.current);
+        }
         if result.is_err() {
             let diagnostics = self.output.diagnostics();
             let _ = self.stop();
@@ -2578,6 +2686,16 @@ impl Playback {
         resume_pregap: Option<AuthoredPregap>,
         resume_tail: Option<TailCheckpoint>,
     ) -> Result<(), PlaybackError> {
+        self.seek_inner_reconfigure(absolute, resume_pregap, resume_tail, None)
+    }
+
+    fn seek_inner_reconfigure(
+        &mut self,
+        absolute: u64,
+        resume_pregap: Option<AuthoredPregap>,
+        resume_tail: Option<TailCheckpoint>,
+        rollback: Option<(crate::OutputRecoveryControl, bool)>,
+    ) -> Result<(), PlaybackError> {
         let Some(old) = self.session.take() else {
             return Err(invalid("no track loaded"));
         };
@@ -2594,9 +2712,12 @@ impl Playback {
             self.session = Some(old);
             return Err(invalid("seek outside playback plan"));
         };
+        if let Err(error) = self.output.stop() {
+            self.session = Some(old);
+            return Err(error.into());
+        }
         let mut decoder = old.decoder;
         let was_paused = self.paused_at.take();
-        self.output.stop()?;
         self.current.epoch = self.current.epoch.wrapping_add(1);
         self.current.status = PlaybackStatus::Stopped;
         self.drained_outgoing_tail_epoch = None;
@@ -2604,14 +2725,34 @@ impl Playback {
         if resume_tail.is_none() || decoder.position() != absolute {
             decoder.seek(absolute)?;
         }
-        let wire = if old.pin_pcm_wire {
+        let reopened = if old.pin_pcm_wire || rollback.is_some() {
             if decoder.format() != old.source {
                 return Err(invalid("the PCM decoder format changed during seek"));
             }
-            self.output.open(self.options.device.as_deref(), old.wire)?;
-            old.wire
+            self.output
+                .open(self.options.device.as_deref(), old.wire)
+                .map(|()| old.wire)
         } else {
-            self.negotiate(decoder.format(), None)?
+            self.negotiate(decoder.format(), None)
+        };
+        let mut refused = None;
+        let wire = match (reopened, rollback) {
+            (Ok(wire), _) => wire,
+            (Err(fault), Some((control, prior))) => {
+                // The rejected hw_params left no ALSA stream. Restore the
+                // exact previous format/policy without retrying that setting
+                // on every poll. Do not overwrite the saved desired setting.
+                let requested = control.policy().alsa_resampling;
+                control.override_resampling(Some(prior));
+                let restored = self.output.open(self.options.device.as_deref(), old.wire);
+                control.override_resampling(None);
+                if let Err(restoration) = restored {
+                    return Err(OutputError::Unavailable(format!("ALSA setting rejected: {fault}; previous stream could not reopen: {restoration}")).into());
+                }
+                refused = Some((requested, prior));
+                old.wire
+            }
+            (Err(fault), None) => return Err(fault.into()),
         };
         if resume_tail.is_some() && wire != old.wire {
             self.stop()?;
@@ -2662,6 +2803,11 @@ impl Playback {
             .set_visualization_enabled(self.visualization_enabled);
         self.arm_format_preroll(&mut next);
         self.session = Some(next);
+        self.note_output_policy();
+        if let Some((requested, prior)) = refused {
+            self.alsa_resampling_refused = Some(requested);
+            self.alsa_resampling_applied = Some(prior);
+        }
         self.released = false;
         if was_paused.is_some() {
             self.pause()?;
@@ -2675,6 +2821,11 @@ impl Playback {
         self.drained_outgoing_tail_epoch = None;
         self.drained_crossfade = None;
         self.last_output_failure = OutputDiagnostics::default();
+        if let Some(control) = &self.output_recovery {
+            control.clear_retry();
+        }
+        self.alsa_resampling_applied = None;
+        self.alsa_resampling_refused = None;
         self.paused_at = None;
         self.released = false;
         self.current = PlaybackPosition {
@@ -2768,6 +2919,9 @@ impl Playback {
                 .into());
             }
             self.effects.bit_perfect = exact;
+            if let Some(control) = &self.output_recovery {
+                control.set_exact_pcm(exact);
+            }
             if self.session.is_some() {
                 self.seek(self.current.absolute_frames)?;
             }
