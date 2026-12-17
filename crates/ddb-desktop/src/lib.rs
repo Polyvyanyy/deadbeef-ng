@@ -4,6 +4,9 @@
 pub mod artwork;
 pub mod lyrics;
 pub mod notification_format;
+#[cfg(feature = "scrobbling")]
+pub mod scrobble;
+pub mod services;
 pub mod shell;
 
 #[cfg(feature = "mpris")]
@@ -20,3 +23,5 @@ pub mod notify;
 
 #[cfg(feature = "sleep-inhibition")]
 pub mod inhibit;
+#[cfg(feature = "sleep-inhibition")]
+pub mod screen_lock;

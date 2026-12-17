@@ -5,7 +5,7 @@ use id3::{
     Tag, TagLike, Version,
 };
 use lofty::tag::{ItemKey, TagType};
-use std::io;
+use std::io::{self, Read};
 
 pub(crate) fn project(tag: &Tag, options: &Options) -> Metadata {
     let mut tags = TagMap::new();
@@ -26,6 +26,20 @@ pub(crate) fn project(tag: &Tag, options: &Options) -> Metadata {
             ),
             Content::Comment(comment) => ("comment".into(), comment.text.as_str()),
             Content::Lyrics(lyrics) => ("lyrics".into(), lyrics.text.as_str()),
+            Content::SynchronisedLyrics(lyrics) => {
+                if lyrics.timestamp_format == id3::frame::TimestampFormat::Ms {
+                    let lrc = lrc(lyrics
+                        .content
+                        .iter()
+                        .map(|(time, text)| (u64::from(*time), text.clone())));
+                    if !lrc.is_empty() {
+                        tags.entry("synchronized lyrics".into())
+                            .or_default()
+                            .push(lrc);
+                    }
+                }
+                continue;
+            }
             Content::Popularimeter(rating) => {
                 tags.entry("rating".into())
                     .or_default()
@@ -151,4 +165,69 @@ pub(crate) fn rewrite_tag(
     )
     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(bytes)
+}
+
+pub(crate) fn lrc(lines: impl Iterator<Item = (u64, String)>) -> String {
+    use std::fmt::Write;
+    let mut output = String::new();
+    for (ms, text) in lines.take(8192) {
+        if output.len() > 1024 * 1024 {
+            break;
+        }
+        let time = format!(
+            "[{:02}:{:02}.{:03}]",
+            ms / 60_000,
+            ms / 1000 % 60,
+            ms % 1000
+        );
+        for part in text.lines().take(128) {
+            let _ = writeln!(output, "{time}{part}");
+            if output.len() > 1024 * 1024 {
+                break;
+            }
+        }
+    }
+    output
+}
+
+pub(crate) fn mpeg_frame_samples(
+    reader: &mut (impl io::Read + io::Seek),
+) -> io::Result<Option<u32>> {
+    reader.rewind()?;
+    let mut header = [0; 10];
+    reader.read_exact(&mut header)?;
+    let offset = if &header[..3] == b"ID3" && header[6..10].iter().all(|part| *part < 128) {
+        let size = header[6..10]
+            .iter()
+            .fold(0u64, |size, part| (size << 7) + u64::from(*part));
+        size + if header[3] == 4 && header[5] & 0x10 != 0 {
+            20
+        } else {
+            10
+        }
+    } else {
+        0
+    };
+    reader.seek(io::SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    reader.take(8192).read_to_end(&mut bytes)?;
+    for bytes in bytes.windows(4) {
+        if bytes[0] != 0xff
+            || bytes[1] & 0xe0 != 0xe0
+            || matches!(bytes[2] >> 4, 0 | 15)
+            || bytes[2] & 0x0c == 0x0c
+        {
+            continue;
+        }
+        let version = (bytes[1] >> 3) & 3;
+        let layer = (bytes[1] >> 1) & 3;
+        match (version, layer) {
+            (1, _) | (_, 0) => continue,
+            (_, 3) => return Ok(Some(384)),
+            (_, 2) | (3, 1) => return Ok(Some(1152)),
+            (_, 1) => return Ok(Some(576)),
+            _ => (),
+        }
+    }
+    Ok(None)
 }

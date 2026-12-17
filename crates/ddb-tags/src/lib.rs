@@ -225,7 +225,12 @@ fn id3v23_values<'a>(key: &str, value: &'a str) -> Vec<&'a str> {
     values
 }
 
-fn metadata(parsed: &TaggedFile, options: &Options, id3v23: bool) -> Metadata {
+fn metadata(
+    parsed: &TaggedFile,
+    options: &Options,
+    id3v23: bool,
+    mpeg_samples: Option<u32>,
+) -> Metadata {
     let mut tags = TagMap::new();
     let mut artwork = Vec::new();
     let mut sources: Vec<_> = parsed.tags().iter().collect();
@@ -251,6 +256,48 @@ fn metadata(parsed: &TaggedFile, options: &Options, id3v23: bool) -> Metadata {
     {
         let mut fields = TagMap::new();
         for item in tag.items() {
+            if tag.tag_type() == TagType::Id3v2
+                && matches!(item.key(), ItemKey::Unknown(key) if key.eq_ignore_ascii_case("SYLT"))
+            {
+                if let Some(raw) = item
+                    .value()
+                    .binary()
+                    .filter(|data| data.len() <= 1024 * 1024)
+                {
+                    use lofty::id3::v2::{FrameFlags, SynchronizedTextFrame, TimestampFormat};
+                    if let Ok(frame) = SynchronizedTextFrame::parse(raw, FrameFlags::default()) {
+                        let lines = match frame.timestamp_format {
+                            TimestampFormat::MS => Some(id3_metadata::lrc(
+                                frame
+                                    .content
+                                    .into_iter()
+                                    .map(|(time, text)| (u64::from(time), text)),
+                            )),
+                            TimestampFormat::MPEG => mpeg_samples
+                                .zip(parsed.properties().sample_rate())
+                                .and_then(|(samples, rate)| {
+                                    (rate > 0).then(|| {
+                                        id3_metadata::lrc(frame.content.into_iter().map(
+                                            |(time, text)| {
+                                                (
+                                                    u64::from(time) * u64::from(samples) * 1000
+                                                        / u64::from(rate),
+                                                    text,
+                                                )
+                                            },
+                                        ))
+                                    })
+                                }),
+                        };
+                        if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
+                            fields
+                                .entry("synchronized lyrics".into())
+                                .or_insert_with(|| vec![lines]);
+                        }
+                    }
+                }
+                continue;
+            }
             if item.key() == &ItemKey::Popularimeter {
                 let stars = if tag.tag_type() == TagType::Id3v2 {
                     item.value().binary().and_then(|raw| {
@@ -354,7 +401,18 @@ pub fn read<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<Meta
     }
     source.rewind()?;
     let parsed = parse(&mut source, options)?;
-    let mut result = metadata(&parsed, options, id3v23);
+    let has_mpeg_timestamps = parsed.tag(TagType::Id3v2).is_some_and(|tag| {
+        tag.items().any(|item| {
+            matches!(item.key(), ItemKey::Unknown(key) if key.eq_ignore_ascii_case("SYLT"))
+                && item.value().binary().and_then(|bytes| bytes.get(4)) == Some(&1)
+        })
+    });
+    let mpeg_samples = if parsed.file_type() == lofty::file::FileType::Mpeg && has_mpeg_timestamps {
+        id3_metadata::mpeg_frame_samples(&mut source).ok().flatten()
+    } else {
+        None
+    };
+    let mut result = metadata(&parsed, options, id3v23, mpeg_samples);
     if parsed.file_type() == lofty::file::FileType::Mp4 {
         source.rewind()?;
         let file = Mp4File::read_from(

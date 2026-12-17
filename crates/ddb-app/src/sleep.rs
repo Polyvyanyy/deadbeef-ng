@@ -76,3 +76,38 @@ mod tests {
         assert!(!requested(false, PlaybackStatus::Playing));
     }
 }
+
+/// Pause only the current playing epoch; the Core lease is invalidated by any
+/// later user transport command, including a redundant manual Pause.
+pub(crate) fn start_screen_lock(
+    player: Arc<Player>,
+    stop: Arc<AtomicBool>,
+    preferences: std::path::PathBuf,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("desktop-screen-lock".into())
+        .spawn(move || {
+            let mut lease = None;
+            ddb_desktop::screen_lock::run(&stop, |locked| {
+                let policy = ddb_core::config::Preferences::load(&preferences)
+                    .and_then(|prefs| ddb_desktop::services::Settings::load(&prefs))
+                    .unwrap_or_default();
+                if locked {
+                    lease = None;
+                    if !policy.pause_on_lock {
+                        return;
+                    }
+                    let head = player.snapshot().playhead;
+                    if head.status == PlaybackStatus::Playing {
+                        if let Some(entry) = head.entry {
+                            lease = player.pause_for_screen_lock(head.epoch, entry);
+                        }
+                    }
+                } else if let Some(permit) = lease.take() {
+                    if policy.pause_on_lock && policy.resume_on_unlock {
+                        player.resume_from_screen_lock(permit);
+                    }
+                }
+            });
+        })
+}

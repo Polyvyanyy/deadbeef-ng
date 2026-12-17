@@ -17,7 +17,49 @@ pub enum Artwork {
     Embedded(Vec<u8>),
 }
 
-pub const DEFAULT_PRIORITY: &[Source] = &[Source::Local, Source::Embedded, Source::Parent];
+pub const DEFAULT_PRIORITY: &[Source] = &[Source::Embedded, Source::Local, Source::Parent];
+
+impl From<ddb_plugin_api::CoverSearchSource> for Source {
+    fn from(value: ddb_plugin_api::CoverSearchSource) -> Self {
+        use ddb_plugin_api::CoverSearchSource::*;
+        match value {
+            Embedded => Self::Embedded,
+            Directory => Self::Local,
+            ParentDirectory => Self::Parent,
+        }
+    }
+}
+
+pub fn disc_directory(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.trim().to_ascii_lowercase();
+    ["cd", "disc", "disk"].into_iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|tail| {
+            let digits = tail
+                .trim_start_matches([' ', '-', '_', '.'])
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            digits > 0
+                && tail
+                    .trim_start_matches([' ', '-', '_', '.'])
+                    .as_bytes()
+                    .get(digits)
+                    .is_none_or(|next| matches!(*next, b' ' | b'-' | b'_' | b'.' | b'('))
+        })
+    })
+}
+
+pub fn album_root(track: &Path) -> Option<&Path> {
+    let directory = track.parent()?;
+    if disc_directory(directory) {
+        directory.parent()
+    } else {
+        Some(directory)
+    }
+}
 
 pub fn resolve(
     track: &Path,
@@ -65,11 +107,15 @@ fn find_in(dir: &Path, root: &Path) -> Option<PathBuf> {
                 return None;
             }
             let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-            let rank = ["cover", "folder", "front", "album"]
+            let rank = ["cover", "folder", "front", "album", "artwork"]
                 .iter()
-                .position(|&value| value == stem)
-                .unwrap_or(4);
-            let path = entry.path().canonicalize().ok()?;
+                .position(|&value| value == stem)?;
+
+            let untrusted = entry.path();
+            if !untrusted.symlink_metadata().ok()?.is_file() {
+                return None;
+            }
+            let path = untrusted.canonicalize().ok()?;
             if !path.starts_with(root) {
                 return None;
             }
