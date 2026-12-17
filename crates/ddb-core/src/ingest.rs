@@ -661,6 +661,7 @@ pub fn import_media_paths(
 #[derive(Clone, Copy, Debug)]
 pub enum ImportStep<'a> {
     Discover(&'a Path),
+    ExpandChapters,
     Inspect { completed: usize, total: usize, path: &'a Path },
 }
 

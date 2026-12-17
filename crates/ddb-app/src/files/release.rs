@@ -16,6 +16,9 @@ mod batch_three;
 #[path = "release_waveform.rs"]
 mod waveform;
 
+#[path = "release_import.rs"]
+mod media_import;
+
 pub(super) fn is_background(request: &FileRequest) -> bool {
     matches!(
         request,
@@ -25,7 +28,8 @@ pub(super) fn is_background(request: &FileRequest) -> bool {
             ))
             | FileRequest::Release(ReleaseRequest::Metadata(MetadataRequest::Preview { .. }))
             | FileRequest::Release(ReleaseRequest::BatchThree(
-                BatchThreeRequest::ResolveAlbumArtwork { .. }
+                BatchThreeRequest::ImportMedia { .. }
+                    | BatchThreeRequest::ResolveAlbumArtwork { .. }
                     | BatchThreeRequest::SortPlaylistFileMtime { .. }
                     | BatchThreeRequest::WaveformSeekOverview { .. }
             ))

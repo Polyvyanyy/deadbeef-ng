@@ -147,21 +147,13 @@ fn rows(original: &Track, ranges: Vec<ChapterRange>, rate: u32, length: Option<u
 
 /// Do not omit a playable original if its chapter tags are unsupported,
 /// malformed, or the automatic expansion bounds have been reached.
+#[cfg(test)]
 pub fn expand(tracks: Vec<Track>) -> Vec<Track> {
     expand_inner(tracks, None, &mut || Ok(())).expect("infallible chapter checkpoint")
 }
 
 /// Apply the same priority setting used by CUE discovery to embedded
 /// container chapters. Explicitly opened sheets always keep their rows.
-pub fn expand_with_cue_priority(
-    tracks: Vec<Track>,
-    preference: CuePreference,
-    paths: &[PathBuf],
-) -> Vec<Track> {
-    expand_with_cue_priority_checked(tracks, preference, paths, || Ok(()))
-        .expect("infallible chapter checkpoint")
-}
-
 pub(crate) fn expand_with_cue_priority_checked(
     tracks: Vec<Track>,
     preference: CuePreference,

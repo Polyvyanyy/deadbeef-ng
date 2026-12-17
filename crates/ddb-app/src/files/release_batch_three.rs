@@ -15,6 +15,14 @@ impl GtkFiles {
         request: BatchThreeRequest,
     ) -> io::Result<BatchThreeReply> {
         match request {
+            BatchThreeRequest::ImportMedia { target, paths, disposition, job } => {
+                match self.import_media(target, paths, disposition, &job) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        Ok(BatchThreeReply::ImportCancelled)
+                    }
+                    reply => reply,
+                }
+            }
             BatchThreeRequest::WaveformSeekOverview {
                 target,
                 columns,

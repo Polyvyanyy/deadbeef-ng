@@ -59,8 +59,8 @@ mod track_analysis;
 mod track_gain_batch;
 mod track_properties;
 mod trash;
-pub mod waveform_seek;
-mod window_title;
+mod waveform_seek;
+pub mod window_title;
 
 use ddb_core::{Command, Control, Event};
 use gtk::{gio, glib, prelude::*};

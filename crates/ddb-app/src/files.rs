@@ -96,9 +96,17 @@ fn windows_drive_roots() -> io::Result<std::collections::BTreeMap<char, PathBuf>
 }
 
 pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
+    read_media_tracks_checked(paths, |_| Ok(()))
+}
+
+fn read_media_tracks_checked(
+    paths: Vec<PathBuf>,
+    mut progress: impl FnMut(ddb_core::ImportStep<'_>) -> io::Result<()>,
+) -> io::Result<Vec<Track>> {
     let mut files = Vec::new();
     let mut tracks = Vec::new();
     for path in paths {
+        progress(ddb_core::ImportStep::Discover(&path))?;
         #[cfg(feature = "dsd")]
         if path
             .extension()
@@ -120,15 +128,16 @@ pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
     }
     if !files.is_empty() {
         let options = cue_options()?;
-        let result = ddb_core::import_media_paths(&files, &options, &playback::probe)?;
+        let result = ddb_core::import_media_paths_checked(&files, &options, &playback::probe, &mut progress)?;
         for note in result.warnings.into_iter().take(12) {
             eprintln!("deadbeef-rs: {note}");
         }
-        tracks.extend(crate::chapters::expand_with_cue_priority(
+        tracks.extend(crate::chapters::expand_with_cue_priority_checked(
             result.tracks,
             options.cue,
             &files,
-        ));
+            || progress(ddb_core::ImportStep::ExpandChapters),
+        )?);
     }
     Ok(tracks)
 }
@@ -185,6 +194,7 @@ pub struct GtkFiles {
     files: std::sync::Mutex<()>,
     flac_scan: std::sync::Mutex<()>,
     analysis_scan: std::sync::Mutex<()>,
+    media_import: std::sync::Mutex<()>,
     tag_editor: crate::track_properties::TagEditor,
     replaygain_write: crate::replaygain_write::GainEditor,
     track_gain_batch: crate::track_gain_batch::Editor,
@@ -238,6 +248,7 @@ impl GtkFiles {
             files: std::sync::Mutex::new(()),
             flac_scan: std::sync::Mutex::new(()),
             analysis_scan: std::sync::Mutex::new(()),
+            media_import: std::sync::Mutex::new(()),
             tag_editor: crate::track_properties::TagEditor::default(),
             replaygain_write: crate::replaygain_write::GainEditor::default(),
             track_gain_batch: crate::track_gain_batch::Editor::default(),
