@@ -313,14 +313,14 @@ impl OutputHandoff {
     }
 
     /// Explicit CLI endpoint selection without changing the saved route.
-    #[allow(dead_code)] // Available to the CLI dispatcher when requested.
     pub(crate) fn select_explicit(
         &self,
         player: &Player,
         prefs: &Preferences,
-        backend: Output,
+        backend: Option<Output>,
         device: &str,
     ) -> io::Result<()> {
+        let backend = backend.unwrap_or(self.publisher.current()?.backend);
         let (backend, options, profile, binding) =
             preferences::runtime_audio_setup(Some(backend), Some(device), prefs)?;
         let dsp = dsp_settings::prepare_output_route(prefs, &profile)?;

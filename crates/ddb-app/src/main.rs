@@ -145,33 +145,20 @@ fn entry() -> io::Result<()> {
                     if e.kind() == io::ErrorKind::AddrInUse
                         && !headless
                         && remote.is_none()
-                        && output.is_none()
-                        && device.is_none() =>
+                        && (output.is_none() || device.is_some()) =>
                 {
+                    if let Some(device) = device {
+                        send_to_existing(&addr, Request::SelectOutput { backend: output, device })?;
+                        if paths.is_empty() {
+                            return Ok(());
+                        }
+                    }
                     let request = if paths.is_empty() {
                         Request::Raise
                     } else {
-                        Request::Open {
-                            items: paths,
-                            enqueue: false,
-                        }
+                        Request::Open { items: paths, enqueue: false }
                     };
-                    for attempt in 0..20 {
-                        match addr.send(request.clone()) {
-                            Ok(reply) => return receive(reply),
-                            Err(e)
-                                if attempt < 19
-                                    && matches!(
-                                        e.kind(),
-                                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                                    ) =>
-                            {
-                                thread::sleep(Duration::from_millis(25));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    return Err(error("running instance did not answer"));
+                    return send_to_existing(&addr, request);
                 }
                 Err(e) => return Err(e),
             };
@@ -187,6 +174,19 @@ fn entry() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn send_to_existing(addr: &ddb_cli::ipc::Address, request: Request) -> io::Result<()> {
+    for attempt in 0..20 {
+        match addr.send(request.clone()) {
+            Ok(reply) => return receive(reply),
+            Err(error) if attempt < 19 && matches!(
+                error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) => thread::sleep(Duration::from_millis(25)),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(error("running instance did not answer"))
 }
 
 fn send_client(
@@ -454,6 +454,22 @@ fn run(
             visual: visual_feed,
         },
     )?;
+    #[cfg(feature = "gtk4")]
+    let output_handoff = playback.output_routes
+        .map(output_handoff::OutputHandoff::new)
+        .transpose()?
+        .map(Arc::new);
+    #[cfg(feature = "gtk4")]
+    let local_output: Option<Box<LocalOutputSelector>> = output_handoff.clone()
+        .zip(paths.as_ref().map(|paths| paths.preferences.clone()))
+        .map(|(handoff, preferences)| {
+            Box::new(move |player: &Player, backend, device: &str| {
+                let prefs = ddb_core::config::Preferences::load(&preferences)?;
+                handoff.select_explicit(player, &prefs, backend, device)
+            }) as Box<LocalOutputSelector>
+        });
+    #[cfg(not(feature = "gtk4"))]
+    let local_output: Option<Box<LocalOutputSelector>> = None;
     let stop_ipc = stop.clone();
     let raise_ipc = raise.clone();
     let ipc_player = player.clone();
@@ -467,6 +483,7 @@ fn run(
                 &stop_ipc,
                 &raise_ipc,
                 ipc_window_commands.as_deref(),
+                local_output.as_deref(),
             )
         })?;
 
@@ -534,15 +551,11 @@ fn run(
                     .with_next_pcm_plan(playback.next_pcm_plan, no_cli_output);
                 #[cfg(feature = "dsd")]
                 let settings = settings.with_next_dsd_fir(playback.next_dsd_fir, no_cli_output);
-                let output_handoff = if no_cli_output {
-                    playback
-                        .output_routes
-                        .map(output_handoff::OutputHandoff::new)
-                        .transpose()?
+                let settings = settings.with_output_handoff(if no_cli_output {
+                    output_handoff
                 } else {
                     None
-                };
-                let settings = settings.with_output_handoff(output_handoff);
+                });
                 front
                     .with_active_layout(paths.active_layout())
                     .with_preferences(settings)
@@ -664,19 +677,22 @@ fn run(
     }
 }
 
+type LocalOutputSelector = dyn Fn(&Player, Option<Output>, &str) -> io::Result<()> + Send + Sync;
+
 fn serve(
     server: Server,
     player: &Player,
     stop: &AtomicBool,
     raise: &AtomicBool,
     window_commands: Option<&AtomicU8>,
+    local_output: Option<&LocalOutputSelector>,
 ) {
     while !stop.load(Ordering::Acquire) {
         match server.accept() {
             Ok(Some(mut client)) => {
                 let reply = match client
                     .request()
-                    .and_then(|req| handle(player, req, stop, raise, window_commands))
+                    .and_then(|req| handle(player, req, stop, raise, window_commands, local_output))
                 {
                     Ok(text) => Reply::Text(text),
                     Err(err) => Reply::Error(err.to_string()),
@@ -694,6 +710,7 @@ fn handle(
     stop: &AtomicBool,
     raise: &AtomicBool,
     window_commands: Option<&AtomicU8>,
+    local_output: Option<&LocalOutputSelector>,
 ) -> io::Result<String> {
     let state = player.snapshot();
     let head = state.playhead;
@@ -705,6 +722,12 @@ fn handle(
                 PlaybackStatus::Stopped => "stopped",
             }
             .into())
+        }
+        Request::SelectOutput { backend, device } => {
+            let select = local_output
+                .ok_or_else(|| error("Output changes are unavailable in this running session."))?;
+            select(player, backend, &device)?;
+            return Ok(format!("Applied output {device}"));
         }
         Request::Play => Command::Play,
         Request::Pause => Command::Pause,

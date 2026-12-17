@@ -95,8 +95,13 @@ impl Address {
     pub fn send(&self, request: Request) -> io::Result<Reply> {
         let mut stream = UnixStream::connect(&self.socket)?;
         prepare(&stream)?;
+        let timeout = if matches!(&request, Request::SelectOutput { .. }) {
+            Duration::from_secs(15)
+        } else {
+            TIMEOUT
+        };
         write_frame(&mut stream, request)?;
-        read_frame(&mut stream)
+        read_frame_timeout(&mut stream, timeout)
     }
 
     pub fn listen(&self) -> io::Result<Server> {
@@ -194,14 +199,19 @@ fn write_frame<T: Serialize>(stream: &mut UnixStream, value: T) -> io::Result<()
 }
 
 fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
+    read_frame_timeout(stream, TIMEOUT)
+}
+
+fn read_frame_timeout<T: DeserializeOwned>(stream: &mut UnixStream, timeout: Duration) -> io::Result<T> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut header = [0u8; 4];
-    read_bounded(stream, &mut header)?;
+    read_bounded(stream, &mut header, deadline)?;
     let len = u32::from_be_bytes(header) as usize;
     if len == 0 || len > LIMIT {
         return Err(invalid("invalid control frame length"));
     }
     let mut bytes = vec![0; len];
-    read_bounded(stream, &mut bytes)?;
+    read_bounded(stream, &mut bytes, deadline)?;
     let frame: Envelope<T> = serde_json::from_slice(&bytes)?;
     if frame.version != VERSION {
         return Err(invalid("unsupported control protocol version"));
@@ -209,11 +219,10 @@ fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
     Ok(frame.value)
 }
 
-fn read_bounded(stream: &mut UnixStream, mut buf: &mut [u8]) -> io::Result<()> {
-    let started = std::time::Instant::now();
+fn read_bounded(stream: &mut UnixStream, mut buf: &mut [u8], deadline: std::time::Instant) -> io::Result<()> {
     while !buf.is_empty() {
-        let remaining = TIMEOUT
-            .checked_sub(started.elapsed())
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "control frame timed out"))?;
         stream.set_read_timeout(Some(remaining))?;
@@ -286,6 +295,7 @@ mod tests {
             Request::StartStop,
             Request::ResumeIfPaused,
             Request::ToggleWindow,
+            Request::SelectOutput { backend: Some(crate::Output::Alsa), device: "hw:CARD=USB,DEV=0".into() },
         ] {
             write_frame(&mut caller, &request)?;
             assert_eq!(read_frame::<Request>(&mut server)?, request);

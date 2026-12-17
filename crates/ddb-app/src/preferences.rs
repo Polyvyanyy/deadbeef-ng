@@ -1836,7 +1836,7 @@ mod gtk_settings {
         current: Output,
         bookmarks_available: bool,
         live_startup_context: Option<LiveContext>,
-        output_handoff: Option<OutputHandoff>,
+        output_handoff: Option<std::sync::Arc<OutputHandoff>>,
         next_pcm_widening: Option<NextPcmWidening>,
         next_pcm_plan: Option<crate::playback::pending_pcm_plan::NextPcmPlan>,
         #[cfg(feature = "dsd")]
@@ -1985,7 +1985,7 @@ mod gtk_settings {
             self
         }
 
-        pub(crate) fn with_output_handoff(mut self, handoff: Option<OutputHandoff>) -> Self {
+        pub(crate) fn with_output_handoff(mut self, handoff: Option<std::sync::Arc<OutputHandoff>>) -> Self {
             self.output_handoff = handoff;
             self
         }
@@ -2039,7 +2039,7 @@ mod gtk_settings {
         pub(crate) fn invalidate_saved_output(&self) -> io::Result<()> {
             self.output_handoff
                 .as_ref()
-                .map_or(Ok(()), OutputHandoff::invalidate)
+                .map_or(Ok(()), |handoff| handoff.invalidate())
         }
 
         fn invalidate_pending_audio_preferences(&self) {

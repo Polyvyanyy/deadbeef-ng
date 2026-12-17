@@ -93,6 +93,8 @@ pub enum RepeatSetting {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Status,
+    /// Scoped Unix IPC only. This does not change saved preferences.
+    SelectOutput { backend: Option<Output>, device: String },
     Play,
     Pause,
     Toggle,
@@ -126,7 +128,7 @@ pub enum Request {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Output {
     PipeWire,
     Alsa,
