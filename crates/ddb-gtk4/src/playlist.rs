@@ -1412,6 +1412,216 @@ fn metadata_reload_tracks(
         .collect()
 }
 
+fn row_submenu(menu: &gtk::Box, name: &str) -> (gtk::Popover, gtk::Box) {
+    let items = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let scroll = gtk::ScrolledWindow::builder()
+        .max_content_height(330)
+        .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .child(&items)
+        .build();
+    let nested = gtk::Popover::builder()
+        .position(gtk::PositionType::Right)
+        .has_arrow(false)
+        .child(&scroll)
+        .build();
+    let button = gtk::MenuButton::builder()
+        .label(name)
+        .has_frame(false)
+        .popover(&nested)
+        .build();
+    menu.append(&button);
+    (nested, items)
+}
+
+fn add_to_playlist_submenu(
+    menu: &gtk::Box,
+    popup: &gtk::Popover,
+    model: &Projection,
+    entry: &Entry,
+) -> bool {
+    let Some(player) = model.player() else {
+        return false;
+    };
+    let shown = model.results();
+    let Some((source, revision)) = shown.source.tab.zip(shown.source.revision) else {
+        return false;
+    };
+    let snapshot = player.snapshot();
+    if checked_tab(&snapshot, source, revision, &shown.source.entries).is_none() {
+        return false;
+    }
+    let source_rows = shown.source.entries.clone();
+    let id = entry.id;
+    let key = entry.track.key.clone();
+    let (_, items) = row_submenu(menu, "Add to Playlist");
+    for tab in snapshot.tabs.iter() {
+        let item = gtk::Button::builder()
+            .label(&tab.title)
+            .has_frame(false)
+            .sensitive(player.is_playlist_locked(tab.id) != Some(true))
+            .build();
+        let (destination, dest_revision) = (tab.id, tab.revision);
+        let (player, source_rows, key, popup, model) = (
+            player.clone(),
+            source_rows.clone(),
+            key.clone(),
+            popup.downgrade(),
+            model.downgrade(),
+        );
+        item.connect_clicked(move |_| {
+            if let Some(popup) = popup.upgrade() {
+                popup.popdown();
+            }
+            let Some(model) = model.upgrade() else {
+                return;
+            };
+            let live = player.snapshot();
+            let exact_source =
+                checked_tab(&live, source, revision, &source_rows).is_some_and(|source| {
+                    source
+                        .entries
+                        .iter()
+                        .any(|entry| entry.id == id && entry.track.key == key)
+                });
+            let exact_destination = live
+                .tabs
+                .iter()
+                .any(|tab| tab.id == destination && tab.revision == dest_revision);
+            if !exact_source
+                || !exact_destination
+                || player.is_playlist_locked(destination) == Some(true)
+            {
+                model.explain("The source or destination playlist changed. Open the menu again.");
+            } else if player
+                .try_command(ddb_core::Command::AddEntriesToPlaylist {
+                    tab: destination,
+                    entries: vec![id],
+                })
+                .is_err()
+            {
+                model.explain("The player is busy. The track was not added.");
+            }
+        });
+        items.append(&item);
+    }
+    true
+}
+
+fn shell_submenu(
+    menu: &gtk::Box,
+    popup: &gtk::Popover,
+    parent: &gtk::ApplicationWindow,
+    model: &Projection,
+) -> bool {
+    use crate::files::{BatchTwoReply, BatchTwoRequest};
+    let Some(service) = model.imp().metadata_reload.borrow().clone() else {
+        return false;
+    };
+    let Ok(target) = PlaylistPane::projected_release_target(model, &model.results()) else {
+        return false;
+    };
+    let (nested, items) = row_submenu(menu, "ShellExec");
+    let status = crate::release_ui::selected_label("Loading configured commands…");
+    items.append(&status);
+    let (items, status, parent, popup, model) = (
+        items.downgrade(),
+        status.downgrade(),
+        parent.downgrade(),
+        popup.downgrade(),
+        model.downgrade(),
+    );
+    let started = Cell::new(false);
+    nested.connect_show(move |_| {
+        if started.replace(true) {
+            return;
+        }
+        let (items, status, parent, popup, model, target, service) = (
+            items.clone(),
+            status.clone(),
+            parent.clone(),
+            popup.clone(),
+            model.clone(),
+            target.clone(),
+            service.clone(),
+        );
+        glib::spawn_future_local(async move {
+            let reply =
+                crate::batch_two_ui::ask(service.clone(), BatchTwoRequest::DesktopLoad).await;
+            let (Some(items), Some(status)) = (items.upgrade(), status.upgrade()) else {
+                return;
+            };
+            let actions = match reply {
+                Ok(BatchTwoReply::Desktop(settings)) if !settings.shell_actions.is_empty() => {
+                    settings.shell_actions
+                }
+                Ok(BatchTwoReply::Desktop(_)) => {
+                    status.set_text("No ShellExec commands are configured.");
+                    return;
+                }
+                Err(error) => {
+                    status.set_text(&error);
+                    return;
+                }
+                _ => {
+                    status.set_text("ShellExec commands are unavailable.");
+                    return;
+                }
+            };
+            items.remove(&status);
+            for action in actions {
+                let item = gtk::Button::builder()
+                    .label(&action.label)
+                    .has_frame(false)
+                    .build();
+                let (parent, popup, model, service, target) = (
+                    parent.clone(),
+                    popup.clone(),
+                    model.clone(),
+                    service.clone(),
+                    target.clone(),
+                );
+                item.connect_clicked(move |_| {
+                    if let Some(popup) = popup.upgrade() {
+                        popup.popdown();
+                    }
+                    let (Some(parent), Some(model)) = (parent.upgrade(), model.upgrade()) else {
+                        return;
+                    };
+                    let data = model.results();
+                    let unchanged = model.imp().fresh.get()
+                        && PlaylistPane::projected_release_target(&model, &data)
+                            .is_ok_and(|live| live == target)
+                        && model.player().is_some_and(|player| {
+                            checked_tab(
+                                &player.snapshot(),
+                                target.tab,
+                                target.revision,
+                                &data.source.entries,
+                            )
+                            .is_some()
+                        });
+                    if !unchanged {
+                        model.explain("The marked tracks changed. Open ShellExec again.");
+                        return;
+                    }
+                    let (parent, service, action, tracks) = (
+                        parent.upcast(),
+                        service.clone(),
+                        action.clone(),
+                        target.tracks.clone(),
+                    );
+                    glib::spawn_future_local(crate::batch_two_ui::run_shell_action(
+                        parent, service, action, tracks,
+                    ));
+                });
+                items.append(&item);
+            }
+        });
+    });
+    true
+}
+
 fn row_context(
     cells: &gtk::Box,
     item: &gtk::ListItem,
@@ -1599,6 +1809,13 @@ fn row_context(
             reload.append(&menu, &popup);
         }
         for (title, _, action) in actions {
+            if action == "win.context-add-to-playlist"
+                && selection.upgrade().is_some_and(|projection| {
+                    add_to_playlist_submenu(&menu, &popup, &projection, &entry)
+                })
+            {
+                continue;
+            }
             if action == "win.context-sacd-area"
                 && !entry.track.key.uri.to_ascii_lowercase().ends_with(".iso")
             {
@@ -1629,6 +1846,12 @@ fn row_context(
         if window
             .as_ref()
             .is_some_and(|window| window.lookup_action("context-shell-exec").is_some())
+            && !window
+                .as_ref()
+                .zip(selection.upgrade())
+                .is_some_and(|(window, projection)| {
+                    shell_submenu(&menu, &popup, window, &projection)
+                })
         {
             let item = gtk::Button::builder()
                 .label("ShellExec →")

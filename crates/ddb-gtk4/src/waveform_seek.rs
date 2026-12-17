@@ -92,7 +92,7 @@ fn frame_at(length: u64, fraction: f64, repeat_end: Option<u64>) -> Option<u64> 
         return None;
     }
     let last = length.checked_sub(1)?;
-    let ceiling = repeat_end.map_or(last, |end| end.min(last));
+    let ceiling = repeat_end.map_or(last, |end| end.saturating_sub(1).min(last));
     let frame = (fraction.clamp(0.0, 1.0) * length as f64).floor() as u64;
     Some(frame.min(ceiling))
 }
@@ -371,7 +371,8 @@ mod tests {
     fn click_uses_relative_frames_and_never_passes_track_end_or_repeat_b() {
         assert_eq!(frame_at(1000, 0.25, None), Some(250));
         assert_eq!(frame_at(1000, 1.0, None), Some(999));
-        assert_eq!(frame_at(1000, 0.99, Some(620)), Some(620));
+        assert_eq!(frame_at(1000, 0.99, Some(620)), Some(619));
+        assert_eq!(frame_at(1000, 0.62, Some(620)), Some(619));
         assert_eq!(frame_at(1000, -1.0, Some(620)), Some(0));
         assert_eq!(frame_at(0, 0.25, None), None);
         assert_eq!(frame_at(1000, f64::NAN, None), None);
