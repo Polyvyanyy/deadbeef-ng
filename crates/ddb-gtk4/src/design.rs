@@ -937,6 +937,13 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
                 .build()
                 .upcast()
         }
+        Kind::WaveformSeekbar => match &view.files {
+            Some(service) => {
+                crate::waveform_seek::panel(service.clone(), view.player.clone()).upcast()
+            }
+            None => crate::release_ui::selected_label("The waveform file service is unavailable.")
+                .upcast(),
+        },
         Kind::Spectrum
         | Kind::Spectrogram
         | Kind::Oscilloscope
@@ -1101,6 +1108,7 @@ pub(crate) fn surface(
         Kind::Cover,
         Kind::History,
         Kind::Log,
+        Kind::WaveformSeekbar,
         Kind::Waveform,
         Kind::Spectrum,
         Kind::Oscilloscope,

@@ -1,6 +1,9 @@
 use crate::files::{ask, FileControl, FileReply, FileRequest};
-use ddb_core::{Control, SmartTabSnapshot};
-use gtk::{glib, prelude::*};
+use ddb_core::{
+    smart_playlist::{Query, QueryDiagnostic},
+    Control, SmartTabSnapshot,
+};
+use gtk::{glib, pango, prelude::*};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub(crate) fn install(
@@ -74,6 +77,56 @@ fn note(text: &str) -> gtk::Label {
         .build()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiagnosticSpan {
+    bytes: std::ops::Range<usize>,
+    chars: (i32, i32),
+}
+
+fn source_span(raw: &str, leading: usize, diagnostic: &QueryDiagnostic) -> DiagnosticSpan {
+    let mut start = leading.saturating_add(diagnostic.start).min(raw.len());
+    let mut end = leading
+        .saturating_add(diagnostic.end)
+        .min(raw.len())
+        .max(start);
+    while !raw.is_char_boundary(start) {
+        start -= 1;
+    }
+    while !raw.is_char_boundary(end) {
+        end += 1;
+    }
+    DiagnosticSpan {
+        bytes: start..end,
+        chars: (
+            raw[..start].chars().count() as i32,
+            raw[..end].chars().count() as i32,
+        ),
+    }
+}
+
+fn mark_error(
+    entry: &gtk::Entry,
+    detail: &gtk::Label,
+    raw: &str,
+    leading: usize,
+    diagnostic: QueryDiagnostic,
+) {
+    let span = source_span(raw, leading, &diagnostic);
+    let attributes = pango::AttrList::new();
+    if span.bytes.start < span.bytes.end {
+        let mut marker = pango::AttrInt::new_underline(pango::Underline::Error);
+        marker.set_start_index(span.bytes.start as u32);
+        marker.set_end_index(span.bytes.end as u32);
+        attributes.insert(marker);
+    }
+    entry.set_attributes(&attributes);
+    entry.add_css_class("error");
+    detail.set_label(&format!("Query: {}", diagnostic.message));
+    detail.set_visible(true);
+    entry.grab_focus();
+    entry.select_region(span.chars.0, span.chars.1);
+}
+
 fn present(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
@@ -96,6 +149,9 @@ fn present(
     }
     let summary = note("Preview to see what matches. No tracks will be played.");
     let sample = note("");
+    let syntax = note("");
+    syntax.add_css_class("error");
+    syntax.set_visible(false);
     let contents = gtk::Box::new(gtk::Orientation::Vertical, 7);
     contents.set_margin_start(12);
     contents.set_margin_end(12);
@@ -107,6 +163,7 @@ fn present(
         name.clone().upcast(),
         note("Query").upcast(),
         expression.clone().upcast(),
+        syntax.clone().upcast(),
         note("Use AND between conditions. Examples: format IS \"DSD\", sample_rate >= 96000, genre HAS \"Jazz\", rating >= 4. Format and rate refer to the source, not the output. Rescan to include sources from older library caches.").upcast(),
         summary.clone().upcast(),
         sample.clone().upcast(),
@@ -150,15 +207,18 @@ fn present(
         .build();
 
     let ticket = Rc::new(Cell::new(None));
+    let generation = Rc::new(Cell::new(0_u64));
     let applying = Rc::new(Cell::new(false));
     for field in [&name, &expression] {
-        let (ticket, apply, summary, sample) = (
+        let (ticket, apply, summary, sample, generation) = (
             ticket.clone(),
             apply.downgrade(),
             summary.clone(),
             sample.clone(),
+            generation.clone(),
         );
         field.connect_changed(move |_| {
+            generation.set(generation.get().wrapping_add(1));
             ticket.set(None);
             if let Some(apply) = apply.upgrade() {
                 apply.set_sensitive(false);
@@ -167,6 +227,15 @@ fn present(
             sample.set_label("");
         });
     }
+    expression.connect_changed({
+        let syntax = syntax.clone();
+        move |entry| {
+            entry.set_attributes(&pango::AttrList::new());
+            entry.remove_css_class("error");
+            syntax.set_visible(false);
+            syntax.set_label("");
+        }
+    });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = dialog.downgrade();
@@ -211,23 +280,31 @@ fn present(
             dialog.downgrade(),
         );
         preview.connect_clicked(move |button| {
-            let request = FileRequest::SmartPlaylistPreview {
-                target: target.clone(),
-                name: name.text().into(),
-                expression: expression.text().into(),
-            };
-            name.set_sensitive(false);
-            expression.set_sensitive(false);
-            button.set_sensitive(false);
+            let current_name = name.text();
+            let original = expression.text();
+            let trimmed = original.trim();
+            let leading = original.len() - original.trim_start().len();
+            let stamp = generation.get().wrapping_add(1);
+            generation.set(stamp);
+            ticket.set(None);
             if let Some(apply) = apply.upgrade() {
                 apply.set_sensitive(false);
             }
-            ticket.set(None);
+            if let Err(diagnostic) = Query::compile_detailed(trimmed) {
+                mark_error(&expression, &syntax, &original, leading, diagnostic);
+                summary.set_label("Correct the marked query before previewing it.");
+                sample.set_label("");
+                return;
+            }
+            let request = FileRequest::SmartPlaylistPreview {
+                target: target.clone(), name: current_name.to_string(), expression: trimmed.to_owned(),
+            };
+            button.set_sensitive(false);
             summary.set_label("Checking the indexed tracks…");
             sample.set_label("");
-            let (front, button, name, expression, summary, sample, apply, ticket, dialog) = (
+            let (front, button, name, expression, summary, sample, apply, ticket, dialog, generation) = (
                 front.clone(), button.clone(), name.clone(), expression.clone(), summary.clone(),
-                sample.clone(), apply.clone(), ticket.clone(), dialog.clone(),
+                sample.clone(), apply.clone(), ticket.clone(), dialog.clone(), generation.clone(),
             );
             glib::MainContext::default().spawn_local(async move {
                 let reply = ask(front, request).await;
@@ -235,8 +312,9 @@ fn present(
                     return;
                 }
                 button.set_sensitive(true);
-                name.set_sensitive(true);
-                expression.set_sensitive(true);
+                if generation.get() != stamp || name.text() != current_name || expression.text() != original {
+                    return;
+                }
                 match reply {
                     Ok(FileReply::SmartPlaylistPreview(result)) => {
                         let mut description = format!("{} matching tracks.", result.matches);
@@ -312,4 +390,38 @@ fn present(
         });
     });
     dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_byte_ranges_map_back_to_utf8_entry_with_leading_whitespace() {
+        let source = r#"  genre HAS "日本語" AND café = 4  "#;
+        let offset = source.len() - source.trim_start().len();
+        let trimmed = source.trim();
+        let diagnostic = Query::compile_detailed(trimmed).expect_err("café is not a query field");
+        let span = source_span(source, offset, &diagnostic);
+        assert_eq!(&source[span.bytes.clone()], "caf");
+        assert_eq!(
+            source
+                .chars()
+                .skip(span.chars.0 as usize)
+                .take((span.chars.1 - span.chars.0) as usize)
+                .collect::<String>(),
+            "caf"
+        );
+        let start = source.find('日').unwrap();
+        let span = source_span(
+            source,
+            offset,
+            &QueryDiagnostic {
+                start: start - offset + 1,
+                end: start - offset + 2,
+                message: "mid-codepoint".into(),
+            },
+        );
+        assert_eq!(&source[span.bytes], "日");
+    }
 }
