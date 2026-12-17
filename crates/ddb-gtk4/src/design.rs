@@ -838,6 +838,10 @@ fn render(node: &Node, view: &Rc<View>) -> gtk::Widget {
             chrome::playback_buttons(&view.player, &bar);
             bar.upcast()
         }
+        Kind::Equalizer => match &view.files {
+            Some(service) => crate::equalizer::panel(view.player.clone(), service.clone()).upcast(),
+            None => gtk::Label::new(Some("Equalizer settings service is unavailable.")).upcast(),
+        },
         Kind::LibraryTree | Kind::CoverGrid => match (&view.files, view.window.upgrade()) {
             (Some(files), Some(window)) => {
                 crate::library::panel(&window, files.clone(), matches!(node.kind, Kind::CoverGrid))
@@ -970,6 +974,7 @@ pub(crate) fn surface(
         Kind::PlaylistBrowser,
         Kind::Controls,
         Kind::TrackProperties,
+        Kind::Equalizer,
         Kind::Lyrics,
         Kind::LibraryTree,
         Kind::CoverGrid,
@@ -1165,11 +1170,17 @@ pub(crate) fn surface(
     );
     if let Some(service) = &view.files {
         let weak = Rc::downgrade(&view);
-        crate::track_properties::install(window, service.clone(), notice, move || {
-            weak.upgrade()
-                .ok_or_else(|| "The playlist has closed.".to_owned())?
-                .property_selection()
-        });
+        crate::track_properties::install(
+            window,
+            service.clone(),
+            view.player.clone(),
+            notice,
+            move || {
+                weak.upgrade()
+                    .ok_or_else(|| "The playlist has closed.".to_owned())?
+                    .property_selection()
+            },
+        );
         let weak = Rc::downgrade(&view);
         crate::spectrogram::install(
             window,
@@ -1190,6 +1201,50 @@ pub(crate) fn surface(
                     .conversion_selection()
             },
         );
+    }
+    if let Some(service) = &view.files {
+        let weak = Rc::downgrade(&view);
+        let target = Rc::new(move || {
+            let view = weak.upgrade().ok_or("The playlist has closed.")?;
+            let state = view.player.snapshot();
+            let tab = state
+                .tabs
+                .iter()
+                .find(|tab| Some(tab.id) == state.active)
+                .ok_or("No active playlist.")?;
+            let list = view
+                .playlist_with_focus()
+                .ok_or("Show the active playlist first.")?;
+            PlaylistPane::release_target(&list, tab)
+        });
+        for (name, _, mode) in crate::release_ui::RG_ACTIONS {
+            let batch = view
+                .gain_batch
+                .as_ref()
+                .expect("file service creates gain actions")
+                .clone();
+            let target = target.clone();
+            chrome::action(window, name, move || batch.open_release(target(), mode));
+        }
+        for (name, rename) in [("fill-tags", false), ("rename-move", true)] {
+            let target = target.clone();
+            let service = service.clone();
+            let owner = window.downgrade();
+            chrome::action(window, name, move || {
+                let Some(owner) = owner.upgrade() else { return };
+                let owner = owner.upcast::<gtk::Window>();
+                match target() {
+                    Ok(target) => {
+                        crate::release_ui::metadata(owner, service.clone(), target, rename)
+                    }
+                    Err(error) => {
+                        glib::spawn_future_local(async move {
+                            crate::release_ui::report(&owner, "Select tracks", error).await;
+                        });
+                    }
+                }
+            });
+        }
     }
     if let Some(batch) = &view.gain_batch {
         let weak = Rc::downgrade(&view);

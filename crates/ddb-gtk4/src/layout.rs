@@ -48,6 +48,7 @@ pub enum Kind {
     Log,
     Controls,
     TrackProperties,
+    Equalizer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -451,6 +452,7 @@ impl Kind {
             Self::Log => "Log",
             Self::Controls => "Playback controls",
             Self::TrackProperties => "Track properties",
+            Self::Equalizer => "Equalizer",
         }
     }
 }

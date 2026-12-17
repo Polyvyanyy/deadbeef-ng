@@ -847,3 +847,136 @@ mod tests {
         parent.close();
     }
 }
+
+/// A design-mode equalizer with separate global and exact-track save actions.
+pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileControl>) -> gtk::Box {
+    use crate::{
+        files::{ReleaseReply, ReleaseRequest, TrackActionTarget},
+        release_ui::{request, selected_label},
+    };
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let rail = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let preamp = gain_control(&rail, "Preamp", "Preamp gain (dB)");
+    let bands = SUPER_EQ_BAND_HZ
+        .map(|hz| gain_control(&rail, &hz_caption(hz), &format!("{hz} Hz gain (dB)")));
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&rail)
+        .min_content_height(206)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let enabled = gtk::CheckButton::with_label("Enable Globally");
+    let save = gtk::Button::with_label("Apply Globally");
+    let save_track = gtk::Button::with_label("Save Per-Track EQ");
+    actions.append(&enabled);
+    actions.append(&save);
+    actions.append(&save_track);
+    controls.append(&scroll);
+    controls.append(&actions);
+    root.append(&controls);
+    let feedback = selected_label("Loading equalizer…");
+    root.append(&feedback);
+    controls.set_sensitive(false);
+    let load = (
+        service.clone(),
+        feedback.clone(),
+        controls.clone(),
+        enabled.clone(),
+        preamp.clone(),
+        bands.clone(),
+    );
+    glib::spawn_future_local(async move {
+        let (service, feedback, controls, enabled, preamp, bands) = load;
+        match ask(service, FileRequest::GlobalEqualizerLoad).await {
+            Ok(FileReply::GlobalEqualizer(value)) => {
+                enabled.set_active(value.enabled);
+                preamp.set_value(value.preset.preamp_db());
+                for (band, gain) in bands.iter().zip(value.preset.bands_db()) {
+                    band.set_value(*gain);
+                }
+                controls.set_sensitive(true);
+                feedback
+                    .set_text("Choose one playlist track to save settings just for that track.");
+            }
+            Err(error) => feedback.set_text(&error),
+            _ => feedback.set_text("The file service did not return equalizer settings."),
+        }
+    });
+    let current = Rc::new(move || {
+        SuperEqPreset::new(std::array::from_fn(|i| bands[i].value()), preamp.value())
+    });
+    let current_global = current.clone();
+    let (service_global, status, controls_global) =
+        (service.clone(), feedback.clone(), controls.clone());
+    save.connect_clicked(move |_| {
+        let Ok(preset) = current_global() else {
+            status.set_text("The equalizer settings are invalid.");
+            return;
+        };
+        let (service, status, controls) = (
+            service_global.clone(),
+            status.clone(),
+            controls_global.clone(),
+        );
+        let value = GlobalSuperEq {
+            enabled: enabled.is_active(),
+            preset,
+        };
+        controls.set_sensitive(false);
+        glib::spawn_future_local(async move {
+            match ask(service, FileRequest::GlobalEqualizerSave(value)).await {
+                Ok(FileReply::GlobalEqualizerSaved(delivery)) => {
+                    status.set_text(delivery_message(delivery))
+                }
+                Err(error) => status.set_text(&error),
+                _ => status.set_text("The file service did not confirm the global equalizer."),
+            }
+            controls.set_sensitive(true);
+        });
+    });
+    save_track.connect_clicked(move |_| {
+        let Ok(settings) = current() else {
+            feedback.set_text("The equalizer settings are invalid.");
+            return;
+        };
+        let state = player.snapshot();
+        let target = state
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == state.active)
+            .and_then(|tab| {
+                let [entry] = tab.selected.as_ref() else {
+                    return None;
+                };
+                Some(TrackActionTarget {
+                    entry: *entry,
+                    key: tab
+                        .entries
+                        .iter()
+                        .find(|row| row.id == *entry)?
+                        .track
+                        .key
+                        .clone(),
+                })
+            });
+        let Some(target) = target else {
+            feedback.set_text("Choose exactly one playlist track.");
+            return;
+        };
+        let (service, feedback, controls) = (service.clone(), feedback.clone(), controls.clone());
+        controls.set_sensitive(false);
+        glib::spawn_future_local(async move {
+            match request(service, ReleaseRequest::TrackEqSave { target, settings }).await {
+                Ok(ReleaseReply::Done) => feedback
+                    .set_text("Per-track equalizer saved for the next playback of this track."),
+                Err(error) => feedback.set_text(&error),
+                _ => feedback.set_text("The file service did not confirm the per-track equalizer."),
+            }
+            controls.set_sensitive(true);
+        });
+    });
+    root
+}

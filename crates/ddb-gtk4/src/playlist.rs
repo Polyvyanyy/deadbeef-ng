@@ -1463,8 +1463,10 @@ fn row_context(
             if !projection.imp().fresh.get() {
                 return None;
             }
-            let target = PlaylistPane::projected_gain_batch(&selection, &projection.results());
-            Some((actions.clone(), target))
+            let data = projection.results();
+            let target = PlaylistPane::projected_gain_batch(&selection, &data);
+            let release = PlaylistPane::projected_release_target(&selection, &data);
+            Some((actions.clone(), target, release))
         });
         let has_legacy_actions = !actions.is_empty()
             || can_convert
@@ -1571,7 +1573,7 @@ fn row_context(
             menu.append(&item);
         }
         if let Some(marks) = conversion {
-            let item = gtk::Button::with_label("Convert to WAV…");
+            let item = gtk::Button::with_label("Convert…");
             item.set_has_frame(false);
             let anchor = cells.downgrade();
             let popup = popup.downgrade();
@@ -1611,7 +1613,21 @@ fn row_context(
             });
             menu.append(&item);
         }
-        if let Some((batch, target)) = gain_batch {
+        if let Some((batch, target, release)) = gain_batch {
+            for (_, label, mode) in crate::release_ui::RG_ACTIONS {
+                let item = gtk::Button::with_label(label);
+                item.set_has_frame(false);
+                let popup = popup.downgrade();
+                let batch = batch.clone();
+                let release = release.clone();
+                item.connect_clicked(move |_| {
+                    if let Some(popup) = popup.upgrade() {
+                        popup.popdown();
+                    }
+                    batch.open_release(release.clone(), mode);
+                });
+                menu.append(&item);
+            }
             let item = gtk::Button::with_label("Scan ReplayGain…");
             item.set_has_frame(false);
             let popup = popup.downgrade();
@@ -3130,6 +3146,54 @@ impl PlaylistPane {
             .ok_or("Wait for the active playlist selection to finish updating.")?;
         let marks = Self::projected_conversion_marks(&projection, &projection.results())?;
         crate::converter::resolve_marks(tab, marks)
+    }
+
+    pub(crate) fn release_target(
+        view: &gtk::ListView,
+        tab: &ddb_core::TabSnapshot,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        let projection = Self::visible_selection(view, &tab.entries)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let data = projection.results();
+        if data.source.tab != Some(tab.id) || data.source.revision != Some(tab.revision) {
+            return Err("Wait for the current playlist revision to finish updating.".into());
+        }
+        Self::projected_release_target(&projection, &data)
+    }
+
+    fn projected_release_target(
+        selection: &Projection,
+        data: &Results,
+    ) -> Result<crate::files::TrackGainBatchTarget, String> {
+        let (tab, revision) = data
+            .source
+            .tab
+            .zip(data.source.revision)
+            .ok_or("Wait for the active playlist selection to finish updating.")?;
+        let entries = Self::bounded_selected(selection, data, MAX_PROPERTIES_SELECTION)
+            .map_err(|()| TOOL_SELECTION_NOTICE.to_owned())?;
+        if entries.is_empty() {
+            return Err("Select at least one track.".into());
+        }
+        let tracks = entries
+            .into_iter()
+            .map(|entry| {
+                let row = data
+                    .positions
+                    .get(&entry)
+                    .and_then(|&position| data.entry(position))
+                    .ok_or("A selected track is no longer in this playlist.")?;
+                Ok(crate::files::TrackActionTarget {
+                    entry,
+                    key: row.track.key.clone(),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(crate::files::TrackGainBatchTarget {
+            tab,
+            revision,
+            tracks,
+        })
     }
 
     pub(crate) fn gain_batch_target(

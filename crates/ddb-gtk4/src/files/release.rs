@@ -17,6 +17,10 @@ pub enum ReleaseRequest {
     Metadata(MetadataRequest),
     DspRackLoad,
     DspRackSave(PcmRackPreferences),
+    TrackEqSave {
+        target: TrackActionTarget,
+        settings: ddb_core::track_eq::SuperEqPreset,
+    },
     DecodersLoad,
     SoundFontSave(Option<PathBuf>),
     SetAudioStream {
