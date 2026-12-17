@@ -309,3 +309,92 @@ async fn run(input: &Inputs) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::atomic::AtomicUsize,
+        time::{Duration, Instant},
+    };
+
+    struct Watcher {
+        host: Arc<AtomicBool>,
+        registrations: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl Watcher {
+        fn register_status_notifier_item(&self, _name: &str) {
+            self.registrations.fetch_add(1, Ordering::AcqRel);
+        }
+
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            self.host.load(Ordering::Acquire)
+        }
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(4);
+        while !condition() {
+            assert!(Instant::now() < end, "SNI availability did not update");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn discovers_late_sni_host_and_recovers_watcher_on_private_bus() {
+        if std::env::var_os("DDB_TEST_DBUS").is_none() {
+            return;
+        }
+        let available = Arc::new(AtomicBool::new(false));
+        let tray = Service::start_monitored(
+            Arc::new(ddb_core::Player::new()),
+            Settings::default(),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+            available.clone(),
+        )
+        .unwrap();
+        assert!(!tray.watcher_available());
+
+        let host = Arc::new(AtomicBool::new(false));
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let watcher = || {
+            zbus::blocking::connection::Builder::session()
+                .unwrap()
+                .serve_at(
+                    PATH,
+                    Watcher {
+                        host: host.clone(),
+                        registrations: registrations.clone(),
+                    },
+                )
+                .unwrap()
+                .name(WATCHER)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let first = watcher();
+        // A named service without a host is not a safe restoration path.
+        assert!(!available.load(Ordering::Acquire));
+        host.store(true, Ordering::Release);
+        first
+            .emit_signal(
+                None::<&str>,
+                PATH,
+                WATCHER,
+                "StatusNotifierHostRegistered",
+                &(),
+            )
+            .unwrap();
+        wait_until(|| tray.watcher_available() && registrations.load(Ordering::Acquire) > 0);
+
+        assert!(first.release_name(WATCHER).unwrap());
+        wait_until(|| !tray.watcher_available());
+        let _second = watcher();
+        wait_until(|| tray.watcher_available() && registrations.load(Ordering::Acquire) > 1);
+    }
+}
