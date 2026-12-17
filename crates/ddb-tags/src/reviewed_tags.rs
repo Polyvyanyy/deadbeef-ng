@@ -61,6 +61,11 @@ pub fn inspect(path: &Path, options: &Options) -> io::Result<(Metadata, Option<T
 
 /// Validate the actual edit and descriptor against every reviewed source
 /// before the first publication; no audio file is staged or rewritten here.
+pub fn verify_source(path: &Path, expected: TagSourceStamp) -> io::Result<()> {
+    checked_source(path, expected)?.verify_name()
+}
+
+/// Validate the edit itself, not just the source witness.
 pub fn verify_edit(path: &Path, expected: TagSourceStamp, edit: &Edit) -> io::Result<()> {
     let mut source = checked_source(path, expected)?;
     if !edit.tags.is_empty() || edit.artwork.is_some() {
@@ -124,4 +129,28 @@ pub fn write(
         written,
         refreshed: refreshed(path, file),
     })
+}
+
+/// Review an external sheet as opaque bytes; the text's original encoding is
+/// retained by the caller. The same held-directory guard protects publication.
+pub fn read_sidecar(path: &Path) -> io::Result<(Vec<u8>, TagSourceStamp)> {
+    let mut source = LocalAudio::open(path)?;
+    source.ensure_writable()?;
+    let witness = stamp(&source)?;
+    let mut bytes = Vec::new();
+    (&mut source.file)
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(io::Error::other("CUE sheet exceeds the 4 MiB review limit"));
+    }
+    source.verify_name()?;
+    Ok((bytes, witness))
+}
+
+pub fn write_sidecar(path: &Path, expected: TagSourceStamp, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let source = checked_source(path, expected)?;
+    source.replace_streamed_checked(|_, staged| staged.write_all(bytes), || Ok(()))?;
+    Ok(())
 }

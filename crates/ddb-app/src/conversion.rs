@@ -10,6 +10,7 @@ use ddb_plugin_api::{Decoder, EntryId, Track, TrackKey};
 use ddb_vfs::GuardedLocalDirectory;
 mod folders;
 pub(crate) mod naming;
+mod release;
 use folders::{FolderPlan, OpenFolders, Output};
 use std::{
     collections::{HashMap, HashSet},
@@ -50,6 +51,7 @@ impl From<&Metadata> for Stamp {
 #[derive(Default)]
 pub(crate) struct Converter {
     state: Mutex<State>,
+    release: Mutex<release::State>,
 }
 
 #[derive(Default)]

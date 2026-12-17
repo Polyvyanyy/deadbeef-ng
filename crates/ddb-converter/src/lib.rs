@@ -1,5 +1,7 @@
 //! Bounded conversion batches and WAVE export.
 #![forbid(unsafe_code)]
+mod streaming_wave;
+pub use streaming_wave::StreamingWave;
 mod preflight;
 mod presets;
 

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod artwork_read;
+pub use artwork_read::read_artwork_path;
 mod dff;
 mod dsf;
 #[cfg(target_os = "linux")]
@@ -12,6 +14,8 @@ pub mod front_cover;
 #[cfg(target_os = "linux")]
 mod guarded_audio;
 mod id3_metadata;
+#[cfg(target_os = "linux")]
+pub mod local_move;
 mod native_header;
 #[cfg(target_os = "linux")]
 pub mod reviewed_tags;
@@ -27,6 +31,7 @@ use ddb_plugin_api::{Media, MetadataProvider, TagMap, TrackKey};
 use lofty::{
     config::{ParseOptions, WriteOptions},
     file::{AudioFile, TaggedFile, TaggedFileExt},
+    mp4::{Atom, AtomData, AtomIdent, Ilst, Mp4File},
     picture::{Picture, PictureType},
     probe::Probe,
     tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType},
@@ -37,6 +42,10 @@ use std::{
     io::{self, Read, Seek, Write},
     path::Path,
 };
+
+const MP4_COVER_MEAN: &str = "org.deadbeef-rs";
+const MP4_COVER_NAME: &str = "cover-types";
+const MP4_COVER_FIELD: &str = "----:org.deadbeef-rs:cover-types";
 
 const MAX_COVER_BYTES: usize = 64 * 1024 * 1024;
 fn error(e: lofty::error::LoftyError) -> io::Error {
@@ -116,6 +125,12 @@ fn name(key: &ItemKey) -> String {
         ItemKey::AlbumTitle => "album".into(),
         ItemKey::TrackTitle => "title".into(),
         ItemKey::TrackArtist => "artist".into(),
+        ItemKey::TrackTitleSortOrder => "titlesort".into(),
+        ItemKey::TrackArtistSortOrder => "artistsort".into(),
+        ItemKey::AlbumTitleSortOrder => "albumsort".into(),
+        ItemKey::AlbumArtistSortOrder => "albumartistsort".into(),
+        ItemKey::EncodedBy | ItemKey::EncoderSoftware => "encoder".into(),
+        ItemKey::Popularimeter => "rating".into(),
         ItemKey::Unknown(key) => key.to_lowercase(),
         key => key
             .map_key(TagType::VorbisComments, false)
@@ -130,6 +145,12 @@ fn item_key(tag_type: TagType, key: &str) -> ItemKey {
         "disc" | "disc number" => ItemKey::DiscNumber,
         "numdiscs" | "totaldiscs" => ItemKey::DiscTotal,
         "album artist" | "albumartist" => ItemKey::AlbumArtist,
+        "titlesort" | "sort_title" => ItemKey::TrackTitleSortOrder,
+        "artistsort" | "sort_artist" => ItemKey::TrackArtistSortOrder,
+        "albumsort" | "sort_album" => ItemKey::AlbumTitleSortOrder,
+        "albumartistsort" | "sort_album_artist" => ItemKey::AlbumArtistSortOrder,
+        "encoder" | "tenc" => ItemKey::EncodedBy,
+        "rating" | "rate" | "popm" => ItemKey::Popularimeter,
         _ => {
             let mut result = ItemKey::from_key(TagType::VorbisComments, &key.to_uppercase());
             if matches!(result, ItemKey::Unknown(_)) {
@@ -214,15 +235,49 @@ fn metadata(parsed: &TaggedFile, options: &Options, id3v23: bool) -> Metadata {
             usize::from(tag.tag_type() != parsed.primary_tag_type())
         }
     });
-    for tag in sources.into_iter().take(if options.first_tag_only {
-        1
-    } else {
-        usize::MAX
-    }) {
+    for tag in sources
+        .into_iter()
+        .take(if valid_priority && options.first_tag_only {
+            1
+        } else {
+            usize::MAX
+        })
+    {
         let mut fields = TagMap::new();
         for item in tag.items() {
+            if item.key() == &ItemKey::Popularimeter {
+                let stars = if tag.tag_type() == TagType::Id3v2 {
+                    item.value().binary().and_then(|raw| {
+                        raw.iter()
+                            .position(|byte| *byte == 0)
+                            .and_then(|index| raw.get(index + 1).copied())
+                            .map(popm_to_stars)
+                    })
+                } else {
+                    item.value().text().and_then(|number| {
+                        let rating = number.trim().parse::<f64>().ok()?;
+                        if !rating.is_finite() || !(0.0..=100.0).contains(&rating) {
+                            return None;
+                        }
+                        Some(if rating <= 5.0 {
+                            rating.round()
+                        } else {
+                            (rating / 20.0).round()
+                        } as u8)
+                    })
+                };
+                if let Some(stars) = stars {
+                    fields
+                        .entry("rating".into())
+                        .or_insert_with(|| vec![stars.to_string()]);
+                }
+                continue;
+            }
             if let Some(value) = item.value().text().or_else(|| item.value().locator()) {
                 let mut key = name(item.key());
+                if key == MP4_COVER_FIELD {
+                    continue;
+                }
                 if tag.tag_type() == TagType::Id3v2
                     && !options.tpe2_is_album_artist
                     && item.key() == &ItemKey::AlbumArtist
@@ -253,10 +308,10 @@ fn metadata(parsed: &TaggedFile, options: &Options, id3v23: bool) -> Metadata {
             .iter()
             .filter(|p| options.include_artwork && p.data().len() <= MAX_COVER_BYTES)
         {
-            if !artwork
-                .iter()
-                .any(|previous: &Artwork| previous.bytes == picture.data())
-            {
+            if !artwork.iter().any(|previous: &Artwork| {
+                previous.picture_type == picture.pic_type().as_u8()
+                    && previous.bytes == picture.data()
+            }) {
                 artwork.push(Artwork {
                     bytes: picture.data().to_vec(),
                     mime: picture.mime_type().map(|m| m.as_str().to_owned()),
@@ -288,8 +343,64 @@ pub fn read<R: Read + Seek>(mut source: R, options: &Options) -> io::Result<Meta
         Err(error) => return Err(error),
     };
     source.rewind()?;
-    let parsed = parse(source, options)?;
-    Ok(metadata(&parsed, options, id3v23))
+    let parsed = parse(&mut source, options)?;
+    let mut result = metadata(&parsed, options, id3v23);
+    if parsed.file_type() == lofty::file::FileType::Mp4 {
+        source.rewind()?;
+        let file = Mp4File::read_from(
+            &mut source,
+            ParseOptions::new()
+                .read_properties(false)
+                .read_cover_art(options.include_artwork),
+        )
+        .map_err(error)?;
+        if let Some(native) = file.ilst() {
+            let rate = AtomIdent::Fourcc(*b"rate");
+            if let Some(stars) = native
+                .get(&rate)
+                .and_then(|atom| atom.data().next())
+                .and_then(|value| match value {
+                    AtomData::SignedInteger(rate) => normalize_rating(f64::from(*rate)),
+                    _ => None,
+                })
+            {
+                result.tags.insert("rating".into(), vec![stars.to_string()]);
+            }
+            if options.include_artwork {
+                let kinds = native
+                    .get(&mp4_cover_key())
+                    .and_then(|atom| atom.data().next())
+                    .and_then(|data| match data {
+                        AtomData::UTF8(text) | AtomData::UTF16(text) => Some(text),
+                        _ => None,
+                    })
+                    .map(|text| {
+                        text.split(',')
+                            .filter_map(|number| number.parse::<u8>().ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                result.artwork = native
+                    .pictures()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, picture)| picture.data().len() <= MAX_COVER_BYTES)
+                    .map(|(index, picture)| Artwork {
+                        bytes: picture.data().to_vec(),
+                        mime: picture.mime_type().map(|mime| mime.as_str().to_owned()),
+                        description: None,
+                        picture_type: kinds.get(index).copied().unwrap_or(if index == 0 {
+                            3
+                        } else {
+                            0
+                        }),
+                    })
+                    .collect();
+            }
+        }
+    }
+    Ok(result)
 }
 
 pub fn read_path(path: &Path, options: &Options) -> io::Result<Metadata> {
@@ -340,7 +451,24 @@ fn apply_tags(tag: &mut Tag, edits: &TagMap) -> io::Result<()> {
             if value.contains('\0') {
                 return Err(invalid("tag values must not contain NUL"));
             }
-            let item = TagItem::new(key.clone(), ItemValue::Text(value.to_owned()));
+            let value = if key == ItemKey::Popularimeter {
+                let stars = value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|stars| *stars <= 5)
+                    .ok_or_else(|| invalid("rating must be an integer from zero to five"))?;
+                if format == TagType::Id3v2 {
+                    let mut data = b"deadbeef-rs\0".to_vec();
+                    data.push(stars_to_popm(stars).unwrap_or_default());
+                    data.extend_from_slice(&0u32.to_be_bytes());
+                    ItemValue::Binary(data)
+                } else {
+                    ItemValue::Text(stars.to_string())
+                }
+            } else {
+                ItemValue::Text(value.to_owned())
+            };
+            let item = TagItem::new(key.clone(), value);
             if matches!(key, ItemKey::Unknown(_)) {
                 if matches!(
                     format,
@@ -396,18 +524,26 @@ fn write_path_with_alias_scope(input: &Path, edit: &Edit, includes_alias: bool) 
 
 enum TagPatch {
     Wave(wave_info::Patch),
-    Generic(Tag),
+    Generic(Tag, bool),
+    Mp4(Ilst),
 }
 
 impl TagPatch {
     fn write(self, file: &mut fs::File, staged: &mut fs::File) -> io::Result<()> {
         match self {
             Self::Wave(patch) => patch.write(file, staged),
-            Self::Generic(tag) => {
+            Self::Mp4(tag) => {
                 file.rewind()?;
                 io::copy(file, staged)?;
                 staged.rewind()?;
                 tag.save_to(staged, WriteOptions::default()).map_err(error)
+            }
+            Self::Generic(tag, id3v23) => {
+                file.rewind()?;
+                io::copy(file, staged)?;
+                staged.rewind()?;
+                tag.save_to(staged, WriteOptions::default().use_id3v23(id3v23))
+                    .map_err(error)
             }
         }
     }
@@ -424,6 +560,9 @@ fn plan_tag_patch(
         wave_info::Plan::Replace(patch) => return Ok(Some(TagPatch::Wave(patch))),
     }
     file.rewind()?;
+    let mut prefix = [0; 4];
+    let id3v23 = file.read_exact(&mut prefix).is_ok() && &prefix == b"ID3\x03";
+    file.rewind()?;
     let mut parsed = parse(
         &mut *file,
         &Options {
@@ -436,6 +575,56 @@ fn plan_tag_patch(
         .map_or_else(|| parsed.primary_tag_type(), TagType::from);
     if !parsed.supports_tag_type(format) {
         return Err(invalid("tag format is not supported by this file"));
+    }
+    if format == TagType::Mp4Ilst {
+        file.rewind()?;
+        let mut native = Mp4File::read_from(file, ParseOptions::new().read_properties(false))
+            .map_err(error)?
+            .remove_ilst()
+            .unwrap_or_default();
+        let originals = native
+            .pictures()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        native.remove_pictures();
+        let mut tag: Tag = native.into();
+        apply_tags(&mut tag, &edit.tags)?;
+        let mut native: Ilst = tag.into();
+        if let Some(artwork) = &edit.artwork {
+            let kinds = artwork
+                .iter()
+                .map(|picture| picture.picture_type.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = native.remove(&mp4_cover_key());
+            if !artwork.is_empty() {
+                native.insert(Atom::new(mp4_cover_key(), AtomData::UTF8(kinds)));
+            }
+            for source in artwork {
+                native.insert_picture(decode_picture(source)?);
+            }
+        } else {
+            for picture in originals {
+                native.insert_picture(picture);
+            }
+        }
+        if let Some((_, values)) = edit
+            .tags
+            .iter()
+            .find(|(key, _)| matches!(key.as_str(), "rating" | "rate" | "popm"))
+        {
+            let rating = AtomIdent::Fourcc(*b"rate");
+            let _ = native.remove(&rating);
+            if let Some(value) = values.first() {
+                let stars = value
+                    .parse::<i32>()
+                    .map_err(|_| invalid("invalid rating"))?;
+                native.insert(Atom::new(rating, AtomData::SignedInteger(stars)));
+            }
+        }
+        return Ok(Some(TagPatch::Mp4(native)));
     }
     if parsed.tag(format).is_none() {
         parsed.insert_tag(Tag::new(format));
@@ -460,20 +649,41 @@ fn plan_tag_patch(
             tag.remove_picture(0);
         }
         for source in artwork {
-            if source.bytes.len() > MAX_COVER_BYTES {
-                return Err(invalid("cover image exceeds size limit"));
-            }
-            let mut picture =
-                Picture::from_reader(&mut io::Cursor::new(&source.bytes)).map_err(error)?;
-            picture.set_pic_type(PictureType::from_u8(source.picture_type));
-            picture.set_description(source.description.clone());
-            tag.push_picture(picture);
+            tag.push_picture(decode_picture(source)?);
         }
     }
     let tag = parsed
         .remove(format)
         .ok_or_else(|| invalid("cannot take edited tag"))?;
-    Ok(Some(TagPatch::Generic(tag)))
+    Ok(Some(TagPatch::Generic(tag, id3v23)))
+}
+
+fn normalize_rating(rating: f64) -> Option<u8> {
+    if !rating.is_finite() || !(0.0..=100.0).contains(&rating) {
+        return None;
+    }
+    Some(if rating <= 5.0 {
+        rating.round()
+    } else {
+        (rating / 20.0).round()
+    } as u8)
+}
+
+fn mp4_cover_key() -> AtomIdent<'static> {
+    AtomIdent::Freeform {
+        mean: std::borrow::Cow::Borrowed(MP4_COVER_MEAN),
+        name: std::borrow::Cow::Borrowed(MP4_COVER_NAME),
+    }
+}
+
+fn decode_picture(source: &Artwork) -> io::Result<Picture> {
+    if source.bytes.len() > MAX_COVER_BYTES {
+        return Err(invalid("cover image exceeds size limit"));
+    }
+    let mut picture = Picture::from_reader(&mut io::Cursor::new(&source.bytes)).map_err(error)?;
+    picture.set_pic_type(PictureType::from_u8(source.picture_type));
+    picture.set_description(source.description.clone());
+    Ok(picture)
 }
 
 fn tag_temp(path: &Path) -> io::Result<tempfile::NamedTempFile> {
@@ -530,6 +740,11 @@ pub fn overlay(tags: &mut TagMap, patch: &TagMap) {
 }
 
 pub fn guess_tags(path: &Path, template: &str) -> io::Result<TagMap> {
+    if template.len() > 1024 || template.chars().any(char::is_control) {
+        return Err(invalid(
+            "filename tag pattern must be a single line of at most 1024 bytes",
+        ));
+    }
     let path = path.with_extension("");
     let path = path
         .to_str()
@@ -544,13 +759,23 @@ pub fn guess_tags(path: &Path, template: &str) -> io::Result<TagMap> {
         let literal = fragments
             .next()
             .ok_or_else(|| invalid("unclosed filename tag field"))?;
-        if field.is_empty() {
-            return Err(invalid("empty filename tag field"));
+        let mut field = field.trim().to_lowercase();
+        if field == "tracknumber" {
+            field = "track".to_owned();
+        }
+        if field.is_empty() || field.contains('/') || fields.values().any(|seen| seen == &field) {
+            return Err(invalid("empty, repeated or invalid filename tag field"));
+        }
+        if literal.is_empty() && fragments.clone().next().is_some() {
+            return Err(invalid("adjacent filename fields need a literal separator"));
         }
         let n = fields.len();
-        fields.insert(n, field.to_lowercase());
+        fields.insert(n, field);
         matcher.push_str("([^/]+?)");
         matcher.push_str(&regex::escape(literal));
+    }
+    if fields.is_empty() {
+        return Err(invalid("filename template contains no tag fields"));
     }
     matcher.push('$');
     let pattern = regex::Regex::new(&matcher).map_err(io::Error::other)?;

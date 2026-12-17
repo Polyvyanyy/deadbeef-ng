@@ -1,4 +1,6 @@
-%bcond_with ffmpeg
+%bcond_without ffmpeg
+%bcond_with retro_codecs
+%bcond_with remote_api
 
 Name:           deadbeef-rs
 Version:        0.1.1
@@ -17,13 +19,23 @@ BuildRequires:  clang-devel
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(libpipewire-0.3)
 BuildRequires:  pkgconfig(alsa)
+BuildRequires:  pkgconfig(opus)
+BuildRequires:  pkgconfig(wavpack)
+%if %{with retro_codecs}
+BuildRequires:  pkgconfig(libopenmpt)
+BuildRequires:  pkgconfig(libgme)
+%endif
 BuildRequires:  desktop-file-utils
 BuildRequires:  libappstream-glib
 BuildRequires:  python3
 %if %{with ffmpeg}
-BuildRequires:  ffmpeg-free
-Requires:       ffmpeg-free
+Recommends:     ffmpeg-free
 %endif
+Suggests:       flac
+Suggests:       lame
+Suggests:       opus-tools
+Suggests:       vorbis-tools
+Suggests:       wavpack
 Requires:       hicolor-icon-theme
 
 %description
@@ -46,19 +58,28 @@ CARGO_CONFIG
 %build
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_RELEASE_DEBUG=2
-cargo build --package ddb-app --release --offline --locked \
-%if %{with ffmpeg}
-    --features ffmpeg-extra
+%if %{without ffmpeg}
+%global release_cargo_base --no-default-features --features cli,gtk4,mpris,pipewire,alsa,null-output,dsd,tray,medialib,hotkeys,notifications,sleep-inhibition
 %else
-    --bins
+%global release_cargo_base --bins
 %endif
+%if %{with retro_codecs}
+%global release_cargo_retro --features retro-codecs
+%endif
+%if %{with remote_api}
+%global release_cargo_remote --features remote-api
+%endif
+cargo build --package ddb-app --release --offline --locked %{release_cargo_base} %{?release_cargo_retro} %{?release_cargo_remote}
 
 %install
 install -Dm0644 LICENSE-MIT %{buildroot}%{_licensedir}/%{name}/LICENSE-MIT
 install -Dm0644 LICENSE-APACHE %{buildroot}%{_licensedir}/%{name}/LICENSE-APACHE
 python3 packaging/collect-licenses.py --rust-notices fedora --project-notices \
-%if %{with ffmpeg}
-    --feature ffmpeg-extra \
+%if %{with retro_codecs}
+    --feature retro-codecs \
+%endif
+%if %{with remote_api}
+    --feature remote-api \
 %endif
     %{buildroot}%{_licensedir}/%{name}/third-party
 install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" %{buildroot}%{_bindir}/deadbeef-rs
@@ -78,9 +99,7 @@ export CARGO_PROFILE_RELEASE_DEBUG=2
 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --help
 python3 scripts/check-msrv.py --offline
 env -u DISPLAY -u WAYLAND_DISPLAY cargo test --release --workspace --offline --locked -- --skip live_pipewire
-%if %{with ffmpeg}
-cargo test --release -p ddb-app --offline --locked --features ffmpeg-extra -- --skip live_pipewire
-%endif
+
 desktop-file-validate assets/deadbeef-rs.desktop assets/deadbeef-rs-enqueue.desktop
 appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 

@@ -293,6 +293,25 @@ fn rewrite_tag(
     artwork: Option<&[Artwork]>,
 ) -> io::Result<Vec<u8>> {
     for &(key, values) in fields {
+        if key.eq_ignore_ascii_case("rating") {
+            tag.remove("POPM");
+            if let Some(value) = values.first() {
+                if values.len() != 1 {
+                    return Err(invalid("rating accepts one value"));
+                }
+                let rating = value
+                    .parse::<u8>()
+                    .ok()
+                    .and_then(super::stars_to_popm)
+                    .ok_or_else(|| invalid("rating must be an integer from zero to five"))?;
+                tag.add_frame(id3::frame::Popularimeter {
+                    user: "deadbeef-rs".into(),
+                    rating,
+                    counter: 0,
+                });
+            }
+            continue;
+        }
         let id = item_key(TagType::Id3v2, key);
         let mapped = id
             .map_key(TagType::Id3v2, false)
