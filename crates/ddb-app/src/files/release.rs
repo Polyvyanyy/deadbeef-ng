@@ -10,6 +10,9 @@ use ddb_gtk4::files::{
 };
 use std::io;
 
+#[path = "release_batch_three.rs"]
+mod batch_three;
+
 pub(super) fn is_background(request: &FileRequest) -> bool {
     matches!(
         request,
@@ -34,10 +37,9 @@ impl GtkFiles {
     pub(super) fn execute_release(&self, request: ReleaseRequest) -> io::Result<ReleaseReply> {
         let player = self.player.as_ref();
         match request {
-            ReleaseRequest::BatchThree(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "These controls are not available until their release services are installed.",
-            )),
+            ReleaseRequest::BatchThree(request) => {
+                self.execute_batch_three(request).map(ReleaseReply::BatchThree)
+            }
             ReleaseRequest::BatchTwo(request) => {
                 self.execute_batch_two(request).map(ReleaseReply::BatchTwo)
             }

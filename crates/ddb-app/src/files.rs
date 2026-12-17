@@ -105,7 +105,15 @@ pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
         {
-            tracks.extend(sacd(&path)?);
+            let area = CUE_PREFERENCES
+                .get()
+                .and_then(Option::as_ref)
+                .map(|path| Preferences::load(path))
+                .transpose()?
+                .as_ref()
+                .map(crate::preferences::sacd_area)
+                .unwrap_or_default();
+            tracks.extend(sacd(&path, area)?);
             continue;
         }
         files.push(path);
@@ -126,19 +134,38 @@ pub(crate) fn read_media_tracks(paths: Vec<PathBuf>) -> io::Result<Vec<Track>> {
 }
 
 #[cfg(feature = "dsd")]
-fn sacd(path: &std::path::Path) -> io::Result<Vec<Track>> {
-    let path = path.canonicalize()?;
+fn sacd(path: &Path, area: ddb_plugin_api::SacdAreaPreference) -> io::Result<Vec<Track>> {
+    use ddb_plugin_api::SacdAreaPreference::*;
+    let path = ddb_vfs::canonicalize_local_path(path)?;
     let uri = path
         .to_str()
         .ok_or_else(|| io::Error::other("media path is not valid UTF-8"))?;
-    let mut source = ddb_vfs::Vfs::default().open(uri)?;
+    let mut source = ddb_vfs::open_local_with_metadata(uri)?.0;
     let tracks = ddb_dsd::read_toc(source.as_mut())?;
-    Ok(tracks
+    let selected: Vec<_> = tracks
+        .into_iter()
+        .filter(|info| match area {
+            Automatic => true,
+            Stereo => info.stream & (1 << 16) == 0,
+            Multichannel => info.stream & (1 << 16) != 0,
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "This SACD does not have tracks in the selected area.",
+        ));
+    }
+    Ok(selected
         .into_iter()
         .map(|info| {
             let mut track = ddb_playlist::uri_track(uri);
             track.key.stream = Some(info.stream);
             track.sample_rate = Some(2_822_400);
+            track.tags.insert(
+                "duration_ms".into(),
+                vec![((u128::from(info.frames) * 1000) / 2_822_400).to_string()],
+            );
             for (key, value) in [
                 ("title", info.title),
                 ("artist", info.performer),

@@ -4626,3 +4626,18 @@ mod alias_profile_tests {
         Ok(())
     }
 }
+
+#[cfg(any(feature = "dsd", feature = "gtk4"))]
+pub(crate) fn sacd_area(prefs: &ddb_core::config::Preferences) -> ddb_plugin_api::SacdAreaPreference {
+    use ddb_plugin_api::SacdAreaPreference::*;
+    match prefs
+        .components
+        .get("decoders")
+        .and_then(|settings| settings.get("sacd_area"))
+        .and_then(|value| value.as_str())
+    {
+        Some("stereo") => Stereo,
+        Some("multichannel") => Multichannel,
+        _ => Automatic,
+    }
+}
