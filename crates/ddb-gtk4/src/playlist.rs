@@ -2046,6 +2046,55 @@ fn checked_tab<'a>(
 }
 
 impl Live {
+    fn first_search_hit(&self, text: &str) -> Option<(Rc<Results>, Entry)> {
+        if text.trim().is_empty()
+            || text != self.query.borrow().as_str()
+            || !self.active.get()
+            || self.ready.get() != Some(self.generation.load(Ordering::Relaxed))
+            || !self.model.imp().fresh.get()
+        {
+            return None;
+        }
+        let results = self.model.results();
+        if !results.filtered {
+            return None;
+        }
+        let entry = results.rows.iter().find_map(|row| match row {
+            Row::Track(index) => results.source.entries.get(*index).cloned(),
+            _ => None,
+        })?;
+        if let Some(player) = self.model.player() {
+            let (tab, revision) = results.source.tab.zip(results.source.revision)?;
+            checked_tab(&player.snapshot(), tab, revision, &results.source.entries)?;
+        }
+        Some((results, entry))
+    }
+
+    fn enqueue_search_hit(&self, text: &str) {
+        let Some((results, entry)) = self.first_search_hit(text) else {
+            self.model
+                .explain("Wait for the current search results, or enter a matching query.");
+            return;
+        };
+        let Some((tab, revision)) = results.source.tab.zip(results.source.revision) else {
+            return;
+        };
+        let Some(player) = self.model.player() else {
+            return;
+        };
+        let response =
+            player.edit_playback_queue(tab, revision, &[entry.id], PlaybackQueueEdit::PlayLater);
+        match response {
+            Ok(1) => self
+                .model
+                .explain("Added the first search result to the playback queue."),
+            Ok(_) => self
+                .model
+                .explain("The playback queue did not accept the search result."),
+            Err(error) => self.model.explain(&format!("Playback queue: {error}")),
+        }
+    }
+
     fn cancel_find_selection(&self) {
         if self.find_selection.take().is_some() {
             self.model.explain("");
@@ -2894,8 +2943,12 @@ impl PlaylistPane {
         let entry = search.downgrade();
         let dismissal = gtk::EventControllerKey::new();
         dismissal.set_propagation_phase(gtk::PropagationPhase::Capture);
-        dismissal.connect_key_pressed(move |_, key, _, _| {
-            if key != gtk::gdk::Key::Escape {
+        dismissal.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk::{Key, ModifierType as Mod};
+            let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+            let enqueue = mods == Mod::SHIFT_MASK
+                && matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter);
+            if key != Key::Escape && !enqueue {
                 return glib::Propagation::Proceed;
             }
             let (Some(live), Some(bar), Some(entry)) =
@@ -2903,14 +2956,35 @@ impl PlaylistPane {
             else {
                 return glib::Propagation::Proceed;
             };
+            if !bar.is_search_mode() {
+                return glib::Propagation::Proceed;
+            }
+            if enqueue {
+                let focused = entry
+                    .root()
+                    .and_downcast::<gtk::Window>()
+                    .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+                    .is_some_and(|focus| {
+                        focus == *entry.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&entry)
+                    });
+                if !focused {
+                    return glib::Propagation::Proceed;
+                }
+                live.enqueue_search_hit(&entry.text());
+                return glib::Propagation::Stop;
+            }
             let armed = live.find_selection.borrow().is_some();
-            if bar.is_search_mode() && armed {
+            if armed {
+                // Legacy Find still commits its explicitly reviewed marks.
                 live.finish_find_selection(&entry.text());
                 bar.set_search_mode(false);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+            } else if entry.text().is_empty() {
+                bar.set_search_mode(false);
             }
+            entry.set_text("");
+            live.query.replace(String::new());
+            live.refresh();
+            glib::Propagation::Stop
         });
         widget.add_controller(dismissal);
 
@@ -2955,21 +3029,11 @@ impl PlaylistPane {
         let action = Rc::new(RefCell::new(activate));
         let weak = Rc::downgrade(&live);
         let from_search = action.clone();
-        search.connect_activate(move |_| {
-            let Some(live) = weak.upgrade() else {
-                return;
-            };
-            if live.ready.get() != Some(live.generation.load(Ordering::Relaxed)) {
-                return;
-            }
-            let first = {
-                let results = live.model.imp().results.borrow();
-                results.rows.iter().find_map(|row| match row {
-                    Row::Track(index) => results.source.entries.get(*index).cloned(),
-                    _ => None,
-                })
-            };
-            if let Some(entry) = first {
+        search.connect_activate(move |search| {
+            if let Some((_, entry)) = weak
+                .upgrade()
+                .and_then(|live| live.first_search_hit(&search.text()))
+            {
                 from_search.borrow_mut()(entry);
             }
         });

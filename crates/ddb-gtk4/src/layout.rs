@@ -43,6 +43,7 @@ pub enum Kind {
     Spectrogram,
     Vectorscope,
     Waveform,
+    WaveformSeekbar,
     LevelMeters,
     History,
     Log,
@@ -118,6 +119,7 @@ impl Layout {
                     3,
                     Tabs {
                         children: vec![
+                            node(10, WaveformSeekbar),
                             node(4, Spectrum),
                             node(5, Waveform),
                             node(6, LevelMeters),
@@ -471,7 +473,8 @@ impl Kind {
             Self::Oscilloscope => "Oscilloscope",
             Self::Spectrogram => "Spectrogram",
             Self::Vectorscope => "Vectorscope",
-            Self::Waveform => "Waveform",
+            Self::Waveform => "Waveform (Live)",
+            Self::WaveformSeekbar => "Waveform Seekbar",
             Self::LevelMeters => "Level meters",
             Self::History => "Last Played",
             Self::Log => "Log",
