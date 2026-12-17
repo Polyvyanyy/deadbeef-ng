@@ -363,6 +363,10 @@ impl FolderQuery {
         });
     }
 
+    fn uses_durable(&self) -> bool {
+        self.filter.trim().is_empty() && !matches!(self.scope, FolderBinding::Custom(_))
+    }
+
     fn restore_children(
         &self,
         panel: &Panel,
@@ -390,7 +394,9 @@ impl FolderQuery {
                 FolderRow::Folder(folder) => folder.clone(),
                 _ => continue,
             };
-            if !self.expansion.retains(&folder.expansion_key()) {
+            if !self.expansion.retains(&folder.expansion_key())
+                && !(self.uses_durable() && panel.saved_expansion.contains(&folder.data.scope))
+            {
                 continue;
             }
             panel.restore_branch(&row);
@@ -496,20 +502,28 @@ fn folder_view(
         item.set_activatable(!matches!(&*value, FolderRow::Message(_)));
         let label: &str = match &*value {
             FolderRow::Folder(folder) => {
+                let query_for_binding = owner.clone();
                 let owner = owner.clone();
                 let target = folder.clone();
                 let expanded = move |row: &gtk::TreeListRow| {
-                    if owner.current().is_none() {
+                    let Some(panel) = owner.current() else {
                         return;
-                    }
+                    };
                     let open = row.is_expanded();
                     owner.expansion.record(target.expansion_key(), open);
+                    if owner.uses_durable() && !panel.restoring_branches.get() {
+                        panel.saved_expansion.record(
+                            panel.service.clone(),
+                            target.data.scope.clone(),
+                            open,
+                        );
+                    }
                     if open && target.branch().page.get() == FolderPage::First {
                         owner.request(target.clone());
                     }
                 };
-                if row.is_expanded() {
-                    expanded(&row);
+                if row.is_expanded() && folder.branch().page.get() == FolderPage::First {
+                    query_for_binding.request(folder.clone());
                 }
                 let handler = row.connect_expanded_notify(expanded);
                 bound
@@ -546,7 +560,13 @@ fn folder_view(
         }
     });
     let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
-    if !query.expansion.is_empty() {
+    if !query.expansion.is_empty()
+        || (query.uses_durable()
+            && query
+                .panel
+                .upgrade()
+                .is_some_and(|panel| !panel.saved_expansion.is_empty()))
+    {
         let restore = query.clone();
         let model = model.downgrade();
         glib::idle_add_local_once(move || {
@@ -1238,6 +1258,7 @@ struct Panel {
     runtime: runtime::Runtime,
     runtime_controls: Option<RuntimeControls>,
     expansion: RefCell<expansion::Session>,
+    saved_expansion: Rc<expansion::Durable>,
     restoring_branches: Cell<bool>,
     content: glib::WeakRef<gtk::ScrolledWindow>,
     notice: glib::WeakRef<gtk::Label>,
@@ -2129,6 +2150,7 @@ pub fn panel(
             scanning: scanning.downgrade(),
         }),
         expansion: RefCell::default(),
+        saved_expansion: Rc::default(),
         restoring_branches: Cell::new(false),
         content: view.downgrade(),
         notice: notice.downgrade(),
@@ -2165,6 +2187,14 @@ pub fn panel(
     view.connect_map(move |_| {
         if let Some(state) = visible.upgrade() {
             state.status_placeholder();
+            if !state.albums {
+                let weak = Rc::downgrade(&state);
+                state.saved_expansion.load(state.service.clone(), move || {
+                    if let Some(state) = weak.upgrade() {
+                        state.refresh();
+                    }
+                });
+            }
             state.poll_runtime();
         }
     });

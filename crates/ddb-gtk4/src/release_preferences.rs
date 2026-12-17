@@ -395,6 +395,7 @@ async fn desktop(parent: gtk::Window, service: Arc<dyn FileControl>) {
                     Ok(BatchTwoReply::Desktop(saved)) => {
                         settings = saved;
                         refill = true;
+                        crate::artwork::invalidate_album_cover();
                         feedback.set_text("Desktop settings saved.");
                     }
                     Ok(BatchTwoReply::Done) => feedback.set_text("Desktop settings saved."),
@@ -628,6 +629,7 @@ pub(crate) fn panel(parent: &gtk::Window, service: Arc<dyn FileControl>) -> gtk:
         "MIDI SoundFont…",
         "Audio Buffer and Recovery…",
         "Playlist Formatting…",
+        "SACD Area Preference…",
     ];
     for (index, label) in buttons.into_iter().enumerate() {
         let button = gtk::Button::builder()
@@ -648,7 +650,8 @@ pub(crate) fn panel(parent: &gtk::Window, service: Arc<dyn FileControl>) -> gtk:
                     1 => tags(parent, service).await,
                     2 => soundfont(parent, service).await,
                     3 => output(parent, service).await,
-                    _ => crate::presentation::edit(parent, service).await,
+                    4 => crate::presentation::edit(parent, service).await,
+                    _ => crate::batch_three_ui::sacd_area(parent, service, None).await,
                 }
                 button.set_sensitive(true);
             });

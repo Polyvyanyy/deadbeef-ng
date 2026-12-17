@@ -1363,6 +1363,7 @@ mod tests {
             runtime: Default::default(),
             runtime_controls: None,
             expansion: RefCell::default(),
+            saved_expansion: Rc::default(),
             restoring_branches: Cell::new(false),
             content: glib::WeakRef::new(),
             notice: glib::WeakRef::new(),

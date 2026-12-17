@@ -351,6 +351,16 @@ pub(super) fn install(window: &gtk::ApplicationWindow, view: &Rc<View>) {
         .filter(|service| service.supports_session_exit())
         .cloned();
     let gate = Rc::new(Cell::new(Gate::Idle));
+    let explicit_exit = Rc::new(Cell::new(false));
+    let route = explicit_exit.clone();
+    let parent = window.downgrade();
+    crate::chrome::action(window, "exit-player", move || {
+        if let Some(window) = parent.upgrade() {
+            route.set(true);
+            window.close();
+            route.set(false);
+        }
+    });
     let last_request = Cell::new(0_u64);
     window.connect_close_request(move |window| {
         if gate.get() == Gate::PermitClose {
@@ -359,11 +369,6 @@ pub(super) fn install(window: &gtk::ApplicationWindow, view: &Rc<View>) {
         let Some(view) = weak.upgrade() else {
             return glib::Propagation::Stop;
         };
-        let Some(service) = service.clone() else {
-            // Standalone frontends have no authoritative profile checkpoint.
-            view.flush_playlist_viewports();
-            return glib::Propagation::Proceed;
-        };
         if gate.get() == Gate::Working {
             return glib::Propagation::Stop;
         }
@@ -371,6 +376,21 @@ pub(super) fn install(window: &gtk::ApplicationWindow, view: &Rc<View>) {
             modal.present();
             return glib::Propagation::Stop;
         }
+        if gate.get() == Gate::Idle
+            && !explicit_exit.get()
+            && view
+                .files
+                .as_ref()
+                .is_some_and(|service| service.close_to_tray_available())
+        {
+            window.set_visible(false);
+            return glib::Propagation::Stop;
+        }
+        let Some(service) = service.clone() else {
+            // Standalone frontends have no authoritative profile checkpoint.
+            view.flush_playlist_viewports();
+            return glib::Propagation::Proceed;
+        };
         let (step, checking) = match gate.get() {
             Gate::Pending(step) => (step, true),
             Gate::Idle => {

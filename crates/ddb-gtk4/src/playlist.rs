@@ -1443,6 +1443,7 @@ fn row_context(
                 "context-open-folder",
                 "win.context-open-folder",
             ),
+            ("SACD Area…", "context-sacd-area", "win.context-sacd-area"),
             (
                 "Track Spectrogram…",
                 "track-spectrogram-entry",
@@ -1598,6 +1599,11 @@ fn row_context(
             reload.append(&menu, &popup);
         }
         for (title, _, action) in actions {
+            if action == "win.context-sacd-area"
+                && !entry.track.key.uri.to_ascii_lowercase().ends_with(".iso")
+            {
+                continue;
+            }
             if action == "win.context-open-folder"
                 && !(entry.track.key.uri.starts_with('/')
                     || entry.track.key.uri.starts_with("file:"))

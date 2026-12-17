@@ -159,8 +159,23 @@ pub(crate) fn playlist_gestures(list: &gtk::ListView, player: Arc<dyn ddb_core::
                 .tabs
                 .iter()
                 .any(|tab| Some(tab.id) == state.active && tab.entries.is_empty());
-            if !empty {
+            if mouse == 1 && !empty {
                 return;
+            }
+            if mouse == 3 && !empty {
+                let mut picked = list.pick(x, y, gtk::PickFlags::DEFAULT);
+                while let Some(widget) = picked {
+                    if widget == *list.upcast_ref::<gtk::Widget>() {
+                        break;
+                    }
+                    if widget.has_css_class("ddb-track-cells")
+                        || widget.has_css_class("ddb-playlist-group")
+                        || widget.css_name() == "row"
+                    {
+                        return;
+                    }
+                    picked = widget.parent();
+                }
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             if mouse == 1 {
@@ -195,19 +210,43 @@ pub(crate) fn playlist_browser(
     service: Option<Arc<dyn FileControl>>,
     notice: Option<&gtk::Label>,
 ) -> gtk::ScrolledWindow {
-    let list = gtk::ListBox::new();
+    use std::{cell::Cell, rc::Rc};
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let labels = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    for (name, expand, width) in [
+        ("Playlist", true, 24),
+        ("Tracks", false, 6),
+        ("Duration", false, 12),
+    ] {
+        let label = release_ui::selected_label(name);
+        label.add_css_class("heading");
+        label.set_width_chars(width);
+        label.set_hexpand(expand);
+        labels.append(&label);
+    }
+    content.append(&labels);
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    content.append(&list);
+    let feedback = release_ui::selected_label("");
+    content.append(&feedback);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
-        .child(&list)
+        .child(&content)
         .build();
-    let weak = list.downgrade();
+    let (weak, feedback) = (list.downgrade(), feedback.downgrade());
     let live = player.clone();
+    let editing = Rc::new(Cell::new(None));
     let mut previous = Vec::new();
     let mut version = None;
     glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
         let Some(list) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
+        if editing.get().is_some() {
+            return glib::ControlFlow::Continue;
+        }
         let state = live.snapshot();
         if version == Some(state.version) {
             return glib::ControlFlow::Continue;
@@ -219,9 +258,15 @@ pub(crate) fn playlist_browser(
             .map(|tab| {
                 (
                     tab.id,
+                    tab.revision,
                     tab.title.clone(),
                     tab.entries.len(),
                     state.active == Some(tab.id),
+                    live.is_playlist_locked(tab.id) == Some(true),
+                    state
+                        .playhead
+                        .entry
+                        .is_some_and(|entry| tab.entries.iter().any(|track| track.id == entry)),
                 )
             })
             .collect::<Vec<_>>();
@@ -231,25 +276,174 @@ pub(crate) fn playlist_browser(
         while let Some(child) = list.first_child() {
             list.remove(&child);
         }
-        for (id, label, len, active) in &current {
-            let button = gtk::Button::builder()
-                .label(format!("{label} ({len})"))
+        for ((id, revision, label, count, active, locked, playing), tab) in
+            current.iter().zip(state.tabs.iter())
+        {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            for (show, icon, tip) in [
+                (*locked, "changes-prevent-symbolic", "Locked"),
+                (*playing, "media-playback-start-symbolic", "Now playing"),
+            ] {
+                let marker = gtk::Image::from_icon_name(icon);
+                marker.set_tooltip_text(Some(tip));
+                marker.update_property(&[gtk::accessible::Property::Label(tip)]);
+                marker.set_opacity(if show { 1.0 } else { 0.0 });
+                row.append(&marker);
+            }
+            let title = gtk::Button::builder()
+                .label(label)
                 .has_frame(false)
+                .hexpand(true)
                 .build();
             if *active {
-                button.add_css_class("accent");
+                title.add_css_class("accent");
             }
-            let (id, player) = (*id, live.clone());
-            button.connect_clicked(move |_| {
-                let state = player.snapshot();
-                if let Some(tab) = state.tabs.iter().find(|tab| tab.id == id) {
-                    let _ = player.try_command(ddb_core::Command::Select {
+            let name = gtk::Stack::new();
+            name.set_hexpand(true);
+            name.add_named(&title, Some("title"));
+            let entry = gtk::Entry::builder()
+                .text(label)
+                .hexpand(true)
+                .max_length(256)
+                .build();
+            name.add_named(&entry, Some("edit"));
+            row.append(&name);
+            let count = gtk::Label::new(Some(&count.to_string()));
+            count.set_width_chars(6);
+            row.append(&count);
+            let duration = gtk::Label::new(Some("…"));
+            duration.set_width_chars(12);
+            row.append(&duration);
+            let weak_duration = duration.downgrade();
+            let tracks = tab.entries.clone();
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || {
+                    let length = crate::playlist::TrackLength::new();
+                    tracks.iter().fold((0_u64, false), |(sum, unknown), track| {
+                        match length.millis(&track.track) {
+                            Some(ms) => (sum.saturating_add(ms), unknown),
+                            None => (sum, true),
+                        }
+                    })
+                })
+                .await;
+                if let (Some(duration), Ok((sum, unknown))) = (weak_duration.upgrade(), result) {
+                    let time = sum / 1000;
+                    let text = if unknown && time == 0 {
+                        "Unknown".to_owned()
+                    } else {
+                        format!(
+                            "{}:{:02}:{:02}{}",
+                            time / 3600,
+                            time / 60 % 60,
+                            time % 60,
+                            if unknown { "+" } else { "" }
+                        )
+                    };
+                    duration.set_text(&text);
+                }
+            });
+            let (id, revision) = (*id, *revision);
+            let select = live.clone();
+            title.connect_clicked(move |_| {
+                if let Some(tab) = select.snapshot().tabs.iter().find(|tab| tab.id == id) {
+                    let _ = select.try_command(ddb_core::Command::Select {
                         tab: id,
                         entries: tab.selected.to_vec(),
                     });
                 }
             });
-            list.append(&button);
+            let rename = gtk::Button::builder()
+                .icon_name("document-edit-symbolic")
+                .has_frame(false)
+                .tooltip_text("Rename Playlist")
+                .sensitive(!*locked)
+                .build();
+            rename.update_property(&[gtk::accessible::Property::Label("Rename Playlist")]);
+            row.append(&rename);
+            {
+                let (stack, field, editing) = (name.clone(), entry.clone(), editing.clone());
+                let original = label.clone();
+                rename.connect_clicked(move |_| {
+                    if editing.get().is_some() {
+                        return;
+                    }
+                    editing.set(Some(id));
+                    stack.set_visible_child_name("edit");
+                    field.set_text(&original);
+                    field.grab_focus();
+                    field.select_region(0, -1);
+                });
+            }
+            let save_player = live.clone();
+            let (stack, selected, notice, caption, button) = (
+                name.clone(),
+                editing.clone(),
+                feedback.clone(),
+                title.clone(),
+                rename.clone(),
+            );
+            entry.connect_activate(move |field| {
+                let new_name = field.text().trim().to_owned();
+                if new_name.is_empty() || new_name.len() > 256 {
+                    if let Some(notice) = notice.upgrade() {
+                        notice.set_text("Enter a non-empty playlist name of at most 256 bytes.");
+                    }
+                    return;
+                }
+                let (field, stack, selected, notice, caption, button, player) = (
+                    field.clone(),
+                    stack.clone(),
+                    selected.clone(),
+                    notice.clone(),
+                    caption.clone(),
+                    button.clone(),
+                    save_player.clone(),
+                );
+                field.set_sensitive(false);
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let confirmed = new_name.clone();
+                    match gio::spawn_blocking(move || {
+                        player.rename_playlist_matching(id, revision, new_name)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            if let Some(notice) = notice.upgrade() {
+                                notice.set_text("");
+                            }
+                            caption.set_label(&confirmed);
+                            selected.set(None);
+                            stack.set_visible_child_name("title");
+                        }
+                        Ok(Err(error)) => {
+                            if let Some(notice) = notice.upgrade() {
+                                notice.set_text(&error.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(notice) = notice.upgrade() {
+                                notice.set_text("The playlist rename did not finish.");
+                            }
+                        }
+                    }
+                    field.set_sensitive(true);
+                    button.set_sensitive(true);
+                });
+            });
+            let escape = gtk::EventControllerKey::new();
+            let (stack, selected) = (name.clone(), editing.clone());
+            escape.connect_key_pressed(move |_, key, _, _| {
+                if key != gtk::gdk::Key::Escape {
+                    return glib::Propagation::Proceed;
+                }
+                selected.set(None);
+                stack.set_visible_child_name("title");
+                glib::Propagation::Stop
+            });
+            entry.add_controller(escape);
+            list.append(&row);
         }
         previous = current;
         glib::ControlFlow::Continue
@@ -378,6 +572,38 @@ pub(crate) fn install_track_actions(
         window.add_action(&action);
     }
     if let Some(service) = service {
+        let sacd = gio::SimpleAction::new("context-sacd-area", Some(glib::VariantTy::UINT64));
+        let owner = window.downgrade();
+        let backend = service.clone();
+        sacd.connect_activate(move |_, parameter| {
+            let Some(id) = parameter
+                .and_then(glib::Variant::get::<u64>)
+                .map(ddb_plugin_api::EntryId)
+            else {
+                return;
+            };
+            let Some(parent) = owner.upgrade() else {
+                return;
+            };
+            let state = player.snapshot();
+            let Some(entry) = state
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.entries.iter())
+                .find(|entry| entry.id == id)
+            else {
+                return;
+            };
+            let target = TrackActionTarget {
+                entry: entry.id,
+                key: entry.track.key.clone(),
+            };
+            let backend = backend.clone();
+            glib::spawn_future_local(async move {
+                crate::batch_three_ui::sacd_area(parent.upcast(), backend, Some(target)).await;
+            });
+        });
+        window.add_action(&sacd);
         let parent = window.downgrade();
         crate::chrome::action(window, "context-shell-exec", move || {
             let Some(parent) = parent.upgrade() else {

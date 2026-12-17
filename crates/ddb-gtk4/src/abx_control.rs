@@ -7,6 +7,14 @@ pub enum AbxSource {
     Tracks([TrackActionTarget; 2]),
     /// Active parametric EQ versus bypass, from the same source range.
     Peq(TrackActionTarget),
+    PeqPresets {
+        target: TrackActionTarget,
+        presets: [String; 2],
+    },
+    DspRacks {
+        target: TrackActionTarget,
+        presets: [String; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +86,11 @@ pub struct AbxCapabilities {
 pub trait AbxControl: Send + Sync {
     /// Only startup capabilities, no device or file I/O.
     fn capabilities(&self) -> Result<AbxCapabilities, String>;
+
+    /// Stored PEQ and PCM rack names, queried off GTK before choosing a source.
+    fn preset_names(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        Ok((Vec::new(), Vec::new()))
+    }
 
     /// Run off the GTK main thread. Use a new false token for each start.
     /// Closing the dialog sets that token permanently true with Release.

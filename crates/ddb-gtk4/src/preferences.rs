@@ -1111,9 +1111,9 @@ impl SavedOutput {
         if let Some(offer) = &status.pending {
             let description = output_description(offer.backend, Some(&offer.device));
             let hint = if offer.can_apply {
-                "Apply this saved output without restarting. This does not start playback."
+                "Apply the saved output or profile to this route without restarting the player. The playback worker checks whether the current stream can be preserved."
             } else {
-                "Applying requires stopped playback and an available route. If playback is active or paused, close Preferences, press Stop, then reopen Sound."
+                "This saved change is not currently eligible to apply. Stop playback or reconnect the named output, then refresh devices."
             };
             self.pending
                 .set_label(&format!("Saved output: {description}. {hint}"));
@@ -1201,12 +1201,16 @@ impl SavedOutput {
             match reply {
                 Ok(FileReply::PreferencesOutputStatus(status)) => {
                     let confirmed = status.current_backend == offer.backend
-                        && status.current_device.as_deref() == Some(offer.device.as_str());
+                        && status.current_device.as_deref() == Some(offer.device.as_str())
+                        && status.pending.as_ref().is_none_or(|pending| pending.ticket != offer.ticket);
+                    let further_change = status.pending.is_some();
                     view.reflect(status);
-                    view.result(if confirmed {
-                        "Saved output settings selected for the next Play."
+                    view.result(if !confirmed {
+                        "The requested change was not confirmed. See the current route above."
+                    } else if further_change {
+                        "The requested output change was confirmed. Another saved change is pending."
                     } else {
-                        "The requested output was not confirmed as current. See the reported output above."
+                        "The requested output change was confirmed."
                     });
                     if view.refresh_after_operation.get() {
                         view.refresh();
@@ -1288,6 +1292,10 @@ fn build(
         device.set_text(seed);
     }
     let device_note = note("");
+    let refresh_devices = gtk::Button::builder()
+        .label("Refresh Devices")
+        .halign(gtk::Align::Start)
+        .build();
     let dsd = gtk::DropDown::from_strings(&[
         "Auto (convert DSD to PCM)",
         "Native DSD",
@@ -1305,7 +1313,10 @@ fn build(
     row(&grid, 0, "Output backend", &backend);
     row(&grid, 1, "Output device", &devices);
     row(&grid, 2, "Device ID", &device);
-    grid.attach(&device_note, 1, 3, 1, 1);
+    let detection = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    detection.append(&device_note);
+    detection.append(&refresh_devices);
+    grid.attach(&detection, 1, 3, 1, 1);
     row(&grid, 4, "DSD playback", &dsd);
     grid.attach(&dsd_note, 1, 5, 1, 1);
     grid.attach(&dop_confirm, 1, 6, 1, 1);
@@ -1354,6 +1365,17 @@ fn build(
     playback_page.append(&cue_settings);
     module_settings.append(&tabs, PluginSettingsPage::Playback, &playback_page);
     let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
+    let presets = gtk::Button::builder()
+        .label("Named DSP Rack Presets…")
+        .halign(gtk::Align::Start)
+        .build();
+    let player_window = parent.downgrade();
+    presets.connect_clicked(move |_| {
+        if let Some(window) = player_window.upgrade() {
+            let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.named-dsp-racks", None);
+        }
+    });
+    dsp.widget.prepend(&presets);
     let sound_after_preset = Rc::downgrade(&saved_output);
     dsp.set_output_refresh(move || {
         if let Some(sound) = sound_after_preset.upgrade() {
@@ -1497,6 +1519,16 @@ fn build(
         listed: RefCell::new(Vec::new()),
         updating: Cell::new(false),
         sequence: Cell::new(0),
+    });
+    let refresh_form = Rc::downgrade(&form);
+    let refresh_output = Rc::downgrade(&saved_output);
+    refresh_devices.connect_clicked(move |_| {
+        if let Some(form) = refresh_form.upgrade() {
+            form.devices();
+        }
+        if let Some(output) = refresh_output.upgrade() {
+            output.refresh();
+        }
     });
     let weak = Rc::downgrade(&form);
     backend.connect_selected_notify(move |_| {
@@ -2704,7 +2736,7 @@ mod tests {
         assert_eq!(*service.applied.lock().unwrap(), [204, 777]);
         assert_eq!(
             apply_report.label(),
-            "Saved output settings selected for the next Play."
+            "The requested output change was confirmed."
         );
         assert_eq!(target.text(), "synthetic.unsaved-draft");
         assert!(service.saved.lock().unwrap().is_none());

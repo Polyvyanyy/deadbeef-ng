@@ -187,3 +187,127 @@ mod tests {
         assert_eq!(memory.0.borrow().len(), MAX_BRANCHES);
     }
 }
+
+/// Durable, unfiltered folder disclosure. Saved paths never replace the
+/// scope-local model for custom views, searches or selected library rows.
+#[derive(Default)]
+pub(super) struct Durable {
+    paths: RefCell<Vec<PathBuf>>,
+    requested: std::cell::Cell<bool>,
+    pending: RefCell<Vec<(PathBuf, bool)>>,
+    ready: std::cell::Cell<bool>,
+    revision: std::cell::Cell<u64>,
+    saving: std::cell::Cell<bool>,
+}
+
+impl Durable {
+    pub fn is_empty(&self) -> bool {
+        self.paths.borrow().is_empty()
+    }
+
+    pub fn contains(&self, path: &std::path::Path) -> bool {
+        self.paths
+            .borrow()
+            .iter()
+            .any(|expanded| expanded.starts_with(path))
+    }
+
+    pub fn load(
+        self: &Rc<Self>,
+        service: std::sync::Arc<dyn crate::files::FileControl>,
+        on_ready: impl FnOnce() + 'static,
+    ) {
+        use crate::files::{BatchThreeReply, BatchThreeRequest};
+        if self.requested.replace(true) {
+            return;
+        }
+        let cache = self.clone();
+        gtk::glib::spawn_future_local(async move {
+            match crate::batch_three_ui::ask(
+                service.clone(),
+                BatchThreeRequest::LoadLibraryExpansion,
+            )
+            .await
+            {
+                Ok(BatchThreeReply::LibraryExpansion(paths)) => {
+                    cache.paths.replace(paths.into_iter().take(256).collect());
+                    cache.ready.set(true);
+                    let pending = cache.pending.take();
+                    for (path, open) in pending {
+                        cache.record(service.clone(), path, open);
+                    }
+                    on_ready();
+                }
+                _ => {
+                    cache.requested.set(false);
+                    cache.pending.borrow_mut().clear();
+                }
+            }
+        });
+    }
+
+    pub fn record(
+        self: &Rc<Self>,
+        service: std::sync::Arc<dyn crate::files::FileControl>,
+        path: PathBuf,
+        open: bool,
+    ) {
+        if !path.is_absolute() {
+            return;
+        }
+        if !self.ready.get() {
+            let mut pending = self.pending.borrow_mut();
+            if pending.len() < 256 {
+                pending.push((path, open));
+            }
+            return;
+        }
+        let changed = {
+            let mut paths = self.paths.borrow_mut();
+            if open && !paths.contains(&path) && paths.len() < 256 {
+                paths.push(path);
+                true
+            } else if !open {
+                let size = paths.len();
+                paths.retain(|item| !item.starts_with(&path));
+                paths.len() != size
+            } else {
+                false
+            }
+        };
+        if !changed {
+            return;
+        }
+        let generation = self.revision.get().wrapping_add(1);
+        self.revision.set(generation);
+        let cache = self.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(130), move || {
+            if cache.revision.get() == generation {
+                cache.save(service);
+            }
+        });
+    }
+
+    fn save(self: &Rc<Self>, service: std::sync::Arc<dyn crate::files::FileControl>) {
+        use crate::files::{BatchThreeReply, BatchThreeRequest};
+        if self.saving.replace(true) {
+            return;
+        }
+        let generation = self.revision.get();
+        let paths = self.paths.borrow().clone();
+        let cache = self.clone();
+        gtk::glib::spawn_future_local(async move {
+            let reply = crate::batch_three_ui::ask(
+                service.clone(),
+                BatchThreeRequest::SaveLibraryExpansion(paths),
+            )
+            .await;
+            cache.saving.set(false);
+            if cache.revision.get() != generation {
+                cache.save(service);
+            } else if let Ok(BatchThreeReply::LibraryExpansion(paths)) = reply {
+                cache.paths.replace(paths);
+            }
+        });
+    }
+}
