@@ -81,7 +81,7 @@ impl Notifications {
         self.replaces = proxy.call(
             "Notify",
             &(
-                "DeaDBeeF",
+                crate::DISPLAY_NAME,
                 self.replaces,
                 "deadbeef-rs",
                 summary,

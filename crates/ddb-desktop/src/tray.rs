@@ -100,7 +100,7 @@ impl Tray for StatusItem {
         "deadbeef-rs".into()
     }
     fn title(&self) -> String {
-        "DeaDBeeF".into()
+        crate::DISPLAY_NAME.into()
     }
     fn icon_name(&self) -> String {
         icon(self.playback).into()
