@@ -740,25 +740,24 @@ fn dialog(
     };
     let mut statistics = snapshot.technical;
     if let [entry] = snapshot.entries.as_slice() {
-        for (label, names) in [("Encoder", &["encoder", "encoded by", "tenc"][..])] {
-            if !statistics
+        let (label, names) = ("Encoder", ["encoder", "encoded by", "tenc"]);
+        if !statistics
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(label))
+        {
+            let value = snapshot
+                .fields
                 .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case(label))
-            {
-                let value = snapshot
-                    .fields
-                    .iter()
-                    .find_map(|(key, values)| match values {
-                        TrackPropertyValues::Common(values)
-                            if names.iter().any(|name| key.eq_ignore_ascii_case(name))
-                                && !values.is_empty() =>
-                        {
-                            Some(values.join("; "))
-                        }
-                        _ => None,
-                    });
-                statistics.push((label.into(), value.unwrap_or_else(|| "Not reported".into())));
-            }
+                .find_map(|(key, values)| match values {
+                    TrackPropertyValues::Common(values)
+                        if names.iter().any(|name| key.eq_ignore_ascii_case(name))
+                            && !values.is_empty() =>
+                    {
+                        Some(values.join("; "))
+                    }
+                    _ => None,
+                });
+            statistics.push((label.into(), value.unwrap_or_else(|| "Not reported".into())));
         }
         let head = navigation.player.snapshot().playhead;
         if head.entry == Some(*entry) {
