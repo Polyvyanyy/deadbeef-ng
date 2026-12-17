@@ -128,3 +128,22 @@ fn find_in(dir: &Path, root: &Path) -> Option<PathBuf> {
     files.sort_unstable();
     files.into_iter().next().map(|(_, path)| path)
 }
+
+/// ASCII file URI suitable for D-Bus. Encode path bytes, not lossy display
+/// text; neither query characters nor a filename's percent signs are special.
+#[cfg(target_os = "linux")]
+pub fn file_url(path: &Path) -> Option<String> {
+    use std::{fmt::Write, os::unix::ffi::OsStrExt};
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut url = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            write!(&mut url, "%{byte:02X}").ok()?;
+        }
+    }
+    Some(url)
+}

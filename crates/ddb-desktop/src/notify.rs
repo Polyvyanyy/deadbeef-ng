@@ -26,6 +26,7 @@ fn markup(text: &str) -> String {
 pub struct Notifications {
     connection: Connection,
     replaces: u32,
+    owner: Option<String>,
 }
 
 impl Notifications {
@@ -33,6 +34,7 @@ impl Notifications {
         Ok(Self {
             connection: Connection::session()?,
             replaces: 0,
+            owner: None,
         })
     }
 
@@ -44,10 +46,31 @@ impl Notifications {
         artwork: Option<&Path>,
         timeout_ms: i32,
     ) -> zbus::Result<()> {
-        let proxy = Proxy::new(&self.connection, DEST, PATH, DEST)?;
+        let bus = zbus::blocking::fdo::DBusProxy::new(&self.connection)?;
+        let name =
+            zbus::names::BusName::try_from(DEST).expect("constant notification service name");
+        let owner = match bus.get_name_owner(name.clone()) {
+            Ok(owner) => owner,
+            Err(_) => {
+                let service = zbus::names::WellKnownName::try_from(DEST)
+                    .expect("constant notification service name");
+                bus.start_service_by_name(service, 0)?;
+                bus.get_name_owner(name)?
+            }
+        }
+        .as_str()
+        .to_owned();
+        if self.owner.as_deref() != Some(owner.as_str()) {
+            self.replaces = 0;
+            self.owner = Some(owner.clone());
+        }
+        // Address the owner we checked. Replaces IDs only belong to this
+        // daemon instance and may be recycled across daemon restarts.
+        let proxy = Proxy::new(&self.connection, owner.as_str(), PATH, DEST)?;
         let mut hints =
             HashMap::<&str, Value<'_>>::from([("desktop-entry", Value::from("deadbeef-rs"))]);
-        if let Some(image) = artwork.and_then(Path::to_str) {
+        #[cfg(target_os = "linux")]
+        if let Some(image) = artwork.and_then(crate::artwork::file_url) {
             hints.insert("image-path", Value::from(image));
         }
         let summary: String = title

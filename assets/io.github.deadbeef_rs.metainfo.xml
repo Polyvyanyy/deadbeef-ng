@@ -10,5 +10,45 @@
     <p>DeaDBeeF RS is a modular audio player for Linux. Organize albums and tracks in playlists, open cue sheets with their audio images, and choose between PipeWire and ALSA output.</p>
   </description>
   <launchable type="desktop-id">deadbeef-rs.desktop</launchable>
+  <provides>
+    <mediatype>audio/flac</mediatype>
+    <mediatype>audio/x-flac+ogg</mediatype>
+    <mediatype>audio/mpeg</mediatype>
+    <mediatype>audio/ogg</mediatype>
+    <mediatype>audio/x-opus+ogg</mediatype>
+    <mediatype>audio/x-vorbis+ogg</mediatype>
+    <mediatype>audio/x-speex+ogg</mediatype>
+    <mediatype>audio/mp4</mediatype>
+    <mediatype>audio/vnd.wave</mediatype>
+    <mediatype>audio/x-aiff</mediatype>
+    <mediatype>audio/basic</mediatype>
+    <mediatype>audio/x-wavpack</mediatype>
+    <mediatype>audio/x-ape</mediatype>
+    <mediatype>audio/x-tta</mediatype>
+    <mediatype>audio/x-musepack</mediatype>
+    <mediatype>audio/x-ms-wma</mediatype>
+    <mediatype>audio/vnd.dts</mediatype>
+    <mediatype>audio/vnd.dts.hd</mediatype>
+    <mediatype>audio/midi</mediatype>
+    <mediatype>audio/x-mod</mediatype>
+    <mediatype>audio/x-xm</mediatype>
+    <mediatype>audio/x-it</mediatype>
+    <mediatype>audio/x-s3m</mediatype>
+    <mediatype>audio/x-dsf</mediatype>
+    <mediatype>audio/x-dff</mediatype>
+    <mediatype>application/x-sacd-iso</mediatype>
+    <mediatype>audio/x-mpegurl</mediatype>
+    <mediatype>application/vnd.apple.mpegurl</mediatype>
+    <mediatype>audio/x-scpls</mediatype>
+    <mediatype>application/xspf+xml</mediatype>
+    <mediatype>application/x-cue</mediatype>
+  </provides>
+  <releases>
+    <release version="1.0.0" date="2026-12-17">
+      <description>
+        <p>Linux release with native audio output, GTK4 playlist workflows, expanded audio formats, metadata tools, and optional desktop services.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1"/>
 </component>

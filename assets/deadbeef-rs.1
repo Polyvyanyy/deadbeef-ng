@@ -1,74 +1,115 @@
-.TH DEADBEEF-RS 1
+.TH DEADBEEF-RS 1 "2026-12-17" "DeaDBeeF RS 1.0.0" "User Commands"
 .SH NAME
 deadbeef-rs \- modular audio player for Linux
 .SH SYNOPSIS
 .B deadbeef-rs
 .RI [ options ]
-.RI [ file ...]
+.RI [ file|URI ...]
 .SH DESCRIPTION
-With no files or playback commands,
+With no files or playback command,
 .B deadbeef-rs
 opens the graphical player.
 Commands can control an existing instance in the current user's session.
 Use
 .B --
 before a filename beginning with a hyphen.
-.SH OPTIONS
+.SH STARTUP OPTIONS
 .TP
-.BR --help ", " --version
+.BR \-h ", " \-\-help ", " \-\-version
 Show help or version information and exit.
 .TP
-.B --headless
+.BR \-\-headless ", " \-\-daemon
 Start without a graphical window.
 .TP
-.BI --output " backend"
-Select an audio backend. Use
-.B pipewire
-for native PipeWire,
-.B alsa
-for direct ALSA, and
-.B null
-to discard audio if the build includes it.
+.BR \-\-portable " [" DIR "] or " \-\-portable= DIR
+Keep preferences, presets and session state together in a directory instead
+of using the usual XDG locations. With no directory, use the executable
+directory. A file named \fBdeadbeef-rs.portable\fR beside the executable
+also selects that mode when no explicit option is supplied.
+Use \fB\-\-portable=DIR\fR to disambiguate the profile path from media arguments.
 .TP
-.B --queue
-Append the supplied files without replacing the current list.
+.BI \-\-output " backend"
+Select \fBpipewire\fR, \fBalsa\fR, or \fBnull\fR if included in the build.
 .TP
-.BR --play ", " --pause ", " --play-pause ", " --stop
-Control playback.
+.BI \-\-device " ID"
+Request the exact device for the selected backend on startup. With PipeWire,
+a \fBhw:CARD=NAME,DEV=N\fR selector must match one exact playback sink.
+This does not select another output if the match fails or enable DoP.
 .TP
-.BR --next ", " --prev
+.B \-\-probe-audio
+Print the compiled and available audio/decoder capabilities without playing.
+This is a standalone command.
+.SH PLAYLIST AND QUEUE COMMANDS
+.TP
+.BR \-\-queue ", " \-\-enqueue " [--playlist N|NAME] [--] FILE|URI ..."
+Enqueue the inputs without replacing the current list or focusing the
+window. Place the optional playlist selector immediately after the command.
+.TP
+.BI \-\-select-playlist " N|NAME"
+Select a playlist by its one-based index or name.
+.TP
+.B \-\-active-playlist
+Print the active playlist's name and index.
+.TP
+.BI \-\-remove-from-queue " N"
+Remove the one-based queue item.
+.SH PLAYBACK COMMANDS
+.TP
+.BR \-\-play ", " \-\-pause ", " \-\-play-pause ", " \-\-toggle-pause ", " \-\-stop
+Control playback; the two toggle spellings are aliases.
+.TP
+.BR \-\-start-stop ", " \-\-resume-if-paused
+Switch between start and stop, or resume only if already paused.
+.TP
+.BR \-\-next ", " \-\-prev
 Select the next or previous track.
 .TP
-.B --status
+.BI \-\-shuffle " MODE"
+Use \fBoff\fR, \fBtracks\fR, \fBalbums\fR, \fBfolders\fR, \fBrandom\fR, or \fBall-playlists\fR.
+.TP
+.BI \-\-repeat " MODE"
+Use \fBoff\fR, \fBtrack\fR, \fBalbum\fR, or \fBplaylist\fR.
+.TP
+.B \-\-status
 Print the running player's playback state.
 .TP
-.BI --nowplaying-tf " format"
-Print information about the current track using a title-format expression.
+.B \-\-nowplaying
+Print the current track, including when paused.
 .TP
-.BI --volume " [level]"
-Read or set the volume of the running instance. Give a percent, a signed
-percent offset, or a level with the suffix
-.BR dB .
+.BI \-\-nowplaying-tf " FORMAT"
+Evaluate a Title Formatting expression for the current track.
+May follow \fB\-\-nowplaying\fR.
 .TP
-.BI --seek " seconds"
-Seek to a position in the current track. Add a leading plus or minus for
-a relative seek.
+.BI \-\-volume " [LEVEL]"
+Read volume or specify a percentage, signed percentage offset, or number
+with a \fBdB\fR suffix.
 .TP
-.B --raise
-Focus the running player's window.
+.BI \-\-seek " SECONDS"
+Seek to an absolute position; use a leading plus or minus for a relative seek.
 .TP
-.B --quit
-Request a clean shutdown.
+.BR \-\-raise ", " \-\-hide ", " \-\-toggle-window
+Show, hide, or toggle the player window.
+.TP
+.B \-\-quit
+Request clean shutdown.
+.SH OPTIONAL REMOTE API
+Available only when compiled with the \fBremote-api\fR feature; disabled
+unless explicitly requested when starting the app.
+.TP
+.BI \-\-remote-api " --remote-token-file FILE [--remote-bind IP:PORT]"
+Start authenticated remote control with a private token file. The default
+listener is loopback-only; a supplied address is a numeric socket address.
 .SH ENVIRONMENT
 .TP
 .B XDG_RUNTIME_DIR
 Per-user runtime directory for the control socket.
 .TP
 .BR XDG_CONFIG_HOME ", " XDG_STATE_HOME ", " XDG_CACHE_HOME
-Directories for preferences, persistent session state, and disposable cached data.
+Configuration, session and cache locations in non-portable mode.
 .SH EXAMPLES
 .nf
 deadbeef-rs album.cue
-deadbeef-rs --queue "Music/Track 02.flac"
-deadbeef-rs --nowplaying-tf '%artist% - %title%'
+deadbeef-rs --enqueue --playlist "Listening" -- "Music/Track 02.flac"
+deadbeef-rs --nowplaying --nowplaying-tf '%artist% - %title%'
+deadbeef-rs --portable="$HOME/music-profile" -- "Music"
 .fi

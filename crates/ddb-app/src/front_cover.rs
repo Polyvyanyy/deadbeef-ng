@@ -422,20 +422,50 @@ mod tests {
 
 const MAX_ALBUM_ART: usize = 16 * 1024 * 1024;
 
-pub(crate) fn album_cover(
+type AlbumImage = (Arc<[u8]>, &'static str);
+
+/// One resolver for inline, exported and cached artwork. A corrupt local
+/// candidate can never mask the next enabled source.
+fn resolve_album_image(
     track: &Track,
     settings: &ddb_desktop::services::Settings,
-) -> io::Result<ddb_desktop::artwork::Artwork> {
+) -> io::Result<Option<AlbumImage>> {
     let track = gallery_media(track)?;
     let path = Path::new(&track.key.uri);
     let root = ddb_desktop::artwork::album_root(path).ok_or_else(gallery_path_error)?;
     let priority = settings
         .cover_priority
         .map(ddb_desktop::artwork::Source::from);
-    ddb_desktop::artwork::resolve(path, root, &priority, || {
-        ddb_tags::read_artwork_path(path, 3).map(|art| art.map(|image| image.bytes))
-    })
-    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No album artwork was found"))
+    for source in priority {
+        if let Some(art) = ddb_desktop::artwork::resolve(path, root, &[source], || {
+            ddb_tags::read_artwork_path(path, 3).map(|art| art.map(|image| image.bytes))
+        }) {
+            if let Ok((bytes, extension)) = album_image(art) {
+                return Ok(Some((Arc::from(bytes), extension)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn no_art() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "No album artwork was found")
+}
+
+pub(crate) fn album_artwork_preview(
+    player: &Player,
+    target: &TrackActionTarget,
+    settings: &ddb_desktop::services::Settings,
+) -> io::Result<Option<Arc<[u8]>>> {
+    let scope = GalleryScope::capture_any(&player.snapshot(), target)?;
+    let image = match resolve_album_image(&scope.track, settings) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
+        result => result?,
+    };
+    if !scope.still_current(&player.snapshot(), target) {
+        return Err(gallery_changed());
+    }
+    Ok(image.map(|(bytes, _)| bytes))
 }
 
 fn album_image(image: ddb_desktop::artwork::Artwork) -> io::Result<(Vec<u8>, &'static str)> {
@@ -450,18 +480,59 @@ fn album_image(image: ddb_desktop::artwork::Artwork) -> io::Result<(Vec<u8>, &'s
     if bytes.len() > MAX_ALBUM_ART {
         return Err(io::Error::other("Album artwork is too large"));
     }
-    let extension = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "jpg"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "webp"
-    } else {
-        return Err(io::Error::other(
-            "Album artwork is not a supported JPEG, PNG or WebP image",
-        ));
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        let Some((width, height)) = webp_dimensions(&bytes) else {
+            return Err(io::Error::other(
+                "Album artwork has unsupported WebP framing",
+            ));
+        };
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || width.saturating_mul(height) > 16 * 1024 * 1024
+        {
+            return Err(io::Error::other(
+                "Album artwork dimensions exceed the supported limit",
+            ));
+        }
+        return Ok((bytes, "webp"));
+    }
+    let checked = CoverImage::from_bytes(bytes)?;
+    let extension = match checked.format() {
+        CoverFormat::Png => "png",
+        CoverFormat::Jpeg => "jpg",
     };
-    Ok((bytes, extension))
+    Ok((checked.into_encoded_bytes(), extension))
+}
+
+// WebP cover images must have a bounded single-frame canvas before the
+// encoded bytes reach a texture loader or notification server.
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let riff_size = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    if usize::try_from(riff_size).ok()?.checked_add(8)? != bytes.len() {
+        return None;
+    }
+    let len = usize::try_from(u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?)).ok()?;
+    let chunk = bytes.get(20..20usize.checked_add(len)?)?;
+    match bytes.get(12..16)? {
+        b"VP8X" if chunk.len() == 10 && chunk[0] & 0x02 == 0 => {
+            let axis = |index| {
+                u32::from_le_bytes([chunk[index], chunk[index + 1], chunk[index + 2], 0]) + 1
+            };
+            Some((axis(4), axis(7)))
+        }
+        b"VP8L" if chunk.first() == Some(&0x2f) => {
+            let fields = u32::from_le_bytes(chunk.get(1..5)?.try_into().ok()?);
+            (fields >> 29 == 0).then_some(((fields & 0x3fff) + 1, ((fields >> 14) & 0x3fff) + 1))
+        }
+        b"VP8 " if chunk.first()? & 1 == 0 && chunk.get(3..6) == Some(&[0x9d, 0x01, 0x2a]) => {
+            let width = u16::from_le_bytes(chunk.get(6..8)?.try_into().ok()?) & 0x3fff;
+            let height = u16::from_le_bytes(chunk.get(8..10)?.try_into().ok()?) & 0x3fff;
+            Some((u32::from(width), u32::from(height)))
+        }
+        _ => None,
+    }
 }
 
 fn publish_album_image(
@@ -494,7 +565,7 @@ pub(crate) fn save_album_artwork(
     settings: &ddb_desktop::services::Settings,
 ) -> io::Result<std::path::PathBuf> {
     let scope = GalleryScope::capture_any(&player.snapshot(), target)?;
-    let (image, extension) = album_image(album_cover(&scope.track, settings)?)?;
+    let (image, extension) = resolve_album_image(&scope.track, settings)?.ok_or_else(no_art)?;
     publish_album_image(folder, &format!("cover.{extension}"), &image, || {
         scope.still_current(&player.snapshot(), target)
     })
@@ -509,45 +580,176 @@ pub(crate) fn open_album_artwork(
     settings: &ddb_desktop::services::Settings,
 ) -> io::Result<std::path::PathBuf> {
     let scope = GalleryScope::capture_any(&player.snapshot(), target)?;
-    let cover = album_cover(&scope.track, settings)?;
-    let path = match cover {
-        ddb_desktop::artwork::Artwork::LocalFile(path) => {
-            let _ = album_image(ddb_desktop::artwork::Artwork::LocalFile(path.clone()))?;
-            path
-        }
-        embedded => {
-            use std::{
-                hash::{DefaultHasher, Hash, Hasher},
-                os::unix::fs::DirBuilderExt,
-            };
-            let (image, extension) = album_image(embedded)?;
-            let mut hash = DefaultHasher::new();
-            image.hash(&mut hash);
-            let name = format!("cover-{:016x}-{}.{extension}", hash.finish(), image.len());
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(cache)?;
-            let path = cache.join(&name);
-            match publish_album_image(cache, &name, &image, || {
-                scope.still_current(&player.snapshot(), target)
-            }) {
-                Ok(path) => path,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let existing = ddb_vfs::GuardedLocalFile::read(&path, MAX_ALBUM_ART as u64)?;
-                    if existing.bytes() != image {
-                        return Err(io::Error::other(
-                            "The cover cache contains a conflicting image",
-                        ));
-                    }
-                    path
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    };
+    let (image, extension) = resolve_album_image(&scope.track, settings)?.ok_or_else(no_art)?;
+    let path = cache_album_image(cache, &image, extension, || {
+        scope.still_current(&player.snapshot(), target)
+    })?;
     if !scope.still_current(&player.snapshot(), target) {
         return Err(gallery_changed());
     }
     Ok(path)
+}
+
+fn cache_album_image(
+    cache: &Path,
+    image: &[u8],
+    extension: &str,
+    recheck: impl FnOnce() -> bool,
+) -> io::Result<std::path::PathBuf> {
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        os::unix::fs::DirBuilderExt,
+    };
+    let mut hash = DefaultHasher::new();
+    image.hash(&mut hash);
+    let name = format!("cover-{:016x}-{}.{extension}", hash.finish(), image.len());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(cache)?;
+    let path = cache.join(&name);
+    match publish_album_image(cache, &name, image, recheck) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = ddb_vfs::GuardedLocalFile::read(&path, MAX_ALBUM_ART as u64)?;
+            if existing.bytes() != image {
+                return Err(io::Error::other(
+                    "The cover cache contains a conflicting image",
+                ));
+            }
+            Ok(path)
+        }
+        other => other,
+    }
+}
+
+pub(crate) struct ArtworkUpdate {
+    pub epoch: u64,
+    pub entry: ddb_plugin_api::EntryId,
+    pub key: ddb_plugin_api::TrackKey,
+    pub path: Option<std::path::PathBuf>,
+}
+
+struct ArtworkWork {
+    generation: u64,
+    epoch: u64,
+    entry: ddb_plugin_api::EntryId,
+    track: Arc<Track>,
+    settings: ddb_desktop::services::Settings,
+    cache: std::path::PathBuf,
+}
+
+#[derive(Default)]
+struct ArtworkQueue {
+    generation: u64,
+    stopped: bool,
+    next: Option<ArtworkWork>,
+    finished: Option<ArtworkUpdate>,
+}
+
+pub(crate) struct ArtworkWorker {
+    queue: Arc<(Mutex<ArtworkQueue>, std::sync::Condvar)>,
+}
+
+impl ArtworkWorker {
+    pub(crate) fn start() -> io::Result<Self> {
+        let queue = Arc::new((
+            Mutex::new(ArtworkQueue::default()),
+            std::sync::Condvar::new(),
+        ));
+        let shared = queue.clone();
+        std::thread::Builder::new()
+            .name("desktop-artwork-resolver".into())
+            .spawn(move || {
+                let (lock, ready) = &*shared;
+                loop {
+                    let work = {
+                        let state = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut state = ready
+                            .wait_while(state, |state| !state.stopped && state.next.is_none())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.stopped {
+                            return;
+                        }
+                        let Some(work) = state.next.take() else {
+                            continue;
+                        };
+                        work
+                    };
+                    let current = || {
+                        let state = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        !state.stopped && state.generation == work.generation
+                    };
+                    let path = resolve_album_image(&work.track, &work.settings)
+                        .ok()
+                        .flatten()
+                        .and_then(|(bytes, ext)| {
+                            cache_album_image(&work.cache, &bytes, ext, current).ok()
+                        });
+                    let mut state = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !state.stopped && state.generation == work.generation {
+                        state.finished = Some(ArtworkUpdate {
+                            epoch: work.epoch,
+                            entry: work.entry,
+                            key: work.track.key.clone(),
+                            path,
+                        });
+                    }
+                }
+            })?;
+        Ok(Self { queue })
+    }
+
+    pub(crate) fn request(
+        &self,
+        epoch: u64,
+        entry: ddb_plugin_api::EntryId,
+        track: Arc<Track>,
+        settings: ddb_desktop::services::Settings,
+        cache: std::path::PathBuf,
+    ) {
+        let (lock, ready) = &*self.queue;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.finished = None;
+        state.next = Some(ArtworkWork {
+            generation: state.generation,
+            epoch,
+            entry,
+            track,
+            settings,
+            cache,
+        });
+        ready.notify_one();
+    }
+
+    pub(crate) fn take(&self) -> Option<ArtworkUpdate> {
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finished
+            .take()
+    }
+}
+
+impl Drop for ArtworkWorker {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            state.stopped = true;
+            state.next = None;
+            ready.notify_one();
+        }
+        // Filesystem/decoder I/O can block on unavailable media. Never delay
+        // GTK or app shutdown waiting for an obsolete artwork request.
+    }
 }

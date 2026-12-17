@@ -3,7 +3,7 @@
 %bcond_with remote_api
 
 Name:           deadbeef-rs
-Version:        0.1.1
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Modular audio player for Linux
 
@@ -37,6 +37,7 @@ Suggests:       opus-tools
 Suggests:       vorbis-tools
 Suggests:       wavpack
 Requires:       hicolor-icon-theme
+Requires:       shared-mime-info
 
 %description
 DeaDBeeF RS is a modular audio player for Linux with playlists, cue sheets,
@@ -59,7 +60,7 @@ CARGO_CONFIG
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_RELEASE_DEBUG=2
 %if %{without ffmpeg}
-%global release_cargo_base --no-default-features --features cli,gtk4,mpris,pipewire,alsa,null-output,dsd,tray,medialib,hotkeys,notifications,sleep-inhibition
+%global release_cargo_base --no-default-features --features cli,gtk4,mpris,pipewire,alsa,null-output,dsd,tray,medialib,hotkeys,notifications,sleep-inhibition,scrobbling
 %else
 %global release_cargo_base --bins
 %endif
@@ -86,6 +87,7 @@ install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" %{buildroot}%{
 install -Dm0644 assets/deadbeef-rs.desktop %{buildroot}%{_datadir}/applications/deadbeef-rs.desktop
 install -Dm0644 assets/deadbeef-rs-enqueue.desktop %{buildroot}%{_datadir}/applications/deadbeef-rs-enqueue.desktop
 install -Dm0644 assets/io.github.deadbeef_rs.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.deadbeef_rs.metainfo.xml
+install -Dm0644 assets/io.github.deadbeef_rs.mime.xml %{buildroot}%{_datadir}/mime/packages/io.github.deadbeef_rs.mime.xml
 install -Dm0644 assets/deadbeef-rs.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/deadbeef-rs.svg
 install -Dm0644 assets/deadbeef-rs.1 %{buildroot}%{_mandir}/man1/deadbeef-rs.1
 install -Dm0644 assets/completions/deadbeef-rs.bash %{buildroot}%{_datadir}/bash-completion/completions/deadbeef-rs
@@ -107,11 +109,12 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 %license %{_licensedir}/%{name}/LICENSE-MIT
 %license %{_licensedir}/%{name}/LICENSE-APACHE
 %license %{_licensedir}/%{name}/third-party
-%doc README.md
+%doc README.md CHANGELOG.md
 %{_bindir}/deadbeef-rs
 %{_datadir}/applications/deadbeef-rs.desktop
 %{_datadir}/applications/deadbeef-rs-enqueue.desktop
 %{_datadir}/metainfo/io.github.deadbeef_rs.metainfo.xml
+%{_datadir}/mime/packages/io.github.deadbeef_rs.mime.xml
 %{_datadir}/icons/hicolor/scalable/apps/deadbeef-rs.svg
 %{_mandir}/man1/deadbeef-rs.1*
 %{_datadir}/bash-completion/completions/deadbeef-rs
@@ -119,6 +122,8 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 %{_datadir}/fish/vendor_completions.d/deadbeef-rs.fish
 
 %changelog
+* Thu Dec 17 2026 deadbeef-rs contributors - 1.0.0-1
+- prepare Linux 1.0.0 with offline vendored build inputs and desktop integration
 * Thu Dec 17 2026 deadbeef-rs contributors - 0.1.1-1
 - prepare the local X11 FLAC/DSF maintenance release
 * Tue Dec 15 2026 deadbeef-rs contributors - 0.1.0-1

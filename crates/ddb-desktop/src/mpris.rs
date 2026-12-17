@@ -1,6 +1,10 @@
 use ddb_core::{Command, Control, LoopMode, PlaybackStatus, SeekTarget, ShuffleMode, Snapshot};
-use ddb_plugin_api::{EntryId, Track};
-use std::{collections::HashMap, sync::Arc};
+use ddb_plugin_api::{EntryId, Track, TrackKey};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, RwLock},
+};
 use zbus::{
     blocking, fdo,
     zvariant::{ObjectPath, OwnedObjectPath, Value},
@@ -16,6 +20,35 @@ struct Root {
 }
 struct Player {
     control: Arc<dyn Control>,
+    art: ArtState,
+}
+
+#[derive(Clone, Default)]
+pub struct ArtState(Arc<RwLock<Option<Art>>>);
+
+#[derive(Clone, PartialEq)]
+struct Art {
+    epoch: u64,
+    entry: EntryId,
+    key: TrackKey,
+    url: String,
+}
+
+impl ArtState {
+    fn url(&self, state: &Snapshot) -> Option<String> {
+        let art = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let art = art.as_ref()?;
+        (art.epoch == state.playhead.epoch
+            && Some(art.entry) == state.playhead.entry
+            && state
+                .playing
+                .as_ref()
+                .is_some_and(|track| track.key == art.key))
+        .then(|| art.url.clone())
+    }
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2")]
@@ -52,7 +85,21 @@ impl Root {
     }
     #[zbus(property)]
     fn supported_mime_types(&self) -> Vec<&str> {
-        vec!["audio/flac", "audio/mpeg", "audio/ogg", "audio/wav"]
+        vec![
+            "audio/flac",
+            "audio/mpeg",
+            "audio/ogg",
+            "audio/opus",
+            "audio/wav",
+            "audio/mp4",
+            "audio/aiff",
+            "audio/x-wavpack",
+            "audio/x-musepack",
+            "audio/x-ms-wma",
+            "audio/x-dts",
+            "audio/midi",
+            "audio/x-mod",
+        ]
     }
 }
 
@@ -72,7 +119,8 @@ fn micros(frames: u64, hz: u32) -> i64 {
 }
 
 fn frames(time: i64, hz: u32) -> i64 {
-    let value = i128::from(time) * i128::from(hz) / 1_000_000;
+    let ticks = i128::from(time) * i128::from(hz);
+    let value = (ticks + ticks.signum() * 500_000) / 1_000_000;
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
@@ -84,7 +132,7 @@ fn tags(track: &Track, key: &str) -> Option<Vec<String>> {
         .map(|(_, values)| values.clone())
 }
 
-fn metadata(state: &Snapshot) -> HashMap<String, Value<'static>> {
+fn metadata(state: &Snapshot, art: &ArtState) -> HashMap<String, Value<'static>> {
     let mut values = HashMap::from([(
         "mpris:trackid".into(),
         Value::from(object(state.playhead.entry)),
@@ -112,12 +160,57 @@ fn metadata(state: &Snapshot) -> HashMap<String, Value<'static>> {
             values.insert(dest.into(), Value::from(list));
         }
     }
-    if let Some(n) =
-        tags(track, "tracknumber").and_then(|v| v.first()?.split('/').next()?.parse::<i32>().ok())
-    {
-        values.insert("xesam:trackNumber".into(), Value::from(n));
+    if let Some(url) = art.url(state) {
+        values.insert("mpris:artUrl".into(), Value::from(url));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(url) = crate::artwork::file_url(Path::new(&track.key.uri)) {
+        values.insert("xesam:url".into(), Value::from(url));
+    }
+    for (keys, field) in [
+        (["track", "tracknumber"], "xesam:trackNumber"),
+        (["disc", "discnumber"], "xesam:discNumber"),
+    ] {
+        if let Some(n) = keys.into_iter().find_map(|key| {
+            tags(track, key)?
+                .first()?
+                .split('/')
+                .next()?
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n > 0)
+        }) {
+            values.insert(field.into(), Value::from(n));
+        }
+    }
+    if let Some(rating) = tags(track, "rating").and_then(|values| {
+        values
+            .first()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|rating| (0.0..=5.0).contains(rating))
+    }) {
+        values.insert("xesam:userRating".into(), Value::from(rating / 5.0));
     }
     values
+}
+
+fn loop_value(mode: LoopMode) -> &'static str {
+    match mode {
+        LoopMode::Track => "Track",
+        LoopMode::Playlist | LoopMode::Album => "Playlist",
+        LoopMode::None => "None",
+    }
+}
+
+fn playback_value(status: PlaybackStatus) -> &'static str {
+    match status {
+        PlaybackStatus::Playing | PlaybackStatus::Buffering => "Playing",
+        PlaybackStatus::Paused => "Paused",
+        PlaybackStatus::Stopped => "Stopped",
+    }
 }
 
 impl Player {
@@ -179,19 +272,11 @@ impl Player {
     }
     #[zbus(property)]
     fn playback_status(&self) -> &str {
-        match self.control.snapshot().playhead.status {
-            PlaybackStatus::Playing | PlaybackStatus::Buffering => "Playing",
-            PlaybackStatus::Paused => "Paused",
-            PlaybackStatus::Stopped => "Stopped",
-        }
+        playback_value(self.control.snapshot().playhead.status)
     }
     #[zbus(property)]
     fn loop_status(&self) -> &str {
-        match self.control.snapshot().loop_mode {
-            LoopMode::Track => "Track",
-            LoopMode::Playlist | LoopMode::Album => "Playlist",
-            LoopMode::None => "None",
-        }
+        loop_value(self.control.snapshot().loop_mode)
     }
     #[zbus(property)]
     fn set_loop_status(&self, value: &str) -> zbus::Result<()> {
@@ -201,7 +286,10 @@ impl Player {
             "Playlist" => LoopMode::Playlist,
             _ => return Err(fdo::Error::InvalidArgs("unknown loop status".into()).into()),
         };
-        Ok(self.submit(Command::SetLoop(mode))?)
+        if self.loop_status() != value {
+            self.submit(Command::SetLoop(mode))?;
+        }
+        Ok(())
     }
     #[zbus(property)]
     fn shuffle(&self) -> bool {
@@ -209,11 +297,14 @@ impl Player {
     }
     #[zbus(property)]
     fn set_shuffle(&self, value: bool) -> zbus::Result<()> {
-        Ok(self.submit(Command::SetShuffle(if value {
-            ShuffleMode::Tracks
-        } else {
-            ShuffleMode::None
-        }))?)
+        if self.shuffle() != value {
+            self.submit(Command::SetShuffle(if value {
+                ShuffleMode::Tracks
+            } else {
+                ShuffleMode::None
+            }))?;
+        }
+        Ok(())
     }
     #[zbus(property)]
     fn volume(&self) -> f64 {
@@ -228,8 +319,14 @@ impl Player {
     }
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, Value<'static>> {
-        metadata(&self.control.snapshot())
+        metadata(&self.control.snapshot(), &self.art)
     }
+    #[zbus(signal)]
+    async fn seeked(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        position: i64,
+    ) -> zbus::Result<()>;
+
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
         let head = self.control.snapshot().playhead;
@@ -283,6 +380,16 @@ pub fn start(
     quit: Arc<dyn Fn() + Send + Sync>,
     graphical: bool,
 ) -> zbus::Result<blocking::Connection> {
+    start_with_art(control, raise, quit, graphical, ArtState::default())
+}
+
+pub fn start_with_art(
+    control: Arc<dyn Control>,
+    raise: Arc<dyn Fn() + Send + Sync>,
+    quit: Arc<dyn Fn() + Send + Sync>,
+    graphical: bool,
+    art: ArtState,
+) -> zbus::Result<blocking::Connection> {
     blocking::connection::Builder::session()?
         .serve_at(
             PATH,
@@ -292,7 +399,7 @@ pub fn start(
                 graphical,
             },
         )?
-        .serve_at(PATH, Player { control })?
+        .serve_at(PATH, Player { control, art })?
         .name(NAME)?
         .build()
 }
@@ -304,22 +411,35 @@ pub fn publish(
     old: &Snapshot,
     new: &Snapshot,
 ) -> zbus::Result<()> {
+    publish_with_art(connection, old, new, &ArtState::default())
+}
+
+pub fn publish_with_art(
+    connection: &blocking::Connection,
+    old: &Snapshot,
+    new: &Snapshot,
+    art: &ArtState,
+) -> zbus::Result<()> {
     let mut changed = HashMap::<&str, Value<'static>>::new();
-    if old.playhead.status != new.playhead.status {
+    if playback_value(old.playhead.status) != playback_value(new.playhead.status) {
         changed.insert(
             "PlaybackStatus",
-            Value::from(match new.playhead.status {
-                PlaybackStatus::Playing | PlaybackStatus::Buffering => "Playing",
-                PlaybackStatus::Paused => "Paused",
-                PlaybackStatus::Stopped => "Stopped",
-            }),
+            Value::from(playback_value(new.playhead.status)),
         );
     }
     if old.playhead.entry != new.playhead.entry
         || old.playing != new.playing
-        || old.playhead.length_frames != new.playhead.length_frames
+        || old.playhead.epoch != new.playhead.epoch
+        || micros(
+            old.playhead.length_frames.unwrap_or(0),
+            old.playhead.rate_hz,
+        ) != micros(
+            new.playhead.length_frames.unwrap_or(0),
+            new.playhead.rate_hz,
+        )
+        || old.playhead.length_frames.is_some() != new.playhead.length_frames.is_some()
     {
-        changed.insert("Metadata", Value::from(metadata(new)));
+        changed.insert("Metadata", Value::from(metadata(new, art)));
     }
     if old.playhead.linear_gain.to_bits() != new.playhead.linear_gain.to_bits() {
         changed.insert("Volume", Value::from(new.playhead.linear_gain));
@@ -330,17 +450,10 @@ pub fn publish(
     if old.playhead.entry.is_some() != new.playhead.entry.is_some() {
         changed.insert("CanPause", Value::from(new.playhead.entry.is_some()));
     }
-    if old.loop_mode != new.loop_mode {
-        changed.insert(
-            "LoopStatus",
-            Value::from(match new.loop_mode {
-                LoopMode::Track => "Track",
-                LoopMode::Album | LoopMode::Playlist => "Playlist",
-                LoopMode::None => "None",
-            }),
-        );
+    if loop_value(old.loop_mode) != loop_value(new.loop_mode) {
+        changed.insert("LoopStatus", Value::from(loop_value(new.loop_mode)));
     }
-    if old.shuffle != new.shuffle {
+    if (old.shuffle == ShuffleMode::None) != (new.shuffle == ShuffleMode::None) {
         changed.insert("Shuffle", Value::from(new.shuffle != ShuffleMode::None));
     }
     let playable = |s: &Snapshot| s.tabs.iter().any(|tab| !tab.entries.is_empty());
@@ -349,6 +462,45 @@ pub fn publish(
             changed.insert(key, Value::from(playable(new)));
         }
     }
+    emit_properties(connection, changed)
+}
+
+/// Publish only after the owner checks the result's epoch, EntryId and TrackKey
+/// against its current playback snapshot. Artwork I/O never runs in the getter.
+pub fn publish_art(
+    connection: &blocking::Connection,
+    cache: &ArtState,
+    current: &Snapshot,
+    url: Option<String>,
+) -> zbus::Result<()> {
+    let next = match (url, current.playhead.entry, &current.playing) {
+        (Some(url), Some(entry), Some(track)) if url.starts_with("file:///") => Some(Art {
+            epoch: current.playhead.epoch,
+            entry,
+            key: track.key.clone(),
+            url,
+        }),
+        _ => None,
+    };
+    let mut old = cache
+        .0
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *old == next {
+        return Ok(());
+    }
+    *old = next;
+    drop(old);
+    emit_properties(
+        connection,
+        HashMap::from([("Metadata", Value::from(metadata(current, cache)))]),
+    )
+}
+
+fn emit_properties(
+    connection: &blocking::Connection,
+    changed: HashMap<&str, Value<'static>>,
+) -> zbus::Result<()> {
     if changed.is_empty() {
         return Ok(());
     }

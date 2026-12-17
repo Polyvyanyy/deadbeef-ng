@@ -1,15 +1,17 @@
 pkgname=deadbeef-rs
-pkgver=0.1.1
+pkgver=1.0.0
 pkgrel=1
 pkgdesc='Modular audio player for Linux'
 arch=('x86_64')
 license=('Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND CDLA-Permissive-2.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0 AND Unlicense')
-depends=('gtk4' 'libpipewire' 'alsa-lib' 'opus' 'wavpack' 'hicolor-icon-theme')
+depends=('gtk4' 'libpipewire' 'alsa-lib' 'opus' 'wavpack' 'hicolor-icon-theme' 'shared-mime-info')
 optdepends=('ffmpeg: additional decoders and AAC/ALAC conversion' 'flac: FLAC conversion' 'lame: MP3 conversion' 'opus-tools: Opus conversion' 'vorbis-tools: Vorbis conversion')
 makedepends=('rust' 'clang' 'pkgconf' 'python')
 checkdepends=('appstream-glib' 'desktop-file-utils')
-source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP') # Replace with updpkgsums for the local archive before building.
+source=("$pkgname-$pkgver.tar.gz" "$pkgname-$pkgver-vendor.tar.xz")
+noextract=("$pkgname-$pkgver-vendor.tar.xz")
+# Local snapshot recipe: replace both placeholders with updpkgsums.
+sha256sums=('SKIP' 'SKIP')
 
 _retro_codecs="${DEADBEEF_RS_RETRO_CODECS:-0}"
 _remote_api="${DEADBEEF_RS_REMOTE_API:-0}"
@@ -27,17 +29,21 @@ fi
 
 prepare() {
     cd "$srcdir/$pkgname-$pkgver"
-    if [[ ${sha256sums[0]} == SKIP ]]; then
-        printf '%s\n' 'Run updpkgsums for the local source archive before building.' >&2
+    if [[ ${sha256sums[0]} == SKIP || ${sha256sums[1]} == SKIP ]]; then
+        printf '%s\n' 'Run updpkgsums for both local archives before building.' >&2
         return 1
     fi
     unset RUSTUP_TOOLCHAIN
-    local target
-    target=$(rustc -vV | sed -n 's/^host: //p')
-    [[ -n $target ]] || return 1
-    cargo fetch --locked --target "$target"
-    # The MSRV audit reads metadata for all locked targets, not just the host.
-    cargo fetch --locked
+    tar --no-same-owner -xf "$srcdir/$pkgname-$pkgver-vendor.tar.xz"
+    mkdir -p .cargo
+    cat > .cargo/config.toml <<'CARGO_CONFIG'
+[source.crates-io]
+replace-with = "vendored-sources"
+[source.vendored-sources]
+directory = "vendor"
+[net]
+offline = true
+CARGO_CONFIG
 }
 
 build() {
@@ -68,9 +74,11 @@ package() {
     python packaging/collect-licenses.py --rust-notices arch --project-notices "${_release_notices[@]}" \
         "$pkgdir/usr/share/licenses/$pkgname/third-party"
     install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm0644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
     install -Dm0644 assets/deadbeef-rs.desktop "$pkgdir/usr/share/applications/deadbeef-rs.desktop"
     install -Dm0644 assets/deadbeef-rs-enqueue.desktop "$pkgdir/usr/share/applications/deadbeef-rs-enqueue.desktop"
     install -Dm0644 assets/io.github.deadbeef_rs.metainfo.xml "$pkgdir/usr/share/metainfo/io.github.deadbeef_rs.metainfo.xml"
+    install -Dm0644 assets/io.github.deadbeef_rs.mime.xml "$pkgdir/usr/share/mime/packages/io.github.deadbeef_rs.mime.xml"
     install -Dm0644 assets/deadbeef-rs.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/deadbeef-rs.svg"
     install -Dm0644 assets/deadbeef-rs.1 "$pkgdir/usr/share/man/man1/deadbeef-rs.1"
     install -Dm0644 assets/completions/deadbeef-rs.bash "$pkgdir/usr/share/bash-completion/completions/deadbeef-rs"

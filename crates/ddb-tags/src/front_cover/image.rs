@@ -78,6 +78,10 @@ impl CoverImage {
         &self.bytes
     }
 
+    pub fn into_encoded_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     pub fn format(&self) -> CoverFormat {
         self.format
     }
