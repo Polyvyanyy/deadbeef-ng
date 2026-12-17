@@ -6,6 +6,9 @@ use std::sync::{
     Arc,
 };
 
+mod monitored;
+pub use monitored::Monitored;
+
 #[derive(Clone, Copy, Debug)]
 pub enum Scroll {
     Volume,
@@ -61,6 +64,7 @@ pub struct StatusItem {
     settings: Settings,
     playback: PlaybackStatus,
     has_watcher: Arc<AtomicBool>,
+    managed: bool,
 }
 
 impl StatusItem {
@@ -176,11 +180,13 @@ impl Tray for StatusItem {
     }
 
     fn watcher_online(&self) {
-        self.has_watcher.store(true, Ordering::Release);
+        if !self.managed {
+            self.has_watcher.store(true, Ordering::Release);
+        }
     }
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
         self.has_watcher.store(false, Ordering::Release);
-        true
+        !self.managed
     }
 }
 
@@ -222,6 +228,7 @@ impl Service {
             settings,
             playback,
             has_watcher: has_watcher.clone(),
+            managed: false,
         }
         .spawn()?;
         Ok(Self {

@@ -1,21 +1,38 @@
 #compdef deadbeef-rs
 
 _arguments \
-  '--help[show help]' \
+  '(-h --help)'{-h,--help}'[show help]' \
   '--version[show version]' \
-  '--headless[run without a window]' \
+  '(--headless --daemon)'{--headless,--daemon}'[run without a window]' \
+  '--portable=-[use a portable profile directory]::directory:_directories' \
   '--output[select output backend]:backend:(pipewire alsa null)' \
-  '--queue[append files]' \
+  '--device[select an exact output device]:device:' \
+  '--probe-audio[show audio capabilities]' \
+  '(--queue --enqueue)'{--queue,--enqueue}'[enqueue inputs without raising the window]' \
+  '--playlist[queue into a named or numbered playlist]:playlist:' \
+  '--select-playlist[select an open playlist]:playlist:' \
+  '--active-playlist[report the active playlist]' \
+  '--remove-from-queue[remove a one-based queue position]:index:' \
   '--play[start playback]' \
   '--pause[pause playback]' \
-  '--play-pause[toggle playback]' \
+  '(--play-pause --toggle-pause)'{--play-pause,--toggle-pause}'[toggle playback]' \
   '--stop[stop playback]' \
+  '--start-stop[toggle start and stop]' \
+  '--resume-if-paused[resume only when paused]' \
   '--next[next track]' \
   '--prev[previous track]' \
+  '--shuffle[choose shuffle mode]:mode:(off tracks albums folders random all-playlists)' \
+  '--repeat[choose repeat mode]:mode:(off track album playlist)' \
   '--status[show playback state]' \
+  '--nowplaying[report the current track]' \
   '--nowplaying-tf[format the current track]:format:' \
   '--volume[read or set volume]::volume:' \
   '--seek[seek in the current track]:seconds:' \
   '--raise[focus the running player]' \
+  '--hide[hide the running player]' \
+  '--toggle-window[toggle the running window]' \
   '--quit[close the running player]' \
+  '--remote-api[enable authenticated remote control in an optional build]' \
+  '--remote-token-file[read authentication token from a private file]:file:_files' \
+  '--remote-bind[change the remote API socket address]:IP\:PORT:' \
   '*:audio file:_files'

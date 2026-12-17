@@ -9,6 +9,21 @@ An upstream merge does not count as a verified change in this workspace. Replace
 
 Disposition: default-feature ships in the normal build; fix-by-design preserves behavior with a different implementation; optional-module is gated; dropped-legacy excludes unsupported platforms or implementation details.
 
+## Linux 1.0.0 scope
+
+The upstream index below is a historical roadmap, not a claim that every
+issue or reference PR shipped. The status for an entire subsystem is not
+inherited from a single passing fixture. See [release status](release-status.md)
+for the software gates and independently tracked gaps.
+
+| Area | Implementation in the Linux release | Remaining scope / verification |
+| --- | --- | --- |
+| Codec and playback | Native Opus and WavPack PCM, external FFmpeg runtime, MIDI SoundFont, redesigned source metadata, CUE and playback controls | Runtime format support varies; live DACs and every SACD/DST, container and gapless profile are not proven by workspace tests. |
+| Metadata and converter | Multi-format guarded writes, tag priority and rating, artwork, ReplayGain, native WAV/RF64 plus runtime CLI presets | RF64 native INFO import and embedded CUE ReplayGain writes are not supported. Rename/move stays on one filesystem and needs destination directories. Playback-only crossfade is not exported. |
+| Linux desktop | SNI, global shortcuts, screen lock, opt-in scrobbling and ShellExec, cached MPRIS/notification art, configurable inline/open/export artwork | Actual compositor/tray implementations and online providers are not inferred from private-bus and mock coverage. |
+| Packaging | Fedora RPM and Arch PKGBUILD from matching source/vendor archives, without C-linked FFmpeg or RPM Fusion requirements | Arch recipe and desktop metadata checks are distinct from an actual signed package or distribution publication. |
+| Outside 1.0.0 | No original C plugin loader, no Windows/macOS port, no MQA, no VST/ProjectM host, no automatic update or installer | See the [Windows follow-up](TODO-windows.md); other excluded requests are not prerequisite release work. |
+
 ## Open issues
 
 | ID | Topic | Owner | Disposition | Acceptance check | State |
@@ -23,7 +38,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3334 | Nighty Builds on Github too | packaging | optional-module | Use distro updates and local release artifacts; other channels are not required for Fedora or Arch. | Planned |
 | #3332 | No scan library on startup | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
 | #3329 | Add support for the global shortcuts desktop portal interface | ddb-desktop | default-feature | Opt-in X11 global shortcut was exercised in a private X server. The Wayland portal adapter has no real compositor test. | Implemented |
-| #3325 | Multiple rows for the playlist tabs | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
+| #3325 | Multiple rows for the playlist tabs | ddb-gtk4 | default-feature | Multiline playlist tabs are outside the approved 1.0.0 scope. | Excluded |
 | #3313 | Group duration and total tracks number | ddb-core | default-feature | Playlist group headings show track counts and aggregate known duration. A deterministic projection test covers mixed known and unknown lengths. | Verified |
 | #3302 | Media Library: search the full query result not just title | ddb-medialib | default-feature | Check scanning, symlink handling, grouped queries, paged cover grids and a live selection list. | Planned |
 | #3296 | Medialib: prevent erasing library index on missing folders | ddb-medialib | fix-by-design | Temporary directories and simulated mount identities cover a missing root, an exposed underlying directory, cache migration and recovery without wiping other roots. | Verified |
@@ -36,10 +51,10 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3227 | Add UI clarification for: "could not open audio device (Device or resource busy)" | ddb-output-alsa | fix-by-design | Verify typed negotiation/EBUSY failures and recovery at the saved audio position. | Planned |
 | #3218 | Media Library Playlist that always reflects contents of current selection | ddb-medialib | default-feature | A library selection can populate its dedicated live playlist. Full original library interaction parity is not verified. | Implemented |
 | #3209 | Portable configuration feature request | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
-| #3205 | Hyprland Waybar - No System Tray Icon | ddb-desktop | fix-by-design | Exercise status protocol without idle work and ensure cache reuse/invalidation. | Planned |
-| #3200 | Prioritize the display of external and embedded covers | ddb-desktop | default-feature | Check the named SNI, shortcut, artwork or explicit local action under a controlled desktop bus. | Planned |
+| #3205 | Hyprland Waybar - No System Tray Icon | ddb-desktop | fix-by-design | Implement SNI registration from watcher and host events; verify late host/recovery separately from physical Waybar/Hyprland sessions. | Implemented |
+| #3200 | Prioritize the display of external and embedded covers | ddb-desktop | default-feature | Inline preview, viewer, export, and desktop artwork use the same Embedded/Directory/Parent policy; cover reads and cache work stay off the GTK thread. | Implemented |
 | #3186 | Media library doesn't load symbolic links | ddb-medialib | default-feature | The library traversal follows approved symlinks without directory cycles; isolated fixture covers the repeated path. | Verified |
-| #3183 | FR: Please add ProjectM Visualizer | ddb-gtk4 | optional-module | Default behavior unaffected when the optional desktop or visualization behavior is disabled. | Planned |
+| #3183 | FR: Please add ProjectM Visualizer | ddb-gtk4 | optional-module | ProjectM/legacy visualizer hosts are excluded from this release. | Excluded |
 | #3179 | Random Shuffle Tracks across open playlists | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
 | #3174 | Playback Queue: after queue ends, continue playing from position before queue started | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
 | #3161 | Better control of output plugin+device | ddb-audio | default-feature | An unavailable explicitly named PipeWire sink fails without redirecting in a private graph. Wider output control, buffering preferences and hardware hot swap remain unverified. | Implemented |
@@ -57,22 +72,22 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #3089 | volume in GUI doesn't match CLI | ddb-dsp | fix-by-design | Check that views share the volume curve and that rear channels map correctly. | Planned |
 | #3086 | Stuttering and Slowdown when playing 192KHz 32 Bit Float WAV files | ddb-audio | fix-by-design | Exercise rate boundaries, jitter and disconnects under variable render buffers while keeping the UI tap independent. | Planned |
 | #3083 | Configure playback control buttons | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
-| #3051 | Dark Mode on Windows | ddb-gtk4 | dropped-legacy | Do not reproduce Windows- or Cocoa-only implementation behavior in GTK4. | Planned |
+| #3051 | Dark Mode on Windows | ddb-gtk4 | dropped-legacy | Windows dark mode is deferred past the Linux-only release. | Deferred |
 | #3050 | Introduce display language setting | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
-| #3049 | DeaDBeeF should respect and use Windows display language | ddb-gtk4 | dropped-legacy | Do not reproduce Windows- or Cocoa-only implementation behavior in GTK4. | Planned |
+| #3049 | DeaDBeeF should respect and use Windows display language | ddb-gtk4 | dropped-legacy | Windows display language is deferred past the Linux-only release. | Deferred |
 | #3043 | Feature Request: Allow mapping moving up/down playlist and add new play/pause/play function. | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #3030 | Hidden 'Open Files(s)' window makes deadbeef unresponsive | ddb-gtk4 | fix-by-design | Test focused/empty/large GTK lists and verify responsive operations under controlled changes. | Planned |
-| #3025 | Tray icon context-menu remains open when it loses focus on Windows | ddb-gtk4 | dropped-legacy | Do not reproduce Windows- or Cocoa-only implementation behavior in GTK4. | Planned |
+| #3025 | Tray icon context-menu remains open when it loses focus on Windows | ddb-gtk4 | dropped-legacy | Windows tray focus behavior is deferred past the Linux-only release. | Deferred |
 | #3023 | Choosing visible metadata fields in Selection Properties | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #3020 | Feature request: support for sort titles/artists/albums as fields | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
-| #3019 | Add options to prioritize MP3 tags, and ignore any tags but the first found, in order of priority | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
+| #3019 | Add options to prioritize MP3 tags, and ignore any tags but the first found, in order of priority | ddb-tags | default-feature | MP3 source order and first-tag-only are persisted options; other containers prefer native tags. | Implemented |
 | #3018 | Feature Request/Enhacement: Arbitrary Audio Track Selection/Export For Supported Formats | ddb-decoders | optional-module | Probe for the requested optional codec and compare its reference playback or report unsupported. | Planned |
 | #3009 | Unnecessary caching of `folder.jpg` album art | ddb-desktop | fix-by-design | Exercise status protocol without idle work and ensure cache reuse/invalidation. | Planned |
 | #2993 | Feature request: read encoder from id3 of mp3s | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
 | #2983 | System tray icon causes frames to be dropped during Steam games | ddb-desktop | fix-by-design | Exercise status protocol without idle work and ensure cache reuse/invalidation. | Planned |
 | #2966 | wma lossless support | ddb-decoders | optional-module | Probe for the requested optional codec and compare its reference playback or report unsupported. | Planned |
 | #2959 | Feature request: Playback history | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
-| #2940 | Plugin Request - Maloja Scrobbling | ddb-desktop | optional-module | Verify consent and graceful behavior when the host/provider or extension is unavailable. | Planned |
+| #2940 | Plugin Request - Maloja Scrobbling | ddb-desktop | optional-module | Only the opt-in Last.fm and ListenBrainz providers are in scope. | Excluded |
 | #2932 | Hope to add buffer option | ddb-audio | default-feature | Verify hot swap, buffering limits, rate-change recovery and explicit fallback with deterministic outputs. | Planned |
 | #2929 | gtk: album art appears half of the size it should on a high DPI display | ddb-gtk4 | fix-by-design | Test focused/empty/large GTK lists and verify responsive operations under controlled changes. | Planned |
 | #2927 | Deadbeef crash detector triggers on Linux after shutting down / signing out from X session | ddb-app | fix-by-design | Real process exits cleanly with SIGTERM, SIGINT and quit; can restart and restore paused state without a crash prompt. | Verified |
@@ -87,14 +102,14 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #2873 | Feature Request: 2SF Plugin | ddb-decoders | optional-module | Probe for the requested optional codec and compare its reference playback or report unsupported. | Planned |
 | #2871 | Separate playlists window with hotkey | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #2848 | can't "delete from disk" via shortcut key | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
-| #2847 | [Request] Finding cover art in parent directory | ddb-desktop | default-feature | Check the named SNI, shortcut, artwork or explicit local action under a controlled desktop bus. | Planned |
+| #2847 | [Request] Finding cover art in parent directory | ddb-desktop | default-feature | Album artwork searches the parent of recognized CD/disc folders when enabled. No unrelated parent directories are traversed. | Implemented |
 | #2843 | Request: Please Add deadbeef-infobar-ng Plugin To SF Plugin Page | ddb-plugin-api | dropped-legacy | No legacy dynamic C plugin download, loader or plugin-store administration. | Planned |
-| #2842 | Custom Shell Commands - Reload Target Metadata | ddb-desktop | default-feature | Check the named SNI, shortcut, artwork or explicit local action under a controlled desktop bus. | Planned |
-| #2829 | [Request] Volatile, non-destructive metadata editing | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
+| #2842 | Custom Shell Commands - Reload Target Metadata | ddb-desktop | default-feature | Explicit argv-only ShellExec can reload exact selected local whole-file tags after success; no automatic shell execution. | Implemented |
+| #2829 | [Request] Volatile, non-destructive metadata editing | ddb-tags | default-feature | Virtual metadata editing is excluded; explicit guarded file writes are supported. | Excluded |
 | #2827 | Skip to next album ignores shuffle mode | ddb-core | fix-by-design | Exercise the corresponding revision, queue, seek or restore invariant without touching the audio callback. | Planned |
 | #2825 | Cocoaui: Scope: attempting to play a playlist of deleted files would show oscilloscope of "random" data | ddb-gtk4 | dropped-legacy | Do not reproduce Windows- or Cocoa-only implementation behavior in GTK4. | Planned |
 | #2812 | [Feature Request] De-emphasis of pre-emphasised audio sources | ddb-dsp | optional-module | Use the corresponding effects, postprocess or depth-reduction fixture only when enabled. | Planned |
-| #2806 | Hotkey doesn't work on Windows | ddb-gtk4 | dropped-legacy | Do not reproduce Windows- or Cocoa-only implementation behavior in GTK4. | Planned |
+| #2806 | Hotkey doesn't work on Windows | ddb-gtk4 | dropped-legacy | Windows hotkeys are deferred past the Linux-only release. | Deferred |
 | #2805 | MP3, Mono, 11025Hz = distorted playback and possible crash | ddb-decoders | fix-by-design | Native mono MP3 at 11,025 Hz preserves gapless length and matches an independent PCM oracle; four seeks match linear playback. No physical ALSA or visualizer coverage for this fixture. | Implemented |
 | #2797 | Feature request: audio channel muting | ddb-dsp | default-feature | Measure response, gain and channel mapping; check per-track state with PCM only. | Planned |
 | #2788 | Request: Upload each (or at least the most recent) releases to Github Release Page | packaging | optional-module | Use distro updates and local release artifacts; other channels are not required for Fedora or Arch. | Planned |
@@ -102,8 +117,8 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #2784 | [Request] merge all selected tracks into one file when converting | ddb-converter | default-feature | Exercise batch cancellation, output format, filename collision policy, progress and tag/art round trip. | Planned |
 | #2782 | [Request] Scrollbar Auto Hide - New Feature? | ddb-gtk4 | optional-module | Default behavior unaffected when the optional desktop or visualization behavior is disabled. | Planned |
 | #2768 | gtkui: autosort is not triggered when dragging items to another play list | ddb-core | fix-by-design | Exercise the corresponding revision, queue, seek or restore invariant without touching the audio callback. | Planned |
-| #2764 | [BUG] Windows 10 fails to play anything. | ddb-output-pipewire | dropped-legacy | Windows PortAudio failure is outside Linux scope; the native Linux output has independent capability tests. | Planned |
-| #2756 | [Feature request] Fill tags based on filename | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
+| #2764 | [BUG] Windows 10 fails to play anything. | ddb-output-pipewire | dropped-legacy | A native Windows audio backend is a post-1.0.0 task. | Deferred |
+| #2756 | [Feature request] Fill tags based on filename | ddb-tags | default-feature | Compiled filename templates have a reviewed preview, one-use apply ticket and checked tag writes. | Implemented |
 | #2754 | [Feature request] Add "resizable" or "lock" property for playlist column | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
 | #2752 | [Feature request] Avaliability of "Refresh cover art" action for hotkey binding | ddb-desktop | default-feature | Check the named SNI, shortcut, artwork or explicit local action under a controlled desktop bus. | Planned |
 | #2748 | Separating config files by plugin | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
@@ -113,7 +128,7 @@ Disposition: default-feature ships in the normal build; fix-by-design preserves 
 | #2710 | Media library viewer displaying large album covers in a grid (like foo_facets) | ddb-medialib | default-feature | GTK virtual album cover grid and folder tree operate with local artwork. Embedded artwork and all view options are not verified. | Implemented |
 | #2708 | feature request: queue files in directory and play selected | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
 | #2706 | Enhancement: Create new playlist by dragging a folder into the playlist manager | ddb-gtk4 | default-feature | Check the item-specific GTK interaction, typed core action, retained layout or format prompt with stable IDs. | Planned |
-| #2681 | Rating metadata remapping for various file / tag formats | ddb-tags | default-feature | Round-trip typed ordered values and compare the item-specific fields and unchanged audio payload. | Planned |
+| #2681 | Rating metadata remapping for various file / tag formats | ddb-tags | default-feature | Expose a normalized 0–5 metadata rating and the corresponding 0–1 MPRIS user rating; container-specific mappings remain subject to round-trip fixtures. | Implemented |
 | #2671 | CLI seeking support | ddb-cli | default-feature | Run the requested control command over the private socket and check the resulting snapshot. | Planned |
 | #2668 | Feature request - To stop playing music in x minutes | ddb-core | default-feature | Assert the item-specific playlist ordering, identity, persistence or transport behavior on deterministic state. | Planned |
 | #2606 | feature request: fuzzy search bar: would be crazy good for quick music selection. | ddb-core | default-feature | In a private GTK session, fuzzy search tolerates a typo and activates the matching playlist entry by stable ID. | Verified |

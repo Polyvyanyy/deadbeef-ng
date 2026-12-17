@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-sacd-iso">
+    <comment>Super Audio CD disc image</comment>
+    <glob pattern="*.sacd.iso" weight="75"/>
+    <magic priority="90">
+      <match type="string" value="SACDMTOC" offset="1044480"/>
+      <match type="string" value="SACDMTOC" offset="1052652"/>
+      <match type="string" value="SACDMTOC" offset="1047546"/>
+    </magic>
+  </mime-type>
+</mime-info>
