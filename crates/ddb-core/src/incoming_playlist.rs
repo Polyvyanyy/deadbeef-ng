@@ -36,6 +36,7 @@ pub struct IncomingPlaylist<'a> {
     player: &'a Player,
     destination: Destination,
     mode: IncomingPlaylistMode,
+    derived_name: bool,
 }
 
 struct ObservedTab {
@@ -113,6 +114,7 @@ impl Player {
             player: self,
             destination,
             mode,
+            derived_name: false,
         })
     }
 }
@@ -142,6 +144,13 @@ impl Player {
 }
 
 impl IncomingPlaylist<'_> {
+    /// Name a newly created playlist from the common CUE sheet, album, or
+    /// directory. Explicit Named and existing destinations are untouched.
+    pub fn with_derived_name(mut self) -> Self {
+        self.derived_name = true;
+        self
+    }
+
     /// Publish already validated playable rows. Never performs file I/O. An
     /// empty result, stale or ambiguous destination or failed preflight
     /// leaves the player untouched. Respect the destination's duplicate rule.
@@ -154,7 +163,14 @@ impl IncomingPlaylist<'_> {
         }
         let mut state = self.player.lock();
         Player::ensure_open(&state)?;
-        let target = self.destination.resolve(&state)?;
+        let target = if self.derived_name && matches!(self.destination, Destination::New) {
+            CommitTarget::Create(unique_playlist_title(
+                &state,
+                common_source_title(&tracks).as_deref(),
+            ))
+        } else {
+            self.destination.resolve(&state)?
+        };
         let replace = self.mode != IncomingPlaylistMode::Append;
         if let CommitTarget::Existing(id) = &target {
             let value = state.editable(*id)?;
@@ -272,7 +288,7 @@ impl Destination {
                     "the named incoming playlist changed during import; try again",
                 )),
             },
-            Self::New => Ok(CommitTarget::Create(new_playlist_title(state))),
+            Self::New => Ok(CommitTarget::Create(unique_playlist_title(state, None))),
         }
     }
 }
@@ -286,18 +302,76 @@ fn named_playlist(state: &State, name: &str) -> io::Result<Option<PlaylistId>> {
     Ok(first)
 }
 
-fn new_playlist_title(state: &State) -> String {
-    const BASE: &str = "New Playlist";
+fn common_source_title(tracks: &[Track]) -> Option<String> {
+    fn common<'a>(
+        tracks: &'a [Track],
+        value: impl Fn(&'a Track) -> Option<&'a str>,
+    ) -> Option<&'a str> {
+        let (head, rest) = tracks.split_first()?;
+        let first = value(head)?.trim();
+        if first.is_empty()
+            || first.len() > MAX_INCOMING_NAME_BYTES
+            || first.chars().any(char::is_control)
+        {
+            return None;
+        }
+        rest.iter()
+            .all(|track| value(track).map(str::trim) == Some(first))
+            .then_some(first)
+    }
+    let filepath_name = |uri: &str| {
+        let path = ddb_vfs::local_path(uri).ok()?;
+        path.file_stem()?.to_str().map(ToOwned::to_owned)
+    };
+    if let Some(sheet) = common(tracks, |track| {
+        track
+            .cue
+            .as_ref()
+            .filter(|cue| !cue.embedded)
+            .map(|cue| cue.sheet_uri.as_str())
+    }) {
+        if let Some(title) = filepath_name(sheet) {
+            return Some(title);
+        }
+    }
+    if let Some(album) = common(tracks, |track| {
+        track.tags.get("album")?.first().map(String::as_str)
+    }) {
+        return Some(album.to_owned());
+    }
+    let folder = |track: &Track| {
+        let path = ddb_vfs::local_path(&track.key.uri).ok()?;
+        let parent = path.parent()?;
+        parent
+            .file_name()?
+            .to_str()
+            .map(|name| (parent.to_owned(), name.to_owned()))
+    };
+    let (head, rest) = tracks.split_first()?;
+    let (dir, name) = folder(head)?;
+    rest.iter()
+        .all(|track| folder(track).is_some_and(|(folder, _)| folder == dir))
+        .then_some(name)
+}
+
+fn unique_playlist_title(state: &State, derived: Option<&str>) -> String {
+    let base = derived
+        .filter(|name| {
+            !name.trim().is_empty()
+                && name.len() <= MAX_INCOMING_NAME_BYTES
+                && !name.chars().any(char::is_control)
+        })
+        .unwrap_or("New Playlist");
     let titles: HashSet<_> = state
         .tabs
         .values()
         .map(|tab| tab.data.title.to_ascii_lowercase())
         .collect();
-    if !titles.contains(&BASE.to_ascii_lowercase()) {
-        return BASE.into();
+    if !titles.contains(&base.to_ascii_lowercase()) {
+        return base.into();
     }
     for number in 1..=titles.len() {
-        let title = format!("{BASE} ({number})");
+        let title = format!("{base} ({number})");
         if !titles.contains(&title.to_ascii_lowercase()) {
             return title;
         }
