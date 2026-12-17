@@ -387,7 +387,7 @@ fn run(
         raise.clone(),
         headless,
         #[cfg(feature = "tray")]
-        tray_scroll,
+        tray_scroll.clone(),
         #[cfg(feature = "notifications")]
         notifications.clone(),
     );
