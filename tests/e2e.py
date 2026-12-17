@@ -183,13 +183,16 @@ def capture_swatches(ffmpeg, colors):
     display = os.environ["DISPLAY"]
     # The private Xvfb display has only this one cover-pane window. No
     # accessibility or in-process renderer hook can substitute for pixels.
-    frame = subprocess.run(
+    result = subprocess.run(
         [ffmpeg, "-v", "error", "-f", "x11grab", "-draw_mouse", "0",
-         "-video_size", "800x600", "-i", display, "-frames:v", "1",
+         "-video_size", "640x480", "-i", display, "-frames:v", "1",
          "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
-        check=True, capture_output=True, timeout=5,
-    ).stdout
-    assert_equal(len(frame), 800 * 600 * 3)
+        capture_output=True, timeout=5,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not capture the Xvfb screen: {result.stderr.decode(errors='replace')}")
+    frame = result.stdout
+    assert_equal(len(frame), 640 * 480 * 3)
     histogram = dict.fromkeys(colors, 0)
     for index in range(0, len(frame), 3):
         red, green, blue = frame[index:index + 3]

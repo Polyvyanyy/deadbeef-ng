@@ -3353,7 +3353,7 @@ mod playback_start_tests {
         };
         let observed = open(&flac)?;
         assert_eq!(observed.codec, Some(SourceCodec::Flac));
-        assert_eq!(open(&wav)?.codec, None);
+        assert_eq!(open(&wav)?.codec, Some(SourceCodec::Wav));
         if let Some(file) = std::env::var_os("DDB_TEST_VORBIS_ORACLE") {
             // Exercise a locally generated container without a checked-in
             // external fixture or a runtime dependency on its encoder.
