@@ -452,11 +452,13 @@ impl PcmFactory {
                 reader,
                 track_id,
                 params,
-                matroska,
-                padding,
-                seekable,
-                verified_total,
-                seek_bytes,
+                native_opus::OpenOptions {
+                    matroska,
+                    matroska_padding: padding,
+                    seekable,
+                    verified_total,
+                    seek_bytes,
+                },
             )?;
             return Ok(OpenedPcm {
                 decoder: Box::new(decoder),
