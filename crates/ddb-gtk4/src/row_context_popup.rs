@@ -1,4 +1,4 @@
-//! Compact placement for the track popup, independent of the clicked column.
+//! Pointer-anchored placement for the track context popup.
 use gtk::{gdk, glib, prelude::*};
 use std::cell::RefCell;
 
@@ -59,10 +59,18 @@ pub(super) fn is_open(list: &gtk::ListView) -> bool {
     false
 }
 
-pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box, list: &gtk::ListView) {
+pub(super) fn place(
+    popup: &gtk::Popover,
+    menu: &gtk::Box,
+    cells: &gtk::Box,
+    list: &gtk::ListView,
+    click_x: f64,
+    click_y: f64,
+) {
     popup.set_has_arrow(false);
-    // With no arrow, place the popup directly to the right of the list edge.
-    // This avoids centering its width on the pointer's x coordinate.
+    // With no arrow and PositionType::Right, GTK centers the popover vertically
+    // on pointing_to.y and starts its left edge at pointing_to.x + 1, so we
+    // can place the top-left corner directly at the right-click coordinates.
     popup.set_position(gtk::PositionType::Right);
     popup.add_css_class(CLASS);
     popup.add_css_class("menu");
@@ -99,15 +107,12 @@ pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box, lis
         .and_then(|window| {
             let row = cells.compute_bounds(&window)?;
             let list_bounds = list.compute_bounds(&window)?;
-            let viewport = list
-                .ancestor(gtk::ScrolledWindow::static_type())
-                .and_then(|view| view.compute_bounds(&window));
-            let left = viewport.map_or(list_bounds.x(), |view| list_bounds.x().max(view.x()));
-            let row_top = viewport.map_or(row.y(), |view| row.y().max(view.y()));
-            Some((window, list_bounds, left, row_top))
+            let pointer_x = row.x() + click_x as f32;
+            let pointer_y = row.y() + click_y as f32;
+            Some((window, list_bounds, pointer_x, pointer_y))
         });
     let (x, y) = match geometry {
-        Some((window, list_bounds, left, row_top)) => {
+        Some((window, list_bounds, pointer_x, pointer_y)) => {
             let size = (window.width(), window.height());
             let max_width = (size.0 - 2 * EDGE - CONTENT_INSET).max(1);
             let max_height = (size.1 - 2 * EDGE - CONTENT_INSET).max(1);
@@ -122,19 +127,27 @@ pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box, lis
                 .1
                 .min(max_height);
             let panel = (width + CONTENT_INSET, height + CONTENT_INSET);
-            let (x, y) = popup_anchor(left.round() as i32, row_top.round() as i32, size, panel);
+            let (x, y) = popup_anchor(
+                pointer_x.round() as i32,
+                pointer_y.round() as i32,
+                size,
+                panel,
+            );
             // GTK's popup reference rectangle uses coordinates of its parent.
             (
                 x - list_bounds.x().round() as i32 - 1,
                 y - list_bounds.y().round() as i32,
             )
         }
-        None => cells.compute_bounds(list).map_or((0, 0), |row| {
-            (
-                row.x().round() as i32,
-                (row.y() + row.height() / 2.0).round() as i32,
-            )
-        }),
+        None => cells.compute_bounds(list).map_or(
+            (click_x.round() as i32, click_y.round() as i32),
+            |row| {
+                (
+                    (row.x() + click_x as f32).round() as i32,
+                    (row.y() + click_y as f32).round() as i32,
+                )
+            },
+        ),
     };
     popup.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
 }

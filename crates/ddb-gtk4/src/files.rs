@@ -1481,6 +1481,7 @@ pub struct LibraryGroup {
 pub struct LibraryPage {
     pub revision: u64,
     pub groups: Vec<LibraryGroup>,
+    pub has_more: bool,
 }
 
 /// Bind an action to the already displayed result, not pending search text.

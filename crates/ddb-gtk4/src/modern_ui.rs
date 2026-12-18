@@ -5,7 +5,7 @@ use crate::{
         ask, BrowserImportDisposition, BrowserImportTarget, FileControl, FileReply, FileRequest,
         UiChromeSettings, UiColorScheme,
     },
-    modern_player_bar::{track_meta, ModernPlayerBar},
+    modern_player_bar::{track_meta, ArtView, ModernPlayerBar},
     tab_context::TabContext,
 };
 use ddb_core::{Command, Control, PlaybackStatus, ShuffleMode, Snapshot};
@@ -46,8 +46,7 @@ struct NavHandles {
 
 struct InspectorWidgets {
     status_pill: gtk::Label,
-    art_stack: gtk::Stack,
-    art_picture: gtk::Picture,
+    art: ArtView,
     title: gtk::Label,
     artist: gtk::Label,
     album: gtk::Label,
@@ -96,8 +95,7 @@ pub(crate) struct ModernShell {
     nav: Rc<NavHandles>,
     sidebar_playlists: gtk::Box,
     playlist_keys: RefCell<Vec<PlaylistRowKey>>,
-    banner_art_stack: gtk::Stack,
-    banner_art_pic: gtk::Picture,
+    banner_art: ArtView,
     banner_title: gtk::Label,
     banner_subtitle: gtk::Label,
     banner_flags: gtk::Label,
@@ -319,32 +317,13 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
     header.append(&close);
     root.append(&header);
 
-    let art_stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .transition_duration(160)
-        .build();
-    art_stack.set_size_request(168, 168);
-    let placeholder = gtk::Image::from_icon_name("audio-x-generic-symbolic");
-    placeholder.set_pixel_size(46);
-    placeholder.set_halign(gtk::Align::Center);
-    placeholder.set_valign(gtk::Align::Center);
-    placeholder.add_css_class("dim-label");
-    let art_picture = gtk::Picture::builder()
-        .width_request(168)
-        .height_request(168)
-        .can_shrink(true)
-        .content_fit(gtk::ContentFit::Cover)
-        .alternative_text("Current album cover")
-        .build();
-    art_stack.add_named(&placeholder, Some("placeholder"));
-    art_stack.add_named(&art_picture, Some("art"));
-    art_stack.set_visible_child_name("placeholder");
+    let art = ArtView::new(168, 46, "Current album cover");
 
     let art_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
     art_frame.add_css_class("ddb-inspector-art-frame");
     art_frame.set_halign(gtk::Align::Center);
     art_frame.set_overflow(gtk::Overflow::Hidden);
-    art_frame.append(&art_stack);
+    art_frame.append(&art.stack);
     root.append(&art_frame);
 
     let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -460,8 +439,7 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
         scroll,
         InspectorWidgets {
             status_pill,
-            art_stack,
-            art_picture,
+            art,
             title,
             artist,
             album,
@@ -563,15 +541,6 @@ impl ModernShell {
             .valign(gtk::Align::Center)
             .has_frame(false)
             .build();
-        let mode_switch_btn = gtk::Button::builder()
-            .icon_name("view-dual-symbolic")
-            .action_name("win.toggle-modern-ui")
-            .focus_on_click(false)
-            .valign(gtk::Align::Center)
-            .tooltip_text("Switch to Classic DeaDBeeF UI (Ctrl+Shift+M)")
-            .build();
-        mode_switch_btn.add_css_class("flat");
-
         let theme_btn = gtk::Button::builder()
             .icon_name("weather-clear-night-symbolic")
             .action_name("win.toggle-adwaita-theme")
@@ -599,7 +568,6 @@ impl ModernShell {
         search_btn.add_css_class("flat");
 
         modern_hb.pack_end(&primary_menu_btn);
-        modern_hb.pack_end(&mode_switch_btn);
         modern_hb.pack_end(&theme_btn);
         modern_hb.pack_end(&inspector_toggle);
         modern_hb.pack_end(&search_btn);
@@ -823,30 +791,12 @@ impl ModernShell {
         let playlist_banner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         playlist_banner.add_css_class("ddb-playlist-banner");
 
-        let banner_art_stack = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .transition_duration(160)
-            .build();
-        banner_art_stack.set_size_request(50, 50);
-        let banner_ph = gtk::Image::from_icon_name("audio-x-generic-symbolic");
-        banner_ph.set_pixel_size(22);
-        banner_ph.set_halign(gtk::Align::Center);
-        banner_ph.set_valign(gtk::Align::Center);
-        let banner_art_pic = gtk::Picture::builder()
-            .width_request(50)
-            .height_request(50)
-            .can_shrink(true)
-            .content_fit(gtk::ContentFit::Cover)
-            .alternative_text("Playlist artwork")
-            .build();
-        banner_art_stack.add_named(&banner_ph, Some("placeholder"));
-        banner_art_stack.add_named(&banner_art_pic, Some("art"));
-        banner_art_stack.set_visible_child_name("placeholder");
+        let banner_art = ArtView::new(50, 22, "Playlist artwork");
         let banner_art_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         banner_art_frame.add_css_class("ddb-banner-art");
         banner_art_frame.set_valign(gtk::Align::Center);
         banner_art_frame.set_overflow(gtk::Overflow::Hidden);
-        banner_art_frame.append(&banner_art_stack);
+        banner_art_frame.append(&banner_art.stack);
         playlist_banner.append(&banner_art_frame);
 
         let banner_meta = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1239,8 +1189,7 @@ impl ModernShell {
             nav: nav.clone(),
             sidebar_playlists,
             playlist_keys: RefCell::new(Vec::new()),
-            banner_art_stack,
-            banner_art_pic,
+            banner_art,
             banner_title,
             banner_subtitle,
             banner_flags,
@@ -1437,15 +1386,16 @@ impl ModernShell {
             });
         }
 
+        let active_view = self.state.active_view.borrow().clone();
         if !modern {
-            if *self.state.active_view.borrow() != "tracks" {
+            if active_view != "tracks" {
                 self.state.main_stack.set_visible_child_name("tracks");
             }
             self.state.tracks_stack.set_visible_child_name("list");
         } else {
-            let active = self.state.active_view.borrow().clone();
-            self.state.main_stack.set_visible_child_name(&active);
+            self.state.main_stack.set_visible_child_name(&active_view);
         }
+        sync_track_properties_action(&self.state, modern, &active_view);
 
         let show_banner = modern && *self.state.active_view.borrow() == "tracks";
         set_rev(&self.state.banner_revealer, show_banner);
@@ -1511,8 +1461,8 @@ impl ModernShell {
         self.refresh_totals(totals_text);
         self.player_bar.refresh(
             state,
-            Some((&self.inspector.art_stack, &self.inspector.art_picture)),
-            Some((&self.banner_art_stack, &self.banner_art_pic)),
+            Some(&self.inspector.art),
+            Some(&self.banner_art),
         );
     }
 
@@ -1531,8 +1481,8 @@ impl ModernShell {
         }
         self.player_bar.refresh(
             state,
-            Some((&self.inspector.art_stack, &self.inspector.art_picture)),
-            Some((&self.banner_art_stack, &self.banner_art_pic)),
+            Some(&self.inspector.art),
+            Some(&self.banner_art),
         );
 
         let active_tab = state.tabs.iter().find(|t| Some(t.id) == state.active);
@@ -1794,6 +1744,18 @@ impl ModernShell {
     }
 }
 
+fn sync_track_properties_action(state: &ShellState, modern: bool, active_view: &str) {
+    let enabled = !(modern && active_view == "library");
+    if let Some(win) = state.window.upgrade() {
+        if let Some(action) = win
+            .lookup_action("track-properties")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(enabled);
+        }
+    }
+}
+
 fn switch_view_impl(
     state: &Rc<ShellState>,
     nav: &Rc<NavHandles>,
@@ -1854,7 +1816,9 @@ fn switch_view_impl(
 
     *state.active_view.borrow_mut() = target.to_owned();
     state.main_stack.set_visible_child_name(target);
-    let show_banner = state.settings.get().modern_ui && target == "tracks";
+    let modern = state.settings.get().modern_ui;
+    sync_track_properties_action(state, modern, target);
+    let show_banner = modern && target == "tracks";
     if show_banner {
         state.banner_revealer.set_visible(true);
         state.banner_revealer.set_reveal_child(true);

@@ -250,8 +250,8 @@ impl MediaLibrary {
         } else {
             self.folder_query(&index, filter)
         };
-        let groups = results
-            .groups(offset, PAGE)
+        let mut groups: Vec<LibraryGroup> = results
+            .groups(offset, PAGE + 1)
             .filter_map(|(key, track_count)| {
                 let (ui_key, artwork) = match key {
                     // Images are resolved only for realized GTK tiles, not
@@ -285,10 +285,13 @@ impl MediaLibrary {
                 })
             })
             .collect();
+        let has_more = groups.len() > PAGE;
+        groups.truncate(PAGE);
         self.with_current_index(&index, || {
             Ok(LibraryPage {
                 revision: index.revision(),
                 groups,
+                has_more,
             })
         })
     }

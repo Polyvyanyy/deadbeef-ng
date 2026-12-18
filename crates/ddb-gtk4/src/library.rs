@@ -1253,6 +1253,7 @@ struct Panel {
     pending_preset: Cell<Option<LibraryViewPreset>>,
     restoring_preset: Cell<bool>,
     offset: Cell<usize>,
+    has_more: Cell<bool>,
     generation: Cell<u64>,
     rendered_revision: Cell<Option<u64>>,
     runtime: runtime::Runtime,
@@ -1295,11 +1296,11 @@ impl Panel {
             {
                 button.set_sensitive(can_scan);
             }
-            for button in [controls.previous.upgrade(), controls.next.upgrade()]
-                .into_iter()
-                .flatten()
-            {
-                button.set_sensitive(browse);
+            if let Some(previous) = controls.previous.upgrade() {
+                previous.set_sensitive(browse && self.offset.get() > 0);
+            }
+            if let Some(next) = controls.next.upgrade() {
+                next.set_sensitive(browse && self.has_more.get());
             }
             if let Some(label) = controls.scanning.upgrade() {
                 label.set_visible(
@@ -1325,6 +1326,8 @@ impl Panel {
     fn invalidate_view(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.rendered_revision.set(None);
+        self.has_more.set(false);
+        self.sync_runtime_controls();
     }
 
     fn status_placeholder(&self) {
@@ -1986,6 +1989,14 @@ impl Panel {
                         .can_unselect(true)
                         .build();
                     let total = page.groups.len();
+                    if offset > 0 && total == 0 {
+                        this.offset.set(0);
+                        this.has_more.set(false);
+                        this.sync_runtime_controls();
+                        this.refresh();
+                        return;
+                    }
+                    this.has_more.set(page.has_more);
                     let child = if this.albums {
                         cover_grid(
                             page.groups,
@@ -2042,6 +2053,7 @@ impl Panel {
                         view.connect_activate(move |_, position| activate(position));
                     }
                     content.set_child(Some(&child));
+                    this.sync_runtime_controls();
                     this.notice(if total == 0 { "No matching music" } else { "" });
                 }
                 Err(error) => this.notice(&error),
@@ -2150,6 +2162,7 @@ pub fn panel(
         pending_preset: Cell::new(None),
         restoring_preset: Cell::new(false),
         offset: Cell::new(0),
+        has_more: Cell::new(false),
         generation: Cell::new(0),
         rendered_revision: Cell::new(None),
         runtime: runtime::Runtime::default(),
@@ -2315,7 +2328,7 @@ pub fn panel(
     });
     let update = state.clone();
     prev.connect_clicked(move |_| {
-        if !update.can_browse() {
+        if !update.can_browse() || update.offset.get() == 0 {
             return;
         }
         update.offset.set(update.offset.get().saturating_sub(PAGE));
@@ -2323,7 +2336,7 @@ pub fn panel(
     });
     let update = state.clone();
     next.connect_clicked(move |_| {
-        if !update.can_browse() {
+        if !update.can_browse() || !update.has_more.get() {
             return;
         }
         update.offset.set(update.offset.get().saturating_add(PAGE));
@@ -2595,6 +2608,7 @@ mod tests {
                         Ok(FileReply::LibraryGroups(crate::files::LibraryPage {
                             revision: 71,
                             groups: Vec::new(),
+                            has_more: false,
                         }))
                     }
                     FileRequest::LibraryRuntimeStatus => {

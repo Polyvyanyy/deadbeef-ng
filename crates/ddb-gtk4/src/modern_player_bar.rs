@@ -75,6 +75,122 @@ fn icon_btn(icon: &str, tip: &str) -> gtk::Button {
     btn
 }
 
+const PLAYER_BAR_ART_SIZE: i32 = 80;
+
+#[derive(Clone)]
+pub(crate) struct ArtView {
+    pub stack: gtk::Stack,
+    canvas: gtk::DrawingArea,
+    pixbuf: Rc<RefCell<Option<gdk_pixbuf::Pixbuf>>>,
+}
+
+#[derive(Clone)]
+struct WeakArtView {
+    stack: glib::WeakRef<gtk::Stack>,
+    canvas: glib::WeakRef<gtk::DrawingArea>,
+    pixbuf: std::rc::Weak<RefCell<Option<gdk_pixbuf::Pixbuf>>>,
+}
+
+impl ArtView {
+    pub fn new(size: i32, placeholder_px: i32, alt_text: &str) -> Self {
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(160)
+            .hhomogeneous(true)
+            .vhomogeneous(true)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .hexpand(false)
+            .vexpand(false)
+            .build();
+        stack.set_size_request(size, size);
+
+        let placeholder = gtk::Image::from_icon_name("audio-x-generic-symbolic");
+        placeholder.set_pixel_size(placeholder_px);
+        placeholder.set_halign(gtk::Align::Center);
+        placeholder.set_valign(gtk::Align::Center);
+        placeholder.add_css_class("dim-label");
+
+        let pixbuf: Rc<RefCell<Option<gdk_pixbuf::Pixbuf>>> = Rc::new(RefCell::new(None));
+        let canvas = gtk::DrawingArea::builder()
+            .content_width(size)
+            .content_height(size)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .hexpand(false)
+            .vexpand(false)
+            .build();
+        canvas.update_property(&[gtk::accessible::Property::Label(alt_text)]);
+        {
+            let pb_cell = pixbuf.clone();
+            canvas.set_draw_func(move |_, cr, width, height| {
+                let borrow = pb_cell.borrow();
+                let Some(pb) = borrow.as_ref() else {
+                    return;
+                };
+                let w = f64::from(width);
+                let h = f64::from(height);
+                let pw = f64::from(pb.width());
+                let ph = f64::from(pb.height());
+                if w <= 0.0 || h <= 0.0 || pw <= 0.0 || ph <= 0.0 {
+                    return;
+                }
+                let scale = (w / pw).max(h / ph);
+                let dx = (w - pw * scale) * 0.5;
+                let dy = (h - ph * scale) * 0.5;
+                cr.rectangle(0.0, 0.0, w, h);
+                cr.clip();
+                cr.translate(dx, dy);
+                cr.scale(scale, scale);
+                cr.set_source_pixbuf(pb, 0.0, 0.0);
+                let _ = cr.paint();
+            });
+        }
+
+        stack.add_named(&placeholder, Some("placeholder"));
+        stack.add_named(&canvas, Some("art"));
+        stack.set_visible_child_name("placeholder");
+
+        Self {
+            stack,
+            canvas,
+            pixbuf,
+        }
+    }
+
+    pub fn clear(&self) {
+        *self.pixbuf.borrow_mut() = None;
+        self.canvas.queue_draw();
+        self.stack.set_visible_child_name("placeholder");
+    }
+
+    fn scale_factor(&self) -> i32 {
+        self.canvas.scale_factor().max(1)
+    }
+
+    fn downgrade(&self) -> WeakArtView {
+        WeakArtView {
+            stack: self.stack.downgrade(),
+            canvas: self.canvas.downgrade(),
+            pixbuf: Rc::downgrade(&self.pixbuf),
+        }
+    }
+}
+
+impl WeakArtView {
+    fn set_pixbuf(&self, pb: &gdk_pixbuf::Pixbuf) {
+        if let (Some(stack), Some(canvas), Some(slot)) = (
+            self.stack.upgrade(),
+            self.canvas.upgrade(),
+            self.pixbuf.upgrade(),
+        ) {
+            *slot.borrow_mut() = Some(pb.clone());
+            canvas.queue_draw();
+            stack.set_visible_child_name("art");
+        }
+    }
+}
+
 pub(crate) struct ModernPlayerBar {
     pub widget: gtk::Box,
     seek: gtk::Scale,
@@ -83,8 +199,7 @@ pub(crate) struct ModernPlayerBar {
     duration_btn: gtk::Button,
     duration_label: gtk::Label,
     show_remaining: Rc<Cell<bool>>,
-    art_stack: gtk::Stack,
-    art_picture: gtk::Picture,
+    art: ArtView,
     title_label: gtk::Label,
     subtitle_label: gtk::Label,
     quality_btn: gtk::Button,
@@ -117,6 +232,8 @@ impl ModernPlayerBar {
     ) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 2);
         widget.add_css_class("ddb-player-bar");
+        widget.set_vexpand(false);
+        widget.set_valign(gtk::Align::End);
 
         // Top sleek seek row
         let seek_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -173,30 +290,14 @@ impl ModernPlayerBar {
         let left_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         left_box.set_valign(gtk::Align::Center);
 
-        let art_stack = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .transition_duration(160)
-            .build();
-        art_stack.set_size_request(44, 44);
-        let placeholder = gtk::Image::from_icon_name("audio-x-generic-symbolic");
-        placeholder.set_pixel_size(20);
-        placeholder.set_halign(gtk::Align::Center);
-        placeholder.set_valign(gtk::Align::Center);
-        placeholder.add_css_class("dim-label");
-        let art_picture = gtk::Picture::builder()
-            .width_request(44)
-            .height_request(44)
-            .can_shrink(true)
-            .content_fit(gtk::ContentFit::Cover)
-            .alternative_text("Album cover")
-            .build();
-        art_stack.add_named(&placeholder, Some("placeholder"));
-        art_stack.add_named(&art_picture, Some("art"));
-        art_stack.set_visible_child_name("placeholder");
+        let art = ArtView::new(PLAYER_BAR_ART_SIZE, 28, "Album cover");
 
         let art_btn = gtk::Button::builder()
-            .child(&art_stack)
+            .child(&art.stack)
+            .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
+            .hexpand(false)
+            .vexpand(false)
             .tooltip_text("Toggle Now Playing panel")
             .build();
         art_btn.add_css_class("flat");
@@ -239,7 +340,7 @@ impl ModernPlayerBar {
         controls_row.set_start_widget(Some(&left_box));
 
         // Center: Transport controls
-        let center_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let center_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         center_box.set_halign(gtk::Align::Center);
         center_box.set_valign(gtk::Align::Center);
 
@@ -344,8 +445,8 @@ impl ModernPlayerBar {
         let last_nonzero_vol = Rc::new(Cell::new(75.0));
 
         let volume_area = gtk::DrawingArea::builder()
-            .content_width(102)
-            .content_height(26)
+            .content_width(106)
+            .content_height(28)
             .valign(gtk::Align::Center)
             .focusable(true)
             .build();
@@ -377,7 +478,7 @@ impl ModernPlayerBar {
                 let x0 = (w - total_w) * 0.5;
 
                 let min_h = 4.0;
-                let max_h = (h - 8.0).clamp(11.0, 17.0);
+                let max_h = (h - 8.0).clamp(12.0, 19.0);
                 let y_base = (h + max_h) * 0.5;
 
                 let pct = pct_draw.get().clamp(0.0, 100.0);
@@ -622,8 +723,7 @@ impl ModernPlayerBar {
             duration_btn,
             duration_label,
             show_remaining,
-            art_stack,
-            art_picture,
+            art,
             title_label,
             subtitle_label,
             quality_btn,
@@ -667,8 +767,8 @@ impl ModernPlayerBar {
     pub fn refresh(
         &self,
         state: &Snapshot,
-        inspector_art: Option<(&gtk::Stack, &gtk::Picture)>,
-        banner_art: Option<(&gtk::Stack, &gtk::Picture)>,
+        inspector_art: Option<&ArtView>,
+        banner_art: Option<&ArtView>,
     ) {
         let playback = crate::model::PlaybackControlsView::from(state);
         let head = playback.playhead;
@@ -855,8 +955,8 @@ impl ModernPlayerBar {
     fn refresh_artwork(
         &self,
         state: &Snapshot,
-        inspector_art: Option<(&gtk::Stack, &gtk::Picture)>,
-        banner_art: Option<(&gtk::Stack, &gtk::Picture)>,
+        inspector_art: Option<&ArtView>,
+        banner_art: Option<&ArtView>,
     ) {
         let target = if state.playhead.status != PlaybackStatus::Stopped {
             state
@@ -870,7 +970,7 @@ impl ModernPlayerBar {
         } else {
             None
         };
-        let scale = self.art_picture.scale_factor().max(1);
+        let scale = self.art.scale_factor();
         let gen = artwork::generation();
         let next_key = (target.clone(), scale, gen);
         if *self.art_state.borrow() == Some(next_key.clone()) {
@@ -879,23 +979,18 @@ impl ModernPlayerBar {
         *self.art_state.borrow_mut() = Some(next_key);
         *self.art_target.borrow_mut() = target.clone();
 
-        self.art_picture.set_paintable(None::<&gdk::Texture>);
-        self.art_stack.set_visible_child_name("placeholder");
+        self.art.clear();
         for target_art in [inspector_art, banner_art].into_iter().flatten() {
-            target_art.1.set_paintable(None::<&gdk::Texture>);
-            target_art.0.set_visible_child_name("placeholder");
+            target_art.clear();
         }
 
         let (Some(track), Some(service)) = (target, self.files.clone()) else {
             return;
         };
         let px = (256 * scale).min(1024);
-        let weak_stack = self.art_stack.downgrade();
-        let weak_pic = self.art_picture.downgrade();
-        let weak_insp_stack = inspector_art.map(|(s, _)| s.downgrade());
-        let weak_insp_pic = inspector_art.map(|(_, p)| p.downgrade());
-        let weak_ban_stack = banner_art.map(|(s, _)| s.downgrade());
-        let weak_ban_pic = banner_art.map(|(_, p)| p.downgrade());
+        let weak_art = self.art.downgrade();
+        let weak_insp = inspector_art.map(ArtView::downgrade);
+        let weak_ban = banner_art.map(ArtView::downgrade);
         let live_target = self.art_target.clone();
 
         glib::spawn_future_local(async move {
@@ -911,39 +1006,46 @@ impl ModernPlayerBar {
             };
             let decoded = gio::spawn_blocking(move || {
                 let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-                gdk_pixbuf::Pixbuf::from_stream_at_scale(
+                let pb = gdk_pixbuf::Pixbuf::from_stream_at_scale(
                     &stream,
                     px,
                     px,
                     true,
                     None::<&gio::Cancellable>,
                 )
-                .map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
+                .ok()?;
+                Some((
+                    pb.read_pixel_bytes(),
+                    pb.colorspace(),
+                    pb.has_alpha(),
+                    pb.bits_per_sample(),
+                    pb.width(),
+                    pb.height(),
+                    pb.rowstride(),
+                ))
             })
             .await;
-            let Ok(Ok(texture)) = decoded else {
+            let Ok(Some((pixels, colorspace, has_alpha, bps, w, h, rowstride))) = decoded else {
                 return;
             };
             if live_target.borrow().as_ref() != Some(&track) || artwork::generation() != gen {
                 return;
             }
-            if let (Some(stack), Some(pic)) = (weak_stack.upgrade(), weak_pic.upgrade()) {
-                pic.set_paintable(Some(&texture));
-                stack.set_visible_child_name("art");
+            let pb = gdk_pixbuf::Pixbuf::from_bytes(
+                &pixels,
+                colorspace,
+                has_alpha,
+                bps,
+                w,
+                h,
+                rowstride,
+            );
+            weak_art.set_pixbuf(&pb);
+            if let Some(insp) = &weak_insp {
+                insp.set_pixbuf(&pb);
             }
-            if let (Some(Some(stack)), Some(Some(pic))) = (
-                weak_insp_stack.map(|w| w.upgrade()),
-                weak_insp_pic.map(|w| w.upgrade()),
-            ) {
-                pic.set_paintable(Some(&texture));
-                stack.set_visible_child_name("art");
-            }
-            if let (Some(Some(stack)), Some(Some(pic))) = (
-                weak_ban_stack.map(|w| w.upgrade()),
-                weak_ban_pic.map(|w| w.upgrade()),
-            ) {
-                pic.set_paintable(Some(&texture));
-                stack.set_visible_child_name("art");
+            if let Some(ban) = &weak_ban {
+                ban.set_pixbuf(&pb);
             }
         });
     }

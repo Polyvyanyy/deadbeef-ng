@@ -108,6 +108,7 @@ impl FileControl for Probe {
                         track_count: 1,
                         artwork: None,
                     }],
+                    has_more: false,
                 })
             }
             FileRequest::LibraryStockFolderTracks {

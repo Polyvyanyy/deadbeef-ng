@@ -4,7 +4,7 @@
 
 Name:           deadbeef-rs
 Version:        1.0.0
-Release:        1%{?dist}
+Release:        4%{?dist}
 Summary:        Modular audio player for Linux
 
 # Compiled Cargo dependencies, AppStream metadata and Fedora Rust notices.
@@ -122,6 +122,12 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
 %{_datadir}/fish/vendor_completions.d/deadbeef-rs.fish
 
 %changelog
+* Fri Dec 18 2026 deadbeef-rs contributors - 1.0.0-4
+- anchor track right-click context menu at the pointer coordinates
+* Fri Dec 18 2026 deadbeef-rs contributors - 1.0.0-3
+- remove classic mode toggle button from modern headerbar and fix AlertDialog Adwaita styling
+* Fri Dec 18 2026 deadbeef-rs contributors - 1.0.0-2
+- fix player bar cover stretch/mode-switch jump, enlarge transport icons, guard library pagination and disable Track Properties in Library mode
 * Thu Dec 17 2026 deadbeef-rs contributors - 1.0.0-1
 - prepare Linux 1.0.0 with offline vendored build inputs and desktop integration
 * Thu Dec 17 2026 deadbeef-rs contributors - 0.1.1-1

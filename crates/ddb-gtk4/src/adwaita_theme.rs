@@ -249,7 +249,7 @@ pub(crate) fn decorate_window(window: &gtk::Window, title: &str) {
     if !window.has_css_class("ddb-adw-dialog") {
         window.add_css_class("ddb-adw-dialog");
     }
-    if window.titlebar().is_none() && !window.is_realized() {
+    if !window.has_css_class("message") && window.titlebar().is_none() && !window.is_realized() {
         let hb = gtk::HeaderBar::builder().show_title_buttons(true).build();
         hb.add_css_class("ddb-adw-headerbar");
         window.set_titlebar(Some(&hb));
@@ -645,8 +645,8 @@ scale slider {
     box-shadow: none;
 }
 .ddb-play-btn {
-    min-width: 38px;
-    min-height: 38px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0;
     border: none;
     border-radius: 9999px;
@@ -659,6 +659,7 @@ scale slider {
 }
 .ddb-play-btn image {
     color: #ffffff;
+    -gtk-icon-size: 22px;
 }
 .ddb-play-btn:hover {
     background-color: #4a93ea;
@@ -679,6 +680,15 @@ menubutton.ddb-icon-btn > button {
     outline-style: none;
     transition: background-color 140ms ease, color 140ms ease;
 }
+.ddb-player-bar .ddb-icon-btn,
+.ddb-player-bar menubutton.ddb-icon-btn > button {
+    min-width: 34px;
+    min-height: 34px;
+}
+.ddb-player-bar .ddb-icon-btn image,
+.ddb-player-bar menubutton.ddb-icon-btn > button image {
+    -gtk-icon-size: 19px;
+}
 .ddb-icon-btn.has-badge {
     padding: 0 7px;
 }
@@ -693,11 +703,11 @@ menubutton.ddb-icon-btn.active-mode > button {
     background-color: alpha(#3584e4, 0.20);
 }
 .ddb-art-frame {
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 0;
     border: none;
-    min-width: 44px;
-    min-height: 44px;
+    min-width: 80px;
+    min-height: 80px;
     background-image: none;
     background-color: alpha(currentColor, 0.08);
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
@@ -1146,6 +1156,42 @@ window.ddb-adw-dark .ddb-overlay-card {
     border-top: 1px solid alpha(currentColor, 0.08);
     border-radius: 0 0 12px 12px;
 }
+window.dialog.message.csd {
+    border-radius: 14px;
+}
+window.dialog.message .titlebar {
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+window.dialog.message box.dialog-vbox.vertical {
+    padding: 20px 18px 18px;
+    border-spacing: 12px;
+}
+window.dialog.message label.title {
+    font-size: 16px;
+    font-weight: 700;
+}
+window.dialog.message .dialog-action-box {
+    margin-top: 6px;
+}
+window.dialog.message .dialog-action-area {
+    border-spacing: 10px;
+}
+window.dialog.message.csd .dialog-action-area button,
+window.dialog.message.csd .dialog-action-area button:first-child,
+window.dialog.message.csd .dialog-action-area button:last-child {
+    border-radius: 9999px;
+    min-height: 34px;
+    padding: 6px 18px;
+    font-weight: 600;
+    border-style: solid;
+    border-width: 1px;
+}
 .ddb-theme-card {
     border-radius: 10px;
     padding: 6px;
@@ -1311,21 +1357,21 @@ button.flat {
     background-color: transparent;
     border-color: transparent;
 }
-button:hover,
-button.flat:hover,
-menubutton > button:hover,
-.ddb-pill-btn:hover {
+button:hover:not(:disabled),
+button.flat:hover:not(:disabled),
+menubutton > button:hover:not(:disabled),
+.ddb-pill-btn:hover:not(:disabled) {
     background-color: #404048;
 }
-button.flat:hover {
+button.flat:hover:not(:disabled) {
     background-color: rgba(255, 255, 255, 0.08);
 }
-button:active,
-menubutton > button:active,
-.ddb-pill-btn:active {
+button:active:not(:disabled),
+menubutton > button:active:not(:disabled),
+.ddb-pill-btn:active:not(:disabled) {
     background-color: #4a4a54;
 }
-button.flat:active {
+button.flat:active:not(:disabled) {
     background-color: rgba(255, 255, 255, 0.14);
 }
 button:focus-visible,
@@ -1659,20 +1705,20 @@ button.flat {
     background-color: transparent;
     border-color: transparent;
 }
-button:hover,
-menubutton > button:hover,
-.ddb-pill-btn:hover {
+button:hover:not(:disabled),
+menubutton > button:hover:not(:disabled),
+.ddb-pill-btn:hover:not(:disabled) {
     background-color: #dcdce2;
 }
-button.flat:hover {
+button.flat:hover:not(:disabled) {
     background-color: rgba(0, 0, 0, 0.06);
 }
-button:active,
-menubutton > button:active,
-.ddb-pill-btn:active {
+button:active:not(:disabled),
+menubutton > button:active:not(:disabled),
+.ddb-pill-btn:active:not(:disabled) {
     background-color: #d0d0d8;
 }
-button.flat:active {
+button.flat:active:not(:disabled) {
     background-color: rgba(0, 0, 0, 0.11);
 }
 button:focus-visible,

@@ -1655,7 +1655,7 @@ fn row_context(
     let cells_ref = cells.downgrade();
     let item = item.downgrade();
     let right = gtk::GestureClick::builder().button(3).build();
-    right.connect_pressed(move |gesture, n_press, _, _| {
+    right.connect_pressed(move |gesture, n_press, x, y| {
         if n_press != 1 {
             return;
         }
@@ -1990,7 +1990,7 @@ fn row_context(
             }
             actions.append_rows(&menu, &popup, &entry);
         }
-        row_context_popup::place(&popup, &menu, &cells, &list);
+        row_context_popup::place(&popup, &menu, &cells, &list, x, y);
         // A list-owned popover does not disappear automatically when its
         // original virtual row is recycled. Close it on that exact change.
         let popup_ref = popup.downgrade();
