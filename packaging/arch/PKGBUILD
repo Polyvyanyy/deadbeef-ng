@@ -12,6 +12,7 @@ source=("$pkgname-$pkgver.tar.gz" "$pkgname-$pkgver-vendor.tar.xz")
 noextract=("$pkgname-$pkgver-vendor.tar.xz")
 # Local snapshot recipe: replace both placeholders with updpkgsums.
 sha256sums=('SKIP' 'SKIP')
+options=(!lto)
 
 _retro_codecs="${DEADBEEF_NG_RETRO_CODECS:-0}"
 _remote_api="${DEADBEEF_NG_REMOTE_API:-0}"
