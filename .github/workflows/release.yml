@@ -1,4 +1,4 @@
-name: Release RPM
+name: Release Packages
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       skip_tests:
-        description: "Skip RPM %check test suite"
+        description: "Skip package check test suite"
         required: false
         type: boolean
         default: false
@@ -99,9 +99,89 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-arch:
+    name: Build Package (Arch Linux)
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/archlinux/archlinux:base-devel
+
+    steps:
+      - name: Install Arch Linux build dependencies
+        run: |
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed \
+            git pacman-contrib rust clang pkgconf python \
+            gtk4 libpipewire alsa-lib opus wavpack hicolor-icon-theme shared-mime-info \
+            appstream-glib desktop-file-utils dbus flac
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and validate tag
+        id: meta
+        run: |
+          version="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n1)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "${tag_version}" != "${version}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match pkgver ${version} in packaging/arch/PKGBUILD"
+              exit 1
+            fi
+          fi
+
+      - name: Prepare source and vendored Cargo archives
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          stage="$PWD/target/archbuild"
+          mkdir -p "$stage/vendor-stage"
+          git archive --format=tar.gz --prefix="deadbeef-ng-${version}/" \
+            -o "$stage/deadbeef-ng-${version}.tar.gz" HEAD
+          cargo fetch --locked
+          cargo vendor --offline --locked --versioned-dirs "$stage/vendor-stage/vendor" \
+            > "$stage/vendor-stage/vendor-config.toml"
+          tar -C "$stage/vendor-stage" -cJf "$stage/deadbeef-ng-${version}-vendor.tar.xz" vendor
+          cp packaging/arch/PKGBUILD "$stage/PKGBUILD"
+
+      - name: Build Arch package with makepkg
+        env:
+          SKIP_TESTS: ${{ inputs.skip_tests }}
+        run: |
+          stage="$PWD/target/archbuild"
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          chown -R builder:builder "$stage"
+          runuser -u builder -- env SKIP_TESTS="$SKIP_TESTS" STAGE="$stage" bash -euo pipefail -c '
+            cd "$STAGE"
+            updpkgsums
+            if [[ "$SKIP_TESTS" == "true" ]]; then
+              makepkg --noconfirm --nocheck
+            else
+              makepkg --noconfirm
+            fi
+          '
+
+      - name: Collect Arch package
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          stage="$PWD/target/archbuild"
+          mkdir -p dist
+          find "$stage" -maxdepth 1 -type f -name "deadbeef-ng-${version}-*.pkg.tar.*" \
+            ! -name "deadbeef-ng-debug-*" -exec cp -v {} dist/ \;
+          ls -lh dist/
+
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-linux-pkg
+          path: dist/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-rpm
+    needs: [build-rpm, build-arch]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
