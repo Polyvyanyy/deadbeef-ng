@@ -2,22 +2,29 @@
 
 <img src="assets/deadbeef-ng.svg" width="96" height="96" alt="DeaDBeeF-ng logo" />
 
-# DeaDBeeF-ng
+<h1>DeaDBeeF-ng</h1>
 
-**A fast, modular Linux audio player written in Rust with a modern GNOME Adwaita GTK4 interface.**
+<p><strong>A fast, modular Linux audio player written in Rust with a modern GNOME Adwaita GTK4 interface.</strong></p>
 
-![Rust 1.82+](assets/badges/rust.svg)
-![GTK4 / Adwaita](assets/badges/gtk4.svg)
-![PipeWire / ALSA](assets/badges/audio.svg)
-![MIT / Apache-2.0](assets/badges/license.svg)
+<p>
+  <img src="assets/badges/rust.svg" width="96" height="22" alt="Rust 1.82+" />
+  <img src="assets/badges/gtk4.svg" width="142" height="22" alt="UI: GTK4 / Adwaita" />
+  <img src="assets/badges/audio.svg" width="166" height="22" alt="Audio: PipeWire / ALSA" />
+  <img src="assets/badges/license.svg" width="180" height="22" alt="License: MIT / Apache-2.0" />
+</p>
 
-[Features](#features) · [Supported Formats](#supported-formats) · [Building](#building-from-source) · [CLI](#command-line-interface) · [Packaging](#packaging) · [License](#license)
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#supported-formats">Supported Formats</a> ·
+  <a href="#building-from-source">Building</a> ·
+  <a href="#command-line-interface">CLI</a> ·
+  <a href="#packaging">Packaging</a> ·
+  <a href="#license">License</a>
+</p>
 
-<br />
+<img src="assets/screenshot.png" alt="DeaDBeeF-ng playing Pink Floyd — The Final Cut (DSD 5.6 MHz)" />
 
-![DeaDBeeF-ng playing Pink Floyd — The Final Cut (DSD 5.6 MHz)](assets/screenshot.png)
-
-*Modern Adwaita interface playing Pink Floyd — The Final Cut (1-bit DSD, 5.6 MHz) with playlist sidebar and Now Playing inspector.*
+<p><em>Modern Adwaita interface playing Pink Floyd — The Final Cut (1-bit DSD, 5.6 MHz) with playlist sidebar and Now Playing inspector.</em></p>
 
 </div>
 
