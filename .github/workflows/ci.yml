@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: Build & Test (Fedora 44)
+    runs-on: ubuntu-latest
+    container:
+      image: registry.fedoraproject.org/fedora:44
+
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False --setopt=tsflags="" \
+            git cargo rust gcc clang-devel pkgconf-pkg-config \
+            gtk4-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
+            desktop-file-utils libappstream-glib python3
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: fedora44-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            fedora44-cargo-
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Validate MSRV and desktop metadata
+        run: |
+          python3 scripts/check-msrv.py --offline
+          desktop-file-validate assets/deadbeef-ng.desktop assets/deadbeef-ng-enqueue.desktop
+          appstream-util validate-relax --nonet assets/io.github.deadbeef_ng.metainfo.xml
+
+      - name: Run workspace tests
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY \
+            cargo test --workspace --offline --locked -- --skip live_pipewire

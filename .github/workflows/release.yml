@@ -1,0 +1,130 @@
+name: Release RPM
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Skip RPM %check test suite"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-rpm:
+    name: Build RPM (Fedora ${{ matrix.fedora }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ["43", "44"]
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
+
+    steps:
+      - name: Install Fedora RPM and build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False --setopt=tsflags="" \
+            git rpm-build redhat-rpm-config tar xz patch diffutils findutils \
+            cargo rust gcc clang-devel pkgconf-pkg-config \
+            gtk4-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
+            desktop-file-utils libappstream-glib python3
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and validate tag
+        id: meta
+        run: |
+          version="$(rpmspec -q --qf '%{version}\n' packaging/fedora/deadbeef-ng.spec | head -n1)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "${tag_version}" != "${version}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Version ${version} in packaging/fedora/deadbeef-ng.spec"
+              exit 1
+            fi
+          fi
+
+      - name: Prepare source and vendored Cargo archives
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          top="$PWD/target/rpmbuild"
+          mkdir -p "$top/SOURCES" "$top/vendor-stage"
+          git archive --format=tar.gz --prefix="deadbeef-ng-${version}/" \
+            -o "$top/SOURCES/deadbeef-ng-${version}.tar.gz" HEAD
+          cargo fetch --locked
+          cargo vendor --offline --locked --versioned-dirs "$top/vendor-stage/vendor" \
+            > "$top/vendor-stage/vendor-config.toml"
+          tar -C "$top/vendor-stage" -cJf "$top/SOURCES/deadbeef-ng-${version}-vendor.tar.xz" vendor
+
+      - name: Build RPM packages
+        run: |
+          top="$PWD/target/rpmbuild"
+          extra_flags=()
+          if [[ "${{ inputs.skip_tests }}" == "true" ]]; then
+            extra_flags+=(--nocheck)
+          fi
+          rpmbuild -ba "${extra_flags[@]}" --define "_topdir $top" packaging/fedora/deadbeef-ng.spec
+
+      - name: Collect release artifacts
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          top="$PWD/target/rpmbuild"
+          mkdir -p dist
+          find "$top/RPMS" -type f -name "deadbeef-ng-${version}-*.rpm" \
+            ! -name "*debuginfo*" ! -name "*debugsource*" -exec cp -v {} dist/ \;
+          if [[ "${{ matrix.fedora }}" == "44" ]]; then
+            cp -v "$top/SRPMS"/deadbeef-ng-"${version}"-*.src.rpm dist/
+            cp -v "$top/SOURCES/deadbeef-ng-${version}.tar.gz" dist/
+            cp -v "$top/SOURCES/deadbeef-ng-${version}-vendor.tar.xz" dist/
+          fi
+          ls -lh dist/
+
+      - name: Upload RPM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fedora-${{ matrix.fedora }}-rpm
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-rpm
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --title "DeaDBeeF-ng ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

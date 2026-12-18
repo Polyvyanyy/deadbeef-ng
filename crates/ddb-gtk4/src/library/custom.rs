@@ -1364,6 +1364,7 @@ mod tests {
             pending_preset: Cell::new(None),
             restoring_preset: Cell::new(false),
             offset: Cell::new(0),
+            has_more: Cell::new(false),
             generation: Cell::new(0),
             rendered_revision: Cell::new(None),
             runtime: Default::default(),
