@@ -95,13 +95,13 @@ fn stop_after_key(mode: StopAfter) -> &'static str {
     }
 }
 
-const REPEAT_OPTIONS: &[(&str, &str)] = &[
+pub(crate) const REPEAT_OPTIONS: &[(&str, &str)] = &[
     ("Off", "none"),
     ("Track", "track"),
     ("Album", "album"),
     ("Playlist", "playlist"),
 ];
-const SHUFFLE_OPTIONS: &[(&str, &str)] = &[
+pub(crate) const SHUFFLE_OPTIONS: &[(&str, &str)] = &[
     ("Off", "none"),
     ("Tracks", "tracks"),
     ("Albums", "albums"),
@@ -110,7 +110,7 @@ const SHUFFLE_OPTIONS: &[(&str, &str)] = &[
     ("All Playlists", "all-playlists"),
 ];
 
-fn mode_menu(action: &str, options: &[(&str, &str)]) -> gio::Menu {
+pub(crate) fn mode_menu(action: &str, options: &[(&str, &str)]) -> gio::Menu {
     let menu = gio::Menu::new();
     for &(label, value) in options {
         choose(&menu, label, action, value);
@@ -221,12 +221,22 @@ fn sleep_dialog(parent: &gtk::ApplicationWindow, player: Arc<dyn Control>) {
     });
 }
 
+#[allow(dead_code)]
 pub fn menu(
     window: &gtk::ApplicationWindow,
     control: &Arc<dyn Control>,
     files: Option<&dyn crate::files::FileControl>,
     recent: Option<&gio::Menu>,
 ) -> gtk::PopoverMenuBar {
+    menu_with_model(window, control, files, recent).0
+}
+
+pub(crate) fn menu_with_model(
+    window: &gtk::ApplicationWindow,
+    control: &Arc<dyn Control>,
+    files: Option<&dyn crate::files::FileControl>,
+    recent: Option<&gio::Menu>,
+) -> (gtk::PopoverMenuBar, gio::Menu) {
     let can_convert = files.is_some_and(|service| service.can_convert());
     let playlist_clipboard = files.is_some();
     let smart_playlists = files.is_some_and(|service| service.can_edit_smart_playlists());
@@ -366,14 +376,7 @@ pub fn menu(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let about = gtk::AboutDialog::builder()
-            .transient_for(&window)
-            .modal(true)
-            .program_name(DISPLAY_NAME)
-            .version(env!("CARGO_PKG_VERSION"))
-            .comments("A modular music player for Linux")
-            .build();
-        about.present();
+        show_about_dialog(&window);
     });
     if let Some(app) = window.application() {
         for (name, accel) in [
@@ -443,10 +446,10 @@ pub fn menu(
     );
     crate::playlist_edit::append_selection(&edit, playlist_clipboard);
     crate::playlist_edit::append_sort(&edit);
-    if let Some(service) = files {
-        let replaygain = gio::Menu::new();
+    let replaygain = files.map(|service| {
+        let rg = gio::Menu::new();
         for (name, label, _) in crate::release_ui::RG_ACTIONS {
-            replaygain.append(Some(label), Some(&format!("win.{name}")));
+            rg.append(Some(label), Some(&format!("win.{name}")));
         }
         if service.can_edit_legacy_replaygain() {
             let legacy = gio::Menu::new();
@@ -463,9 +466,9 @@ pub fn menu(
                     ),
                 ],
             );
-            replaygain.append_submenu(Some("Legacy commands"), &legacy);
+            rg.append_submenu(Some("Legacy commands"), &legacy);
         }
-        edit.append_submenu(Some("ReplayGain"), &replaygain);
+        edit.append_submenu(Some("ReplayGain"), &rg);
         section(
             &edit,
             &[
@@ -473,16 +476,18 @@ pub fn menu(
                 ("Rename / Move Files…", "win.rename-move"),
             ],
         );
-    }
+        rg
+    });
     let track_actions = gio::Menu::new();
     track_actions.append(Some("Track Properties…"), Some("win.track-properties"));
     track_actions.append(Some("Track Spectrogram…"), Some("win.track-spectrogram"));
-    if can_convert {
+    let convert_menu = can_convert.then(|| {
         let convert = gio::Menu::new();
         convert.append(Some("Choose format…"), Some("win.convert-selection"));
         convert.append(Some("WAV (classic)…"), Some("win.convert-wav-classic"));
         track_actions.append_submenu(Some("Convert"), &convert);
-    }
+        convert
+    });
     if blind_comparison {
         track_actions.append(Some("Blind Comparison…"), Some("win.blind-comparison"));
     }
@@ -496,6 +501,8 @@ pub fn menu(
     section(
         &view,
         &[
+            ("GNOME Adwaita UI", "win.toggle-modern-ui"),
+            ("Dark Appearance", "win.toggle-adwaita-theme"),
             ("Status Bar", "win.toggle-status-bar"),
             ("Group playlist", "win.group-playlist"),
             ("Design Mode", "win.design-mode"),
@@ -610,7 +617,195 @@ pub fn menu(
     }
     let bar = gtk::PopoverMenuBar::from_model(Some(&menus));
     bar.add_css_class("ddb-menu");
-    bar
+
+    // Clean, concise GNOME HIG Primary Menu for Adwaita mode
+    let modern_primary = gio::Menu::new();
+    section(
+        &modern_primary,
+        &[
+            ("Open File(s)…", "win.open-media"),
+            ("Add Folder…", "win.add-folder"),
+            ("Save Playlist", "win.save-playlist"),
+            ("Save Playlist As…", "win.save-playlist-as"),
+        ],
+    );
+    if let Some(recent) = recent {
+        modern_primary.append_submenu(Some("Recent Playlists"), recent);
+    }
+    let pl_sub = gio::Menu::new();
+    section(
+        &pl_sub,
+        &[
+            ("Find…", "win.find-playlist-legacy"),
+            ("Undo", "win.undo-playlist"),
+            ("Redo", "win.redo-playlist"),
+        ],
+    );
+    section(&pl_sub, &[("Group Playlist", "win.group-playlist")]);
+    if files.is_some() {
+        section(&pl_sub, &[("Apply Grouping Template…", "win.playlist-named-grouping")]);
+    }
+    crate::playlist_edit::append_sort(&pl_sub);
+    section(&pl_sub, &[("Clear Playlist…", "win.clear-playlist")]);
+    if window.lookup_action("relocate-playlist").is_some() {
+        section(&pl_sub, &[("Relocate…", "win.relocate-playlist")]);
+    }
+    if smart_playlists {
+        section(&pl_sub, &[("Rescan Media Library", "win.rescan-smart-library")]);
+    }
+    let pb_sub = gio::Menu::new();
+    pb_sub.append_submenu(Some("Stop After"), &stop_after);
+    pb_sub.append_submenu(Some("A–B Repeat"), &repeat_ab);
+    pb_sub.append_submenu(Some("Bookmarks"), &bookmarks);
+    section(
+        &pb_sub,
+        &[
+            ("Sleep Timer…", "win.sleep-timer"),
+            ("Jump to Current Track", "win.jump-to-current-track"),
+            ("Playback Follows Cursor", "win.playback-follows-cursor"),
+        ],
+    );
+    let tools_sub = gio::Menu::new();
+    section(
+        &tools_sub,
+        &[
+            ("Track Properties…", "win.track-properties"),
+            ("Track Spectrogram…", "win.track-spectrogram"),
+        ],
+    );
+    if files.is_some() {
+        section(&tools_sub, &[("DSP Rack Presets…", "win.named-dsp-racks")]);
+    }
+    if let Some(ref rg) = replaygain {
+        tools_sub.append_submenu(Some("ReplayGain"), rg);
+    }
+    if let Some(ref conv) = convert_menu {
+        tools_sub.append_submenu(Some("Convert"), conv);
+    }
+    if blind_comparison {
+        section(&tools_sub, &[("Blind Comparison…", "win.blind-comparison")]);
+    }
+    section(&tools_sub, &[("Log…", "win.view-log")]);
+
+    let sub_section = gio::Menu::new();
+    sub_section.append_submenu(Some("Playlist"), &pl_sub);
+    sub_section.append_submenu(Some("Playback"), &pb_sub);
+    sub_section.append_submenu(Some("Tools"), &tools_sub);
+    modern_primary.append_section(None, &sub_section);
+
+    section(
+        &modern_primary,
+        &[
+            ("Preferences", "win.preferences"),
+            ("Switch to Classic UI", "win.switch-to-classic-ui"),
+            (&format!("About {DISPLAY_NAME}"), "win.about-player"),
+            ("Quit", "win.quit-player"),
+        ],
+    );
+    (bar, modern_primary)
+}
+
+fn show_about_dialog(parent: &gtk::ApplicationWindow) {
+    let sheet = crate::overlay_dialog::Sheet::new(
+        parent,
+        &format!("About {DISPLAY_NAME}"),
+        356,
+        396,
+        false,
+    );
+    sheet.set_header_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    root.set_margin_top(6);
+    root.set_margin_bottom(16);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
+    root.set_halign(gtk::Align::Fill);
+
+    let icon_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    icon_wrap.add_css_class("ddb-about-icon");
+    icon_wrap.set_halign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name("audio-x-generic-symbolic");
+    icon.set_pixel_size(34);
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_vexpand(true);
+    icon_wrap.append(&icon);
+
+    let title = gtk::Label::new(Some(DISPLAY_NAME));
+    title.add_css_class("ddb-title-1");
+    title.set_halign(gtk::Align::Center);
+
+    let subtitle = gtk::Label::new(Some("A modular music player for Linux"));
+    subtitle.add_css_class("dim-label");
+    subtitle.set_halign(gtk::Align::Center);
+
+    let version = gtk::Label::new(Some(env!("CARGO_PKG_VERSION")));
+    version.add_css_class("ddb-about-version");
+    version.set_halign(gtk::Align::Center);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    card.add_css_class("ddb-pref-card");
+    card.set_margin_top(6);
+    for (key, value) in [
+        ("Interface", "GTK4 / Libadwaita 1.7"),
+        ("Audio Engine", "Rust modular PCM & DSD"),
+        ("License", "GPL-2.0 / LGPL-2.1"),
+    ] {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let k = gtk::Label::builder().label(key).xalign(0.0).hexpand(true).build();
+        k.add_css_class("dim-label");
+        let v = gtk::Label::builder().label(value).xalign(1.0).build();
+        row.append(&k);
+        row.append(&v);
+        card.append(&row);
+    }
+
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    footer.set_halign(gtk::Align::End);
+    footer.set_margin_top(4);
+    if parent.lookup_action("shortcuts").is_some() {
+        let shortcuts_btn = gtk::Button::with_label("Keyboard Shortcuts");
+        shortcuts_btn.add_css_class("ddb-pill-btn");
+        let weak_parent = parent.downgrade();
+        let weak_dlg = sheet.downgrade();
+        shortcuts_btn.connect_clicked(move |_| {
+            if let Some(d) = weak_dlg.upgrade() {
+                d.close();
+            }
+            if let Some(p) = weak_parent.upgrade() {
+                let _ = gtk::prelude::WidgetExt::activate_action(&p, "win.shortcuts", None);
+            }
+        });
+        footer.append(&shortcuts_btn);
+    }
+    let close_btn = gtk::Button::with_label("Close");
+    close_btn.add_css_class("ddb-pill-primary");
+    let weak_dlg = sheet.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(d) = weak_dlg.upgrade() {
+            d.close();
+        }
+    });
+    footer.append(&close_btn);
+
+    let weak_dlg = sheet.downgrade();
+    sheet.on_escape(move || {
+        if let Some(d) = weak_dlg.upgrade() {
+            d.close();
+        }
+    });
+
+    root.append(&icon_wrap);
+    root.append(&title);
+    root.append(&subtitle);
+    root.append(&version);
+    root.append(&card);
+    root.append(&footer);
+
+    sheet.set_child(Some(&root));
+    sheet.present();
+    sheet.focus_widget(&close_btn);
 }
 
 fn icon_button(icon: &str, label: &str) -> gtk::Button {
@@ -1021,6 +1216,60 @@ pub fn playback_status(head: &Playhead) -> String {
         }
     }
     text
+}
+
+pub(crate) fn format_quality_badge(head: &Playhead) -> Option<String> {
+    if head.entry.is_none() || head.status == PlaybackStatus::Stopped {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let format = head
+        .source_format
+        .filter(|format| format.validate().is_ok());
+    if let Some(codec) = head.source_codec {
+        parts.push(codec.label().to_owned());
+    }
+    if let Some(format) = format {
+        match format.encoding {
+            Encoding::S32 { valid_bits } => {
+                if parts.is_empty() {
+                    parts.push("PCM".into());
+                }
+                parts.push(format!("{valid_bits}-bit"));
+            }
+            Encoding::F32 => {
+                if let Some(kbps) = head.source_file_kbps.filter(|&k| k > 0) {
+                    parts.push(format!("{kbps} kbps"));
+                } else {
+                    if parts.is_empty() {
+                        parts.push("PCM".into());
+                    }
+                    parts.push("Float".into());
+                }
+            }
+            Encoding::DsdMsb => {
+                if parts.is_empty() {
+                    parts.push("DSD".into());
+                }
+            }
+        }
+    } else if let Some(kbps) = head.source_file_kbps.filter(|&k| k > 0) {
+        parts.push(format!("{kbps} kbps"));
+    }
+    let rate = format
+        .map(|f| f.rate)
+        .filter(|&r| r > 0)
+        .unwrap_or(head.rate_hz);
+    if rate >= 1_000_000 {
+        parts.push(format!("{:.1} MHz", f64::from(rate) / 1_000_000.0));
+    } else if rate > 0 {
+        if rate % 1000 == 0 {
+            parts.push(format!("{} kHz", rate / 1000));
+        } else {
+            parts.push(format!("{:.1} kHz", f64::from(rate) / 1000.0));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub fn clock_text(seconds: u64) -> String {

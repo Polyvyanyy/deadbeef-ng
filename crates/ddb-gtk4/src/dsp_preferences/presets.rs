@@ -261,20 +261,23 @@ impl Manager {
     }
 }
 
-pub(super) fn manager(owner: &gtk::Window, dsp: &Rc<DspPage>) -> gtk::Window {
+pub(super) fn manager(owner: &gtk::Window, dsp: &Rc<DspPage>) -> crate::overlay_dialog::Sheet {
     build(owner, dsp).0
 }
 
-fn build(owner: &gtk::Window, dsp: &Rc<DspPage>) -> (gtk::Window, Rc<Manager>) {
+fn build(
+    owner: &gtk::Window,
+    dsp: &Rc<DspPage>,
+) -> (crate::overlay_dialog::Sheet, Rc<Manager>) {
     let (width, height) = preference_size(owner);
-    let window = gtk::Window::builder()
-        .title("DSP Rack Presets")
-        .transient_for(owner)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(width.min(620))
-        .default_height(height.min(430))
-        .build();
+    let sheet = crate::overlay_dialog::Sheet::new(
+        owner,
+        "DSP Rack Presets",
+        width.min(620),
+        height.min(430),
+        false,
+    );
+    let host_win = sheet.host_window().unwrap_or_else(|| owner.clone());
     let body = page();
     body.append(&heading("Named DSP presets"));
     body.append(&note("Presets contain the saved rack order, global Graphic EQ, FIR impulse reference and BS2B. Per-track EQ, device PEQ, dither and output settings are not stored in a preset."));
@@ -309,6 +312,7 @@ fn build(owner: &gtk::Window, dsp: &Rc<DspPage>) -> (gtk::Window, Rc<Manager>) {
     status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     body.append(&status);
     let close = gtk::Button::with_label("Close");
+    close.add_css_class("ddb-pill-btn");
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     footer.set_halign(gtk::Align::End);
     footer.set_margin_bottom(12);
@@ -319,11 +323,11 @@ fn build(owner: &gtk::Window, dsp: &Rc<DspPage>) -> (gtk::Window, Rc<Manager>) {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
     root.append(&scroll);
     root.append(&footer);
-    window.set_child(Some(&root));
+    sheet.set_child(Some(&root));
 
     let manager = Rc::new(Manager {
         page: Rc::downgrade(dsp),
-        window: window.downgrade(),
+        window: host_win.downgrade(),
         entries: RefCell::default(),
         loaded: Cell::new(false),
         busy: Cell::new(false),
@@ -366,22 +370,28 @@ fn build(owner: &gtk::Window, dsp: &Rc<DspPage>) -> (gtk::Window, Rc<Manager>) {
             manager.request(FileRequest::DspPresetsList);
         }
     });
-    let weak = window.downgrade();
+    let weak = sheet.downgrade();
     close.connect_clicked(move |_| {
-        if let Some(window) = weak.upgrade() {
-            window.close();
+        if let Some(sheet) = weak.upgrade() {
+            sheet.close();
         }
     });
     let active = manager.clone();
-    window.connect_close_request(move |_| {
+    sheet.connect_close_request(move || {
         if active.busy.get() {
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
         }
     });
+    let weak = sheet.downgrade();
+    sheet.on_escape(move || {
+        if let Some(sheet) = weak.upgrade() {
+            sheet.close();
+        }
+    });
     manager.request(FileRequest::DspPresetsList);
-    (window, manager)
+    (sheet, manager)
 }
 
 #[cfg(test)]

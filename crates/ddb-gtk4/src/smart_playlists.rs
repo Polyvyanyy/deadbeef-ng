@@ -193,18 +193,18 @@ fn present(
     body.append(&scroll);
     body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     body.append(&footer);
-    let dialog = gtk::Window::builder()
-        .title(if draft.is_some() {
+    let dialog = crate::overlay_dialog::Sheet::new(
+        parent,
+        if draft.is_some() {
             "Edit Smart Playlist"
         } else {
             "New Smart Playlist"
-        })
-        .transient_for(parent)
-        .modal(true)
-        .default_width(600)
-        .default_height(433)
-        .child(&body)
-        .build();
+        },
+        600,
+        433,
+        false,
+    );
+    dialog.set_child(Some(&body));
 
     let ticket = Rc::new(Cell::new(None));
     let generation = Rc::new(Cell::new(0_u64));
@@ -236,23 +236,15 @@ fn present(
             syntax.set_label("");
         }
     });
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = dialog.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            if let Some(dialog) = weak.upgrade() {
-                dialog.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    dialog.on_escape(move || {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.close();
         }
     });
-    dialog.add_controller(keys);
     {
         let applying = applying.clone();
-        dialog.connect_close_request(move |_| {
+        dialog.connect_close_request(move || {
             if applying.get() {
                 glib::Propagation::Stop
             } else {

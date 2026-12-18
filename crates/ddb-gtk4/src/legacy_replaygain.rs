@@ -5,7 +5,7 @@ use crate::files::{
     LegacyReplayGainScope, TrackGainBatchMode, TrackGainBatchOutcome, MAX_LEGACY_REPLAYGAIN_ROWS,
 };
 use ddb_core::{Control, PlaybackStatus};
-use gtk::{gdk, glib, prelude::*};
+use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -103,7 +103,7 @@ impl Review {
         player: Arc<dyn Control>,
         service: Arc<dyn FileControl>,
         scope: LegacyReplayGainScope,
-    ) -> (gtk::Window, Rc<Self>) {
+    ) -> (crate::overlay_dialog::Sheet, Rc<Self>) {
         let remove = is_remove(&scope);
         let description = match &scope {
             LegacyReplayGainScope::UnscannedPlaylist { .. } => format!(
@@ -151,18 +151,18 @@ impl Review {
         let close = gtk::Button::with_label("Close");
         close.set_halign(gtk::Align::End);
         body.append(&close);
-        let window = gtk::Window::builder()
-            .title(if remove {
+        let window = crate::overlay_dialog::Sheet::new(
+            parent,
+            if remove {
                 "Remove ReplayGain Information"
             } else {
                 "Scan Per-file Track Gain If Not Scanned"
-            })
-            .transient_for(parent)
-            .destroy_with_parent(true)
-            .default_width(685)
-            .default_height(450)
-            .child(&body)
-            .build();
+            },
+            685,
+            450,
+            false,
+        );
+        window.set_child(Some(&body));
         let review = Rc::new(Self {
             scope,
             player,
@@ -180,25 +180,19 @@ impl Review {
         review.sync_buttons();
 
         let owner = review.clone();
-        window.connect_close_request(move |_| owner.close_requested());
+        window.connect_close_request(move || owner.close_requested());
         let weak = window.downgrade();
         close.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
                 window.close();
             }
         });
-        let keys = gtk::EventControllerKey::new();
         let weak = window.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key != gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
+        window.on_escape(move || {
             if let Some(window) = weak.upgrade() {
                 window.close();
             }
-            glib::Propagation::Stop
         });
-        window.add_controller(keys);
 
         let weak = Rc::downgrade(&review);
         review.preview.connect_clicked(move |_| {

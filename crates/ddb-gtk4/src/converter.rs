@@ -179,7 +179,7 @@ fn valid_inventory(entries: &[ConversionPreset]) -> bool {
 }
 
 struct Form {
-    window: glib::WeakRef<gtk::Window>,
+    window: crate::overlay_dialog::WeakSheet,
     service: Arc<dyn FileControl>,
     rows: Vec<ConversionRow>,
     folder: RefCell<Option<PathBuf>>,
@@ -483,7 +483,7 @@ impl Form {
         {
             return;
         }
-        let Some(window) = self.window.upgrade() else {
+        let Some(window) = self.window.upgrade().and_then(|s| s.host_window()) else {
             return;
         };
         self.invalidate();
@@ -652,7 +652,7 @@ fn preset_dialog(form: &Rc<Form>, command: PresetCommand) {
     {
         return;
     }
-    let Some(parent) = form.window.upgrade() else {
+    let Some(parent) = form.window.upgrade().and_then(|s| s.host_window()) else {
         return;
     };
     let expected = form.named.selected();
@@ -679,14 +679,8 @@ fn preset_dialog(form: &Rc<Form>, command: PresetCommand) {
     body.set_margin_bottom(12);
     body.set_margin_start(12);
     body.set_margin_end(12);
-    let window = gtk::Window::builder()
-        .title(title)
-        .transient_for(&parent)
-        .destroy_with_parent(true)
-        .modal(true)
-        .default_width(460)
-        .child(&body)
-        .build();
+    let window = crate::overlay_dialog::Sheet::new(&parent, title, 460, -1, false);
+    window.set_child(Some(&body));
 
     let name = gtk::Entry::builder()
         .max_length(129)
@@ -794,19 +788,12 @@ fn preset_dialog(form: &Rc<Form>, command: PresetCommand) {
         }
     });
 
-    let keys = gtk::EventControllerKey::new();
     let weak = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    window.on_escape(move || {
+        if let Some(window) = weak.upgrade() {
+            window.close();
         }
     });
-    window.add_controller(keys);
     let weak_form = Rc::downgrade(form);
     let weak = window.downgrade();
     apply.connect_clicked(move |_| {
@@ -865,7 +852,7 @@ fn dialog(
     service: Arc<dyn FileControl>,
     rows: Vec<ConversionRow>,
     summary: &str,
-) -> (gtk::Window, Rc<Form>) {
+) -> (crate::overlay_dialog::Sheet, Rc<Form>) {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_top(16);
     body.set_margin_bottom(12);
@@ -1003,15 +990,8 @@ fn dialog(
     );
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     content.append(&buttons);
-    let window = gtk::Window::builder()
-        .title("Convert to WAV")
-        .transient_for(owner)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(650)
-        .default_height(470)
-        .child(&content)
-        .build();
+    let window = crate::overlay_dialog::Sheet::new(owner, "Convert to WAV", 650, 470, false);
+    window.set_child(Some(&content));
     let form = Rc::new(Form {
         window: window.downgrade(),
         service,
@@ -1111,7 +1091,7 @@ fn dialog(
     });
 
     let active = form.clone();
-    window.connect_close_request(move |_| {
+    window.connect_close_request(move || {
         if active.request_cancel() {
             glib::Propagation::Stop
         } else {
@@ -1125,18 +1105,12 @@ fn dialog(
             window.close();
         }
     });
-    let keys = gtk::EventControllerKey::new();
     let weak = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            return glib::Propagation::Stop;
+    window.on_escape(move || {
+        if let Some(window) = weak.upgrade() {
+            window.close();
         }
-        glib::Propagation::Proceed
     });
-    window.add_controller(keys);
     form.invalidate();
     (window, form)
 }
@@ -1145,7 +1119,7 @@ fn open_dialog(
     owner: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
     entries: Vec<Entry>,
-) -> gtk::Window {
+) -> crate::overlay_dialog::Sheet {
     let summary = match entries.as_slice() {
         [entry] => {
             let title = entry
@@ -1240,7 +1214,7 @@ pub(crate) fn install(
         }
     });
     let window = owner.downgrade();
-    let active = RefCell::new(None::<glib::WeakRef<gtk::Window>>);
+    let active = RefCell::new(None::<crate::overlay_dialog::WeakSheet>);
     let notice = notice.downgrade();
     let open = Rc::new(move |result: Result<Vec<Entry>, String>| {
         let entries = match result {
@@ -1258,8 +1232,8 @@ pub(crate) fn install(
         if let Some(previous) = active
             .borrow()
             .as_ref()
-            .and_then(glib::WeakRef::upgrade)
-            .filter(gtk::prelude::WidgetExt::is_visible)
+            .and_then(|s| s.upgrade())
+            .filter(|s| s.is_visible())
         {
             previous.present();
             return;

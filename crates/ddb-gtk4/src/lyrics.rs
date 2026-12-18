@@ -196,12 +196,14 @@ pub(crate) fn panel(
         .label("Load LRC…")
         .halign(gtk::Align::Start)
         .build();
+    load.add_css_class("ddb-pill-btn");
     let status = selected_label("Start playing a track, or load an LRC file.");
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .build();
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .has_frame(true)
         .child(&list)
         .build();
     root.append(&load);

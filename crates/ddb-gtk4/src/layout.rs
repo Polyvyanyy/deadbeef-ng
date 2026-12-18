@@ -664,7 +664,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(5), Some(17), Some(6), Some(17), Some(10)]
         );
-        assert!(settings.columns.iter().all(|column| !column.expand));
+        assert_eq!(
+            settings
+                .columns
+                .iter()
+                .map(|column| column.expand)
+                .collect::<Vec<_>>(),
+            [false, false, false, true, false]
+        );
         let normal = crate::playlist::PlaylistSettings::default();
         assert!(normal.grouped && normal.columns[3].expand);
         assert!(normal

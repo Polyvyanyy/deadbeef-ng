@@ -824,6 +824,7 @@ mod gtk_settings {
     };
     use ddb_gtk4::files::{
         DspPresetInfo, DspRackSetting, DspRackStage, PcmPrecisionOverride, PcmPrecisionSetting,
+        UiChromeSettings, UiColorScheme,
     };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
     use ddb_gtk4::window_title::{TitleFormats, WindowTitleMode};
@@ -2293,6 +2294,62 @@ mod gtk_settings {
         pub fn save_status_bar_visible(&self, visible: bool) -> io::Result<()> {
             let mut prefs = Preferences::load(&self.path)?;
             prefs.set(Some("classic_chrome"), "status_bar_visible", visible.into());
+            prefs.save(&self.path)
+        }
+
+        pub fn ui_chrome_settings(&self) -> io::Result<UiChromeSettings> {
+            let prefs = Preferences::load(&self.path)?;
+            let Some(values) = prefs.components.get("modern_ui") else {
+                return Ok(UiChromeSettings::default());
+            };
+            let defaults = UiChromeSettings::default();
+            let modern_ui = values
+                .get("modern_ui")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(defaults.modern_ui);
+            let color_scheme = match values
+                .get("color_scheme")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("light") => UiColorScheme::Light,
+                Some("dark") => UiColorScheme::Dark,
+                _ => UiColorScheme::Auto,
+            };
+            let sidebar_visible = values
+                .get("sidebar_visible")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(defaults.sidebar_visible);
+            let inspector_visible = values
+                .get("inspector_visible")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(defaults.inspector_visible);
+            Ok(UiChromeSettings {
+                modern_ui,
+                color_scheme,
+                sidebar_visible,
+                inspector_visible,
+            })
+        }
+
+        pub fn save_ui_chrome_settings(&self, value: UiChromeSettings) -> io::Result<()> {
+            let mut prefs = Preferences::load(&self.path)?;
+            let scheme = match value.color_scheme {
+                UiColorScheme::Auto => "auto",
+                UiColorScheme::Light => "light",
+                UiColorScheme::Dark => "dark",
+            };
+            prefs.set(Some("modern_ui"), "modern_ui", value.modern_ui.into());
+            prefs.set(Some("modern_ui"), "color_scheme", scheme.into());
+            prefs.set(
+                Some("modern_ui"),
+                "sidebar_visible",
+                value.sidebar_visible.into(),
+            );
+            prefs.set(
+                Some("modern_ui"),
+                "inspector_visible",
+                value.inspector_visible.into(),
+            );
             prefs.save(&self.path)
         }
 
@@ -3866,6 +3923,31 @@ mod gtk_settings {
             let restarted = Settings::new(path.clone(), Output::Null);
             assert!(!restarted.status_bar_visible()?);
             assert_eq!(restarted.load_custom_playlist_sort()?, sort);
+            assert_eq!(
+                Preferences::load(&path)?.components["unrelated"]["keep"],
+                "sentinel"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn ui_chrome_settings_persist_defaults_and_preserve_unrelated_keys() -> io::Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("preferences.json");
+            let mut prefs = Preferences::default();
+            prefs.set(Some("unrelated"), "keep", "sentinel".into());
+            prefs.save(&path)?;
+            let service = Settings::new(path.clone(), Output::Null);
+            assert_eq!(service.ui_chrome_settings()?, UiChromeSettings::default());
+            let saved = UiChromeSettings {
+                modern_ui: false,
+                color_scheme: UiColorScheme::Dark,
+                sidebar_visible: false,
+                inspector_visible: true,
+            };
+            service.save_ui_chrome_settings(saved)?;
+            let reloaded = Settings::new(path.clone(), Output::Null);
+            assert_eq!(reloaded.ui_chrome_settings()?, saved);
             assert_eq!(
                 Preferences::load(&path)?.components["unrelated"]["keep"],
                 "sentinel"

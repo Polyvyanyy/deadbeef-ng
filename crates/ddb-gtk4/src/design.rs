@@ -359,7 +359,11 @@ impl View {
         for target in self.search_targets.borrow().iter() {
             (target.flush_viewport)();
         }
-        let layout = self.editor.borrow().layout().clone();
+        let layout = if crate::adwaita_theme::is_modern() {
+            Layout::preset(Preset::Classic)
+        } else {
+            self.editor.borrow().layout().clone()
+        };
         let mut ids = Vec::new();
         let names = gtk::StringList::new(&[]);
         add_choices(&names, &mut ids, &layout.root, 0);
@@ -1031,7 +1035,7 @@ fn layout_setup(view: &Rc<View>, reset: bool) {
         if !reset {
             area.append(&picker);
             let details = crate::preferences::note(choices[0].1);
-            gtk::prelude::GtkWindowExt::set_focus(&dialog.window(), Some(&picker));
+            dialog.focus_widget(&picker);
             let update = details.clone();
             picker.connect_selected_notify(move |picker| {
                 if let Some((_, description, _)) = choices.get(picker.selected() as usize) {
@@ -1090,7 +1094,7 @@ pub(crate) fn surface(
             .unwrap_or(false);
         action.set_state(&active.to_variant());
         if let Some(row) = editor_row_ref.upgrade() {
-            row.set_visible(active);
+            row.set_visible(active && !crate::adwaita_theme::is_modern());
         }
     });
     window.add_action(&design);
@@ -1244,6 +1248,23 @@ pub(crate) fn surface(
         actions.open(target);
     });
     window.add_action(&trash);
+    let sync_row = editor_row.downgrade();
+    let sync_view = Rc::downgrade(&view);
+    let sync_win = window.downgrade();
+    chrome::action(window, "sync-modern-surface", move || {
+        if let Some(row) = sync_row.upgrade() {
+            let design_on = sync_win
+                .upgrade()
+                .and_then(|w| w.lookup_action("design-mode"))
+                .and_then(|a| a.state())
+                .and_then(|s| s.get::<bool>())
+                .unwrap_or(false);
+            row.set_visible(design_on && !crate::adwaita_theme::is_modern());
+        }
+        if let Some(view) = sync_view.upgrade() {
+            view.rebuild();
+        }
+    });
     let weak = Rc::downgrade(&view);
     chrome::action(window, "jump-to-current-track", move || {
         if let Some(view) = weak.upgrade() {

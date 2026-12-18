@@ -294,18 +294,18 @@ fn binding_dialog(
     footer.append(&cancel);
     footer.append(&use_binding);
     body.append(&footer);
-    let window = gtk::Window::builder()
-        .title(if existing.is_some() {
+    let window = crate::overlay_dialog::Sheet::new(
+        owner,
+        if existing.is_some() {
             "Edit Local Shortcut"
         } else {
             "Add Local Shortcut"
-        })
-        .transient_for(owner)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(510)
-        .child(&body)
-        .build();
+        },
+        510,
+        -1,
+        false,
+    );
+    window.set_child(Some(&body));
 
     let input = field.clone();
     let state = recording.clone();
@@ -315,6 +315,7 @@ fn binding_dialog(
         state.set(true);
         use_button.set_sensitive(false);
         message.set_label("Press the keys now. Escape cancels recording.");
+        input.set_widget_name("ddb-hotkey-capture");
         input.grab_focus();
     });
     let keys = gtk::EventControllerKey::new();
@@ -330,6 +331,9 @@ fn binding_dialog(
         }
         if key == gdk::Key::Escape {
             state.set(false);
+            if let Some(input) = input.upgrade() {
+                input.set_widget_name("");
+            }
             use_button.set_sensitive(captured.get().is_some());
             message.set_label("Recording cancelled.");
             return glib::Propagation::Stop;
@@ -353,6 +357,7 @@ fn binding_dialog(
                 captured.set(Some(key));
                 state.set(false);
                 if let Some(input) = input.upgrade() {
+                    input.set_widget_name("");
                     input.set_text(&key.to_string());
                 }
                 use_button.set_sensitive(true);
@@ -392,19 +397,12 @@ fn binding_dialog(
             window.close();
         }
     });
-    let escape = gtk::EventControllerKey::new();
     let weak = window.downgrade();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    window.on_escape(move || {
+        if let Some(window) = weak.upgrade() {
+            window.close();
         }
     });
-    window.add_controller(escape);
     window.present();
 }
 

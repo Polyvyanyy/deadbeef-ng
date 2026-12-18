@@ -1248,7 +1248,7 @@ struct Panel {
     inventory: RefCell<Vec<LibraryCustomPreset>>,
     stock_catalog: RefCell<Option<LibraryStockCatalog>>,
     preset_controls: Option<PresetControls>,
-    preset_editor: glib::WeakRef<gtk::Window>,
+    preset_editor: RefCell<crate::overlay_dialog::WeakSheet>,
     saving_preset: Cell<bool>,
     pending_preset: Cell<Option<LibraryViewPreset>>,
     restoring_preset: Cell<bool>,
@@ -2056,9 +2056,10 @@ pub fn panel(
     service: Arc<dyn FileControl>,
     albums: bool,
 ) -> gtk::Box {
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
     panel.set_vexpand(true);
-    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    tools.set_valign(gtk::Align::Center);
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search library"));
     search.set_width_chars(12);
@@ -2072,7 +2073,9 @@ pub fn panel(
         picker
     });
     let add = gtk::Button::with_label("Add folder…");
+    add.add_css_class("ddb-pill-btn");
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh.add_css_class("ddb-pill-btn");
     refresh.set_tooltip_text(Some("Refresh"));
     refresh.update_property(&[gtk::accessible::Property::Label("Refresh")]);
     let prev = gtk::Button::from_icon_name("go-previous-symbolic");
@@ -2082,8 +2085,16 @@ pub fn panel(
     next.set_tooltip_text(Some("Next page"));
     next.update_property(&[gtk::accessible::Property::Label("Next page")]);
     for button in [&add, &refresh, &prev, &next] {
-        tools.append(button);
+        button.set_valign(gtk::Align::Center);
     }
+    tools.append(&add);
+    tools.append(&refresh);
+    let pager = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    pager.add_css_class("linked");
+    pager.set_valign(gtk::Align::Center);
+    pager.append(&prev);
+    pager.append(&next);
+    tools.append(&pager);
     let edit_presets = (!albums).then(|| {
         let edit = gtk::Button::from_icon_name("document-edit-symbolic");
         edit.set_sensitive(false);
@@ -2134,7 +2145,7 @@ pub fn panel(
                 previous: prev.downgrade(),
                 next: next.downgrade(),
             }),
-        preset_editor: glib::WeakRef::new(),
+        preset_editor: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
         saving_preset: Cell::new(false),
         pending_preset: Cell::new(None),
         restoring_preset: Cell::new(false),
@@ -2158,17 +2169,50 @@ pub fn panel(
         search: search.downgrade(),
     });
     if albums {
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        tools.append(&spacer);
+
+        let cover_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        cover_box.set_valign(gtk::Align::Center);
+        let cover_icon = gtk::Image::from_icon_name("image-x-generic-symbolic");
+        cover_icon.add_css_class("dim-label");
+        cover_icon.set_valign(gtk::Align::Center);
+        let cover_lbl = gtk::Label::builder()
+            .label("Cover size")
+            .valign(gtk::Align::Center)
+            .build();
+        cover_lbl.add_css_class("dim-label");
         let size = gtk::Scale::with_range(gtk::Orientation::Horizontal, 64.0, 256.0, 8.0);
         size.set_value(128.0);
-        size.set_width_request(135);
-        size.set_tooltip_text(Some("Cover size"));
+        size.set_width_request(118);
+        size.set_valign(gtk::Align::Center);
+        size.set_tooltip_text(Some("Album cover thumbnail size (64–256 px)"));
         size.update_property(&[gtk::accessible::Property::Label("Cover size")]);
-        tools.append(&size);
+        let size_readout = gtk::Label::builder()
+            .label("128 px")
+            .width_chars(6)
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
+            .build();
+        size_readout.add_css_class("dim-label");
+        size_readout.add_css_class("numeric");
+        cover_box.append(&cover_icon);
+        cover_box.append(&cover_lbl);
+        cover_box.append(&size);
+        cover_box.append(&size_readout);
+        tools.append(&cover_box);
+
         let state = Rc::downgrade(&state);
         let resize = Rc::new(Cell::new(0u64));
+        let readout = size_readout.downgrade();
         size.connect_value_changed(move |size| {
+            let px = size.value() as i32;
+            if let Some(lbl) = readout.upgrade() {
+                lbl.set_label(&format!("{px} px"));
+            }
             let Some(panel) = state.upgrade() else { return };
-            panel.cover_size.set(size.value() as i32);
+            panel.cover_size.set(px);
             let stamp = resize.get().wrapping_add(1);
             resize.set(stamp);
             let (state, resize) = (state.clone(), resize.clone());
@@ -2229,13 +2273,14 @@ pub fn panel(
             };
             if let Some(previous) = update
                 .preset_editor
+                .borrow()
                 .upgrade()
-                .filter(gtk::prelude::WidgetExt::is_visible)
+                .filter(|sheet| sheet.is_visible())
             {
                 previous.present();
             } else {
                 let editor = custom::manager(&window, &update);
-                update.preset_editor.set(Some(&editor));
+                *update.preset_editor.borrow_mut() = editor.downgrade();
                 editor.present();
             }
         });

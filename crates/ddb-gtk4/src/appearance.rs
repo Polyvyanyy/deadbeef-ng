@@ -3,7 +3,7 @@ use crate::{
     files::{AppearanceSettings, PlaylistDensity},
     live_visual::LivePaint,
     playlist::PlaybackTextPalette,
-    preferences::{heading, note, page},
+    preferences::{heading, note, page, pref_card},
 };
 use gtk::prelude::*;
 
@@ -135,10 +135,148 @@ pub(crate) struct AppearancePage {
     tab_palette: TabPaletteEditor,
 }
 
+fn theme_card(
+    title: &str,
+    preview_class: &str,
+    key: &'static str,
+    active_key: &str,
+    win: &gtk::ApplicationWindow,
+) -> gtk::Button {
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    box_.set_halign(gtk::Align::Center);
+    let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    preview.add_css_class(preview_class);
+    preview.set_overflow(gtk::Overflow::Hidden);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.add_css_class("ddb-theme-preview-bar");
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    pill.add_css_class("ddb-theme-preview-pill");
+    pill.set_halign(gtk::Align::Start);
+    pill.set_valign(gtk::Align::End);
+    pill.set_vexpand(true);
+    preview.append(&bar);
+    preview.append(&pill);
+    let lbl = gtk::Label::new(Some(title));
+    lbl.set_halign(gtk::Align::Center);
+    box_.append(&preview);
+    box_.append(&lbl);
+    let btn = gtk::Button::builder().child(&box_).hexpand(true).build();
+    btn.add_css_class("ddb-theme-card");
+    if active_key == key {
+        btn.add_css_class("active");
+    }
+    let weak = win.downgrade();
+    btn.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            let _ = gtk::prelude::WidgetExt::activate_action(
+                &w,
+                "win.set-adwaita-scheme",
+                Some(&key.to_variant()),
+            );
+        }
+    });
+    btn
+}
+
+fn adwaita_appearance_section(widget: &gtk::Box, win: &gtk::ApplicationWindow) {
+    let (group, card) = pref_card(
+        "Style & Color Scheme",
+        Some("Choose GNOME Adwaita appearance and interface mode"),
+    );
+    let active_scheme = crate::modern_ui::current_scheme_key(win);
+    let cards_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    cards_row.set_homogeneous(true);
+    let auto_btn = theme_card("System", "ddb-theme-preview-auto", "auto", &active_scheme, win);
+    let light_btn = theme_card("Light", "ddb-theme-preview-light", "light", &active_scheme, win);
+    let dark_btn = theme_card("Dark", "ddb-theme-preview-dark", "dark", &active_scheme, win);
+    let btns = [
+        ("auto", auto_btn.clone()),
+        ("light", light_btn.clone()),
+        ("dark", dark_btn.clone()),
+    ];
+    for (key, b) in &btns {
+        let all = btns.clone();
+        let target_key = *key;
+        b.connect_clicked(move |_| {
+            for (k, other) in &all {
+                if *k == target_key {
+                    other.add_css_class("active");
+                } else {
+                    other.remove_css_class("active");
+                }
+            }
+        });
+        cards_row.append(b);
+    }
+    card.append(&cards_row);
+
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.set_margin_top(6);
+    sep.set_margin_bottom(2);
+    card.append(&sep);
+
+    let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    mode_row.add_css_class("ddb-pref-row");
+    let text_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    let title = gtk::Label::builder()
+        .label("Modern GNOME Adwaita UI")
+        .xalign(0.0)
+        .build();
+    let sub = note("Use the modern sidebar, header bar and bottom player bar");
+    text_col.append(&title);
+    text_col.append(&sub);
+    let is_modern = win
+        .lookup_action("toggle-modern-ui")
+        .and_then(|a| a.state())
+        .and_then(|v| v.get::<bool>())
+        .unwrap_or(true);
+    let switch = gtk::Switch::builder()
+        .active(is_modern)
+        .valign(gtk::Align::Center)
+        .build();
+    let weak = win.downgrade();
+    switch.connect_state_set(move |_, active| {
+        if let Some(w) = weak.upgrade() {
+            let cur = w
+                .lookup_action("toggle-modern-ui")
+                .and_then(|a| a.state())
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(true);
+            if cur != active {
+                let _ = gtk::prelude::WidgetExt::activate_action(
+                    &w,
+                    "win.toggle-modern-ui",
+                    None,
+                );
+            }
+        }
+        gtk::glib::Propagation::Proceed
+    });
+    mode_row.append(&text_col);
+    mode_row.append(&switch);
+    card.append(&mode_row);
+    widget.append(&group);
+}
+
 impl AppearancePage {
+    #[allow(dead_code)]
     pub(crate) fn new(saved: AppearanceSettings) -> Self {
+        Self::new_with_window(saved, None)
+    }
+
+    pub(crate) fn new_with_window(
+        saved: AppearanceSettings,
+        main_window: Option<&gtk::ApplicationWindow>,
+    ) -> Self {
         let widget = page();
-        widget.append(&heading("Playlist appearance"));
+        if let Some(win) = main_window {
+            adwaita_appearance_section(&widget, win);
+        }
+        let (pl_group, pl_card) = pref_card(
+            "Playlist appearance",
+            Some("Row density, theme shading and custom color palettes"),
+        );
         let density = gtk::DropDown::from_strings(&["Compact", "Normal", "Relaxed"]);
         density.set_selected(
             DENSITIES
@@ -149,36 +287,43 @@ impl AppearancePage {
         let label = gtk::Label::builder()
             .label("Playlist row spacing")
             .xalign(0.0)
+            .hexpand(true)
             .build();
         label.set_mnemonic_widget(Some(&density));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.add_css_class("ddb-pref-row");
         row.append(&label);
         row.append(&density);
-        widget.append(&row);
+        pl_card.append(&row);
+        pl_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let alternating_rows = gtk::CheckButton::with_label("Shade alternating playlist rows");
         alternating_rows.set_active(saved.alternating_rows);
-        widget.append(&alternating_rows);
-        widget.append(&note(
+        pl_card.append(&alternating_rows);
+        pl_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        pl_card.append(&note(
             "Save to apply playlist spacing and theme shading to the open player. Custom even and odd row colors take precedence over theme shading.",
         ));
+        widget.append(&pl_group);
+
         let selection_palette = SelectionPaletteEditor::new(saved.selection_palette);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        widget.append(&selection_palette.widget);
         let rows_palette = RowsPaletteEditor::new(saved.row_palette);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        widget.append(&rows_palette.widget);
         let playlist_detail = PlaylistDetailEditor::new(saved.playlist_detail_palette);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        widget.append(&playlist_detail.widget);
         let bars_palette = BarsPaletteEditor::new(saved.bar_palette);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        widget.append(&bars_palette.widget);
         let visualization = VisualizationPaletteEditor::new(saved.visualization_palette);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        widget.append(&visualization.widget);
         let tab_palette = TabPaletteEditor::new(saved.tab_palette);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        widget.append(&tab_palette.widget);
+        for panel in [
+            &selection_palette.widget,
+            &rows_palette.widget,
+            &playlist_detail.widget,
+            &bars_palette.widget,
+            &visualization.widget,
+            &tab_palette.widget,
+        ] {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            card.add_css_class("ddb-pref-card");
+            card.append(panel);
+            widget.append(&card);
+        }
         Self {
             widget,
             density,

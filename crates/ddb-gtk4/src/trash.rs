@@ -18,7 +18,7 @@ pub(crate) const MENU_LABEL: &str = "Move File to Trash…";
 pub(crate) struct Actions {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     notice: glib::WeakRef<gtk::Label>,
-    current: glib::WeakRef<gtk::Window>,
+    current: RefCell<crate::overlay_dialog::WeakSheet>,
     player: Arc<dyn Control>,
     service: Arc<dyn FileControl>,
 }
@@ -33,7 +33,7 @@ impl Actions {
         Rc::new(Self {
             window: window.downgrade(),
             notice: notice.downgrade(),
-            current: glib::WeakRef::new(),
+            current: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
             player,
             service,
         })
@@ -43,7 +43,12 @@ impl Actions {
         if !self.service.can_move_files_to_trash() {
             return;
         }
-        if let Some(window) = self.current.upgrade().filter(|window| window.is_visible()) {
+        if let Some(window) = self
+            .current
+            .borrow()
+            .upgrade()
+            .filter(|window| window.is_visible())
+        {
             window.present();
             return;
         }
@@ -55,7 +60,7 @@ impl Actions {
             (Some(parent), Ok(target)) => {
                 let (window, confirmation) =
                     Confirmation::build(&parent, self.player.clone(), self.service.clone(), target);
-                self.current.set(Some(&window));
+                *self.current.borrow_mut() = window.downgrade();
                 confirmation.present_and_check(&window);
             }
             (_, Err(error)) => {
@@ -186,7 +191,7 @@ impl Confirmation {
         player: Arc<dyn Control>,
         service: Arc<dyn FileControl>,
         target: TrackGainBatchTarget,
-    ) -> (gtk::Window, Rc<Self>) {
+    ) -> (crate::overlay_dialog::Sheet, Rc<Self>) {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.set_margin_top(14);
         body.set_margin_bottom(14);
@@ -213,15 +218,14 @@ impl Confirmation {
         buttons.append(&move_files);
         body.append(&buttons);
 
-        let window = gtk::Window::builder()
-            .title("Move File to Trash")
-            .transient_for(parent)
-            .destroy_with_parent(true)
-            .modal(true)
-            .default_width(650)
-            .default_height(355)
-            .child(&body)
-            .build();
+        let window = crate::overlay_dialog::Sheet::new(
+            parent,
+            "Move File to Trash",
+            650,
+            355,
+            false,
+        );
+        window.set_child(Some(&body));
         window.set_default_widget(Some(&cancel));
         let confirmation = Rc::new(Self {
             phase: Cell::new(Phase::Checking),
@@ -236,7 +240,7 @@ impl Confirmation {
         });
         confirmation.sync_buttons();
         let owner = confirmation.clone();
-        window.connect_close_request(move |_| owner.close_requested());
+        window.connect_close_request(move || owner.close_requested());
         let weak = window.downgrade();
         confirmation.cancel.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
@@ -266,6 +270,12 @@ impl Confirmation {
             glib::Propagation::Stop
         });
         window.add_controller(keyboard);
+        let weak = window.downgrade();
+        window.on_escape(move || {
+            if let Some(window) = weak.upgrade() {
+                window.close();
+            }
+        });
         let weak = Rc::downgrade(&confirmation);
         confirmation.move_files.connect_clicked(move |_| {
             if let Some(confirmation) = weak.upgrade() {
@@ -275,9 +285,9 @@ impl Confirmation {
         (window, confirmation)
     }
 
-    fn present_and_check(self: &Rc<Self>, window: &gtk::Window) {
+    fn present_and_check(self: &Rc<Self>, window: &crate::overlay_dialog::Sheet) {
         window.present();
-        self.cancel.grab_focus();
+        window.focus_widget(&self.cancel);
         let weak = Rc::downgrade(self);
         let service = self.service.clone();
         let target = self.target.clone();
@@ -569,8 +579,9 @@ mod tests {
         let parent = gtk::ApplicationWindow::builder().build();
         parent.present();
         let open = || {
-            let (window, confirmation) =
+            let (sheet, confirmation) =
                 Confirmation::build(&parent, player.clone(), service.clone(), target.clone());
+            let window = sheet.fallback_window().unwrap().clone();
             assert!(window.is_modal());
             assert_eq!(
                 window.default_widget().as_ref(),
@@ -578,7 +589,7 @@ mod tests {
             );
             assert!(!confirmation.move_files.receives_default());
             assert!(!confirmation.move_files.is_sensitive());
-            confirmation.present_and_check(&window);
+            confirmation.present_and_check(&sheet);
             wait_for(|| {
                 gtk::prelude::GtkWindowExt::focus(&window).as_ref()
                     == Some(confirmation.cancel.upcast_ref::<gtk::Widget>())

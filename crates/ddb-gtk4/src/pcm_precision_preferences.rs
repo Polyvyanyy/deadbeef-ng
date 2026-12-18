@@ -31,7 +31,10 @@ impl PrecisionEditor {
         widen_16.set_active(initial.widen_16_to_24);
         widget.append(&widen_8);
         widget.append(&widen_16);
-        let grid = gtk::Grid::builder().column_spacing(16).build();
+        let grid = gtk::Grid::builder()
+            .column_spacing(16)
+            .row_spacing(8)
+            .build();
         let override_precision = picker(&OVERRIDES, initial.override_precision);
         row(&grid, 0, "Override bit depth", &override_precision);
         widget.append(&grid);

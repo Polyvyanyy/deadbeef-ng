@@ -54,14 +54,7 @@ fn editor(body: &gtk::Box, name: &str, values: &[String]) -> gtk::TextView {
 }
 
 pub fn show(parent: &gtk::Window, service: Arc<dyn FileControl>) {
-    let window = gtk::Window::builder()
-        .title("CUE Import Settings")
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(580)
-        .default_height(400)
-        .build();
+    let sheet = crate::overlay_dialog::Sheet::new(parent, "CUE Import Settings", 580, 400, false);
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_top(12);
@@ -75,26 +68,34 @@ pub fn show(parent: &gtk::Window, service: Arc<dyn FileControl>) {
         .build();
     outer.append(&scroll);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.add_css_class("ddb-status");
+    footer.add_css_class("ddb-prefs-footer");
     let message = label("Loading CUE preferences…");
     message.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
+    close.add_css_class("ddb-pill-btn");
     let save = gtk::Button::with_label("Apply");
     save.add_css_class("suggested-action");
+    save.add_css_class("ddb-pill-primary");
     save.set_sensitive(false);
     footer.append(&message);
     footer.append(&close);
     footer.append(&save);
     outer.append(&footer);
-    window.set_child(Some(&outer));
+    sheet.set_child(Some(&outer));
 
-    let weak_window = window.downgrade();
+    let weak_sheet = sheet.downgrade();
     close.connect_clicked(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            window.close();
+        if let Some(sheet) = weak_sheet.upgrade() {
+            sheet.close();
         }
     });
-    let weak = window.downgrade();
+    let weak_sheet = sheet.downgrade();
+    sheet.on_escape(move || {
+        if let Some(sheet) = weak_sheet.upgrade() {
+            sheet.close();
+        }
+    });
+    let weak = sheet.downgrade();
     glib::MainContext::default().spawn_local(async move {
         let result = ask(service.clone(), FileRequest::CueDiscoveryLoad).await;
         if weak.upgrade().is_none() {
@@ -163,5 +164,5 @@ pub fn show(parent: &gtk::Window, service: Arc<dyn FileControl>) {
             });
         });
     });
-    window.present();
+    sheet.present();
 }

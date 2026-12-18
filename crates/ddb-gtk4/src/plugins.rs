@@ -246,11 +246,32 @@ pub(crate) fn append_page(
     list.update_property(&[gtk::accessible::Property::Label("Compiled modules")]);
     let index = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .width_request(170)
+        .width_request(185)
+        .min_content_width(185)
         .min_content_height(110)
+        .hexpand(false)
         .child(&list)
         .build();
     workspace.append(&index);
+
+    {
+        let idx_weak = index.downgrade();
+        let last_width = std::cell::Cell::new(0);
+        workspace.add_tick_callback(move |box_w, _| {
+            let w = box_w.width();
+            if w > 0 && (w - last_width.get()).abs() >= 4 {
+                last_width.set(w);
+                if let Some(idx) = idx_weak.upgrade() {
+                    let target = (185 + ((w - 580).max(0) * 28 / 100)).clamp(185, 340);
+                    if idx.width_request() != target {
+                        idx.set_width_request(target);
+                        idx.set_min_content_width(target);
+                    }
+                }
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
 
     let right = gtk::Box::new(gtk::Orientation::Vertical, 6);
     right.set_hexpand(true);

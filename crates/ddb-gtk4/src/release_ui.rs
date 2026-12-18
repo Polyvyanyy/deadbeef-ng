@@ -24,7 +24,6 @@ pub(crate) fn selected_label(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
     label.set_wrap(true);
-    label.set_selectable(true);
     label
 }
 
@@ -635,7 +634,7 @@ pub(crate) fn converter(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
     entries: Vec<ddb_plugin_api::Entry>,
-) -> gtk::Window {
+) -> crate::overlay_dialog::Sheet {
     let dialog = Modal::new(parent, "Multi-Codec Converter", 560, 400);
     let window = dialog.window();
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
@@ -725,7 +724,7 @@ pub(crate) fn converter(
     toggles[5].connect_toggled(move |merge| cue.set_sensitive(merge.is_active()));
     let status = selected_label("Loading codecs…");
     area.append(&status);
-    let result_window = window.clone();
+    let result_window = dialog.sheet().clone();
     glib::spawn_future_local(async move {
         let rows = entries
             .into_iter()

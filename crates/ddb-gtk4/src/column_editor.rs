@@ -260,14 +260,13 @@ fn dialog(
     current: Column,
     save: impl Fn(Column) -> Result<(), &'static str> + 'static,
 ) {
-    let dialog = gtk::Window::builder()
-        .title(if adding { "Add column" } else { "Edit column" })
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .modal(true)
-        .default_width(480)
-        .default_height(328)
-        .build();
+    let dialog = crate::overlay_dialog::Sheet::new(
+        parent,
+        if adding { "Add column" } else { "Edit column" },
+        480,
+        328,
+        false,
+    );
     let cancel = gtk::Button::with_mnemonic("_Cancel");
     let confirm = gtk::Button::with_mnemonic(if adding { "_Add" } else { "_Save" });
     confirm.add_css_class("suggested-action");
@@ -423,19 +422,12 @@ fn dialog(
             dialog.close();
         }
     });
-    let keys = gtk::EventControllerKey::new();
     let weak = dialog.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            if let Some(dialog) = weak.upgrade() {
-                dialog.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    dialog.on_escape(move || {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.close();
         }
     });
-    dialog.add_controller(keys);
     let weak = dialog.downgrade();
     confirm.connect_clicked(move |confirm| {
         let Some(dialog) = weak.upgrade() else {
@@ -450,8 +442,8 @@ fn dialog(
             }
         }
     });
-    gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&title));
     dialog.present();
+    dialog.focus_widget(&title);
 }
 
 #[cfg(test)]

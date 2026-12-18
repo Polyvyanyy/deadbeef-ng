@@ -864,6 +864,10 @@ pub(crate) fn invalidate_album_cover() {
     ARTWORK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn generation() -> u64 {
+    ARTWORK_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn album_target(snapshot: &ddb_core::Snapshot) -> Option<TrackActionTarget> {
     if let Some((entry, track)) = snapshot
         .tabs

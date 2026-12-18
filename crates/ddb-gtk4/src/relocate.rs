@@ -2,7 +2,7 @@
 use crate::files::{ask, FileControl, FileReply, FileRequest};
 use gtk::{glib, prelude::*};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::{Component, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -70,7 +70,7 @@ struct Preview {
 }
 
 struct Form {
-    window: glib::WeakRef<gtk::Window>,
+    window: crate::overlay_dialog::WeakSheet,
     service: Arc<dyn FileControl>,
     source: gtk::Entry,
     destination: gtk::Entry,
@@ -174,7 +174,7 @@ impl Form {
         if self.closed.get() || self.phase.get() != Phase::Editing {
             return;
         }
-        let Some(window) = self.window.upgrade() else {
+        let Some(window) = self.window.upgrade().and_then(|s| s.host_window()) else {
             return;
         };
         self.phase.set(Phase::Choosing);
@@ -308,13 +308,13 @@ impl Form {
 
 pub(crate) fn install(window: &gtk::ApplicationWindow, service: Arc<dyn FileControl>) {
     let owner = window.downgrade();
-    let open = glib::WeakRef::<gtk::Window>::new();
+    let open = RefCell::new(crate::overlay_dialog::WeakSheet::default());
     crate::chrome::action(window, "relocate-playlist", move || {
-        if let Some(dialog) = open.upgrade().filter(WidgetExt::is_visible) {
+        if let Some(dialog) = open.borrow().upgrade().filter(|s| s.is_visible()) {
             dialog.present();
         } else if let Some(owner) = owner.upgrade() {
             let (window, _) = dialog(&owner, service.clone());
-            open.set(Some(&window));
+            *open.borrow_mut() = window.downgrade();
             window.present();
         }
     });
@@ -341,7 +341,7 @@ fn field(grid: &gtk::Grid, row: i32, label: &str) -> (gtk::Entry, gtk::Button) {
 fn dialog(
     owner: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
-) -> (gtk::Window, Rc<Form>) {
+) -> (crate::overlay_dialog::Sheet, Rc<Form>) {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     body.set_margin_top(16);
     body.set_margin_bottom(16);
@@ -390,14 +390,14 @@ fn dialog(
         footer.append(button);
     }
     body.append(&footer);
-    let window = gtk::Window::builder()
-        .title("Relocate playlist entries")
-        .transient_for(owner)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(590)
-        .child(&body)
-        .build();
+    let window = crate::overlay_dialog::Sheet::new(
+        owner,
+        "Relocate playlist entries",
+        590,
+        -1,
+        false,
+    );
+    window.set_child(Some(&body));
     window.set_default_widget(Some(&preview));
     let form = Rc::new(Form {
         window: window.downgrade(),
@@ -459,20 +459,14 @@ fn dialog(
             window.close();
         }
     });
-    let keys = gtk::EventControllerKey::new();
     let weak = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key != gtk::gdk::Key::Escape {
-            return glib::Propagation::Proceed;
-        }
+    window.on_escape(move || {
         if let Some(window) = weak.upgrade() {
             window.close();
         }
-        glib::Propagation::Stop
     });
-    window.add_controller(keys);
     let closing = form.clone();
-    window.connect_close_request(move |_| closing.close());
+    window.connect_close_request(move || closing.close());
     form.refresh();
     (window, form)
 }

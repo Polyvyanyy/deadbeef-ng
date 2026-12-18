@@ -3,7 +3,7 @@ use crate::{
     chrome,
     files::{ask, FileControl, FileReply, FileRequest},
 };
-use gtk::{gdk, gio, glib, prelude::*};
+use gtk::{gio, glib, prelude::*};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 struct StatusBar {
@@ -143,7 +143,7 @@ impl NoticeHistory {
 
 struct PlayerLog {
     owner: glib::WeakRef<gtk::ApplicationWindow>,
-    window: glib::WeakRef<gtk::Window>,
+    window: RefCell<crate::overlay_dialog::WeakSheet>,
     buffer: glib::WeakRef<gtk::TextBuffer>,
     copy: glib::WeakRef<gtk::Button>,
     clear: glib::WeakRef<gtk::Button>,
@@ -172,7 +172,12 @@ impl PlayerLog {
     }
 
     fn open(self: &Rc<Self>) {
-        if let Some(window) = self.window.upgrade().filter(|window| window.is_visible()) {
+        if let Some(window) = self
+            .window
+            .borrow()
+            .upgrade()
+            .filter(|window| window.is_visible())
+        {
             window.present();
             return;
         }
@@ -215,14 +220,14 @@ impl PlayerLog {
         self.copy.set(Some(&copy));
         self.clear.set(Some(&clear));
 
-        let window = gtk::Window::builder()
-            .title("Player Log")
-            .transient_for(&parent)
-            .destroy_with_parent(true)
-            .default_width(655)
-            .default_height(420)
-            .child(&body)
-            .build();
+        let window = crate::overlay_dialog::Sheet::new(
+            &parent,
+            "Player Log",
+            655,
+            420,
+            false,
+        );
+        window.set_child(Some(&body));
         window.set_default_widget(Some(&close));
         let weak = window.downgrade();
         close.connect_clicked(move |_| {
@@ -230,19 +235,12 @@ impl PlayerLog {
                 window.close();
             }
         });
-        let keys = gtk::EventControllerKey::new();
         let weak = window.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Escape {
-                if let Some(window) = weak.upgrade() {
-                    window.close();
-                }
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        window.on_escape(move || {
+            if let Some(window) = weak.upgrade() {
+                window.close();
             }
         });
-        window.add_controller(keys);
         let log = self.clone();
         clear.connect_clicked(move |_| {
             log.history.borrow_mut().0.clear();
@@ -257,7 +255,7 @@ impl PlayerLog {
                     .set_text(&text);
             }
         });
-        self.window.set(Some(&window));
+        *self.window.borrow_mut() = window.downgrade();
         self.refresh();
         window.present();
     }
@@ -265,7 +263,7 @@ impl PlayerLog {
     fn install(window: &gtk::ApplicationWindow, notice: &gtk::Label) {
         let log = Rc::new(Self {
             owner: window.downgrade(),
-            window: glib::WeakRef::new(),
+            window: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
             buffer: glib::WeakRef::new(),
             copy: glib::WeakRef::new(),
             clear: glib::WeakRef::new(),

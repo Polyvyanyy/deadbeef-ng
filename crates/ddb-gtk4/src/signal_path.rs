@@ -4,7 +4,7 @@ use ddb_core::{
     SignalPathFailure, SignalProcessing, SignalRackStage, SignalReplayGain, Snapshot,
 };
 use ddb_plugin_api::{AlsaRoute, BitOrder, DsdWord, Encoding, Format, WireEncoding, WireFormat};
-use gtk::{glib, prelude::*};
+use gtk::prelude::*;
 use std::{cell::RefCell, rc::Rc};
 
 const PIPEWIRE_HINT_PATH: &str = "~/.config/pipewire/pipewire.conf.d/deadbeef-hires.conf";
@@ -422,7 +422,7 @@ fn section(body: &gtk::Box, title: &str) -> gtk::Label {
 }
 
 struct Dialog {
-    window: glib::WeakRef<gtk::Window>,
+    sheet: crate::overlay_dialog::WeakSheet,
     current: gtk::Box,
     inactive: gtk::Label,
     source: gtk::Label,
@@ -438,7 +438,7 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn new(owner: &gtk::ApplicationWindow, path: &Readout) -> (gtk::Window, Self) {
+    fn new(owner: &gtk::ApplicationWindow, path: &Readout) -> (crate::overlay_dialog::Sheet, Self) {
         let (width, height) = crate::preferences::preference_size(owner);
         let compact = !path.active
             && path.last_failure.is_none()
@@ -449,12 +449,7 @@ impl Dialog {
         } else {
             (width.min(660), height.min(470))
         };
-        let window = gtk::Window::builder()
-            .title("Signal Path")
-            .transient_for(owner)
-            .default_width(width)
-            .default_height(height)
-            .build();
+        let sheet = crate::overlay_dialog::Sheet::new(owner, "Signal Path", width, height, false);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
         body.set_margin_top(13);
@@ -502,9 +497,13 @@ impl Dialog {
         let config = value_label();
         config.add_css_class("monospace");
         let frame = gtk::Frame::new(None);
+        if crate::adwaita_theme::is_modern() {
+            frame.add_css_class("ddb-pref-card");
+        }
         frame.set_child(Some(&config));
         hint.append(&frame);
         let copy = gtk::Button::with_label("Copy Example");
+        copy.add_css_class("ddb-pill-btn");
         copy.set_halign(gtk::Align::Start);
         let text = config.downgrade();
         copy.connect_clicked(move |button| {
@@ -525,36 +524,31 @@ impl Dialog {
             .build();
         root.append(&scroller);
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        footer.add_css_class("ddb-status");
+        footer.add_css_class("ddb-prefs-footer");
         let close = gtk::Button::with_label("Close");
+        close.add_css_class("ddb-pill-btn");
         close.set_hexpand(true);
         close.set_halign(gtk::Align::End);
         footer.append(&close);
-        let owner = window.downgrade();
+        let owner = sheet.downgrade();
         close.connect_clicked(move |_| {
-            if let Some(window) = owner.upgrade() {
-                window.close();
+            if let Some(sheet) = owner.upgrade() {
+                sheet.close();
             }
         });
         root.append(&footer);
-        let escape = gtk::EventControllerKey::new();
-        let owner = window.downgrade();
-        escape.connect_key_pressed(move |_, key, _, _| {
-            if key != gtk::gdk::Key::Escape {
-                return glib::Propagation::Proceed;
+        let owner = sheet.downgrade();
+        sheet.on_escape(move || {
+            if let Some(sheet) = owner.upgrade() {
+                sheet.close();
             }
-            if let Some(window) = owner.upgrade() {
-                window.close();
-            }
-            glib::Propagation::Stop
         });
-        window.add_controller(escape);
-        window.set_child(Some(&root));
-        gtk::prelude::GtkWindowExt::set_focus(&window, Some(&close));
+        sheet.set_child(Some(&root));
+        sheet.focus_widget(&close);
         (
-            window.clone(),
+            sheet.clone(),
             Self {
-                window: window.downgrade(),
+                sheet: sheet.downgrade(),
                 current,
                 inactive,
                 source,
@@ -638,14 +632,15 @@ impl SignalPathView {
             if let Some(existing) = state
                 .dialog
                 .as_ref()
-                .and_then(|dialog| dialog.window.upgrade())
+                .and_then(|dialog| dialog.sheet.upgrade())
+                .filter(|s| s.is_visible())
             {
                 existing.present();
             } else if let Some(owner) = weak_owner.upgrade() {
-                let (window, dialog) = Dialog::new(&owner, &state.readout);
+                let (sheet, dialog) = Dialog::new(&owner, &state.readout);
                 dialog.show(&state.readout);
                 state.dialog = Some(dialog);
-                window.present();
+                sheet.present();
             }
         });
         Self { button, state }
@@ -657,7 +652,7 @@ impl SignalPathView {
             return;
         }
         if let Some(dialog) = &state.dialog {
-            if dialog.window.upgrade().is_some() {
+            if dialog.sheet.upgrade().is_some_and(|s| s.is_visible()) {
                 dialog.show(&readout);
             } else {
                 state.dialog = None;
@@ -832,14 +827,15 @@ mod tests {
             active: true,
             ..Readout::default()
         };
-        let (window, dialog) = Dialog::new(&owner, &initial);
+        let (sheet, dialog) = Dialog::new(&owner, &initial);
+        let window = sheet.fallback_window().unwrap();
         window.present();
         if std::env::var("DDB_TEST_SIGNAL_DSP_HIDPI").as_deref() == Ok("1") {
             // This case uses a 1600×900 Xvfb screen at GDK_SCALE=2.
             assert_eq!(window.default_size(), (660, 394));
             let footer = window.child().unwrap().last_child().unwrap();
             let close = footer.first_child().unwrap();
-            let context = glib::MainContext::default();
+            let context = gtk::glib::MainContext::default();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while !close.is_mapped() || close.height() == 0 {
                 context.iteration(false);
@@ -849,7 +845,7 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let bounds = close.compute_bounds(&window).unwrap();
+            let bounds = close.compute_bounds(window).unwrap();
             assert!(bounds.y() + bounds.height() <= window.height() as f32);
         }
 

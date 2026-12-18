@@ -6,10 +6,10 @@ const CONTENT_INSET: i32 = 8;
 const EDGE: i32 = 6;
 const CLASS: &str = "ddb-track-context";
 const CSS: &str = "
-popover.ddb-track-context > contents { padding: 3px; }
+popover.ddb-track-context > contents { padding: 4px; }
 popover.ddb-track-context button {
-    min-height: 20px;
-    padding: 2px 8px;
+    min-height: 24px;
+    padding: 3px 9px;
     margin: 0;
 }
 ";
@@ -65,6 +65,8 @@ pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box, lis
     // This avoids centering its width on the pointer's x coordinate.
     popup.set_position(gtk::PositionType::Right);
     popup.add_css_class(CLASS);
+    popup.add_css_class("menu");
+    popup.add_css_class("ddb-context-menu");
     style(&list.display());
     // Parenting to selected cells makes both this popup and its submenus
     // inherit the row's selection foreground on a popover background.
@@ -74,12 +76,12 @@ pub(super) fn place(popup: &gtk::Popover, menu: &gtk::Box, cells: &gtk::Box, lis
     let mut child = menu.first_child();
     while let Some(widget) = child {
         child = widget.next_sibling();
-        if let Some(label) = widget
-            .downcast_ref::<gtk::Button>()
-            .and_then(gtk::Button::child)
-            .and_downcast::<gtk::Label>()
-        {
-            label.set_xalign(0.0);
+        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+            button.add_css_class("ddb-menu-item");
+            button.set_focus_on_click(false);
+            if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
+            }
         }
     }
 

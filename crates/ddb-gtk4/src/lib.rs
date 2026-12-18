@@ -3,6 +3,7 @@
 
 mod abx;
 pub mod abx_control;
+mod adwaita_theme;
 mod appearance;
 mod artwork;
 mod batch_three_ui;
@@ -35,7 +36,10 @@ mod lyrics;
 mod migration;
 mod modal;
 pub mod model;
+mod modern_player_bar;
+mod modern_ui;
 mod notification_preferences;
+mod overlay_dialog;
 mod pcm_precision_preferences;
 mod pcm_rate_preferences;
 mod playback_follow;
@@ -214,11 +218,13 @@ pub fn run_with_window_commands(
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title(DISPLAY_NAME)
-            .default_width(1142)
-            .default_height(560)
-            .child(&panel)
+            .default_width(1240)
+            .default_height(760)
             .build();
+        let root_overlay = overlay_dialog::OverlayHost::install(&window, &panel);
+        window.set_child(Some(&root_overlay));
         chrome::style(&window);
+        adwaita_theme::install(&window);
         let status = gtk::Label::builder()
             .label("Stopped")
             .xalign(0.0)
@@ -276,19 +282,59 @@ pub fn run_with_window_commands(
         let recent = files
             .as_ref()
             .map(|service| batch_three_ui::install_recent(&window, service.clone(), &notice));
-        panel.append(&chrome::menu(
+        let (classic_menu_bar, primary_menu) = chrome::menu_with_model(
             &window,
             &control,
             files.as_deref(),
             recent.as_ref(),
-        ));
+        );
+        let signal_path = signal_path::SignalPathView::new(&window);
+        let classic_top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let classic_footer_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let classic_top_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(200)
+            .reveal_child(false)
+            .visible(false)
+            .child(&classic_top)
+            .build();
+        classic_top_revealer.connect_child_revealed_notify(|rev| {
+            if !rev.reveals_child() && !rev.is_child_revealed() {
+                rev.set_visible(false);
+            }
+        });
+        let classic_footer_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideUp)
+            .transition_duration(180)
+            .reveal_child(false)
+            .visible(false)
+            .child(&classic_footer_wrap)
+            .build();
+        classic_footer_revealer.connect_child_revealed_notify(|rev| {
+            if !rev.reveals_child() && !rev.is_child_revealed() {
+                rev.set_visible(false);
+            }
+        });
+        let modern_shell = modern_ui::ModernShell::new(
+            &window,
+            control.clone(),
+            files.clone(),
+            &notice,
+            primary_menu,
+            signal_path.button.clone(),
+            classic_top_revealer.clone(),
+            classic_footer_revealer.clone(),
+        );
+        window.set_titlebar(Some(&modern_shell.titlebar));
+        classic_top.append(&classic_menu_bar);
+        panel.append(&classic_top_revealer);
         if let Some(notice) = session_notice {
             panel.append(&session_notice_banner(notice));
         }
         hotkeys.install(&window, control.clone());
         keyboard_nav::install(&window, control.clone());
         let transport = chrome::Transport::new(control.clone());
-        panel.append(&transport.widget);
+        classic_top.append(&transport.widget);
         let tab_context = tab_context::TabContext::new(&window, control.clone(), files.clone());
         let (tab_strip, tabs) = chrome::tabs(&tab_context);
         if let Some(service) = &files {
@@ -308,7 +354,7 @@ pub fn run_with_window_commands(
                 true
             });
         }
-        panel.append(&tab_strip);
+        classic_top.append(&tab_strip);
         let (layout, track_follow) = design::surface(
             &window,
             &model,
@@ -318,8 +364,10 @@ pub fn run_with_window_commands(
             appearance_runtime.text_palette(),
             (appearance_runtime.visual(), file_work),
         );
-        panel.append(&layout);
+        modern_shell.tracks_slot.append(&layout);
+        panel.append(&modern_shell.body);
         panel.append(runtime_notice.widget());
+        panel.append(&modern_shell.player_bar_revealer);
         status_bar.add_css_class("ddb-status");
         status_bar.append(&status);
         status_bar.append(&gtk::Label::new(Some("|")));
@@ -335,11 +383,11 @@ pub fn run_with_window_commands(
             presets.add_css_class("flat");
             status_actions.append(&presets);
         }
-        let signal_path = signal_path::SignalPathView::new(&window);
         status_actions.append(&signal_path.button);
         status_bar.append(&status_actions);
         status_bar.append(&notice);
-        panel.append(&status_bar);
+        classic_footer_wrap.append(&status_bar);
+        panel.append(&classic_footer_revealer);
         classic_chrome::install(&window, &status_bar, &notice, files.clone());
         chrome::track_totals(&model, &totals);
         let player = control.clone();
@@ -394,6 +442,7 @@ pub fn run_with_window_commands(
                     previous_tabs.iter().map(|(id, _, _)| *id),
                     false,
                 );
+                modern_shell.refresh_tick(&state, &totals.label());
                 return glib::ControlFlow::Continue;
             }
             version = Some(state.version);
@@ -458,6 +507,13 @@ pub fn run_with_window_commands(
             signal_path.update(signal_path::Readout::from_snapshot(&state));
             chrome::reflect_modes(&window, &state);
             transport.refresh(&state);
+            modern_shell.refresh(
+                &state,
+                &totals.label(),
+                &playback_flags.text(),
+                &tab_context,
+                &player,
+            );
             glib::ControlFlow::Continue
         });
         window.present();

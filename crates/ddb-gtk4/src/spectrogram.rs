@@ -407,14 +407,14 @@ fn dialog(
     service: Arc<dyn FileControl>,
     entry: EntryId,
     caption: &str,
-) -> gtk::Window {
-    let window = gtk::Window::builder()
-        .title("Track Spectrogram")
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .default_width(900)
-        .default_height(560)
-        .build();
+) -> crate::overlay_dialog::Sheet {
+    let window = crate::overlay_dialog::Sheet::new(
+        parent,
+        "Track Spectrogram",
+        900,
+        560,
+        false,
+    );
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.set_margin_start(12);
     root.set_margin_end(12);
@@ -465,12 +465,12 @@ fn dialog(
     footer.append(&close);
     root.append(&footer);
     window.set_child(Some(&root));
-    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&close));
+    window.focus_widget(&close);
 
     let cancel = Arc::new(AtomicBool::new(false));
     let requested = cancel.clone();
     let weak_progress = progress.downgrade();
-    window.connect_close_request(move |_| {
+    window.connect_close_request(move || {
         requested.store(true, Ordering::Relaxed);
         if let Some(progress) = weak_progress.upgrade() {
             progress.set_visible(false);
@@ -503,18 +503,12 @@ fn dialog(
             window.close();
         }
     });
-    let escape = gtk::EventControllerKey::new();
     let weak = window.downgrade();
-    escape.connect_key_pressed(move |_, key, _, modifiers| {
-        if key == gtk::gdk::Key::Escape && modifiers.is_empty() {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            return glib::Propagation::Stop;
+    window.on_escape(move || {
+        if let Some(window) = weak.upgrade() {
+            window.close();
         }
-        glib::Propagation::Proceed
     });
-    window.add_controller(escape);
 
     let requested = cancel.clone();
     let weak = progress.downgrade();
@@ -619,7 +613,7 @@ pub(crate) fn install(
 ) {
     let parent = window.downgrade();
     let notice = notice.downgrade();
-    let active = RefCell::new(None::<(EntryId, glib::WeakRef<gtk::Window>)>);
+    let active = RefCell::new(None::<(EntryId, crate::overlay_dialog::WeakSheet)>);
     let show = Rc::new(move |entry: EntryId| {
         let Some(parent) = parent.upgrade() else {
             return;
@@ -627,7 +621,7 @@ pub(crate) fn install(
         let previous = active.borrow().as_ref().and_then(|(old, window)| {
             window
                 .upgrade()
-                .filter(gtk::prelude::WidgetExt::is_visible)
+                .filter(|sheet| sheet.is_visible())
                 .map(|window| (*old, window))
         });
         if let Some((old, window)) = previous {
@@ -792,7 +786,7 @@ mod tests {
         };
         let (send, recv) = std::sync::mpsc::sync_channel(2);
         let start = |id, answer| {
-            let window = dialog(
+            let sheet = dialog(
                 &parent,
                 Arc::new(Service {
                     request: send.clone(),
@@ -801,6 +795,7 @@ mod tests {
                 EntryId(id),
                 "Synthetic tone",
             );
+            let window = sheet.fallback_window().unwrap().clone();
             window.present();
             let footer = window.child().unwrap().last_child().unwrap();
             let details = footer.prev_sibling().and_downcast::<gtk::Label>().unwrap();

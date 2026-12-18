@@ -141,14 +141,8 @@ fn confirm_edit(
     confirm.add_css_class("destructive-action");
     buttons.append(&confirm);
     body.append(&buttons);
-    let dialog = gtk::Window::builder()
-        .title(title)
-        .transient_for(window)
-        .destroy_with_parent(true)
-        .modal(true)
-        .default_width(420)
-        .child(&body)
-        .build();
+    let dialog = crate::overlay_dialog::Sheet::new(window, title, 420, -1, false);
+    dialog.set_child(Some(&body));
     dialog.set_default_widget(Some(&cancel));
     let close = dialog.downgrade();
     cancel.connect_clicked(move |_| {
@@ -157,18 +151,11 @@ fn confirm_edit(
         }
     });
     let close = dialog.downgrade();
-    let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            if let Some(dialog) = close.upgrade() {
-                dialog.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    dialog.on_escape(move || {
+        if let Some(dialog) = close.upgrade() {
+            dialog.close();
         }
     });
-    dialog.add_controller(keys);
     let close = dialog.downgrade();
     let notice = notice.downgrade();
     confirm.connect_clicked(move |confirm| {
@@ -183,7 +170,7 @@ fn confirm_edit(
         }
     });
     dialog.present();
-    cancel.grab_focus();
+    dialog.focus_widget(&cancel);
 }
 
 pub(crate) fn install(

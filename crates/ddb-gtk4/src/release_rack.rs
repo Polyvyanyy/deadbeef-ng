@@ -520,13 +520,16 @@ async fn dialog(
     dialog.add_button("Apply Rack", gtk::ResponseType::Apply);
     let area = dialog.content_area();
     decorate(&area);
-    area.append(&selected_label(
+    let intro = selected_label(
         "Stages run from top to bottom. Native DSD and DoP bypass all PCM effects.",
-    ));
+    );
+    intro.add_css_class("dim-label");
+    area.append(&intro);
     let inventory = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .build();
     let scroll = gtk::ScrolledWindow::builder()
+        .has_frame(true)
         .vexpand(true)
         .child(&inventory)
         .build();
@@ -561,11 +564,16 @@ async fn dialog(
         for stage in &rack.stages {
             let name = STAGES[slot(stage)];
             let details = descriptor(stage);
-            inventory.append(&selected_label(&if details.is_empty() {
+            let row_lbl = selected_label(&if details.is_empty() {
                 name.to_owned()
             } else {
                 format!("{name}: {details}")
-            }));
+            });
+            row_lbl.set_margin_top(6);
+            row_lbl.set_margin_bottom(6);
+            row_lbl.set_margin_start(10);
+            row_lbl.set_margin_end(10);
+            inventory.append(&row_lbl);
         }
         inventory.select_row(inventory.row_at_index(selected).as_ref());
         let answer = dialog.run_future().await;
@@ -636,29 +644,49 @@ async fn dialog(
     dialog.destroy();
 }
 
+thread_local! {
+    static NAMED_RACK_MODAL: std::cell::RefCell<Option<crate::modal::WeakModal>> =
+        const { std::cell::RefCell::new(None) };
+    static NAMED_RACK_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn show_named(parent: &gtk::Window, service: Arc<dyn FileControl>) {
+    let existing = NAMED_RACK_MODAL.with(|slot| slot.borrow().as_ref().and_then(crate::modal::WeakModal::upgrade));
+    if let Some(dialog) = existing {
+        dialog.present();
+        return;
+    }
+    if NAMED_RACK_PENDING.with(|p| p.replace(true)) {
+        return;
+    }
+    let parent = parent.clone();
+    glib::spawn_future_local(async move {
+        named_dialog(parent, service).await;
+        NAMED_RACK_MODAL.with(|slot| *slot.borrow_mut() = None);
+        NAMED_RACK_PENDING.with(|p| p.set(false));
+    });
+}
+
+pub(crate) fn named_launcher(parent: &gtk::Window, service: Arc<dyn FileControl>) -> gtk::Button {
+    let button = gtk::Button::with_label("Named DSP Rack Presets…");
+    let weak = parent.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(parent) = weak.upgrade() {
+            show_named(&parent, service.clone());
+        }
+    });
+    button
+}
+
 pub(crate) fn install_named(
     window: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
 ) -> gtk::Button {
     let parent = window.downgrade();
-    let current = glib::WeakRef::<gtk::Window>::new();
-    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
     crate::chrome::action(window, "named-dsp-racks", move || {
-        if let Some(dialog) = current.upgrade() {
-            dialog.present();
-            return;
+        if let Some(parent) = parent.upgrade() {
+            show_named(parent.upcast_ref(), service.clone());
         }
-        let Some(parent) = parent.upgrade() else {
-            return;
-        };
-        if pending.replace(true) {
-            return;
-        }
-        let (service, current, pending) = (service.clone(), current.clone(), pending.clone());
-        glib::spawn_future_local(async move {
-            named_dialog(parent.upcast(), service, current).await;
-            pending.set(false);
-        });
     });
     gtk::Button::builder()
         .label("DSP Presets…")
@@ -669,7 +697,6 @@ pub(crate) fn install_named(
 async fn named_dialog(
     parent: gtk::Window,
     service: Arc<dyn FileControl>,
-    active: glib::WeakRef<gtk::Window>,
 ) {
     use crate::batch_three_ui::ask as batch;
     use crate::files::{BatchThreeReply as Reply, BatchThreeRequest as Request};
@@ -691,7 +718,7 @@ async fn named_dialog(
     };
     let dialog = Modal::new(&parent, "Named DSP Rack Presets", 470, 240);
     let child = dialog.window();
-    active.set(Some(&child));
+    NAMED_RACK_MODAL.with(|slot| *slot.borrow_mut() = Some(dialog.downgrade()));
     dialog.add_button("Close", gtk::ResponseType::Close);
     dialog.add_button("Apply Preset", gtk::ResponseType::Apply);
     dialog.add_button("Delete Preset…", gtk::ResponseType::Other(1));
@@ -706,7 +733,7 @@ async fn named_dialog(
         .build();
     area.append(&heading);
     area.append(&inventory);
-    gtk::prelude::GtkWindowExt::set_focus(&child, Some(&inventory));
+    dialog.focus_widget(&inventory);
     let status = selected_label("");
     area.append(&status);
     let apply = dialog.downgrade();
@@ -828,6 +855,6 @@ async fn named_dialog(
             _ => status.set_text("The DSP preset operation was not confirmed."),
         }
     }
-    active.set(None);
+    NAMED_RACK_MODAL.with(|slot| *slot.borrow_mut() = None);
     dialog.destroy();
 }

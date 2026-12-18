@@ -8,7 +8,7 @@ use ddb_core::track_eq::{
     GlobalSuperEq, SuperEqPreset, SUPER_EQ_BANDS, SUPER_EQ_BAND_HZ, SUPER_EQ_GAIN_MAX_DB,
     SUPER_EQ_GAIN_MIN_DB,
 };
-use gtk::{gdk, gio, glib, prelude::*};
+use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -18,25 +18,32 @@ use std::{
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(180);
+const EQ_UI_MIN_DB: f64 = -24.0;
+const EQ_UI_MAX_DB: f64 = 24.0;
 
 #[derive(Clone)]
 pub(crate) struct Launcher {
     service: Arc<dyn FileControl>,
-    current: Rc<glib::WeakRef<gtk::Window>>,
+    current: Rc<RefCell<Option<crate::overlay_dialog::WeakSheet>>>,
     bars_palette: LiveBars,
 }
 
 impl Launcher {
     pub(crate) fn show(&self, parent: &gtk::Window) {
-        if let Some(window) = self.current.upgrade() {
-            window.set_transient_for(Some(parent));
-            window.set_modal(parent.is_modal());
-            window.present();
+        if let Some(sheet) = self
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(crate::overlay_dialog::WeakSheet::upgrade)
+            .filter(|s| s.is_visible())
+        {
+            sheet.present();
             return;
         }
-        let (window, editor) = Editor::build(parent, self.service.clone(), &self.bars_palette);
-        self.current.set(Some(&window));
-        window.present();
+        let (sheet, editor) =
+            Editor::build_sheet(parent, self.service.clone(), &self.bars_palette);
+        *self.current.borrow_mut() = Some(sheet.downgrade());
+        sheet.present();
         editor.load();
     }
 }
@@ -48,7 +55,7 @@ pub(crate) fn install(
 ) -> Launcher {
     let launcher = Launcher {
         service,
-        current: Rc::new(glib::WeakRef::new()),
+        current: Rc::new(RefCell::new(None)),
         bars_palette,
     };
     let callback = launcher.clone();
@@ -81,7 +88,7 @@ fn delivery_message(delivery: EqualizerDelivery) -> &'static str {
 }
 
 struct Editor {
-    window: glib::WeakRef<gtk::Window>,
+    sheet: crate::overlay_dialog::WeakSheet,
     service: Arc<dyn FileControl>,
     controls: gtk::Box,
     enabled: gtk::CheckButton,
@@ -112,33 +119,65 @@ impl Drop for Editor {
     }
 }
 
-fn gain_control(parent: &gtk::Box, label: &str, accessible: &str) -> gtk::Scale {
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    column.set_hexpand(true);
+fn gain_control(parent: &gtk::Box, label: &str, accessible: &str, preamp: bool) -> gtk::Scale {
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    column.set_hexpand(!preamp);
+    if preamp {
+        column.add_css_class("ddb-eq-preamp-col");
+    }
     let scale = gtk::Scale::with_range(
         gtk::Orientation::Vertical,
-        SUPER_EQ_GAIN_MIN_DB,
-        SUPER_EQ_GAIN_MAX_DB,
+        EQ_UI_MIN_DB,
+        EQ_UI_MAX_DB,
         0.5,
     );
     scale.add_css_class(EQ_BAR_CLASS);
+    scale.add_css_class("ddb-eq-scale");
+    scale.set_has_origin(false);
     scale.set_vexpand(true);
-    scale.set_size_request(32, 154);
+    scale.set_size_request(if preamp { 38 } else { 22 }, 138);
     scale.set_inverted(true);
     scale.set_draw_value(false);
     scale.set_digits(6);
     scale.add_mark(0.0, gtk::PositionType::Left, None);
     scale.update_property(&[gtk::accessible::Property::Label(accessible)]);
+
+    let dbl = gtk::GestureClick::builder().button(1).build();
+    let weak_scale = scale.downgrade();
+    dbl.connect_pressed(move |_, n_press, _, _| {
+        if n_press == 2 {
+            if let Some(s) = weak_scale.upgrade() {
+                s.set_value(0.0);
+            }
+        }
+    });
+    scale.add_controller(dbl);
+
     let value = gtk::Label::new(Some("0.0"));
     value.add_css_class("numeric");
-    value.set_width_chars(6);
+    value.add_css_class("ddb-eq-band-val");
+    value.add_css_class("dim-label");
+    value.set_width_chars(4);
     let caption = gtk::Label::new(Some(label));
     caption.set_tooltip_text(Some(accessible));
-    caption.add_css_class("dim-label");
+    caption.add_css_class("ddb-eq-freq");
     let weak = value.downgrade();
     scale.connect_value_changed(move |scale| {
         if let Some(value) = weak.upgrade() {
-            value.set_label(&format!("{:+.1}", scale.value()));
+            let v = scale.value();
+            value.remove_css_class("boost");
+            value.remove_css_class("cut");
+            value.remove_css_class("dim-label");
+            if v > 0.05 {
+                value.add_css_class("boost");
+                value.set_label(&format!("+{v:.1}"));
+            } else if v < -0.05 {
+                value.add_css_class("cut");
+                value.set_label(&format!("{v:.1}"));
+            } else {
+                value.add_css_class("dim-label");
+                value.set_label("0.0");
+            }
         }
     });
     column.append(&scale);
@@ -146,6 +185,383 @@ fn gain_control(parent: &gtk::Box, label: &str, accessible: &str) -> gtk::Scale 
     column.append(&caption);
     parent.append(&column);
     scale
+}
+
+struct EqPresetDef {
+    name: &'static str,
+    preamp: f64,
+    bands: [f64; SUPER_EQ_BANDS],
+}
+
+const EQ_PRESETS: &[EqPresetDef] = &[
+    EqPresetDef {
+        name: "Flat",
+        preamp: 0.0,
+        bands: [0.0; SUPER_EQ_BANDS],
+    },
+    EqPresetDef {
+        name: "Warm & Deep",
+        preamp: -1.0,
+        bands: [
+            4.5, 4.0, 3.0, 2.0, 1.0, 0.0, -0.5, -1.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.0,
+            1.5, 1.0,
+        ],
+    },
+    EqPresetDef {
+        name: "Bass Boost",
+        preamp: -2.5,
+        bands: [
+            7.0, 6.5, 5.5, 4.0, 2.5, 1.0, 0.0, -0.5, -0.5, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0,
+            0.5, 0.0,
+        ],
+    },
+    EqPresetDef {
+        name: "Acoustic",
+        preamp: -1.0,
+        bands: [
+            3.0, 3.0, 2.5, 1.5, 0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0, 3.5, 3.5, 3.0,
+            2.0, 1.5,
+        ],
+    },
+    EqPresetDef {
+        name: "Vocal Clarity",
+        preamp: -1.5,
+        bands: [
+            -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.5, 2.5, 3.5, 4.5, 4.5, 4.0, 3.0, 2.0, 1.5, 1.0,
+            0.5, 0.0,
+        ],
+    },
+    EqPresetDef {
+        name: "Electronic",
+        preamp: -2.0,
+        bands: [
+            5.5, 5.0, 4.0, 2.0, 0.0, -1.5, -2.0, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, 5.0, 5.0,
+            4.5, 3.5,
+        ],
+    },
+    EqPresetDef {
+        name: "Rock",
+        preamp: -2.0,
+        bands: [
+            4.5, 4.0, 3.5, 2.0, 0.5, -1.0, -1.5, -1.0, 0.0, 1.5, 2.5, 3.5, 4.0, 4.5, 4.5, 4.0,
+            3.0, 2.5,
+        ],
+    },
+    EqPresetDef {
+        name: "Classical",
+        preamp: -1.0,
+        bands: [
+            3.0, 2.5, 2.0, 1.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.0, 0.5, 1.5, 2.0, 2.5, 3.0, 3.5,
+            3.0, 2.5,
+        ],
+    },
+    EqPresetDef {
+        name: "Late Night",
+        preamp: -2.0,
+        bands: [
+            5.0, 4.5, 3.5, 2.0, 0.5, 0.0, -0.5, -0.5, 0.0, 1.0, 2.0, 2.5, 3.5, 4.0, 4.5, 4.0,
+            3.0, 2.0,
+        ],
+    },
+];
+
+fn db_axis_rail() -> gtk::Box {
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    col.set_margin_top(5);
+    col.set_margin_bottom(41);
+    col.set_margin_end(2);
+    for (i, text) in ["+24", "+12", "0 dB", "-12", "-24"].into_iter().enumerate() {
+        if i > 0 {
+            let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            spacer.set_vexpand(true);
+            col.append(&spacer);
+        }
+        let lbl = gtk::Label::builder()
+            .label(text)
+            .xalign(1.0)
+            .valign(gtk::Align::Center)
+            .build();
+        lbl.add_css_class("numeric");
+        lbl.add_css_class("ddb-eq-axis");
+        col.append(&lbl);
+    }
+    col
+}
+
+fn band_x_positions(width: f64, left: f64, right: f64) -> [f64; SUPER_EQ_BANDS] {
+    let min_log = f64::from(SUPER_EQ_BAND_HZ[0]).ln();
+    let max_log = f64::from(SUPER_EQ_BAND_HZ[SUPER_EQ_BANDS - 1]).ln();
+    let span = (width - left - right).max(1.0);
+    std::array::from_fn(|i| {
+        let t = (f64::from(SUPER_EQ_BAND_HZ[i]).ln() - min_log) / (max_log - min_log);
+        left + t * span
+    })
+}
+
+fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> gtk::Frame {
+    let area = gtk::DrawingArea::builder()
+        .content_height(98)
+        .hexpand(true)
+        .build();
+    let preamp_draw = preamp.clone();
+    let bands_draw = bands.clone();
+    area.set_draw_func(move |widget, cr, w, h| {
+        let w = f64::from(w);
+        let h = f64::from(h);
+        if w < 40.0 || h < 30.0 {
+            return;
+        }
+        let fg = widget.color();
+        let dark = fg.red() > 0.5;
+        let left = 34.0;
+        let right = 12.0;
+        let top = 11.0;
+        let bottom = 11.0;
+        let plot_h = (h - top - bottom).max(1.0);
+        let db_to_y = |db: f64| -> f64 {
+            let norm = (EQ_UI_MAX_DB - db) / (EQ_UI_MAX_DB - EQ_UI_MIN_DB);
+            top + norm.clamp(0.0, 1.0) * plot_h
+        };
+        let zero_y = db_to_y(0.0);
+
+        for (db, strong) in [(12.0, false), (0.0, true), (-12.0, false)] {
+            let y = db_to_y(db);
+            let alpha = if strong {
+                if dark { 0.22 } else { 0.18 }
+            } else if dark {
+                0.08
+            } else {
+                0.07
+            };
+            cr.set_source_rgba(f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue()), alpha);
+            cr.set_line_width(if strong { 1.2 } else { 1.0 });
+            cr.move_to(left, y);
+            cr.line_to(w - right, y);
+            let _ = cr.stroke();
+        }
+
+        let xs = band_x_positions(w, left, right);
+        for &x in &xs {
+            cr.set_source_rgba(f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue()), 0.05);
+            cr.set_line_width(1.0);
+            cr.move_to(x, top);
+            cr.line_to(x, h - bottom);
+            let _ = cr.stroke();
+        }
+
+        let pts: Vec<(f64, f64)> = bands_draw
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (xs[i], db_to_y(s.value())))
+            .collect();
+
+        let trace_spline = |cr: &gtk::cairo::Context| {
+            cr.move_to(pts[0].0, pts[0].1);
+            for i in 0..pts.len() - 1 {
+                let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+                let p1 = pts[i];
+                let p2 = pts[i + 1];
+                let p3 = if i + 2 < pts.len() { pts[i + 2] } else { pts[pts.len() - 1] };
+                let c1x = p1.0 + (p2.0 - p0.0) / 6.0;
+                let c1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(top, h - bottom);
+                let c2x = p2.0 - (p3.0 - p1.0) / 6.0;
+                let c2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(top, h - bottom);
+                cr.curve_to(c1x, c1y, c2x, c2y, p2.0, p2.1);
+            }
+        };
+
+        // Gradient fill relative to 0 dB center line
+        let (r, g, b) = if dark {
+            (0.47, 0.68, 0.93)
+        } else {
+            (0.11, 0.44, 0.85)
+        };
+        let grad = gtk::cairo::LinearGradient::new(0.0, top, 0.0, h - bottom);
+        grad.add_color_stop_rgba(0.0, r, g, b, 0.34);
+        grad.add_color_stop_rgba(0.5, r, g, b, 0.07);
+        grad.add_color_stop_rgba(1.0, 0.90, 0.38, 0.0, 0.24);
+        trace_spline(cr);
+        cr.line_to(pts[pts.len() - 1].0, zero_y);
+        cr.line_to(pts[0].0, zero_y);
+        cr.close_path();
+        let _ = cr.set_source(&grad);
+        let _ = cr.fill();
+
+        // Preamp dashed reference line if nonzero
+        let pa = preamp_draw.value();
+        if pa.abs() > 0.05 {
+            let py = db_to_y(pa);
+            cr.set_dash(&[4.0, 4.0], 0.0);
+            cr.set_source_rgba(r, g, b, 0.55);
+            cr.set_line_width(1.2);
+            cr.move_to(left, py);
+            cr.line_to(w - right, py);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        }
+
+        // Smooth main response curve
+        trace_spline(cr);
+        cr.set_source_rgba(r, g, b, 0.95);
+        cr.set_line_width(2.2);
+        let _ = cr.stroke();
+
+        // Band nodes
+        for &(x, y) in &pts {
+            cr.arc(x, y, 3.0, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(r, g, b, 1.0);
+            let _ = cr.fill();
+        }
+    });
+
+    // Click & drag directly on the curve to sculpt the nearest frequency band
+    let apply_point = {
+        let bands = bands.clone();
+        let area_ref = area.downgrade();
+        move |px: f64, py: f64| {
+            let Some(widget) = area_ref.upgrade() else {
+                return;
+            };
+            let w = f64::from(widget.width());
+            let h = f64::from(widget.height());
+            if w < 40.0 || h < 30.0 {
+                return;
+            }
+            let xs = band_x_positions(w, 34.0, 12.0);
+            let Some((idx, _)) = xs
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| ((*a - px).abs()).total_cmp(&((*b - px).abs())))
+            else {
+                return;
+            };
+            let norm = ((py - 11.0) / (h - 22.0).max(1.0)).clamp(0.0, 1.0);
+            let raw = EQ_UI_MAX_DB - norm * (EQ_UI_MAX_DB - EQ_UI_MIN_DB);
+            let snapped = (raw * 2.0).round() / 2.0;
+            bands[idx].set_value(snapped.clamp(EQ_UI_MIN_DB, EQ_UI_MAX_DB));
+        }
+    };
+    let click = gtk::GestureClick::builder().button(1).build();
+    let ap_click = apply_point.clone();
+    click.connect_pressed(move |_, _, x, y| ap_click(x, y));
+    area.add_controller(click);
+    let drag = gtk::GestureDrag::builder().button(1).build();
+    let start_xy = Rc::new(Cell::new((0.0, 0.0)));
+    let st_begin = start_xy.clone();
+    drag.connect_drag_begin(move |_, x, y| {
+        st_begin.set((x, y));
+    });
+    let st_upd = start_xy;
+    drag.connect_drag_update(move |_, dx, dy| {
+        let (sx, sy) = st_upd.get();
+        apply_point(sx + dx, sy + dy);
+    });
+    area.add_controller(drag);
+
+    for s in bands.iter().chain(std::iter::once(preamp)) {
+        let weak = area.downgrade();
+        s.connect_value_changed(move |_| {
+            if let Some(a) = weak.upgrade() {
+                a.queue_draw();
+            }
+        });
+    }
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&area));
+    for (text, top_pad, bottom_pad) in [(" +12", 22, 0), ("  0 dB", 0, 0), (" -12", 0, 22)] {
+        let lbl = gtk::Label::new(Some(text));
+        lbl.add_css_class("ddb-eq-axis");
+        lbl.add_css_class("numeric");
+        lbl.set_halign(gtk::Align::Start);
+        lbl.set_margin_start(4);
+        match text {
+            " +12" => {
+                lbl.set_valign(gtk::Align::Start);
+                lbl.set_margin_top(top_pad);
+            }
+            " -12" => {
+                lbl.set_valign(gtk::Align::End);
+                lbl.set_margin_bottom(bottom_pad);
+            }
+            _ => {
+                lbl.set_valign(gtk::Align::Center);
+                lbl.set_margin_bottom(bottom_pad);
+            }
+        }
+        lbl.set_can_target(false);
+        overlay.add_overlay(&lbl);
+    }
+
+    let frame = gtk::Frame::new(None);
+    frame.add_css_class("ddb-eq-curve");
+    frame.set_overflow(gtk::Overflow::Hidden);
+    frame.set_child(Some(&overlay));
+    frame
+}
+
+fn wire_preset_dropdown(
+    preset_dd: &gtk::DropDown,
+    preamp: &gtk::Scale,
+    bands: &[gtk::Scale; SUPER_EQ_BANDS],
+    applying: &Rc<Cell<bool>>,
+) {
+    let preamp_p = preamp.clone();
+    let bands_p = bands.clone();
+    let applying_p = applying.clone();
+    preset_dd.connect_selected_notify(move |dd| {
+        if applying_p.get() {
+            return;
+        }
+        let idx = dd.selected() as usize;
+        // Index 0 is "Custom", 1..=len are EQ_PRESETS
+        if idx == 0 || idx > EQ_PRESETS.len() {
+            return;
+        }
+        let def = &EQ_PRESETS[idx - 1];
+        applying_p.set(true);
+        preamp_p.set_value(def.preamp);
+        for (s, v) in bands_p.iter().zip(def.bands.iter()) {
+            s.set_value(*v);
+        }
+        applying_p.set(false);
+    });
+
+    let dd_weak = preset_dd.downgrade();
+    let applying_s = applying.clone();
+    for s in bands.iter().chain(std::iter::once(preamp)) {
+        let dd_w = dd_weak.clone();
+        let app = applying_s.clone();
+        s.connect_value_changed(move |_| {
+            if !app.get() {
+                if let Some(dd) = dd_w.upgrade() {
+                    if dd.selected() != 0 {
+                        app.set(true);
+                        dd.set_selected(0);
+                        app.set(false);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn set_scale_gain(scale: &gtk::Scale, db: f64) {
+    if db < EQ_UI_MIN_DB {
+        scale.set_range(SUPER_EQ_GAIN_MIN_DB, SUPER_EQ_GAIN_MAX_DB);
+    } else {
+        scale.set_range(EQ_UI_MIN_DB, EQ_UI_MAX_DB);
+    }
+    scale.set_value(db);
+}
+
+fn preset_names() -> Vec<&'static str> {
+    let mut names = Vec::with_capacity(EQ_PRESETS.len() + 1);
+    names.push("Custom");
+    for p in EQ_PRESETS {
+        names.push(p.name);
+    }
+    names
 }
 
 fn hz_caption(hz: u32) -> String {
@@ -157,57 +573,116 @@ fn hz_caption(hz: u32) -> String {
 }
 
 impl Editor {
+    #[cfg(test)]
     fn build(
         parent: &gtk::Window,
         service: Arc<dyn FileControl>,
         bars_palette: &LiveBars,
     ) -> (gtk::Window, Rc<Self>) {
+        let (sheet, editor) = Self::build_sheet(parent, service, bars_palette);
+        (
+            sheet
+                .fallback_window()
+                .cloned()
+                .expect("test equalizer window must not use overlay host"),
+            editor,
+        )
+    }
+
+    fn build_sheet(
+        parent: &gtk::Window,
+        service: Arc<dyn FileControl>,
+        bars_palette: &LiveBars,
+    ) -> (crate::overlay_dialog::Sheet, Rc<Self>) {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         bars_palette.mount(&root, BarsSurface::GraphicEqualizer);
         root.set_margin_top(12);
         root.set_margin_bottom(12);
         root.set_margin_start(12);
         root.set_margin_end(12);
-        let window = gtk::Window::builder()
-            .title("Equalizer")
-            .transient_for(parent)
-            .destroy_with_parent(true)
-            .modal(parent.is_modal())
-            .default_width(1010)
-            .default_height(355)
-            .child(&root)
-            .build();
-        let controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let sheet = crate::overlay_dialog::Sheet::new(parent, "Equalizer", 940, 490, true);
+        sheet.set_child(Some(&root));
+        let controls = gtk::Box::new(gtk::Orientation::Vertical, 10);
         controls.set_vexpand(true);
         controls.set_sensitive(false);
-        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+
         let enabled = gtk::CheckButton::with_label("Enable graphic equalizer");
+        enabled.set_visible(false);
+        let enable_sw = gtk::Switch::builder().valign(gtk::Align::Center).build();
+        enabled
+            .bind_property("active", &enable_sw, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
+
+        let top_card = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        top_card.add_css_class("ddb-pref-card");
+        top_card.set_valign(gtk::Align::Center);
+        let sw_lbl = gtk::Label::builder()
+            .label("Equalizer")
+            .valign(gtk::Align::Center)
+            .build();
+        sw_lbl.add_css_class("heading");
+        top_card.append(&enable_sw);
+        top_card.append(&sw_lbl);
+        top_card.append(&enabled);
+
+        let preset_lbl = gtk::Label::builder()
+            .label("Preset")
+            .valign(gtk::Align::Center)
+            .margin_start(8)
+            .build();
+        preset_lbl.add_css_class("dim-label");
+        let preset_dd = gtk::DropDown::from_strings(&preset_names());
+        preset_dd.set_valign(gtk::Align::Center);
+        preset_dd.set_selected(1);
+        top_card.append(&preset_lbl);
+        top_card.append(&preset_dd);
+
+        let toolbar_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        toolbar_spacer.set_hexpand(true);
+        top_card.append(&toolbar_spacer);
+
         let zero_all = gtk::Button::with_label("Zero All");
         let zero_preamp = gtk::Button::with_label("Zero Preamp");
         let zero_bands = gtk::Button::with_label("Zero Bands");
-        toolbar.append(&enabled);
-        toolbar.append(&zero_all);
-        toolbar.append(&zero_preamp);
-        toolbar.append(&zero_bands);
+        for btn in [&zero_all, &zero_preamp, &zero_bands] {
+            btn.add_css_class("ddb-pill-btn");
+            btn.set_valign(gtk::Align::Center);
+            top_card.append(btn);
+        }
 
-        let rail = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-        rail.set_vexpand(true);
-        let preamp = gain_control(&rail, "Preamp", "Preamp gain (dB)");
-        rail.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        let bands = SUPER_EQ_BAND_HZ
-            .map(|hz| gain_control(&rail, &hz_caption(hz), &format!("{hz} Hz gain (dB)")));
+        let rail_card = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        rail_card.add_css_class("ddb-pref-card");
+        rail_card.set_vexpand(true);
+        let preamp = gain_control(&rail_card, "Preamp", "Preamp gain (dB)", true);
+        let vsep = gtk::Separator::new(gtk::Orientation::Vertical);
+        vsep.set_margin_start(4);
+        vsep.set_margin_end(4);
+        rail_card.append(&vsep);
+        rail_card.append(&db_axis_rail());
+        let bands = SUPER_EQ_BAND_HZ.map(|hz| {
+            gain_control(&rail_card, &hz_caption(hz), &format!("{hz} Hz gain (dB)"), false)
+        });
+        let curve = build_eq_curve(&preamp, &bands);
+        let syncing_preset = Rc::new(Cell::new(false));
+        wire_preset_dropdown(&preset_dd, &preamp, &bands, &syncing_preset);
+
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .vscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(220)
+            .min_content_height(200)
             .vexpand(true)
-            .child(&rail)
+            .child(&rail_card)
             .build();
 
         let files = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let import = gtk::Button::with_label("Load .ddbeq / .feq…");
         let export = gtk::Button::with_label("Save New .ddbeq…");
         let apply_preview = gtk::Button::with_label("Apply Imported Preset");
+        for btn in [&import, &export, &apply_preview] {
+            btn.add_css_class("ddb-pill-btn");
+        }
         apply_preview.set_sensitive(false);
         files.append(&import);
         files.append(&export);
@@ -218,7 +693,8 @@ impl Editor {
             .visible(false)
             .build();
         preview_text.add_css_class("dim-label");
-        controls.append(&toolbar);
+        controls.append(&top_card);
+        controls.append(&curve);
         controls.append(&scrolled);
         controls.append(&files);
         controls.append(&preview_text);
@@ -233,13 +709,19 @@ impl Editor {
         let feedback = gtk::Label::builder()
             .label("Loading equalizer settings…")
             .xalign(0.0)
-            .wrap(true)
+            .single_line_mode(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .height_request(20)
             .build();
+        feedback.add_css_class("dim-label");
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.set_halign(gtk::Align::End);
         let retry = gtk::Button::with_label("Retry Save");
         let discard = gtk::Button::with_label("Discard Unsaved Edits");
         let close = gtk::Button::with_label("Close");
+        retry.add_css_class("ddb-pill-btn");
+        discard.add_css_class("ddb-pill-btn");
+        close.add_css_class("ddb-pill-btn");
         retry.set_visible(false);
         discard.set_visible(false);
         actions.append(&retry);
@@ -250,7 +732,7 @@ impl Editor {
         root.append(&actions);
 
         let editor = Rc::new(Self {
-            window: window.downgrade(),
+            sheet: sheet.downgrade(),
             service,
             controls,
             enabled,
@@ -273,24 +755,17 @@ impl Editor {
             preview: Cell::new(None),
         });
         let owner = editor.clone();
-        window.connect_close_request(move |_| owner.close_requested());
-        let keys = gtk::EventControllerKey::new();
-        let weak = window.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Escape {
-                if let Some(window) = weak.upgrade() {
-                    window.close();
-                }
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        sheet.connect_close_request(move || owner.close_requested());
+        let weak = sheet.downgrade();
+        sheet.on_escape(move || {
+            if let Some(sheet) = weak.upgrade() {
+                sheet.close();
             }
         });
-        window.add_controller(keys);
-        let weak = window.downgrade();
+        let weak = sheet.downgrade();
         close.connect_clicked(move |_| {
-            if let Some(window) = weak.upgrade() {
-                window.close();
+            if let Some(sheet) = weak.upgrade() {
+                sheet.close();
             }
         });
 
@@ -350,12 +825,12 @@ impl Editor {
             if let Some(editor) = weak.upgrade().filter(|editor| !editor.saving.get()) {
                 editor.cancel_delay();
                 editor.queued.take();
-                if let Some(window) = editor.window.upgrade() {
-                    window.destroy();
+                if let Some(sheet) = editor.sheet.upgrade() {
+                    sheet.destroy();
                 }
             }
         });
-        (window, editor)
+        (sheet, editor)
     }
 
     fn status(&self, text: &str, error: bool) {
@@ -365,6 +840,7 @@ impl Editor {
             self.feedback.remove_css_class("error");
         }
         self.feedback.set_label(text);
+        self.feedback.set_tooltip_text(Some(text));
     }
 
     fn load(self: &Rc<Self>) {
@@ -408,9 +884,9 @@ impl Editor {
     fn set_preset(&self, preset: SuperEqPreset) {
         let previous = self.applying_values.replace(true);
         for (scale, gain) in self.bands.iter().zip(preset.bands_db()) {
-            scale.set_value(*gain);
+            set_scale_gain(scale, *gain);
         }
-        self.preamp.set_value(preset.preamp_db());
+        set_scale_gain(&self.preamp, preset.preamp_db());
         self.applying_values.set(previous);
     }
 
@@ -483,8 +959,8 @@ impl Editor {
             .filter(|values| self.saved.get() != Some(*values))
         else {
             if self.closing.get() {
-                if let Some(window) = self.window.upgrade() {
-                    window.destroy();
+                if let Some(sheet) = self.sheet.upgrade() {
+                    sheet.destroy();
                 }
             } else if self.feedback.label() == "Saving equalizer settings…" {
                 self.status("No unsaved changes.", false);
@@ -553,7 +1029,10 @@ impl Editor {
         if self.saved.get().is_none() || self.closing.get() || self.file_active.get() {
             return;
         }
-        let Some(window) = self.window.upgrade() else {
+        let Some(sheet) = self.sheet.upgrade() else {
+            return;
+        };
+        let Some(window) = sheet.host_window() else {
             return;
         };
         self.set_file_active(true);
@@ -854,31 +1333,122 @@ pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileCon
         files::{ReleaseReply, ReleaseRequest, TrackActionTarget},
         release_ui::{request, selected_label},
     };
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    let controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    let rail = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let preamp = gain_control(&rail, "Preamp", "Preamp gain (dB)");
-    let bands = SUPER_EQ_BAND_HZ
-        .map(|hz| gain_control(&rail, &hz_caption(hz), &format!("{hz} Hz gain (dB)")));
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let controls = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    controls.set_vexpand(true);
+
+    // Top studio bar card: Enable switch, Presets, Reset, Global/Track save actions
+    let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    top_bar.add_css_class("ddb-pref-card");
+    top_bar.set_valign(gtk::Align::Center);
+    let enabled = gtk::Switch::builder()
+        .valign(gtk::Align::Center)
+        .tooltip_text("Enable 18-band Equalizer globally")
+        .build();
+    let en_label = gtk::Label::builder()
+        .label("Equalizer")
+        .valign(gtk::Align::Center)
+        .build();
+    en_label.add_css_class("heading");
+    top_bar.append(&enabled);
+    top_bar.append(&en_label);
+
+    let preset_lbl = gtk::Label::builder()
+        .label("Preset")
+        .valign(gtk::Align::Center)
+        .margin_start(6)
+        .build();
+    preset_lbl.add_css_class("dim-label");
+    let preset_dd = gtk::DropDown::from_strings(&preset_names());
+    preset_dd.set_valign(gtk::Align::Center);
+    preset_dd.set_selected(1);
+    top_bar.append(&preset_lbl);
+    top_bar.append(&preset_dd);
+
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    top_bar.append(&spacer);
+
+    let reset = gtk::Button::with_label("Reset Flat");
+    reset.add_css_class("ddb-pill-btn");
+    reset.set_valign(gtk::Align::Center);
+    reset.set_tooltip_text(Some(
+        "Reset preamp and all 18 bands to 0.0 dB (double-click any slider to zero it)",
+    ));
+    top_bar.append(&reset);
+
+    let footer_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    footer_row.set_valign(gtk::Align::Center);
+    let save_track = gtk::Button::with_label("Save Per-Track EQ");
+    save_track.add_css_class("ddb-pill-btn");
+    save_track.set_valign(gtk::Align::Center);
+    let save = gtk::Button::with_label("Apply Globally");
+    save.add_css_class("ddb-pill-primary");
+    save.set_valign(gtk::Align::Center);
+
+    // 18-Band Console + Preamp Card
+    let rail_card = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    rail_card.add_css_class("ddb-pref-card");
+    rail_card.set_vexpand(true);
+    let preamp = gain_control(&rail_card, "Preamp", "Preamp gain (dB) — double-click to reset", true);
+    let vsep = gtk::Separator::new(gtk::Orientation::Vertical);
+    vsep.set_margin_start(4);
+    vsep.set_margin_end(4);
+    rail_card.append(&vsep);
+    rail_card.append(&db_axis_rail());
+    let bands = SUPER_EQ_BAND_HZ.map(|hz| {
+        gain_control(
+            &rail_card,
+            &hz_caption(hz),
+            &format!("{hz} Hz gain (dB) — double-click to reset"),
+            false,
+        )
+    });
+
+    let curve = build_eq_curve(&preamp, &bands);
+    let syncing_preset = Rc::new(Cell::new(false));
+    wire_preset_dropdown(&preset_dd, &preamp, &bands, &syncing_preset);
+
+    {
+        let preamp_r = preamp.clone();
+        let bands_r = bands.clone();
+        let dd_r = preset_dd.clone();
+        let sync_r = syncing_preset.clone();
+        reset.connect_clicked(move |_| {
+            sync_r.set(true);
+            preamp_r.set_value(0.0);
+            for b in &bands_r {
+                b.set_value(0.0);
+            }
+            dd_r.set_selected(1);
+            sync_r.set(false);
+        });
+    }
+
     let scroll = gtk::ScrolledWindow::builder()
-        .child(&rail)
-        .min_content_height(206)
+        .child(&rail_card)
+        .min_content_height(198)
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let enabled = gtk::CheckButton::with_label("Enable Globally");
-    let save = gtk::Button::with_label("Apply Globally");
-    let save_track = gtk::Button::with_label("Save Per-Track EQ");
-    actions.append(&enabled);
-    actions.append(&save);
-    actions.append(&save_track);
+
+    controls.append(&top_bar);
+    controls.append(&curve);
     controls.append(&scroll);
-    controls.append(&actions);
     root.append(&controls);
     let feedback = selected_label("Loading equalizer…");
-    root.append(&feedback);
+    feedback.set_single_line_mode(true);
+    feedback.set_wrap(false);
+    feedback.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    feedback.set_hexpand(true);
+    feedback.set_height_request(28);
+    feedback.set_valign(gtk::Align::Center);
+    feedback.add_css_class("dim-label");
+    footer_row.append(&feedback);
+    footer_row.append(&save_track);
+    footer_row.append(&save);
+    root.append(&footer_row);
     controls.set_sensitive(false);
     let load = (
         service.clone(),
@@ -887,19 +1457,32 @@ pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileCon
         enabled.clone(),
         preamp.clone(),
         bands.clone(),
+        syncing_preset.clone(),
+        preset_dd.clone(),
     );
     glib::spawn_future_local(async move {
-        let (service, feedback, controls, enabled, preamp, bands) = load;
+        let (service, feedback, controls, enabled, preamp, bands, sync_p, dd) = load;
         match ask(service, FileRequest::GlobalEqualizerLoad).await {
             Ok(FileReply::GlobalEqualizer(value)) => {
+                sync_p.set(true);
                 enabled.set_active(value.enabled);
-                preamp.set_value(value.preset.preamp_db());
+                set_scale_gain(&preamp, value.preset.preamp_db());
                 for (band, gain) in bands.iter().zip(value.preset.bands_db()) {
-                    band.set_value(*gain);
+                    set_scale_gain(band, *gain);
                 }
+                let matched = EQ_PRESETS.iter().position(|p| {
+                    (p.preamp - value.preset.preamp_db()).abs() < 0.05
+                        && p.bands
+                            .iter()
+                            .zip(value.preset.bands_db())
+                            .all(|(a, b)| (a - b).abs() < 0.05)
+                });
+                dd.set_selected(matched.map_or(0, |i| (i + 1) as u32));
+                sync_p.set(false);
                 controls.set_sensitive(true);
-                feedback
-                    .set_text("Choose one playlist track to save settings just for that track.");
+                feedback.set_text(
+                    "Drag sliders or draw on the curve · Double-click a band to reset.",
+                );
             }
             Err(error) => feedback.set_text(&error),
             _ => feedback.set_text("The file service did not return equalizer settings."),
@@ -929,10 +1512,19 @@ pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileCon
         glib::spawn_future_local(async move {
             match ask(service, FileRequest::GlobalEqualizerSave(value)).await {
                 Ok(FileReply::GlobalEqualizerSaved(delivery)) => {
-                    status.set_text(delivery_message(delivery))
+                    let msg = delivery_message(delivery);
+                    status.set_text(msg);
+                    status.set_tooltip_text(Some(msg));
                 }
-                Err(error) => status.set_text(&error),
-                _ => status.set_text("The file service did not confirm the global equalizer."),
+                Err(error) => {
+                    status.set_tooltip_text(Some(&error));
+                    status.set_text(&error);
+                }
+                _ => {
+                    let msg = "The file service did not confirm the global equalizer.";
+                    status.set_text(msg);
+                    status.set_tooltip_text(Some(msg));
+                }
             }
             controls.set_sensitive(true);
         });

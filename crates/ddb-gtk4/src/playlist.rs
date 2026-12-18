@@ -1425,11 +1425,28 @@ fn row_submenu(menu: &gtk::Box, name: &str) -> (gtk::Popover, gtk::Box) {
         .has_arrow(false)
         .child(&scroll)
         .build();
-    let button = gtk::MenuButton::builder()
+    nested.add_css_class("menu");
+    nested.add_css_class("ddb-context-menu");
+    nested.add_css_class("ddb-track-context");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_valign(gtk::Align::Center);
+    let label = gtk::Label::builder()
         .label(name)
+        .xalign(0.0)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    let arrow = gtk::Image::from_icon_name("pan-end-symbolic");
+    arrow.set_valign(gtk::Align::Center);
+    row.append(&label);
+    row.append(&arrow);
+    let button = gtk::MenuButton::builder()
+        .child(&row)
         .has_frame(false)
+        .focus_on_click(false)
         .popover(&nested)
         .build();
+    button.add_css_class("ddb-menu-item");
     menu.append(&button);
     (nested, items)
 }
@@ -1459,8 +1476,13 @@ fn add_to_playlist_submenu(
         let item = gtk::Button::builder()
             .label(&tab.title)
             .has_frame(false)
+            .focus_on_click(false)
             .sensitive(player.is_playlist_locked(tab.id) != Some(true))
             .build();
+        item.add_css_class("ddb-menu-item");
+        if let Some(lbl) = item.child().and_downcast::<gtk::Label>() {
+            lbl.set_xalign(0.0);
+        }
         let (destination, dest_revision) = (tab.id, tab.revision);
         let (player, source_rows, key, popup, model) = (
             player.clone(),

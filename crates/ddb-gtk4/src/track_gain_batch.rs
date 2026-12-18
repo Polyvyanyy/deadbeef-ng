@@ -9,7 +9,7 @@ use crate::files::{
     TrackGainBatchOutcome, TrackGainBatchRow, TrackGainBatchTarget,
 };
 use ddb_core::{Control, PlaybackStatus};
-use gtk::{gdk, glib, prelude::*};
+use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -28,7 +28,7 @@ const MODES: [(&str, TrackGainBatchMode); 3] = [
 pub(crate) struct Actions {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     notice: glib::WeakRef<gtk::Label>,
-    current: glib::WeakRef<gtk::Window>,
+    current: RefCell<crate::overlay_dialog::WeakSheet>,
     player: Arc<dyn Control>,
     service: Arc<dyn FileControl>,
 }
@@ -43,7 +43,7 @@ impl Actions {
         Rc::new(Self {
             window: window.downgrade(),
             notice: notice.downgrade(),
-            current: glib::WeakRef::new(),
+            current: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
             player,
             service,
         })
@@ -75,7 +75,7 @@ impl Actions {
         if !self.has_legacy() {
             return;
         }
-        if let Some(window) = self.current.upgrade() {
+        if let Some(window) = self.current.borrow().upgrade() {
             if let Some(notice) = self.notice.upgrade() {
                 notice.set_label("Finish or close the current ReplayGain review first.");
             }
@@ -98,7 +98,7 @@ impl Actions {
                 self.service.clone(),
                 scope,
             );
-            self.current.set(Some(&dialog));
+            *self.current.borrow_mut() = dialog.downgrade();
             dialog.present();
         }
     }
@@ -126,7 +126,12 @@ impl Actions {
     }
 
     pub(crate) fn open(&self, target: Result<TrackGainBatchTarget, String>) {
-        if let Some(window) = self.current.upgrade() {
+        if let Some(window) = self
+            .current
+            .borrow()
+            .upgrade()
+            .filter(|sheet| sheet.is_visible())
+        {
             window.present();
             return;
         }
@@ -142,7 +147,7 @@ impl Actions {
         if let Some(window) = self.window.upgrade() {
             let (dialog, _) =
                 Scanner::build(&window, self.player.clone(), self.service.clone(), target);
-            self.current.set(Some(&dialog));
+            *self.current.borrow_mut() = dialog.downgrade();
             dialog.present();
         }
     }
@@ -210,7 +215,7 @@ impl Scanner {
         player: Arc<dyn Control>,
         service: Arc<dyn FileControl>,
         target: TrackGainBatchTarget,
-    ) -> (gtk::Window, Rc<Self>) {
+    ) -> (crate::overlay_dialog::Sheet, Rc<Self>) {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
         body.set_margin_top(12);
         body.set_margin_bottom(12);
@@ -246,14 +251,14 @@ impl Scanner {
         body.append(&scrolled);
         close.set_halign(gtk::Align::End);
         body.append(&close);
-        let window = gtk::Window::builder()
-            .title("Scan ReplayGain")
-            .transient_for(parent)
-            .destroy_with_parent(true)
-            .default_width(650)
-            .default_height(395)
-            .child(&body)
-            .build();
+        let window = crate::overlay_dialog::Sheet::new(
+            parent,
+            "Scan ReplayGain",
+            650,
+            395,
+            false,
+        );
+        window.set_child(Some(&body));
         let scanner = Rc::new(Self {
             target,
             service,
@@ -271,25 +276,19 @@ impl Scanner {
         });
         scanner.sync_buttons();
         let owner = scanner.clone();
-        window.connect_close_request(move |_| owner.close_requested());
+        window.connect_close_request(move || owner.close_requested());
         let weak = window.downgrade();
         close.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
                 window.close();
             }
         });
-        let keys = gtk::EventControllerKey::new();
         let weak = window.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key != gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
+        window.on_escape(move || {
             if let Some(window) = weak.upgrade() {
                 window.close();
             }
-            glib::Propagation::Stop
         });
-        window.add_controller(keys);
         let weak = Rc::downgrade(&scanner);
         scanner.mode.connect_selected_notify(move |_| {
             if let Some(scanner) = weak.upgrade() {

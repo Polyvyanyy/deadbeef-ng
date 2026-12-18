@@ -619,23 +619,71 @@ async fn output(parent: gtk::Window, service: Arc<dyn FileControl>) {
 }
 
 pub(crate) fn panel(parent: &gtk::Window, service: Arc<dyn FileControl>) -> gtk::Box {
-    let form = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    form.set_margin_start(12);
-    form.set_margin_end(12);
-    form.set_margin_top(12);
-    let buttons = [
-        "Desktop Integration…",
-        "MP3 Tag Priority…",
-        "MIDI SoundFont…",
-        "Audio Buffer and Recovery…",
-        "Playlist Formatting…",
-        "SACD Area Preference…",
+    let page = crate::preferences::page();
+    let (group, card) = crate::preferences::pref_card(
+        "Desktop & File Settings",
+        Some("System tray, cover art, tags, MIDI, audio buffers and formatting"),
+    );
+    let entries = [
+        (
+            "preferences-other-symbolic",
+            "Desktop Integration…",
+            "System tray behavior, scroll action and cover art lookup",
+        ),
+        (
+            "document-properties-symbolic",
+            "MP3 Tag Priority…",
+            "Preferred ID3v2, APEv2 and ID3v1 tag parsing order",
+        ),
+        (
+            "audio-x-generic-symbolic",
+            "MIDI SoundFont…",
+            "Configure SF2 soundbank for MIDI synthesis",
+        ),
+        (
+            "network-cellular-signal-excellent-symbolic",
+            "Audio Buffer and Recovery…",
+            "Playback buffer sizing and stream error recovery",
+        ),
+        (
+            "view-list-symbolic",
+            "Playlist Formatting…",
+            "Title formatting templates and custom grouping expressions",
+        ),
+        (
+            "media-optical-symbolic",
+            "SACD Area Preference…",
+            "Choose stereo or multichannel SACD ISO playback area",
+        ),
     ];
-    for (index, label) in buttons.into_iter().enumerate() {
-        let button = gtk::Button::builder()
-            .label(label)
-            .halign(gtk::Align::Start)
+    for (index, (icon, title, subtitle)) in entries.into_iter().enumerate() {
+        if index > 0 {
+            card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.set_valign(gtk::Align::Center);
+        let img = gtk::Image::from_icon_name(icon);
+        img.set_valign(gtk::Align::Center);
+        let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        text_col.set_valign(gtk::Align::Center);
+        text_col.set_hexpand(true);
+        let title_lbl = gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
             .build();
+        let sub_lbl = crate::preferences::note(subtitle);
+        text_col.append(&title_lbl);
+        text_col.append(&sub_lbl);
+        let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+        arrow.set_valign(gtk::Align::Center);
+        arrow.add_css_class("dim-label");
+        row.append(&img);
+        row.append(&text_col);
+        row.append(&arrow);
+        let button = gtk::Button::builder().child(&row).build();
+        button.add_css_class("flat");
+        button.add_css_class("ddb-action-row");
         let parent = parent.downgrade();
         let service = service.clone();
         button.connect_clicked(move |button| {
@@ -656,7 +704,8 @@ pub(crate) fn panel(parent: &gtk::Window, service: Arc<dyn FileControl>) -> gtk:
                 button.set_sensitive(true);
             });
         });
-        form.append(&button);
+        card.append(&button);
     }
-    form
+    page.append(&group);
+    page
 }

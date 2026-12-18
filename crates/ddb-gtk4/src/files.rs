@@ -36,6 +36,8 @@ pub enum FileRequest {
     OpenPlaylist(PathBuf),
     StatusBarLoad,
     StatusBarSave(bool),
+    UiChromeLoad,
+    UiChromeSave(UiChromeSettings),
     CustomPlaylistSortLoad,
     CustomPlaylistSortSave(CustomPlaylistSortSettings),
     /// Replace the ordinary active tab captured before showing the chooser.
@@ -408,6 +410,7 @@ pub enum FileReply {
     Done,
     SessionExit(SessionExitResult),
     StatusBarVisible(bool),
+    UiChrome(UiChromeSettings),
     CustomPlaylistSort(CustomPlaylistSortSettings),
     ActiveLayout(Option<String>),
     PlaylistPickerFolder(Option<PathBuf>),
@@ -916,6 +919,33 @@ pub struct AppearanceSettings {
     pub visualization_palette: VisualizationPalette,
     pub tab_palette: PlaylistTabsPalette,
     pub playlist_detail_palette: PlaylistDetailPalette,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiColorScheme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiChromeSettings {
+    pub modern_ui: bool,
+    pub color_scheme: UiColorScheme,
+    pub sidebar_visible: bool,
+    pub inspector_visible: bool,
+}
+
+impl Default for UiChromeSettings {
+    fn default() -> Self {
+        Self {
+            modern_ui: true,
+            color_scheme: UiColorScheme::Auto,
+            sidebar_visible: true,
+            inspector_visible: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1748,12 +1778,14 @@ async fn pick_save_options(
         }
     }
     let reply: Reply = Rc::new(RefCell::new((None, None)));
-    let dialog = gtk::Window::builder()
-        .title("Playlist export format")
-        .transient_for(window)
-        .modal(true)
-        .resizable(false)
-        .build();
+    let dialog = crate::overlay_dialog::Sheet::new(
+        window,
+        "Playlist export format",
+        380,
+        -1,
+        false,
+    );
+    dialog.set_resizable(false);
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     content.set_margin_start(16);
     content.set_margin_end(16);
@@ -1787,7 +1819,7 @@ async fn pick_save_options(
     dialog.set_child(Some(&content));
     dialog.set_default_widget(Some(&next));
     let state = reply.clone();
-    dialog.connect_close_request(move |_| {
+    dialog.connect_close_request(move || {
         complete(&state, None);
         glib::Propagation::Proceed
     });
@@ -1807,6 +1839,12 @@ async fn pick_save_options(
                 relative: relative.is_active(),
             }),
         );
+        if let Some(dialog) = weak.upgrade() {
+            dialog.close();
+        }
+    });
+    let weak = dialog.downgrade();
+    dialog.on_escape(move || {
         if let Some(dialog) = weak.upgrade() {
             dialog.close();
         }

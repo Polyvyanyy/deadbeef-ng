@@ -20,7 +20,7 @@ pub(crate) struct Actions {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     notice: glib::WeakRef<gtk::Label>,
     service: Arc<dyn AbxControl>,
-    shown: glib::WeakRef<gtk::Window>,
+    shown: RefCell<crate::overlay_dialog::WeakSheet>,
     choosing: Cell<bool>,
 }
 
@@ -55,13 +55,18 @@ impl Actions {
             window: window.downgrade(),
             notice: notice.downgrade(),
             service,
-            shown: glib::WeakRef::new(),
+            shown: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
             choosing: Cell::new(false),
         })
     }
 
     pub(crate) fn open(self: &Rc<Self>, rows: Result<Vec<TrackActionTarget>, String>) {
-        if let Some(window) = self.shown.upgrade().filter(|window| window.is_visible()) {
+        if let Some(window) = self
+            .shown
+            .borrow()
+            .upgrade()
+            .filter(|window| window.is_visible())
+        {
             window.present();
             return;
         }
@@ -103,7 +108,7 @@ impl Actions {
 
     fn show(&self, parent: &gtk::ApplicationWindow, source: AbxSource) {
         let (window, body) = Dialog::build(Some(parent.upcast_ref()), self.service.clone(), source);
-        self.shown.set(Some(&window));
+        *self.shown.borrow_mut() = window.downgrade();
         window.present();
         body.check_capabilities();
     }
@@ -265,7 +270,7 @@ impl Dialog {
         parent: Option<&gtk::Window>,
         service: Arc<dyn AbxControl>,
         source: AbxSource,
-    ) -> (gtk::Window, Rc<Self>) {
+    ) -> (crate::overlay_dialog::Sheet, Rc<Self>) {
         let setup = gtk::Box::new(gtk::Orientation::Vertical, 8);
         setup.append(&group_text(match &source {
             AbxSource::Tracks(_) => "Compare two marked tracks",
@@ -323,14 +328,17 @@ impl Dialog {
         footer.append(&close);
         footer.append(&start);
         body.append(&footer);
-        let window = gtk::Window::builder()
-            .title("Blind Comparison")
-            .modal(true)
-            .default_width(600)
-            .default_height(400)
-            .child(&body)
-            .build();
-        window.set_transient_for(parent);
+        let window = match parent {
+            Some(parent) => crate::overlay_dialog::Sheet::new(
+                parent,
+                "Blind Comparison",
+                600,
+                400,
+                false,
+            ),
+            None => crate::overlay_dialog::Sheet::standalone("Blind Comparison", 600, 400),
+        };
+        window.set_child(Some(&body));
         let this = Rc::new(Self {
             service,
             source,
@@ -363,29 +371,15 @@ impl Dialog {
             }
         });
         let weak = window.downgrade();
-        let key = gtk::EventControllerKey::new();
-        key.set_propagation_phase(gtk::PropagationPhase::Capture);
-        key.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                if let Some(window) = weak.upgrade() {
-                    window.close();
-                }
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        window.on_escape(move || {
+            if let Some(window) = weak.upgrade() {
+                window.close();
             }
         });
-        window.add_controller(key);
         let session = this.clone();
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move || {
             session.cancel();
             glib::Propagation::Proceed
-        });
-        let weak = Rc::downgrade(&this);
-        window.connect_destroy(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.cancel();
-            }
         });
         (window, this)
     }

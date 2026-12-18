@@ -327,17 +327,16 @@ pub(crate) fn dialog(
     dop_confirmed: bool,
     exists: bool,
     on_saved: impl Fn() + 'static,
-) -> gtk::Window {
+) -> crate::overlay_dialog::Sheet {
     let (backend, device) = device;
     let (width, height) = crate::preferences::preference_size(parent);
-    let window = gtk::Window::builder()
-        .title("Device Profile")
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .modal(true)
-        .default_width(width)
-        .default_height(height)
-        .build();
+    let window = crate::overlay_dialog::Sheet::new(
+        parent,
+        "Device Profile",
+        width,
+        height,
+        false,
+    );
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let body = page();
@@ -481,11 +480,12 @@ pub(crate) fn dialog(
                 .set_sensitive(!editor.exact.is_active());
         }
     });
+    let host_win = window.host_window().unwrap_or_else(|| parent.clone());
     let weak_editor = Rc::downgrade(&editor);
-    let weak_window = window.downgrade();
+    let weak_host = host_win.downgrade();
     import.connect_clicked(move |_| {
-        if let (Some(editor), Some(window)) = (weak_editor.upgrade(), weak_window.upgrade()) {
-            editor.import(&window);
+        if let (Some(editor), Some(host)) = (weak_editor.upgrade(), weak_host.upgrade()) {
+            editor.import(&host);
         }
     });
     let weak_editor = Rc::downgrade(&editor);
@@ -497,10 +497,10 @@ pub(crate) fn dialog(
         }
     });
     let weak_editor = Rc::downgrade(&editor);
-    let weak_window = window.downgrade();
+    let weak_host = host_win.downgrade();
     remove.connect_clicked(move |_| {
-        if let (Some(editor), Some(window)) = (weak_editor.upgrade(), weak_window.upgrade()) {
-            editor.remove(&window);
+        if let (Some(editor), Some(host)) = (weak_editor.upgrade(), weak_host.upgrade()) {
+            editor.remove(&host);
         }
     });
     let weak_editor = Rc::downgrade(&editor);
@@ -515,20 +515,14 @@ pub(crate) fn dialog(
             window.close();
         }
     });
-    let escape = gtk::EventControllerKey::new();
     let weak_window = window.downgrade();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key != gtk::gdk::Key::Escape {
-            return glib::Propagation::Proceed;
-        }
+    window.on_escape(move || {
         if let Some(window) = weak_window.upgrade() {
             window.close();
         }
-        glib::Propagation::Stop
     });
-    window.add_controller(escape);
-    window.connect_close_request(move |_| {
-        // The window owns the model; widget callbacks only hold weak references.
+    window.connect_close_request(move || {
+        // The sheet owns the model; widget callbacks only hold weak references.
         let _keep_alive = &editor;
         glib::Propagation::Proceed
     });
@@ -627,7 +621,7 @@ mod tests {
         let service = Arc::new(Service::default());
         let refreshes = Rc::new(Cell::new(0));
         let callback = refreshes.clone();
-        let window = dialog(
+        let sheet = dialog(
             &parent,
             service.clone(),
             (AudioBackend::Alsa, "hw:CARD=Codec,DEV=2".into()),
@@ -642,6 +636,7 @@ mod tests {
             false,
             move || callback.set(callback.get() + 1),
         );
+        let window = sheet.fallback_window().unwrap().clone();
         window.present();
         let get_button = |name| {
             descendants::<gtk::Button>(window.upcast_ref())

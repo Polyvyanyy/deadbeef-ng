@@ -779,35 +779,26 @@ fn dialog(
     snapshot: TrackPropertiesSnapshot,
     notice: glib::WeakRef<gtk::Label>,
     navigation: &Navigation,
-) -> gtk::Window {
+) -> crate::overlay_dialog::Sheet {
     let source = navigation.source(&snapshot.entries);
     let title = source.as_ref().map_or_else(
         || "Track Properties".to_owned(),
         |source| format!("Track Properties: {source}"),
     );
-    let window = gtk::Window::builder()
-        .title(title)
-        .modal(true)
-        .transient_for(parent)
-        .default_width(710)
-        .default_height(545)
-        .build();
-    let escape = gtk::EventControllerKey::new();
+    let window = crate::overlay_dialog::Sheet::new(parent, &title, 710, 545, false);
+    let host_win = window
+        .host_window()
+        .unwrap_or_else(|| parent.clone().upcast());
     let owner = window.downgrade();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key != gtk::gdk::Key::Escape {
-            return glib::Propagation::Proceed;
-        }
+    window.on_escape(move || {
         if let Some(window) = owner.upgrade() {
             window.close();
         }
-        glib::Propagation::Stop
     });
-    window.add_controller(escape);
     let write_in_flight = Rc::new(Cell::new(false));
     // Check before the close handlers that release the other panes.
     let close_guard = write_in_flight.clone();
-    window.connect_close_request(move |_| {
+    window.connect_close_request(move || {
         if close_guard.get() {
             glib::Propagation::Stop
         } else {
@@ -834,7 +825,7 @@ fn dialog(
     let flac = flac_verification::target(&snapshot)
         .map(|entry| flac_verification::Checker::new(service.clone(), entry));
     if let Some(check) = flac.clone() {
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move || {
             check.cancel();
             glib::Propagation::Proceed
         });
@@ -843,12 +834,12 @@ fn dialog(
         .analysis_track
         .as_ref()
         .filter(|target| target.key.range == ddb_plugin_api::TrackRange::default())
-        .map(|target| stream_picker(&window, service.clone(), target.clone()));
+        .map(|target| stream_picker(&host_win, service.clone(), target.clone()));
     let analysis = snapshot
         .analysis_track
         .map(|target| crate::track_analysis::AnalysisPane::new(service.clone(), target));
     if let Some(analysis) = analysis.clone() {
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move || {
             analysis.close();
             glib::Propagation::Proceed
         });
@@ -858,7 +849,7 @@ fn dialog(
         .cue_reload_track
         .map(|target| crate::cue_reload::ReloadPane::new(service.clone(), target));
     if let Some(pane) = cue_reload.clone() {
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move || {
             pane.close();
             glib::Propagation::Proceed
         });
@@ -867,9 +858,9 @@ fn dialog(
     let artwork = artwork_target
         .as_ref()
         .filter(|_| snapshot.can_verify_flac)
-        .map(|target| crate::artwork::CoverPane::new(&window, service.clone(), target.clone()));
+        .map(|target| crate::artwork::CoverPane::new(&host_win, service.clone(), target.clone()));
     if let Some(artwork) = artwork.clone() {
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move || {
             artwork.close();
             glib::Propagation::Proceed
         });
@@ -944,7 +935,7 @@ fn dialog(
         Some(&gtk::Label::new(Some("Properties / Statistics"))),
     );
     if let Some(target) = artwork_target {
-        let page = artwork_tab(&window, service.clone(), target, artwork.as_deref());
+        let page = artwork_tab(&host_win, service.clone(), target, artwork.as_deref());
         tabs.append_page(&page, Some(&gtk::Label::new(Some("Artwork"))));
     }
     if let Some(cue_reload) = cue_reload {
@@ -957,6 +948,7 @@ fn dialog(
     root.append(&tabs);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("ddb-status");
+    footer.add_css_class("ddb-prefs-footer");
     let feedback = note(if editable {
         ""
     } else {
@@ -971,8 +963,10 @@ fn dialog(
     });
     feedback.set_hexpand(true);
     let close = gtk::Button::with_label("Close");
+    close.add_css_class("ddb-pill-btn");
     for (label, offset) in [("Previous Track", -1), ("Next Track", 1)] {
         let button = gtk::Button::with_label(label);
+        button.add_css_class("ddb-pill-btn");
         let next = navigation.neighbor(&snapshot.entries, offset);
         button.set_sensitive(next.is_some());
         let navigator = navigation.clone();
@@ -1014,6 +1008,7 @@ fn dialog(
         let write_ticket = Cell::new(Some(ticket));
         let save = gtk::Button::with_label("Save Tags");
         save.add_css_class("suggested-action");
+        save.add_css_class("ddb-pill-primary");
         footer.append(&save);
         let weak_save = save.downgrade();
         tabs.connect_switch_page(move |_, _, index| {
@@ -1095,7 +1090,7 @@ struct Navigation {
     service: Arc<dyn FileControl>,
     player: Arc<dyn ddb_core::Control>,
     pending: Rc<Cell<bool>>,
-    opened: Rc<RefCell<glib::WeakRef<gtk::Window>>>,
+    opened: Rc<RefCell<crate::overlay_dialog::WeakSheet>>,
 }
 
 impl Navigation {
@@ -1127,7 +1122,7 @@ impl Navigation {
             .map(|entry| entry.id)
     }
 
-    fn open(&self, entries: Vec<EntryId>, previous: Option<gtk::Window>) {
+    fn open(&self, entries: Vec<EntryId>, previous: Option<crate::overlay_dialog::Sheet>) {
         if self.pending.replace(true) {
             return;
         }
@@ -1168,8 +1163,8 @@ impl Navigation {
                     let message = other.err().unwrap_or_else(|| {
                         "The player did not return properties for the selected tracks.".into()
                     });
-                    if let Some(previous) = previous {
-                        crate::release_ui::report(&previous, "Track Properties", message).await;
+                    if let Some(host) = previous.as_ref().and_then(|s| s.host_window()) {
+                        crate::release_ui::report(&host, "Track Properties", message).await;
                     } else if let Some(notice) = navigator.notice.upgrade() {
                         notice.set_label(&message);
                     }
@@ -1192,7 +1187,7 @@ pub(crate) fn install(
         service,
         player,
         pending: Rc::new(Cell::new(false)),
-        opened: Rc::new(RefCell::new(glib::WeakRef::new())),
+        opened: Rc::new(RefCell::new(crate::overlay_dialog::WeakSheet::default())),
     };
     chrome::action(window, "track-properties", move || {
         if let Some(window) = navigation.opened.borrow().upgrade() {

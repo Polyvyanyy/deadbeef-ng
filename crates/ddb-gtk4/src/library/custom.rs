@@ -142,7 +142,7 @@ impl ManagedPreset {
 
 struct Manager {
     panel: Weak<Panel>,
-    window: glib::WeakRef<gtk::Window>,
+    window: crate::overlay_dialog::WeakSheet,
     picker: gtk::DropDown,
     layout: gtk::Label,
     status: gtk::Label,
@@ -436,14 +436,14 @@ impl Manager {
 
     fn show_draft(self: &Rc<Self>, mode: EditMode) {
         if !self.busy.get() {
-            if let Some(owner) = self.window.upgrade() {
+            if let Some(owner) = self.window.upgrade().and_then(|s| s.host_window()) {
                 draft(&owner, self, mode).0.present();
             }
         }
     }
 
     fn confirm(self: &Rc<Self>, request: FileRequest, message: &str, detail: &str) {
-        let Some(owner) = self.window.upgrade() else {
+        let Some(owner) = self.window.upgrade().and_then(|s| s.host_window()) else {
             return;
         };
         if self.busy.get() {
@@ -496,23 +496,25 @@ fn toolbar(buttons: &[&gtk::Button]) -> gtk::FlowBox {
     row
 }
 
-fn editor_window(owner: &impl IsA<gtk::Window>, title: &str) -> gtk::Window {
+fn editor_window(owner: &impl IsA<gtk::Window>, title: &str) -> crate::overlay_dialog::Sheet {
     let (width, height) = preference_size(owner);
-    gtk::Window::builder()
-        .title(title)
-        .transient_for(owner)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(width.min(640))
-        .default_height(height.min(450))
-        .build()
+    crate::overlay_dialog::Sheet::new(
+        owner.upcast_ref::<gtk::Window>().upcast_ref::<gtk::Widget>(),
+        title,
+        width.min(640),
+        height.min(450),
+        false,
+    )
 }
 
-pub(super) fn manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> gtk::Window {
+pub(super) fn manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> crate::overlay_dialog::Sheet {
     build_manager(owner, panel).0
 }
 
-fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Window, Rc<Manager>) {
+fn build_manager(
+    owner: &gtk::ApplicationWindow,
+    panel: &Rc<Panel>,
+) -> (crate::overlay_dialog::Sheet, Rc<Manager>) {
     let window = editor_window(owner, "Edit Library Query Presets");
     let body = crate::preferences::page();
     body.append(&heading("Library Query Presets"));
@@ -766,7 +768,7 @@ fn build_manager(owner: &gtk::ApplicationWindow, panel: &Rc<Panel>) -> (gtk::Win
         }
     });
     let active = state.clone();
-    window.connect_close_request(move |_| {
+    window.connect_close_request(move || {
         if active.busy.get() {
             glib::Propagation::Stop
         } else {
@@ -801,7 +803,7 @@ struct Level {
 }
 
 struct Draft {
-    window: glib::WeakRef<gtk::Window>,
+    window: crate::overlay_dialog::WeakSheet,
     manager: Weak<Manager>,
     body: gtk::Box,
     mode: EditMode,
@@ -947,7 +949,11 @@ impl Draft {
     }
 }
 
-fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Window, Rc<Draft>) {
+fn draft(
+    owner: &gtk::Window,
+    manager: &Rc<Manager>,
+    mode: EditMode,
+) -> (crate::overlay_dialog::Sheet, Rc<Draft>) {
     let title = match &mode {
         EditMode::Add => "Add Query Preset",
         EditMode::Replace(_) => "Edit Query Preset",
@@ -1105,7 +1111,7 @@ fn draft(owner: &gtk::Window, manager: &Rc<Manager>, mode: EditMode) -> (gtk::Wi
         }
     });
     let active = editor.clone();
-    window.connect_close_request(move |_| {
+    window.connect_close_request(move || {
         if active.busy.get() {
             glib::Propagation::Stop
         } else {
@@ -1353,7 +1359,7 @@ mod tests {
             inventory: RefCell::default(),
             stock_catalog: RefCell::default(),
             preset_controls: None,
-            preset_editor: glib::WeakRef::new(),
+            preset_editor: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
             saving_preset: Cell::new(false),
             pending_preset: Cell::new(None),
             restoring_preset: Cell::new(false),
@@ -1384,7 +1390,7 @@ mod tests {
             panic!("expected the built-in Folders slot");
         };
         let (copy_window, copy) = draft(
-            &manager_window,
+            manager_window.fallback_window().unwrap(),
             &manager,
             EditMode::CopyStock(folders.clone(), 1),
         );
@@ -1403,7 +1409,7 @@ mod tests {
         assert_eq!((scope.id, scope.generation), (12, 1));
         assert!(panel.query_shape(LibraryViewPreset::Custom(12)).is_none());
         let (stock_window, editor) = draft(
-            &manager_window,
+            manager_window.fallback_window().unwrap(),
             &manager,
             EditMode::ReplaceStock(folders, 1),
         );
@@ -1443,7 +1449,11 @@ mod tests {
                 .generation,
             2
         );
-        let (add_window, editor) = draft(&manager_window, &manager, EditMode::Add);
+        let (add_window, editor) = draft(
+            manager_window.fallback_window().unwrap(),
+            &manager,
+            EditMode::Add,
+        );
         add_window.present();
         editor.save.emit_clicked();
         assert!(probe.edits.lock().unwrap().is_empty());
@@ -1465,8 +1475,11 @@ mod tests {
         let Some(ManagedPreset::Custom(old)) = manager.selected() else {
             panic!("the new custom preset was not selected");
         };
-        let (replace_window, editor) =
-            draft(&manager_window, &manager, EditMode::Replace(old.clone()));
+        let (replace_window, editor) = draft(
+            manager_window.fallback_window().unwrap(),
+            &manager,
+            EditMode::Replace(old.clone()),
+        );
         replace_window.present();
         editor.name.set_text("Changed draft");
         editor.save.emit_clicked();

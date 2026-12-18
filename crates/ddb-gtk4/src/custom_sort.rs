@@ -4,7 +4,7 @@ use crate::{
     files::{ask, CustomPlaylistSortSettings, FileControl, FileReply, FileRequest},
 };
 use ddb_core::{tf::Program, Control, PlaylistSort, SortDirection, TabSnapshot};
-use gtk::{gdk, glib, prelude::*};
+use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -44,7 +44,7 @@ struct Action {
     notice: glib::WeakRef<gtk::Label>,
     player: Arc<dyn Control>,
     files: Option<Arc<dyn FileControl>>,
-    current: glib::WeakRef<gtk::Window>,
+    current: RefCell<crate::overlay_dialog::WeakSheet>,
     remembered: RefCell<CustomPlaylistSortSettings>,
     pending: Cell<bool>,
 }
@@ -71,7 +71,12 @@ impl Action {
     }
 
     fn open(self: &Rc<Self>) {
-        if let Some(dialog) = self.current.upgrade().filter(|window| window.is_visible()) {
+        if let Some(dialog) = self
+            .current
+            .borrow()
+            .upgrade()
+            .filter(|window| window.is_visible())
+        {
             dialog.present();
             return;
         }
@@ -182,15 +187,14 @@ impl Action {
         buttons.append(&cancel);
         buttons.append(&sort);
         body.append(&buttons);
-        let dialog = gtk::Window::builder()
-            .title("Custom Sort")
-            .transient_for(&parent)
-            .modal(true)
-            .destroy_with_parent(true)
-            .default_width(530)
-            .default_height(310)
-            .child(&body)
-            .build();
+        let dialog = crate::overlay_dialog::Sheet::new(
+            &parent,
+            "Custom Sort",
+            530,
+            310,
+            false,
+        );
+        dialog.set_child(Some(&body));
         dialog.set_default_widget(Some(&sort));
         let weak_dialog = dialog.downgrade();
         cancel.connect_clicked(move |_| {
@@ -198,19 +202,12 @@ impl Action {
                 dialog.close();
             }
         });
-        let keys = gtk::EventControllerKey::new();
         let weak_dialog = dialog.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Escape {
-                if let Some(dialog) = weak_dialog.upgrade() {
-                    dialog.close();
-                }
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        dialog.on_escape(move || {
+            if let Some(dialog) = weak_dialog.upgrade() {
+                dialog.close();
             }
         });
-        dialog.add_controller(keys);
         let owner = self.clone();
         let weak_dialog = dialog.downgrade();
         sort.connect_clicked(move |sort| {
@@ -241,9 +238,9 @@ impl Action {
             owner.save(settings);
             dialog.close();
         });
-        self.current.set(Some(&dialog));
+        *self.current.borrow_mut() = dialog.downgrade();
         dialog.present();
-        field.grab_focus();
+        dialog.focus_widget(&field);
     }
 }
 
@@ -258,7 +255,7 @@ pub(super) fn install(
         notice: notice.downgrade(),
         player,
         files,
-        current: glib::WeakRef::new(),
+        current: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
         remembered: RefCell::new(CustomPlaylistSortSettings::default()),
         pending: Cell::new(false),
     });
@@ -327,7 +324,7 @@ mod tests {
             notice: notice.downgrade(),
             player: player.clone(),
             files: None,
-            current: glib::WeakRef::new(),
+            current: RefCell::new(crate::overlay_dialog::WeakSheet::default()),
             remembered: RefCell::new(CustomPlaylistSortSettings::default()),
             pending: Cell::new(false),
         });
@@ -343,7 +340,8 @@ mod tests {
         let initial = entries();
         let prepare = || {
             action.open();
-            let dialog = action.current.upgrade().unwrap();
+            let sheet = action.current.borrow().upgrade().unwrap();
+            let dialog = sheet.fallback_window().unwrap().clone();
             let body = dialog.child().unwrap();
             let text = matches(&body, &|w| w.is::<gtk::TextView>())
                 .and_downcast::<gtk::TextView>()

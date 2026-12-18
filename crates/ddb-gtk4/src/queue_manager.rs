@@ -168,16 +168,19 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
     list.set_placeholder(Some(&empty));
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .has_frame(true)
         .min_content_height(160)
         .child(&list)
         .build();
     root.append(&scroll);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_valign(gtk::Align::Center);
     let up = gtk::Button::with_label("Move Up");
     let down = gtk::Button::with_label("Move Down");
     let remove = gtk::Button::with_label("Remove Selected");
     let clear = gtk::Button::with_label("Clear Queue");
     for button in [&up, &down, &remove, &clear] {
+        button.add_css_class("ddb-pill-btn");
         buttons.append(button);
     }
     root.append(&buttons);
@@ -245,10 +248,16 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
 
 pub(crate) fn install(window: &gtk::ApplicationWindow, player: Arc<dyn Control>) {
     let parent = window.downgrade();
-    let open = glib::WeakRef::<gtk::Window>::new();
+    let open: std::cell::RefCell<Option<crate::overlay_dialog::WeakSheet>> =
+        std::cell::RefCell::new(None);
     crate::chrome::action(window, "playback-queue", move || {
-        if let Some(window) = open.upgrade() {
-            window.present();
+        if let Some(sheet) = open
+            .borrow()
+            .as_ref()
+            .and_then(crate::overlay_dialog::WeakSheet::upgrade)
+            .filter(|s| s.is_visible())
+        {
+            sheet.present();
             return;
         }
         let Some(parent) = parent.upgrade() else {
@@ -259,38 +268,27 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, player: Arc<dyn Control>)
         contents.set_margin_bottom(12);
         contents.set_margin_start(12);
         contents.set_margin_end(12);
-        let window = gtk::Window::builder()
-            .title("Playback Queue")
-            .transient_for(&parent)
-            .destroy_with_parent(true)
-            .default_width(620)
-            .default_height(390)
-            .child(&contents)
-            .build();
+        let sheet =
+            crate::overlay_dialog::Sheet::new(&parent, "Playback Queue", 620, 390, true);
         let close = gtk::Button::with_label("Close");
+        close.add_css_class("ddb-pill-btn");
         close.set_halign(gtk::Align::End);
         contents.append(&close);
-        let dialog = window.downgrade();
+        sheet.set_child(Some(&contents));
+        let dialog = sheet.downgrade();
         close.connect_clicked(move |_| {
             if let Some(dialog) = dialog.upgrade() {
                 dialog.close();
             }
         });
-        gtk::prelude::GtkWindowExt::set_focus(&window, Some(&close));
-        let key = gtk::EventControllerKey::new();
-        let weak = window.downgrade();
-        key.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Escape {
-                if let Some(window) = weak.upgrade() {
-                    window.close();
-                }
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        sheet.focus_widget(&close);
+        let weak = sheet.downgrade();
+        sheet.on_escape(move || {
+            if let Some(sheet) = weak.upgrade() {
+                sheet.close();
             }
         });
-        window.add_controller(key);
-        open.set(Some(&window));
-        window.present();
+        *open.borrow_mut() = Some(sheet.downgrade());
+        sheet.present();
     });
 }

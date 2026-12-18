@@ -73,11 +73,29 @@ fn explicit_dsd_device(backend: AudioBackend, id: &str) -> bool {
 
 pub(crate) fn page() -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.add_css_class("ddb-pref-page");
     content.set_margin_start(18);
     content.set_margin_end(18);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
+    content.set_margin_top(14);
+    content.set_margin_bottom(18);
     content
+}
+
+pub(crate) fn pref_card(title: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Box) {
+    let group = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    if !title.is_empty() {
+        let head = gtk::Label::builder().label(title).xalign(0.0).build();
+        head.add_css_class("ddb-pref-group-title");
+        group.append(&head);
+    }
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        let sub_lbl = note(sub);
+        group.append(&sub_lbl);
+    }
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("ddb-pref-card");
+    group.append(&card);
+    (group, card)
 }
 
 pub(crate) fn scroll_page(content: &gtk::Box) -> gtk::ScrolledWindow {
@@ -126,10 +144,10 @@ pub(crate) fn preference_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
 fn settings_window_size(parent: &impl IsA<gtk::Window>) -> (i32, i32) {
     match monitor_size(parent) {
         Some((width, height)) => (
-            width.saturating_sub(32).clamp(1, 890),
-            height.saturating_sub(56).clamp(1, 575),
+            width.saturating_sub(32).clamp(1, 880),
+            height.saturating_sub(56).clamp(1, 590),
         ),
-        None => (890, 575),
+        None => (880, 590),
     }
 }
 
@@ -150,12 +168,37 @@ pub(crate) fn note(text: &str) -> gtk::Label {
 }
 
 pub(crate) fn row(grid: &gtk::Grid, position: i32, title: &str, value: &impl IsA<gtk::Widget>) {
-    let label = gtk::Label::builder().label(title).xalign(0.0).build();
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .valign(gtk::Align::Center)
+        .build();
     let value: &gtk::Widget = value.as_ref();
     value.set_hexpand(true);
     value.update_property(&[gtk::accessible::Property::Label(title)]);
     grid.attach(&label, 0, position, 1, 1);
     grid.attach(value, 1, position, 1, 1);
+}
+
+pub(crate) fn align_grid_labels(root: &impl IsA<gtk::Widget>, group: &gtk::SizeGroup) {
+    fn walk(widget: &gtk::Widget, group: &gtk::SizeGroup) {
+        if let Some(grid) = widget.downcast_ref::<gtk::Grid>() {
+            let mut cell = grid.first_child();
+            while let Some(child) = cell.take() {
+                let (col, _, width, _) = grid.query_child(&child);
+                if col == 0 && width == 1 && child.is::<gtk::Label>() {
+                    group.add_widget(&child);
+                }
+                cell = child.next_sibling();
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(item) = child.take() {
+            walk(&item, group);
+            child = item.next_sibling();
+        }
+    }
+    walk(root.as_ref(), group);
 }
 
 const RG_SOURCES: [(ReplayGainSourceSetting, &str); 3] = [
@@ -285,7 +328,10 @@ impl PlaybackPage {
         incoming_warning: Option<&str>,
     ) -> (gtk::Box, Self) {
         let playback = page();
-        playback.append(&heading("ReplayGain"));
+        let (rg_group, rg_card) = pref_card(
+            "ReplayGain",
+            Some("Automatic volume normalization from track or album tags"),
+        );
         let grid = gtk::Grid::builder()
             .column_spacing(16)
             .row_spacing(8)
@@ -298,9 +344,10 @@ impl PlaybackPage {
         row(&grid, 1, "Processing", &processing);
         row(&grid, 2, "Preamp with ReplayGain tags", &preamp);
         row(&grid, 3, "Preamp without ReplayGain tags", &missing_preamp);
-        playback.append(&grid);
-        playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        playback.append(&heading("Session"));
+        rg_card.append(&grid);
+        playback.append(&rg_group);
+
+        let (sess_group, sess_card) = pref_card("Session", None);
         let resume = gtk::CheckButton::with_label("Resume the previous session on startup");
         let pause = gtk::CheckButton::with_label("Always resume in a paused state");
         resume.set_active(values.resume_previous);
@@ -313,14 +360,17 @@ impl PlaybackPage {
                 pause.set_sensitive(resume.is_active());
             }
         });
-        playback.append(&resume);
-        playback.append(&pause);
-        let bookmarks = bookmarks_available.then(|| BookmarkPrefs::append(&playback, values));
-        playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        sess_card.append(&resume);
+        sess_card.append(&pause);
+        let bookmarks = bookmarks_available.then(|| BookmarkPrefs::append(&sess_card, values));
+        playback.append(&sess_group);
+
+        let (inc_group, inc_card) = pref_card("", None);
         let incoming = IncomingEditor::new(&values.incoming_files, incoming_warning);
-        playback.append(&incoming.widget);
-        playback.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        playback.append(&heading("Stop After"));
+        inc_card.append(&incoming.widget);
+        playback.append(&inc_group);
+
+        let (stop_group, stop_card) = pref_card("Stop After", None);
         let track_once = gtk::CheckButton::with_label("Reset after stopping at the current track");
         let album_once = gtk::CheckButton::with_label("Reset after stopping at the current album");
         let queue_once =
@@ -328,9 +378,12 @@ impl PlaybackPage {
         track_once.set_active(values.stop_after_policy.track_once);
         album_once.set_active(values.stop_after_policy.album_once);
         queue_once.set_active(values.stop_after_policy.queue_once);
-        playback.append(&track_once);
-        playback.append(&album_once);
-        playback.append(&queue_once);
+        stop_card.append(&track_once);
+        stop_card.append(&album_once);
+        stop_card.append(&queue_once);
+        playback.append(&stop_group);
+        let playback_labels = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        align_grid_labels(&playback, &playback_labels);
         (
             playback,
             Self {
@@ -451,11 +504,14 @@ struct LibraryPage {
 impl LibraryPage {
     fn new(window: &gtk::Window, values: &PreferencesValues) -> (gtk::Box, Self) {
         let library = page();
+        let (lib_group, lib_card) = pref_card(
+            "Music folders & indexing",
+            Some("Choose local music folders watched by the media library"),
+        );
         let enabled = gtk::CheckButton::with_label("Enable Media Library");
         enabled.set_active(values.library_enabled);
-        library.append(&enabled);
-        library.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        library.append(&heading("Music folders"));
+        lib_card.append(&enabled);
+        lib_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let folders = Rc::new(FolderList::new(values.library_roots.clone()));
         let scroll = gtk::ScrolledWindow::builder()
             .has_frame(true)
@@ -464,7 +520,7 @@ impl LibraryPage {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&folders.view())
             .build();
-        library.append(&scroll);
+        lib_card.append(&scroll);
         let folder_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let add = gtk::Button::with_label("Add Folder…");
         let remove = gtk::Button::with_label("Remove");
@@ -473,7 +529,8 @@ impl LibraryPage {
         folder_buttons.append(&add);
         folder_buttons.append(&remove);
         folder_buttons.append(&feedback);
-        library.append(&folder_buttons);
+        lib_card.append(&folder_buttons);
+        lib_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let flags = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let scan = gtk::CheckButton::with_label("Scan music folders on startup");
         scan.set_active(values.scan_library_on_startup);
@@ -481,10 +538,11 @@ impl LibraryPage {
         links.set_active(values.follow_library_links);
         flags.append(&scan);
         flags.append(&links);
-        library.append(&flags);
-        library.append(&note(
+        lib_card.append(&flags);
+        lib_card.append(&note(
             "Removed folders leave the index after it refreshes. Music files are not deleted.",
         ));
+        library.append(&lib_group);
 
         let enabled_weak = enabled.downgrade();
         let remove_weak = remove.downgrade();
@@ -580,7 +638,7 @@ fn valid_user_agent(value: &str) -> bool {
 impl NetworkPage {
     fn new(values: &PreferencesValues) -> (gtk::Box, Self) {
         let network = page();
-        network.append(&heading("Network streams"));
+        let (ua_group, ua_card) = pref_card("Network streams", None);
         let grid = gtk::Grid::builder()
             .column_spacing(16)
             .row_spacing(8)
@@ -593,20 +651,18 @@ impl NetworkPage {
             user_agent.set_text(text);
         }
         row(&grid, 0, "User-Agent", &user_agent);
-        grid.attach(
-            &note("Sent with HTTP and HTTPS media requests. Leave blank to use the default."),
-            1,
-            1,
-            1,
-            1,
-        );
-        network.append(&grid);
-        network.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        network.append(&heading("HTTP proxy"));
+        ua_card.append(&grid);
+        ua_card.append(&note(
+            "Sent with HTTP and HTTPS media requests. Leave blank to use the default.",
+        ));
+        network.append(&ua_group);
+
+        let (proxy_group, proxy_card) = pref_card("HTTP proxy", None);
         let proxy_enabled =
             gtk::CheckButton::with_label("Use an HTTP proxy for plain HTTP streams");
         proxy_enabled.set_active(values.network_proxy_enabled);
-        network.append(&proxy_enabled);
+        proxy_card.append(&proxy_enabled);
+        proxy_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let grid = gtk::Grid::builder()
             .column_spacing(16)
             .row_spacing(8)
@@ -625,15 +681,14 @@ impl NetworkPage {
             }
         });
         row(&grid, 0, "Proxy address", &proxy_endpoint);
-        grid.attach(
-            &note("Use http://host or http://host:port, without credentials or a path."),
-            1,
-            1,
-            1,
-            1,
-        );
-        network.append(&grid);
-        network.append(&note("While the proxy is enabled, HTTPS streams and redirects are refused rather than opened directly. System and environment proxy settings are not used."));
+        proxy_card.append(&grid);
+        proxy_card.append(&note(
+            "Use http://host or http://host:port, without credentials or a path.",
+        ));
+        proxy_card.append(&note("While the proxy is enabled, HTTPS streams and redirects are refused rather than opened directly. System and environment proxy settings are not used."));
+        network.append(&proxy_group);
+        let net_labels = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        align_grid_labels(&network, &net_labels);
         (
             network,
             Self {
@@ -1261,6 +1316,186 @@ impl SavedOutput {
     }
 }
 
+fn category_meta(title: &str) -> (&'static str, &'static str) {
+    match title {
+        "Sound" => ("audio-speakers-symbolic", "Output device, DSD, sample rate and precision"),
+        "Playback" => ("media-playback-start-symbolic", "ReplayGain, incoming files, bookmarks and CUE"),
+        "DSP" => (
+            "network-cellular-signal-excellent-symbolic",
+            "Equalizer, convolver, crossfeed and dithering",
+        ),
+        "Desktop & Files" => ("folder-symbolic", "File browser, session, playlists and trash"),
+        "GUI/Misc" | "Interface" => (
+            "preferences-other-symbolic",
+            "Notifications, sleep inhibition and window titles",
+        ),
+        "Appearance" => (
+            "applications-graphics-symbolic",
+            "GNOME Adwaita theme, spacing and colors",
+        ),
+        "Media Library" | "Library" => (
+            "folder-music-symbolic",
+            "Music folders and media library scanning",
+        ),
+        "Network" => ("network-wired-symbolic", "HTTP proxy and custom User-Agent"),
+        "Hotkeys" => ("input-keyboard-symbolic", "Local keyboard shortcuts"),
+        "Plugins" => ("system-run-symbolic", "Built-in modules and audio codecs"),
+        _ => ("preferences-other-symbolic", "Application settings"),
+    }
+}
+
+fn collect_label_text(widget: &gtk::Widget, out: &mut String) {
+    if let Some(lbl) = widget.downcast_ref::<gtk::Label>() {
+        out.push(' ');
+        out.push_str(&lbl.label().to_lowercase());
+    }
+    let mut child = widget.first_child();
+    while let Some(item) = child.take() {
+        collect_label_text(&item, out);
+        child = item.next_sibling();
+    }
+}
+
+fn install_adwaita_shell(
+    sheet: &crate::overlay_dialog::Sheet,
+    root: &gtk::Box,
+    tabs: &gtk::Notebook,
+    footer: &gtk::Box,
+    close: &gtk::Button,
+    save: &gtk::Button,
+) {
+    tabs.set_show_tabs(false);
+    tabs.set_show_border(false);
+    tabs.set_hexpand(true);
+    tabs.set_margin_bottom(0);
+    root.remove(tabs);
+
+    let title_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    title_box.set_valign(gtk::Align::Center);
+    let pref_title = gtk::Label::new(Some("Preferences"));
+    pref_title.add_css_class("heading");
+    let pref_sub = gtk::Label::new(Some("Sound"));
+    pref_sub.add_css_class("dim-label");
+    pref_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_box.append(&pref_title);
+    title_box.append(&pref_sub);
+    sheet.set_header_title_widget(Some(&title_box));
+
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    sidebar.add_css_class("ddb-prefs-sidebar");
+    sidebar.set_width_request(212);
+    sidebar.set_hexpand(false);
+    sidebar.set_halign(gtk::Align::Start);
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search preferences…")
+        .hexpand(false)
+        .width_chars(18)
+        .max_width_chars(18)
+        .build();
+    search.add_css_class("ddb-prefs-search");
+    sidebar.append(&search);
+
+    let nav_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let nav_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&nav_list)
+        .build();
+    sidebar.append(&nav_scroll);
+
+    let mut entries: Vec<(u32, String, String, gtk::Button, String)> = Vec::new();
+    let count = tabs.n_pages();
+    for idx in 0..count {
+        let Some(page_w) = tabs.nth_page(Some(idx)) else {
+            continue;
+        };
+        let label_text = tabs
+            .tab_label_text(&page_w)
+            .map_or_else(|| format!("Page {}", idx + 1), |s| s.to_string());
+        let (icon, subtitle) = category_meta(&label_text);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        row.set_valign(gtk::Align::Center);
+        let img = gtk::Image::from_icon_name(icon);
+        img.set_pixel_size(16);
+        img.set_width_request(16);
+        img.set_valign(gtk::Align::Center);
+        let lbl = gtk::Label::builder()
+            .label(&label_text)
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .hexpand(true)
+            .build();
+        row.append(&img);
+        row.append(&lbl);
+        let btn = gtk::Button::builder()
+            .child(&row)
+            .focus_on_click(false)
+            .build();
+        btn.add_css_class("flat");
+        btn.add_css_class("ddb-prefs-nav-btn");
+        if idx == 0 {
+            btn.add_css_class("active");
+            pref_title.set_label(&label_text);
+            pref_sub.set_label(subtitle);
+        }
+        let tabs_weak = tabs.downgrade();
+        btn.connect_clicked(move |_| {
+            if let Some(tabs) = tabs_weak.upgrade() {
+                tabs.set_current_page(Some(idx));
+            }
+        });
+        nav_list.append(&btn);
+        let mut hay = format!("{} {}", label_text.to_lowercase(), subtitle.to_lowercase());
+        collect_label_text(&page_w, &mut hay);
+        entries.push((idx, label_text, subtitle.to_owned(), btn, hay));
+    }
+
+    let nav_entries = entries.clone();
+    search.connect_search_changed(move |entry| {
+        let q = entry.text().trim().to_lowercase();
+        for (_, _, _, btn, hay) in &nav_entries {
+            btn.set_visible(q.is_empty() || hay.contains(&q));
+        }
+    });
+
+    let pt = pref_title.downgrade();
+    let ps = pref_sub.downgrade();
+    tabs.connect_switch_page(move |_, page, page_num| {
+        crate::adwaita_theme::animate_fade_in(page, 150);
+        for &(idx, ref title, ref sub, ref btn, _) in &entries {
+            let active = idx == page_num;
+            if btn.has_css_class("active") != active {
+                if active {
+                    btn.add_css_class("active");
+                } else {
+                    btn.remove_css_class("active");
+                }
+            }
+            if active {
+                if let Some(t) = pt.upgrade() {
+                    t.set_label(title);
+                }
+                if let Some(s) = ps.upgrade() {
+                    s.set_label(sub);
+                }
+            }
+        }
+    });
+
+    let split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    split.set_vexpand(true);
+    split.append(&sidebar);
+    split.append(tabs);
+    root.prepend(&split);
+
+    footer.add_css_class("ddb-prefs-footer");
+    close.add_css_class("ddb-pill-btn");
+    save.add_css_class("ddb-pill-primary");
+}
+
+#[cfg(test)]
 fn build(
     parent: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
@@ -1270,14 +1505,34 @@ fn build(
     equalizer: crate::equalizer::Launcher,
     appearance_runtime: crate::appearance::Runtime,
 ) -> gtk::Window {
+    build_sheet(
+        parent,
+        service,
+        snapshot,
+        hotkeys,
+        title_runtime,
+        equalizer,
+        appearance_runtime,
+    )
+    .fallback_window()
+    .cloned()
+    .expect("test preferences window must not use overlay host")
+}
+
+fn build_sheet(
+    parent: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    snapshot: PreferencesSnapshot,
+    hotkeys: crate::hotkeys::Runtime,
+    title_runtime: crate::window_title::Runtime,
+    equalizer: crate::equalizer::Launcher,
+    appearance_runtime: crate::appearance::Runtime,
+) -> crate::overlay_dialog::Sheet {
     let (width, height) = settings_window_size(parent);
-    let window = gtk::Window::builder()
-        .title("DeaDBeeF Preferences")
-        .transient_for(parent)
-        .modal(true)
-        .default_width(width)
-        .default_height(height)
-        .build();
+    let sheet = crate::overlay_dialog::Sheet::new(parent, "DeaDBeeF Preferences", width, height, true);
+    let window = sheet
+        .host_window()
+        .unwrap_or_else(|| parent.clone().upcast());
     let tabs = gtk::Notebook::new();
     // Keep every category visible at normal window widths without the
     // horizontal tab strip swallowing a category behind scroll arrows.
@@ -1289,11 +1544,14 @@ fn build(
     root.append(&tabs);
 
     let audio = page();
-    audio.append(&heading("Sound output"));
-    let saved_output = SavedOutput::add(&audio, service.clone());
+    let (out_group, out_card) = pref_card(
+        "Sound output",
+        Some("Audio backend, output endpoint and DSD transport"),
+    );
+    let saved_output = SavedOutput::add(&out_card, service.clone());
     let grid = gtk::Grid::builder()
         .column_spacing(16)
-        .row_spacing(8)
+        .row_spacing(10)
         .build();
     let available = snapshot.backends;
     let mut options = available.clone();
@@ -1326,9 +1584,14 @@ fn build(
         device.set_text(seed);
     }
     let device_note = note("");
+    device_note.set_visible(false);
+    device_note.connect_notify_local(Some("label"), |lbl, _| {
+        lbl.set_visible(!lbl.label().is_empty());
+    });
     let refresh_devices = gtk::Button::builder()
         .label("Refresh Devices")
-        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .tooltip_text("Refresh audio output devices")
         .build();
     let dsd = gtk::DropDown::from_strings(&[
         "Auto (convert DSD to PCM)",
@@ -1336,6 +1599,10 @@ fn build(
         "DSD over PCM (DoP)",
     ]);
     let dsd_note = note("");
+    dsd_note.set_visible(false);
+    dsd_note.connect_notify_local(Some("label"), |lbl, _| {
+        lbl.set_visible(!lbl.label().is_empty());
+    });
     let dop_confirm =
         gtk::CheckButton::with_label("I verified that this PipeWire endpoint supports DoP");
     dop_confirm.set_active(snapshot.values.pipewire_dop_confirmed);
@@ -1345,39 +1612,50 @@ fn build(
         DsdSetting::Dop => 2,
     });
     row(&grid, 0, "Output backend", &backend);
-    row(&grid, 1, "Output device", &devices);
+    devices.set_hexpand(true);
+    let device_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    device_row.append(&devices);
+    device_row.append(&refresh_devices);
+    row(&grid, 1, "Output device", &device_row);
     row(&grid, 2, "Device ID", &device);
-    let detection = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    detection.append(&device_note);
-    detection.append(&refresh_devices);
-    grid.attach(&detection, 1, 3, 1, 1);
+    grid.attach(&device_note, 1, 3, 1, 1);
     row(&grid, 4, "DSD playback", &dsd);
     grid.attach(&dsd_note, 1, 5, 1, 1);
     grid.attach(&dop_confirm, 1, 6, 1, 1);
-    audio.append(&grid);
+    out_card.append(&grid);
     let fir = snapshot.dsd_pcm_fir_available.then(|| {
         let panel = dsd_fir::FirPanel::new(snapshot.values.dsd_pcm_fir);
-        audio.append(&panel.widget);
+        out_card.append(&panel.widget);
         panel
     });
+    audio.append(&out_group);
+
+    let (rate_group, rate_card) = pref_card("", None);
     let pcm_rate = RateEditor::new(
         snapshot.values.pcm_rate,
         snapshot.pcm_rate_warning.as_deref(),
     );
-    audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    audio.append(&pcm_rate.widget);
-    audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    rate_card.append(&pcm_rate.widget);
+    audio.append(&rate_group);
+
+    let (prec_group, prec_card) = pref_card("", None);
     let pcm_precision = PrecisionEditor::new(
         snapshot.values.pcm_precision,
         snapshot.pcm_precision_warning.as_deref(),
     );
-    audio.append(&pcm_precision.widget);
-    audio.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    audio.append(&heading("Per-device profile"));
-    audio.append(&note("Select PipeWire or ALSA and a stable device ID to edit a separate profile. Use a named PipeWire sink or ALSA hw:CARD=name,DEV=n."));
+    prec_card.append(&pcm_precision.widget);
+    audio.append(&prec_group);
+
+    let (prof_group, prof_card) = pref_card(
+        "Per-device profile",
+        Some("Select PipeWire or ALSA and a stable device ID to edit a separate profile. Use a named PipeWire sink or ALSA hw:CARD=name,DEV=n."),
+    );
     let profile_button = gtk::Button::with_label("Edit Device Profile…");
     profile_button.set_halign(gtk::Align::Start);
-    audio.append(&profile_button);
+    prof_card.append(&profile_button);
+    audio.append(&prof_group);
+    let sound_labels = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    align_grid_labels(&audio, &sound_labels);
     module_settings.append(&tabs, PluginSettingsPage::Sound, &audio);
 
     let (playback_page, playback) = PlaybackPage::new(
@@ -1394,42 +1672,46 @@ fn build(
             crate::cue_settings::show(&window, cue_service.clone());
         }
     });
-    playback_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    playback_page.append(&heading("CUE Sheets"));
-    playback_page.append(&cue_settings);
+    let (cue_group, cue_card) = pref_card("CUE Sheets", None);
+    cue_card.append(&cue_settings);
+    playback_page.append(&cue_group);
     module_settings.append(&tabs, PluginSettingsPage::Playback, &playback_page);
     let dsp = DspPage::new(&window, service.clone(), &snapshot.values.dsp);
-    let presets = gtk::Button::builder()
-        .label("Named DSP Rack Presets…")
-        .halign(gtk::Align::Start)
-        .build();
-    let player_window = parent.downgrade();
-    presets.connect_clicked(move |_| {
-        if let Some(window) = player_window.upgrade() {
-            let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.named-dsp-racks", None);
-        }
-    });
-    dsp.widget.prepend(&presets);
     let sound_after_preset = Rc::downgrade(&saved_output);
     dsp.set_output_refresh(move || {
         if let Some(sound) = sound_after_preset.upgrade() {
             sound.refresh();
         }
     });
-    dsp.widget.prepend(&crate::release_rack::launcher(
-        &window,
-        service.clone(),
-        equalizer.clone(),
-    ));
+    let (tools_group, tools_card) = pref_card(
+        "Equalizer & Live Rack",
+        Some("Graphic EQ, live PCM effect chain and saved rack presets"),
+    );
+    let tools_flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .homogeneous(false)
+        .halign(gtk::Align::Start)
+        .column_spacing(8)
+        .row_spacing(8)
+        .max_children_per_line(3)
+        .build();
+    tools_flow.add_css_class("ddb-clean-flow");
     let equalizer_button = gtk::Button::with_label("Open Graphic Equalizer…");
-    equalizer_button.set_halign(gtk::Align::Start);
     let dsp_window = window.downgrade();
+    let eq_launch = equalizer.clone();
     equalizer_button.connect_clicked(move |_| {
         if let Some(window) = dsp_window.upgrade() {
-            equalizer.show(&window);
+            eq_launch.show(&window);
         }
     });
-    dsp.widget.prepend(&equalizer_button);
+    let rack_button = crate::release_rack::launcher(&window, service.clone(), equalizer.clone());
+    let presets = crate::release_rack::named_launcher(&window, service.clone());
+    for btn in [&equalizer_button, &rack_button, &presets] {
+        btn.add_css_class("ddb-pill-btn");
+        tools_flow.insert(btn, -1);
+    }
+    tools_card.append(&tools_flow);
+    dsp.widget.prepend(&tools_group);
     module_settings.append(&tabs, PluginSettingsPage::Dsp, &dsp.widget);
     let desktop = crate::release_preferences::panel(&window, service.clone());
     tabs.append_page(
@@ -1443,22 +1725,33 @@ fn build(
     let prevent_sleep = gtk::CheckButton::with_label("Prevent sleep while playing");
     prevent_sleep.set_active(snapshot.values.prevent_sleep_while_playing);
     let interface = page();
-    interface.append(&heading("Interface"));
+    let (if_group, if_card) = pref_card(
+        "Desktop integration",
+        Some("Notifications, sleep inhibition and window titles"),
+    );
     let notification_templates = snapshot.notifications_available.then(|| {
-        interface.append(&notifications);
+        if_card.append(&notifications);
         crate::notification_preferences::Fields::add(
-            &interface,
+            &if_card,
             &snapshot.values.notification_templates,
         )
     });
     if snapshot.sleep_inhibition_available {
-        interface.append(&prevent_sleep);
-        interface.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
+        if notification_templates.is_some() {
+            if_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        if_card.append(&prevent_sleep);
+        if_card.append(&note("Released when paused or stopped. If your desktop only supports idle inhibition, this does not block system suspend."));
     }
-    interface.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
-    let window_titles = TitleEntries::add(&interface, &snapshot.values.window_titles);
+    if crate::adwaita_theme::is_modern() {
+        if_card.append(&note("Appearance, color scheme and interface mode can be customized on the Appearance page."));
+    } else {
+        if_card.append(&note("The player follows the desktop’s GTK appearance. Layout and Design Mode are in the View menu."));
+    }
+    let window_titles = TitleEntries::add(&if_card, &snapshot.values.window_titles);
+    interface.append(&if_group);
     module_settings.append(&tabs, PluginSettingsPage::Interface, &interface);
-    let appearance = AppearancePage::new(snapshot.values.appearance);
+    let appearance = AppearancePage::new_with_window(snapshot.values.appearance, Some(parent));
     let appearance_index = tabs.append_page(
         &scroll_page(&appearance.widget),
         Some(&gtk::Label::new(Some("Appearance"))),
@@ -1486,7 +1779,7 @@ fn build(
     saved_output.close.set(Some(&close));
     // WM close and Escape must not orphan the receipt of a dispatched Apply.
     let output = Rc::downgrade(&saved_output);
-    window.connect_close_request(move |_| {
+    sheet.connect_close_request(move || {
         if output
             .upgrade()
             .is_some_and(|output| output.operation.get() == OutputOperation::Applying)
@@ -1522,7 +1815,10 @@ fn build(
     footer.append(&close);
     footer.append(&save);
     root.append(&footer);
-    window.set_child(Some(&root));
+    if crate::adwaita_theme::is_modern() {
+        install_adwaita_shell(&sheet, &root, &tabs, &footer, &close, &save);
+    }
+    sheet.set_child(Some(&root));
 
     let form = Rc::new(Form {
         service,
@@ -1626,24 +1922,18 @@ fn build(
         }
     });
 
-    let weak_window = window.downgrade();
+    let weak_sheet = sheet.downgrade();
     close.connect_clicked(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            window.close();
+        if let Some(sheet) = weak_sheet.upgrade() {
+            sheet.close();
         }
     });
-    let escape = gtk::EventControllerKey::new();
-    let owner = window.downgrade();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key != gtk::gdk::Key::Escape {
-            return glib::Propagation::Proceed;
+    let owner = sheet.downgrade();
+    sheet.on_escape(move || {
+        if let Some(sheet) = owner.upgrade() {
+            sheet.close();
         }
-        if let Some(window) = owner.upgrade() {
-            window.close();
-        }
-        glib::Propagation::Stop
     });
-    window.add_controller(escape);
     form.sync_dsd(false);
     form.devices();
     saved_output.refresh();
@@ -1762,7 +2052,7 @@ fn build(
             tabs.set_sensitive(true);
         });
     });
-    window
+    sheet
 }
 
 pub(crate) fn install(
@@ -1776,10 +2066,15 @@ pub(crate) fn install(
 ) {
     let owner = window.downgrade();
     let notice = notice.downgrade();
-    let current = Rc::new(RefCell::new(glib::WeakRef::<gtk::Window>::new()));
+    let current: Rc<RefCell<Option<crate::overlay_dialog::WeakSheet>>> = Rc::new(RefCell::new(None));
     let loading = Rc::new(Cell::new(false));
     chrome::action(window, "preferences", move || {
-        if let Some(existing) = current.borrow().upgrade() {
+        if let Some(existing) = current
+            .borrow()
+            .as_ref()
+            .and_then(crate::overlay_dialog::WeakSheet::upgrade)
+            .filter(|s| s.is_visible())
+        {
             existing.present();
             return;
         }
@@ -1800,7 +2095,7 @@ pub(crate) fn install(
             loading.set(false);
             if let Ok(FileReply::Preferences(snapshot)) = result {
                 if let Some(owner) = owner.upgrade() {
-                    let dialog = build(
+                    let dialog = build_sheet(
                         &owner,
                         files,
                         *snapshot,
@@ -1809,7 +2104,7 @@ pub(crate) fn install(
                         equalizer,
                         appearance_runtime,
                     );
-                    current.replace(dialog.downgrade());
+                    *current.borrow_mut() = Some(dialog.downgrade());
                     dialog.present();
                 }
             } else if let Some(notice) = notice.upgrade() {

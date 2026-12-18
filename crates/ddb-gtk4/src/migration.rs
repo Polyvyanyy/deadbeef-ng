@@ -20,7 +20,7 @@ enum Pick {
 }
 
 struct Wizard {
-    window: glib::WeakRef<gtk::Window>,
+    window: crate::overlay_dialog::WeakSheet,
     front: Arc<dyn FileControl>,
     titles: Runtime,
     input: RefCell<MigrationInputs>,
@@ -184,7 +184,7 @@ impl Wizard {
     }
 
     fn pick(self: &Rc<Self>, kind: Pick) {
-        let Some(window) = self.window.upgrade() else {
+        let Some(window) = self.window.upgrade().and_then(|s| s.host_window()) else {
             return;
         };
         let this = self.clone();
@@ -536,14 +536,14 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>, titles:
         footer.append(button);
     }
     body.append(&footer);
-    let dialog = gtk::Window::builder()
-        .title("Import from DeaDBeeF")
-        .transient_for(parent)
-        .modal(true)
-        .default_width(660)
-        .default_height(435)
-        .child(&body)
-        .build();
+    let dialog = crate::overlay_dialog::Sheet::new(
+        parent,
+        "Import from DeaDBeeF",
+        660,
+        435,
+        false,
+    );
+    dialog.set_child(Some(&body));
     let wizard = Rc::new(Wizard {
         window: dialog.downgrade(),
         front,
@@ -653,20 +653,13 @@ fn present(parent: &gtk::ApplicationWindow, front: Arc<dyn FileControl>, titles:
         }
     });
     let weak = dialog.downgrade();
-    let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    dialog.on_escape(move || {
+        if let Some(window) = weak.upgrade() {
+            window.close();
         }
     });
-    dialog.add_controller(keys);
     wizard.changed();
-    dialog.connect_close_request(move |_| {
+    dialog.connect_close_request(move || {
         if wizard.busy.get() {
             glib::Propagation::Stop
         } else {

@@ -455,12 +455,13 @@ impl Drop for History {
 
 pub(crate) fn install(window: &gtk::ApplicationWindow, history: Rc<History>) {
     let parent = window.downgrade();
-    let open = RefCell::new(glib::WeakRef::<gtk::Window>::new());
+    let open: RefCell<Option<crate::overlay_dialog::WeakSheet>> = RefCell::new(None);
     chrome::action(window, "last-played", move || {
         if let Some(dialog) = open
             .borrow()
-            .upgrade()
-            .filter(gtk::prelude::WidgetExt::is_visible)
+            .as_ref()
+            .and_then(crate::overlay_dialog::WeakSheet::upgrade)
+            .filter(|s| s.is_visible())
         {
             dialog.present();
             return;
@@ -476,37 +477,32 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, history: Rc<History>) {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
         body.append(&panel);
         let button = gtk::Button::with_label("Close");
+        button.add_css_class("ddb-pill-btn");
         button.set_halign(gtk::Align::End);
-        button.set_margin_end(8);
-        button.set_margin_bottom(6);
+        button.set_margin_end(10);
+        button.set_margin_bottom(8);
         body.append(&button);
-        let dialog = gtk::Window::builder()
-            .title("Last Played")
-            .transient_for(&parent)
-            .destroy_with_parent(true)
-            .default_width(width)
-            .default_height(height.min(420))
-            .child(&body)
-            .build();
+        let dialog = crate::overlay_dialog::Sheet::new(
+            &parent,
+            "Last Played",
+            width,
+            height.min(420),
+            true,
+        );
+        dialog.set_child(Some(&body));
         let weak = dialog.downgrade();
         button.connect_clicked(move |_| {
             if let Some(dialog) = weak.upgrade() {
                 dialog.close();
             }
         });
-        let close = gtk::EventControllerKey::new();
         let weak = dialog.downgrade();
-        close.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                if let Some(dialog) = weak.upgrade() {
-                    dialog.close();
-                }
-                return glib::Propagation::Stop;
+        dialog.on_escape(move || {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.close();
             }
-            glib::Propagation::Proceed
         });
-        dialog.add_controller(close);
-        open.replace(dialog.downgrade());
+        *open.borrow_mut() = Some(dialog.downgrade());
         dialog.present();
     });
 }

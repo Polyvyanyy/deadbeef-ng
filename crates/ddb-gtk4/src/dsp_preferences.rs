@@ -4,7 +4,7 @@ use crate::{
         ask, Bs2bSetting, DitherSetting, DspFirInfo, DspSettings, FileControl, FileReply,
         FileRequest,
     },
-    preferences::{heading, note, page, picker, row, selected},
+    preferences::{note, page, picker, pref_card, row, selected},
 };
 
 mod presets;
@@ -56,7 +56,7 @@ pub(crate) struct DspPage {
     verified_impulse: Cell<bool>,
     rack: Rc<RackEditor>,
     preset_button: gtk::Button,
-    preset_window: glib::WeakRef<gtk::Window>,
+    preset_window: RefCell<Option<crate::overlay_dialog::WeakSheet>>,
     name: gtk::Label,
     details: gtk::Label,
     feedback: gtk::Label,
@@ -73,17 +73,21 @@ impl DspPage {
         settings: &DspSettings,
     ) -> Rc<Self> {
         let content = page();
-        content.append(&heading("PCM playback processing"));
-        content.append(&note("Save supported processing changes for the current or next eligible PCM stream. Sound shows when an explicit Apply is needed. Strict bit-perfect playback, Native DSD and DoP bypass these effects."));
+        let (chain_group, chain_card) = pref_card(
+            "PCM playback processing",
+            Some("Save supported processing changes for the current or next eligible PCM stream. Sound shows when an explicit Apply is needed. Strict bit-perfect playback, Native DSD and DoP bypass these effects."),
+        );
         let choose = gtk::Button::with_label("Choose WAV…");
         let rack = RackEditor::new(settings.rack.clone(), &choose);
-        content.append(&rack.widget);
         let preset_button = gtk::Button::with_label("Rack Presets…");
-        preset_button.set_halign(gtk::Align::Start);
-        content.append(&preset_button);
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        preset_button.set_hexpand(true);
+        preset_button.set_halign(gtk::Align::End);
+        rack.mode_row.append(&preset_button);
+        chain_card.append(&rack.widget);
+        content.append(&chain_group);
 
-        content.append(&heading("Stereo crossfeed"));
+        let dsp_label_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let (bs2b_group, bs2b_card) = pref_card("Stereo crossfeed", None);
         let grid = gtk::Grid::builder()
             .column_spacing(16)
             .row_spacing(8)
@@ -91,36 +95,39 @@ impl DspPage {
         let crossfeed = picker(&CROSSFEED, settings.bs2b);
         crossfeed.set_widget_name("dsp-crossfeed");
         row(&grid, 0, "BS2B preset", &crossfeed);
-        content.append(&grid);
-        content.append(&note(
+        crate::preferences::align_grid_labels(&grid, &dsp_label_group);
+        bs2b_card.append(&grid);
+        bs2b_card.append(&note(
             "BS2B is a headphone crossfeed for eligible stereo PCM.",
         ));
+        content.append(&bs2b_group);
 
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        content.append(&heading("FIR convolver"));
+        let (fir_group, fir_card) = pref_card("FIR convolver", None);
         let name = note("No impulse response selected.");
         name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         name.set_selectable(true);
-        content.append(&name);
+        name.set_focusable(false);
+        fir_card.append(&name);
         let details = note("");
         details.set_visible(false);
-        content.append(&details);
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        fir_card.append(&details);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let clear = gtk::Button::with_label("Clear Impulse Response");
         buttons.append(&choose);
         buttons.append(&clear);
-        content.append(&buttons);
+        fir_card.append(&buttons);
         let feedback = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
             .selectable(true)
+            .focusable(false)
             .build();
         feedback.set_visible(false);
-        content.append(&feedback);
-        content.append(&note("Use a local mono or stereo WAV. Its rate must match the PCM rate before output resampling; a stereo response requires stereo playback. An incompatible response causes an error, not silent resampling."));
+        fir_card.append(&feedback);
+        fir_card.append(&note("Use a local mono or stereo WAV. Its rate must match the PCM rate before output resampling; a stereo response requires stereo playback. An incompatible response causes an error, not silent resampling."));
+        content.append(&fir_group);
 
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        content.append(&heading("Playback dither"));
+        let (dither_group, dither_card) = pref_card("Playback dither", None);
         let grid = gtk::Grid::builder()
             .column_spacing(16)
             .row_spacing(8)
@@ -128,8 +135,10 @@ impl DspPage {
         let dither = picker(&DITHER, settings.dither);
         dither.set_widget_name("dsp-dither");
         row(&grid, 0, "Dither", &dither);
-        content.append(&grid);
-        content.append(&note("Dither is a fixed output stage, not part of the reorderable rack. It applies only when shrinking precision to integer PCM output and does not affect WAV exports."));
+        crate::preferences::align_grid_labels(&grid, &dsp_label_group);
+        dither_card.append(&grid);
+        dither_card.append(&note("Dither is a fixed output stage, not part of the reorderable rack. It applies only when shrinking precision to integer PCM output and does not affect WAV exports."));
+        content.append(&dither_group);
 
         let page = Rc::new(Self {
             widget: content,
@@ -140,7 +149,7 @@ impl DspPage {
             verified_impulse: Cell::new(false),
             rack,
             preset_button: preset_button.clone(),
-            preset_window: glib::WeakRef::new(),
+            preset_window: RefCell::new(None),
             name,
             details,
             feedback,
@@ -156,13 +165,15 @@ impl DspPage {
             if let (Some(page), Some(owner)) = (weak.upgrade(), owner.upgrade()) {
                 if let Some(existing) = page
                     .preset_window
-                    .upgrade()
-                    .filter(gtk::prelude::WidgetExt::is_visible)
+                    .borrow()
+                    .as_ref()
+                    .and_then(crate::overlay_dialog::WeakSheet::upgrade)
+                    .filter(|s| s.is_visible())
                 {
                     existing.present();
                 } else if !page.loading() {
                     let dialog = presets::manager(&owner, &page);
-                    page.preset_window.set(Some(&dialog));
+                    *page.preset_window.borrow_mut() = Some(dialog.downgrade());
                     dialog.present();
                 }
             }

@@ -165,7 +165,10 @@ impl TabContext {
             .autohide(true)
             .pointing_to(&gdk::Rectangle::new(x, y, 1, 1))
             .build();
+        popup.add_css_class("menu");
+        popup.add_css_class("ddb-context-menu");
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu.set_width_request(184);
         if let Some(target) = target {
             let rename = menu_button(&menu, "Rename Playlist…");
             let view = self.clone();
@@ -175,11 +178,16 @@ impl TabContext {
                 view.rename(rename_target.clone());
             });
             let remove = menu_button(&menu, "Remove Playlist…");
+            remove.add_css_class("destructive-menu");
             let view = self.clone();
             remove.connect_clicked(move |_| {
                 view.dismiss_popup();
                 view.remove(target.clone());
             });
+            let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+            sep.set_margin_top(2);
+            sep.set_margin_bottom(2);
+            menu.append(&sep);
         }
         let add = menu_button(&menu, "Add New Playlist");
         let view = self.clone();
@@ -220,14 +228,14 @@ impl TabContext {
             );
             return;
         }
-        let dialog = gtk::Window::builder()
-            .title("Rename Playlist")
-            .transient_for(&parent)
-            .modal(true)
-            .destroy_with_parent(true)
-            .resizable(false)
-            .default_width(410)
-            .build();
+        let dialog = crate::overlay_dialog::Sheet::new(
+            &parent,
+            "Rename Playlist",
+            410,
+            -1,
+            false,
+        );
+        dialog.set_resizable(false);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
         body.set_margin_top(12);
         body.set_margin_bottom(12);
@@ -250,8 +258,10 @@ impl TabContext {
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         buttons.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
+        cancel.add_css_class("ddb-pill-btn");
         let okay = gtk::Button::with_label("Rename");
         okay.add_css_class("suggested-action");
+        okay.add_css_class("ddb-pill-primary");
         buttons.append(&cancel);
         buttons.append(&okay);
         body.append(&buttons);
@@ -263,27 +273,16 @@ impl TabContext {
                 dialog.close();
             }
         });
-        let keys = gtk::EventControllerKey::new();
         let weak = dialog.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key != gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
+        dialog.on_escape(move || {
             if let Some(dialog) = weak.upgrade() {
                 dialog.close();
             }
-            glib::Propagation::Stop
         });
-        dialog.add_controller(keys);
         let hold = Rc::new(std::cell::RefCell::new(Some(modal)));
-        // Closing a transient can destroy it without a separate hide signal.
-        let on_close = hold.clone();
-        dialog.connect_close_request(move |_| {
-            on_close.borrow_mut().take();
-            glib::Propagation::Proceed
-        });
-        dialog.connect_hide(move |_| {
+        dialog.connect_close_request(move || {
             hold.borrow_mut().take();
+            glib::Propagation::Proceed
         });
         let weak = dialog.downgrade();
         let view = self.clone();
@@ -310,7 +309,7 @@ impl TabContext {
             }
         });
         dialog.present();
-        entry.grab_focus();
+        dialog.focus_widget(&entry);
         entry.select_region(0, -1);
     }
 
@@ -398,6 +397,8 @@ impl TabContext {
 fn menu_button(menu: &gtk::Box, label: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("flat");
+    button.add_css_class("ddb-menu-item");
+    button.set_focus_on_click(false);
     if let Some(label) = button.child().and_downcast::<gtk::Label>() {
         label.set_xalign(0.0);
     }

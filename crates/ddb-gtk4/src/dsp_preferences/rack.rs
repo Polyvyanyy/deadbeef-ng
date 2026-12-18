@@ -40,6 +40,7 @@ pub(super) struct RackEditor {
     remove: gtk::Button,
     up: gtk::Button,
     down: gtk::Button,
+    pub(super) mode_row: gtk::Box,
     choose_fir: gtk::glib::WeakRef<gtk::Button>,
 }
 
@@ -85,16 +86,19 @@ impl RackEditor {
             "Restore Automatic",
         ]
         .map(gtk::Button::with_label);
-        let controls = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .column_spacing(6)
-            .row_spacing(6)
-            .max_children_per_line(5)
-            .build();
-        for button in [&remove, &up, &down, &change, &restore] {
-            controls.insert(button, -1);
-        }
-        widget.append(&controls);
+        let order_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        order_group.add_css_class("linked");
+        order_group.append(&up);
+        order_group.append(&down);
+        let edit_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        edit_row.append(&remove);
+        edit_row.append(&order_group);
+        widget.append(&edit_row);
+        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        mode_row.set_margin_top(2);
+        mode_row.append(&change);
+        mode_row.append(&restore);
+        widget.append(&mode_row);
         let message = note("");
         message.add_css_class("warning");
         message.set_visible(false);
@@ -115,6 +119,7 @@ impl RackEditor {
             remove,
             up,
             down,
+            mode_row,
             choose_fir: choose_fir.downgrade(),
         });
         let weak = Rc::downgrade(&editor);

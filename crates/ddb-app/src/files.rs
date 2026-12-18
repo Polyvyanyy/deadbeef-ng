@@ -1200,6 +1200,20 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                         .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
                     settings.save_status_bar_visible(visible)?;
                 }
+                FileRequest::UiChromeLoad => {
+                    let settings = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    return Ok(FileReply::UiChrome(settings.ui_chrome_settings()?));
+                }
+                FileRequest::UiChromeSave(value) => {
+                    let settings = self
+                        .preferences
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("Preferences are unavailable"))?;
+                    settings.save_ui_chrome_settings(value)?;
+                }
                 FileRequest::CustomPlaylistSortLoad => {
                     let settings = self
                         .preferences
