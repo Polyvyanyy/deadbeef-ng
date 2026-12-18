@@ -28,6 +28,7 @@ BuildRequires:  pkgconfig(libgme)
 BuildRequires:  desktop-file-utils
 BuildRequires:  libappstream-glib
 BuildRequires:  python3
+BuildRequires:  dbus-daemon
 %if %{with ffmpeg}
 Recommends:     ffmpeg-free
 %endif

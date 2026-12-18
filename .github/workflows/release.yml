@@ -33,7 +33,7 @@ jobs:
             git rpm-build redhat-rpm-config tar xz patch diffutils findutils \
             cargo rust gcc clang-devel pkgconf-pkg-config \
             gtk4-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
-            desktop-file-utils libappstream-glib python3
+            desktop-file-utils libappstream-glib python3 dbus-daemon wavpack flac
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Checkout repository
