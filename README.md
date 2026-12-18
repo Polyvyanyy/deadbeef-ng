@@ -2,6 +2,8 @@
 
 A fast, modular Linux audio player written in Rust with a modern GNOME Adwaita GTK4 interface (plus a classic DeaDBeeF-style mode), native PipeWire and direct ALSA audio output, CUE sheets and chapters, DSD/SACD playback, PCM DSP rack, ReplayGain, media library, tag editor, and audio converter.
 
+![DeaDBeeF-ng playing Pink Floyd — The Final Cut (DSD 5.6 MHz)](assets/screenshot.png)
+
 > **Note:** DeaDBeeF-ng is a clean-room Rust implementation with built-in modules; it does not load legacy C plugins from the original DeaDBeeF player.
 
 ## Features
