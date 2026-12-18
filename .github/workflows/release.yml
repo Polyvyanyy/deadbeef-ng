@@ -73,7 +73,10 @@ jobs:
           if [[ "${{ inputs.skip_tests }}" == "true" ]]; then
             extra_flags+=(--nocheck)
           fi
-          rpmbuild -ba "${extra_flags[@]}" --define "_topdir $top" packaging/fedora/deadbeef-ng.spec
+          rpmbuild -bb "${extra_flags[@]}" --define "_topdir $top" packaging/fedora/deadbeef-ng.spec
+          if [[ "${{ matrix.fedora }}" == "44" ]]; then
+            rpmbuild -bs --define "_topdir $top" --define "dist %{nil}" packaging/fedora/deadbeef-ng.spec
+          fi
 
       - name: Collect release artifacts
         run: |
