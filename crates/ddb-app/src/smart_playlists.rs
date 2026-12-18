@@ -203,7 +203,7 @@ impl Reconciler {
             let result = match evaluate(&index, player, &current.definition) {
                 Ok(result) => result,
                 Err(error) => {
-                    eprintln!("deadbeef-rs: Smart Playlist rows were kept: {error}");
+                    eprintln!("deadbeef-ng: Smart Playlist rows were kept: {error}");
                     self.tabs.push((current.token, false));
                     continue;
                 }

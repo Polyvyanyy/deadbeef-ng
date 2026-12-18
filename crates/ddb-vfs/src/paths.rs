@@ -93,7 +93,7 @@ pub fn resolve_portable_directory(
     if matches!(selection, PortableSelection::NextToExecutable) {
         return Ok(Some(parent));
     }
-    let marker = parent.join("deadbeef-rs.portable");
+    let marker = parent.join("deadbeef-ng.portable");
     let found = crate::deadline::file(crate::LOCAL_TIMEOUT, move || {
         match fs::symlink_metadata(marker) {
             Ok(meta) => Ok(meta.is_file()),

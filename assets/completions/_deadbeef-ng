@@ -1,4 +1,4 @@
-#compdef deadbeef-rs
+#compdef deadbeef-ng
 
 _arguments \
   '(-h --help)'{-h,--help}'[show help]' \

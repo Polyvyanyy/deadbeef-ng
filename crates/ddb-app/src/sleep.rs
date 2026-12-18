@@ -39,7 +39,7 @@ pub fn start(
                     if want {
                         if lease.set_playing(true).is_none() && !reported_unavailable {
                             eprintln!(
-                                "deadbeef-rs: no desktop service granted playback sleep inhibition"
+                                "deadbeef-ng: no desktop service granted playback sleep inhibition"
                             );
                             reported_unavailable = true;
                         }

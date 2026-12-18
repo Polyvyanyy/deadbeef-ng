@@ -918,7 +918,7 @@ mod tests {
         assert!(!invalid.warning.is_visible());
 
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.bar_palette_test")
+            .application_id("io.github.deadbeef_ng.bar_palette_test")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gtk::gio::Cancellable::NONE).unwrap();
@@ -1171,7 +1171,7 @@ mod tests {
         }
         gtk::init().unwrap();
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.appearance_test")
+            .application_id("io.github.deadbeef_ng.appearance_test")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
@@ -1524,7 +1524,7 @@ mod tests {
         }
         gtk::init().unwrap();
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.selected_palette_test")
+            .application_id("io.github.deadbeef_ng.selected_palette_test")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();

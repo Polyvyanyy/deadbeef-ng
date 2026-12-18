@@ -52,7 +52,7 @@ class Session:
             directory = root / (name.lower() + suffix)
             directory.mkdir(mode=0o700)
             self.environment[name] = str(directory)
-        self.socket = Path(self.environment["XDG_RUNTIME_DIR"]) / "deadbeef-rs/control.sock"
+        self.socket = Path(self.environment["XDG_RUNTIME_DIR"]) / "deadbeef-ng/control.sock"
         self.player = None
 
     def call(self, *arguments, check=True, environment=None):
@@ -126,7 +126,7 @@ def run(binary, headless):
         try:
             if not session.call("--help").stdout.strip():
                 raise AssertionError("--help produced no output")
-            if "deadbeef-rs" not in session.call("--version").stdout.lower():
+            if "deadbeef-ng" not in session.call("--version").stdout.lower():
                 raise AssertionError("--version should identify the app")
             if session.call("--status", check=False).returncode == 0:
                 raise AssertionError("--status succeeded without a running player")
@@ -276,7 +276,7 @@ def run_album_artwork(binary):
             instance = root / f"test-{preferred}"
             instance.mkdir()
             session = Session(binary, instance, False)
-            config = Path(session.environment["XDG_CONFIG_HOME"]) / "deadbeef-rs"
+            config = Path(session.environment["XDG_CONFIG_HOME"]) / "deadbeef-ng"
             config.mkdir()
             (config / "active-layout.json").write_text(
                 json.dumps({"version": 1, "root": {"id": 1, "kind": {"type": "cover"}}}),
@@ -334,13 +334,13 @@ def run_waveform(binary):
         audio = root / "Wide waveform.wav"
         make_audio(audio, amplitude=26000)
         session = Session(binary, root, False)
-        config = Path(session.environment["XDG_CONFIG_HOME"]) / "deadbeef-rs"
+        config = Path(session.environment["XDG_CONFIG_HOME"]) / "deadbeef-ng"
         config.mkdir()
         (config / "active-layout.json").write_text(
             json.dumps({"version": 1, "root": {"id": 1, "kind": {"type": "waveform_seekbar"}}}),
             encoding="utf-8",
         )
-        cache = Path(session.environment["XDG_CACHE_HOME"]) / "deadbeef-rs" / "waveform-peaks"
+        cache = Path(session.environment["XDG_CACHE_HOME"]) / "deadbeef-ng" / "waveform-peaks"
         try:
             session.start()
             assert_equal(session.status(), "stopped")

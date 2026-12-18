@@ -1,4 +1,4 @@
-pkgname=deadbeef-rs
+pkgname=deadbeef-ng
 pkgver=1.0.0
 pkgrel=1
 pkgdesc='Modular audio player for Linux'
@@ -13,8 +13,8 @@ noextract=("$pkgname-$pkgver-vendor.tar.xz")
 # Local snapshot recipe: replace both placeholders with updpkgsums.
 sha256sums=('SKIP' 'SKIP')
 
-_retro_codecs="${DEADBEEF_RS_RETRO_CODECS:-0}"
-_remote_api="${DEADBEEF_RS_REMOTE_API:-0}"
+_retro_codecs="${DEADBEEF_NG_RETRO_CODECS:-0}"
+_remote_api="${DEADBEEF_NG_REMOTE_API:-0}"
 _release_features=()
 _release_notices=()
 if [[ $_retro_codecs == 1 ]]; then
@@ -57,31 +57,30 @@ check() {
     cd "$srcdir/$pkgname-$pkgver"
     unset RUSTUP_TOOLCHAIN
     export CARGO_INCREMENTAL=0
-    "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --version
-    "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --help
+    "${CARGO_TARGET_DIR:-target}/release/deadbeef-ng" --version
+    "${CARGO_TARGET_DIR:-target}/release/deadbeef-ng" --help
     python scripts/check-msrv.py --offline
     env -u DISPLAY -u WAYLAND_DISPLAY cargo test --release --frozen --workspace -- --skip live_pipewire
-    desktop-file-validate assets/deadbeef-rs.desktop assets/deadbeef-rs-enqueue.desktop
-    appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
+    desktop-file-validate assets/deadbeef-ng.desktop assets/deadbeef-ng-enqueue.desktop
+    appstream-util validate-relax --nonet assets/io.github.deadbeef_ng.metainfo.xml
 }
 
 package() {
     cd "$srcdir/$pkgname-$pkgver"
     unset RUSTUP_TOOLCHAIN
-    install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" "$pkgdir/usr/bin/deadbeef-rs"
+    install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-ng" "$pkgdir/usr/bin/deadbeef-ng"
     install -Dm0644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm0644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
     python packaging/collect-licenses.py --rust-notices arch --project-notices "${_release_notices[@]}" \
         "$pkgdir/usr/share/licenses/$pkgname/third-party"
     install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
-    install -Dm0644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
-    install -Dm0644 assets/deadbeef-rs.desktop "$pkgdir/usr/share/applications/deadbeef-rs.desktop"
-    install -Dm0644 assets/deadbeef-rs-enqueue.desktop "$pkgdir/usr/share/applications/deadbeef-rs-enqueue.desktop"
-    install -Dm0644 assets/io.github.deadbeef_rs.metainfo.xml "$pkgdir/usr/share/metainfo/io.github.deadbeef_rs.metainfo.xml"
-    install -Dm0644 assets/io.github.deadbeef_rs.mime.xml "$pkgdir/usr/share/mime/packages/io.github.deadbeef_rs.mime.xml"
-    install -Dm0644 assets/deadbeef-rs.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/deadbeef-rs.svg"
-    install -Dm0644 assets/deadbeef-rs.1 "$pkgdir/usr/share/man/man1/deadbeef-rs.1"
-    install -Dm0644 assets/completions/deadbeef-rs.bash "$pkgdir/usr/share/bash-completion/completions/deadbeef-rs"
-    install -Dm0644 assets/completions/_deadbeef-rs "$pkgdir/usr/share/zsh/site-functions/_deadbeef-rs"
-    install -Dm0644 assets/completions/deadbeef-rs.fish "$pkgdir/usr/share/fish/vendor_completions.d/deadbeef-rs.fish"
+    install -Dm0644 assets/deadbeef-ng.desktop "$pkgdir/usr/share/applications/deadbeef-ng.desktop"
+    install -Dm0644 assets/deadbeef-ng-enqueue.desktop "$pkgdir/usr/share/applications/deadbeef-ng-enqueue.desktop"
+    install -Dm0644 assets/io.github.deadbeef_ng.metainfo.xml "$pkgdir/usr/share/metainfo/io.github.deadbeef_ng.metainfo.xml"
+    install -Dm0644 assets/io.github.deadbeef_ng.mime.xml "$pkgdir/usr/share/mime/packages/io.github.deadbeef_ng.mime.xml"
+    install -Dm0644 assets/deadbeef-ng.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/deadbeef-ng.svg"
+    install -Dm0644 assets/deadbeef-ng.1 "$pkgdir/usr/share/man/man1/deadbeef-ng.1"
+    install -Dm0644 assets/completions/deadbeef-ng.bash "$pkgdir/usr/share/bash-completion/completions/deadbeef-ng"
+    install -Dm0644 assets/completions/_deadbeef-ng "$pkgdir/usr/share/zsh/site-functions/_deadbeef-ng"
+    install -Dm0644 assets/completions/deadbeef-ng.fish "$pkgdir/usr/share/fish/vendor_completions.d/deadbeef-ng.fish"
 }

@@ -108,7 +108,7 @@ pub(crate) struct SessionStartup {
 impl SessionStartup {
     pub(crate) fn load(path: Option<PathBuf>) -> Self {
         let Some(path) = path else {
-            eprintln!("deadbeef-rs: session location unavailable; session autosave is disabled");
+            eprintln!("deadbeef-ng: session location unavailable; session autosave is disabled");
             return Self::temporary(Notice::LocationUnavailable);
         };
         match load_session(&path) {
@@ -116,12 +116,12 @@ impl SessionStartup {
                 #[cfg(target_os = "linux")]
                 let player = match Player::load_session_recovery(&path) {
                     Ok(Some(recovered)) => {
-                        eprintln!("deadbeef-rs: recovered the last background session checkpoint");
+                        eprintln!("deadbeef-ng: recovered the last background session checkpoint");
                         recovered
                     }
                     Ok(None) => player,
                     Err(error) => {
-                        eprintln!("deadbeef-rs: ignored an unreadable recovery file: {error}");
+                        eprintln!("deadbeef-ng: ignored an unreadable recovery file: {error}");
                         player
                     }
                 };
@@ -133,7 +133,7 @@ impl SessionStartup {
             }
             Err(err) => {
                 eprintln!(
-                    "deadbeef-rs: session wasn't loaded: {err}; session autosave is disabled"
+                    "deadbeef-ng: session wasn't loaded: {err}; session autosave is disabled"
                 );
                 Self::temporary(Notice::Unreadable)
             }
@@ -187,7 +187,7 @@ impl SessionAutosave {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(_) if player.session_mutations_closed() => break,
                         Err(error) => {
-                            eprintln!("deadbeef-rs: recovery checkpoint unavailable: {error}")
+                            eprintln!("deadbeef-ng: recovery checkpoint unavailable: {error}")
                         }
                     }
                 }
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn first_run_keeps_the_normal_save_target_even_with_missing_directories() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("state/deadbeef-rs/session.json");
+        let path = dir.path().join("state/deadbeef-ng/session.json");
         let startup = SessionStartup::load(Some(path.clone()));
         assert_eq!(startup.notice, None);
         assert!(startup.save_target.is_some());

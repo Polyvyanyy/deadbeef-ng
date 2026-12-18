@@ -77,8 +77,8 @@ use std::{
     time::Duration,
 };
 
-pub const APPLICATION_ID: &str = "io.github.deadbeef_rs";
-pub(crate) const DISPLAY_NAME: &str = "DeadBeeF-rs";
+pub const APPLICATION_ID: &str = "io.github.deadbeef_ng";
+pub(crate) const DISPLAY_NAME: &str = "DeaDBeeF-ng";
 
 pub fn initialize() -> Result<(), glib::BoolError> {
     gtk::init()
@@ -199,7 +199,7 @@ pub fn run_with_window_commands(
     commands: Arc<AtomicU8>,
 ) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
-        eprintln!("deadbeef-rs: cannot initialize GTK: {error}");
+        eprintln!("deadbeef-ng: cannot initialize GTK: {error}");
         return glib::ExitCode::FAILURE;
     }
     let app = gtk::Application::builder()

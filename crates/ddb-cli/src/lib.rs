@@ -9,19 +9,19 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
 pub const HELP: &str =
-    "Usage: deadbeef-rs [--headless|--daemon] [--portable[=DIR]] [--output pipewire|alsa|null] [--device ID] [FILE|URI ...]
-       deadbeef-rs [--status|--play|--pause|--play-pause|--toggle-pause|--stop|--next|--prev|--quit]
-       deadbeef-rs --queue|--enqueue [--playlist N|NAME] [--] FILE|URI ...
-       deadbeef-rs --select-playlist N|NAME | --active-playlist | --remove-from-queue N
-       deadbeef-rs --start-stop | --resume-if-paused | --raise | --hide | --toggle-window
-       deadbeef-rs --shuffle off|tracks|albums|folders|random|all-playlists
-       deadbeef-rs --repeat off|track|album|playlist
-       deadbeef-rs --volume [PERCENT|+PERCENT|-PERCENT|DECIBELSdB]
-       deadbeef-rs --seek [+|-]SECONDS
-       deadbeef-rs --nowplaying [--nowplaying-tf FORMAT]
-       deadbeef-rs --probe-audio
-       deadbeef-rs --remote-api --remote-token-file FILE [--remote-bind IP:PORT] (optional build)
-       deadbeef-rs --help | --version
+    "Usage: deadbeef-ng [--headless|--daemon] [--portable[=DIR]] [--output pipewire|alsa|null] [--device ID] [FILE|URI ...]
+       deadbeef-ng [--status|--play|--pause|--play-pause|--toggle-pause|--stop|--next|--prev|--quit]
+       deadbeef-ng --queue|--enqueue [--playlist N|NAME] [--] FILE|URI ...
+       deadbeef-ng --select-playlist N|NAME | --active-playlist | --remove-from-queue N
+       deadbeef-ng --start-stop | --resume-if-paused | --raise | --hide | --toggle-window
+       deadbeef-ng --shuffle off|tracks|albums|folders|random|all-playlists
+       deadbeef-ng --repeat off|track|album|playlist
+       deadbeef-ng --volume [PERCENT|+PERCENT|-PERCENT|DECIBELSdB]
+       deadbeef-ng --seek [+|-]SECONDS
+       deadbeef-ng --nowplaying [--nowplaying-tf FORMAT]
+       deadbeef-ng --probe-audio
+       deadbeef-ng --remote-api --remote-token-file FILE [--remote-bind IP:PORT] (optional build)
+       deadbeef-ng --help | --version
 
 With PipeWire, --device hw:CARD=NAME,DEV=N matches a single exact playback sink.
 This does not enable DoP or choose another output if the match fails.

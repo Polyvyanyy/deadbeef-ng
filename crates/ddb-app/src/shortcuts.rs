@@ -54,13 +54,13 @@ pub fn start(prefs: &Preferences, player: Arc<dyn Control>, stop: Arc<AtomicBool
         .name("desktop-shortcuts".into())
         .spawn(move || {
             if let Err(error) = ddb_desktop::hotkeys::run(&bindings, player, stop) {
-                eprintln!("deadbeef-rs: global shortcuts unavailable: {error}");
+                eprintln!("deadbeef-ng: global shortcuts unavailable: {error}");
             }
         })
     {
         Ok(worker) => Some(worker),
         Err(error) => {
-            eprintln!("deadbeef-rs: could not start global shortcuts: {error}");
+            eprintln!("deadbeef-ng: could not start global shortcuts: {error}");
             None
         }
     }
@@ -73,11 +73,11 @@ pub fn join(worker: JoinHandle<()>) {
     }
     if worker.is_finished() {
         if worker.join().is_err() {
-            eprintln!("deadbeef-rs: global shortcuts worker stopped unexpectedly");
+            eprintln!("deadbeef-ng: global shortcuts worker stopped unexpectedly");
         }
     } else {
         // Wayland is cancellable including portal startup and cleanup. A
         // dead X server may instead be stuck in its synchronous socket setup.
-        eprintln!("deadbeef-rs: global shortcuts did not acknowledge shutdown");
+        eprintln!("deadbeef-ng: global shortcuts did not acknowledge shutdown");
     }
 }

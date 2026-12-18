@@ -1,13 +1,13 @@
-.TH DEADBEEF-RS 1 "2026-12-17" "DeaDBeeF RS 1.0.0" "User Commands"
+.TH DEADBEEF-NG 1 "2026-12-17" "DeaDBeeF-ng 1.0.0" "User Commands"
 .SH NAME
-deadbeef-rs \- modular audio player for Linux
+deadbeef-ng \- modular audio player for Linux
 .SH SYNOPSIS
-.B deadbeef-rs
+.B deadbeef-ng
 .RI [ options ]
 .RI [ file|URI ...]
 .SH DESCRIPTION
 With no files or playback command,
-.B deadbeef-rs
+.B deadbeef-ng
 opens the graphical player.
 Commands can control an existing instance in the current user's session.
 Use
@@ -24,7 +24,7 @@ Start without a graphical window.
 .BR \-\-portable " [" DIR "] or " \-\-portable= DIR
 Keep preferences, presets and session state together in a directory instead
 of using the usual XDG locations. With no directory, use the executable
-directory. A file named \fBdeadbeef-rs.portable\fR beside the executable
+directory. A file named \fBdeadbeef-ng.portable\fR beside the executable
 also selects that mode when no explicit option is supplied.
 Use \fB\-\-portable=DIR\fR to disambiguate the profile path from media arguments.
 .TP
@@ -108,8 +108,8 @@ Per-user runtime directory for the control socket.
 Configuration, session and cache locations in non-portable mode.
 .SH EXAMPLES
 .nf
-deadbeef-rs album.cue
-deadbeef-rs --enqueue --playlist "Listening" -- "Music/Track 02.flac"
-deadbeef-rs --nowplaying --nowplaying-tf '%artist% - %title%'
-deadbeef-rs --portable="$HOME/music-profile" -- "Music"
+deadbeef-ng album.cue
+deadbeef-ng --enqueue --playlist "Listening" -- "Music/Track 02.flac"
+deadbeef-ng --nowplaying --nowplaying-tf '%artist% - %title%'
+deadbeef-ng --portable="$HOME/music-profile" -- "Music"
 .fi

@@ -57,7 +57,7 @@ impl Address {
     }
 
     pub fn under(runtime: &Path) -> io::Result<Self> {
-        Self::under_name(runtime, "deadbeef-rs")
+        Self::under_name(runtime, "deadbeef-ng")
     }
 
     /// Isolate a canonical portable profile from all other instances while
@@ -70,7 +70,7 @@ impl Address {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
         let mut hasher = DefaultHasher::new();
         profile.hash(&mut hasher);
-        let name = format!("deadbeef-rs-p-{:016x}", hasher.finish());
+        let name = format!("deadbeef-ng-p-{:016x}", hasher.finish());
         Self::under_name(Path::new(&runtime), &name)
     }
 

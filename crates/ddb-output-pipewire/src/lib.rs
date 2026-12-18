@@ -603,7 +603,7 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         "media.category" => "Playback",
         "media.role" => "Music",
         "application.name" => "DeaDBeeF",
-        "node.name" => "deadbeef-rs",
+        "node.name" => "deadbeef-ng",
         "audio.rate" => format.rate.to_string(),
         "node.rate" => format!("1/{}", format.rate),
     };
@@ -706,7 +706,7 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
     };
     let pod = format_pod(format, route)?;
     let pod = Pod::from_bytes(&pod).ok_or_else(|| backend("invalid format serialization"))?;
-    let stream = pw::stream::StreamBox::new(&core, "deadbeef-rs", props).map_err(backend)?;
+    let stream = pw::stream::StreamBox::new(&core, "deadbeef-ng", props).map_err(backend)?;
 
     // Separate registrations prevent RT and control callbacks from sharing
     // a mutable listener record, including the binding's closure storage.

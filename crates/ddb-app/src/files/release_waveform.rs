@@ -72,7 +72,7 @@ fn private_cache_directory(portable: Option<&Path>) -> Option<PathBuf> {
                     .filter(|path| path.is_absolute())
                     .map(|home| home.join(".cache"))
             })?
-            .join("deadbeef-rs")
+            .join("deadbeef-ng")
     };
     if !root.is_absolute() {
         return None;

@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.deadbeef_rs</id>
+  <id>io.github.deadbeef_ng</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
-  <name>DeaDBeeF RS</name>
+  <name>DeaDBeeF-ng</name>
   <summary>Play and organize audio files</summary>
   <summary xml:lang="ru">Музыкальный плеер и медиатека</summary>
   <description>
-    <p>DeaDBeeF RS is a modular audio player for Linux. Organize albums and tracks in playlists, open cue sheets with their audio images, and choose between PipeWire and ALSA output.</p>
+    <p>DeaDBeeF-ng is a modular audio player for Linux. Organize albums and tracks in playlists, open cue sheets with their audio images, and choose between PipeWire and ALSA output.</p>
   </description>
-  <launchable type="desktop-id">deadbeef-rs.desktop</launchable>
+  <launchable type="desktop-id">deadbeef-ng.desktop</launchable>
   <provides>
     <mediatype>audio/flac</mediatype>
     <mediatype>audio/x-flac+ogg</mediatype>

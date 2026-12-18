@@ -84,9 +84,9 @@ impl Prepared {
 
     pub fn start(self, player: Arc<Player>, stop: Arc<AtomicBool>) -> io::Result<JoinHandle<()>> {
         let address = self.listener.local_addr()?;
-        eprintln!("deadbeef-rs: optional remote control listening at http://{address}/");
+        eprintln!("deadbeef-ng: optional remote control listening at http://{address}/");
         if !address.ip().is_loopback() {
-            eprintln!("deadbeef-rs: LAN remote is unencrypted; use only a trusted private network");
+            eprintln!("deadbeef-ng: LAN remote is unencrypted; use only a trusted private network");
         }
         thread::Builder::new()
             .name("remote-control".into())

@@ -2333,7 +2333,7 @@ mod tests {
         }
         gtk::init().expect("run preferences in a private Xvfb session");
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.PreferencesTest")
+            .application_id("io.github.deadbeef_ng.PreferencesTest")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();

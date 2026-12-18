@@ -68,7 +68,7 @@ impl Notifications {
         // daemon instance and may be recycled across daemon restarts.
         let proxy = Proxy::new(&self.connection, owner.as_str(), PATH, DEST)?;
         let mut hints =
-            HashMap::<&str, Value<'_>>::from([("desktop-entry", Value::from("deadbeef-rs"))]);
+            HashMap::<&str, Value<'_>>::from([("desktop-entry", Value::from("deadbeef-ng"))]);
         #[cfg(target_os = "linux")]
         if let Some(image) = artwork.and_then(crate::artwork::file_url) {
             hints.insert("image-path", Value::from(image));
@@ -83,7 +83,7 @@ impl Notifications {
             &(
                 crate::DISPLAY_NAME,
                 self.replaces,
-                "deadbeef-rs",
+                "deadbeef-ng",
                 summary,
                 markup(body),
                 Vec::<&str>::new(),

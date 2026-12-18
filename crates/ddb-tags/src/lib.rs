@@ -44,9 +44,9 @@ use std::{
     path::Path,
 };
 
-const MP4_COVER_MEAN: &str = "org.deadbeef-rs";
+const MP4_COVER_MEAN: &str = "org.deadbeef-ng";
 const MP4_COVER_NAME: &str = "cover-types";
-const MP4_COVER_FIELD: &str = "----:org.deadbeef-rs:cover-types";
+const MP4_COVER_FIELD: &str = "----:org.deadbeef-ng:cover-types";
 
 const MAX_COVER_BYTES: usize = 64 * 1024 * 1024;
 fn error(e: lofty::error::LoftyError) -> io::Error {
@@ -526,7 +526,7 @@ fn apply_tags(tag: &mut Tag, edits: &TagMap) -> io::Result<()> {
                     .filter(|stars| *stars <= 5)
                     .ok_or_else(|| invalid("rating must be an integer from zero to five"))?;
                 if format == TagType::Id3v2 {
-                    let mut data = b"deadbeef-rs\0".to_vec();
+                    let mut data = b"deadbeef-ng\0".to_vec();
                     data.push(stars_to_popm(stars).unwrap_or_default());
                     data.extend_from_slice(&0u32.to_be_bytes());
                     ItemValue::Binary(data)

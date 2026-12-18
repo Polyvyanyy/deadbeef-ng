@@ -276,7 +276,7 @@ impl MediaLibrary {
         drop(publication);
         drop(old);
         if let Some(Err(error)) = save {
-            eprintln!("deadbeef-rs: library index wasn't saved: {error}");
+            eprintln!("deadbeef-ng: library index wasn't saved: {error}");
         }
         true
     }
@@ -338,7 +338,7 @@ impl MediaLibrary {
             match CacheStage::new(&index, &cache) {
                 Ok(stage) => Some(stage),
                 Err(error) => {
-                    eprintln!("deadbeef-rs: library index wasn't prepared: {error}");
+                    eprintln!("deadbeef-ng: library index wasn't prepared: {error}");
                     None
                 }
             }

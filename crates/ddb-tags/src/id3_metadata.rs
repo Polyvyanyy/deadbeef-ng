@@ -99,7 +99,7 @@ pub(crate) fn rewrite_tag(
                     .and_then(super::stars_to_popm)
                     .ok_or_else(|| invalid("rating must be an integer from zero to five"))?;
                 tag.add_frame(id3::frame::Popularimeter {
-                    user: "deadbeef-rs".into(),
+                    user: "deadbeef-ng".into(),
                     rating,
                     counter: 0,
                 });

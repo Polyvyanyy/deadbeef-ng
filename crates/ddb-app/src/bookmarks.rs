@@ -503,7 +503,7 @@ impl Coordinator {
                 self.pending = false;
                 self.storage_status(false);
                 self.retry = Some(Instant::now() + RETRY_DELAY);
-                eprintln!("deadbeef-rs: cannot save playback bookmark: {err}");
+                eprintln!("deadbeef-ng: cannot save playback bookmark: {err}");
                 #[cfg(feature = "gtk4")]
                 self.resolve_mutations(Err(format!(
                     "Bookmark changed in this run, but could not be saved: {err}"
@@ -540,7 +540,7 @@ impl Coordinator {
             }
             if self.send.send(work).is_ok() {
                 if let Ok(Err(err)) = self.result.recv() {
-                    eprintln!("deadbeef-rs: cannot save final playback bookmark: {err}");
+                    eprintln!("deadbeef-ng: cannot save final playback bookmark: {err}");
                 }
             }
         }

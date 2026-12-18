@@ -1,7 +1,7 @@
 //! Desktop services independent of GTK.
 #![forbid(unsafe_code)]
 
-const DISPLAY_NAME: &str = "DeaDBeeF RS";
+const DISPLAY_NAME: &str = "DeaDBeeF-ng";
 
 pub mod artwork;
 pub mod lyrics;

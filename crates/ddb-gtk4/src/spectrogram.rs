@@ -727,7 +727,7 @@ mod tests {
         }
         gtk::init().expect("run in a private Xvfb session");
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.SpectrogramTest")
+            .application_id("io.github.deadbeef_ng.SpectrogramTest")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();

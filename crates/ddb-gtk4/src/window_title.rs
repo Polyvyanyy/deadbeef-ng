@@ -376,12 +376,12 @@ mod tests {
             stopped: "Saved stopped".into(),
         });
         snapshot.playhead.status = PlaybackStatus::Playing;
-        assert_eq!(state.render(&snapshot), "DeadBeeF-rs");
+        assert_eq!(state.render(&snapshot), "DeaDBeeF-ng");
         state.replace(&TitleFormats {
             playing: "$unsupported()".into(),
             stopped: "Still valid".into(),
         });
-        assert_eq!(state.render(&snapshot), "DeadBeeF-rs");
+        assert_eq!(state.render(&snapshot), "DeaDBeeF-ng");
         snapshot.playhead.status = PlaybackStatus::Stopped;
         assert_eq!(state.render(&snapshot), "Still valid");
         state.replace_selected(
@@ -406,7 +406,7 @@ mod tests {
         ] {
             snapshot.playhead.status = status;
             state.replace(&TitleFormats::default());
-            assert_eq!(state.render(&snapshot), "DeadBeeF-rs");
+            assert_eq!(state.render(&snapshot), "DeaDBeeF-ng");
             state.replace(&legacy);
             assert_eq!(state.render(&snapshot), "DeaDBeeF");
         }

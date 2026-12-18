@@ -102,7 +102,7 @@ fn main() -> ExitCode {
     match entry() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("deadbeef-rs: {e}");
+            eprintln!("deadbeef-ng: {e}");
             ExitCode::FAILURE
         }
     }
@@ -122,7 +122,7 @@ fn entry() -> io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     match ddb_cli::parse(argv).map_err(io::Error::other)? {
         Invocation::Help => print!("{}", ddb_cli::HELP),
-        Invocation::Version => println!("deadbeef-rs {}", env!("CARGO_PKG_VERSION")),
+        Invocation::Version => println!("deadbeef-ng {}", env!("CARGO_PKG_VERSION")),
         Invocation::ProbeAudio => audio_probe::print_inventory(),
         Invocation::Client(request) => {
             send_client(request, ddb_plugin_api::PortableSelection::DetectMarker)?
@@ -314,7 +314,7 @@ fn run(
     if let Some(path) = preferences::configured_soundfont(&prefs) {
         if let Err(error) = ddb_decoders::set_midi_soundfont(Some(path)) {
             eprintln!(
-                "deadbeef-rs: configured SoundFont unavailable; using system discovery: {error}"
+                "deadbeef-ng: configured SoundFont unavailable; using system discovery: {error}"
             );
         }
     }
@@ -337,7 +337,7 @@ fn run(
         .map(|path| session_startup::SessionAutosave::start(path, player.clone()))
         .transpose()
         .unwrap_or_else(|error| {
-            eprintln!("deadbeef-rs: cannot start background session recovery: {error}");
+            eprintln!("deadbeef-ng: cannot start background session recovery: {error}");
             None
         });
     let statistics = paths
@@ -351,7 +351,7 @@ fn run(
         .transpose()
         .unwrap_or_else(|error| {
             eprintln!(
-                "deadbeef-rs: statistics unavailable; the existing data was not replaced: {error}"
+                "deadbeef-ng: statistics unavailable; the existing data was not replaced: {error}"
             );
             None
         });
@@ -377,7 +377,7 @@ fn run(
             ) {
                 Ok(service) => Some(service),
                 Err(error) => {
-                    eprintln!("deadbeef-rs: scrobbling unavailable: {error}");
+                    eprintln!("deadbeef-ng: scrobbling unavailable: {error}");
                     None
                 }
             }
@@ -387,7 +387,7 @@ fn run(
         match sleep::start_screen_lock(player.clone(), stop.clone(), paths.preferences.clone()) {
             Ok(worker) => Some(worker),
             Err(error) => {
-                eprintln!("deadbeef-rs: screen lock monitoring unavailable: {error}");
+                eprintln!("deadbeef-ng: screen lock monitoring unavailable: {error}");
                 None
             }
         }
@@ -426,7 +426,7 @@ fn run(
         match visualization::attach(stop.clone()) {
             Ok((lens, feed, worker)) => (Some(lens), Some(feed), Some(worker)),
             Err(err) => {
-                eprintln!("deadbeef-rs: cannot start visual analysis: {err}");
+                eprintln!("deadbeef-ng: cannot start visual analysis: {err}");
                 (None, None, None)
             }
         }
@@ -499,7 +499,7 @@ fn run(
         _remote.and_then(|remote| match remote.start(player.clone(), stop.clone()) {
             Ok(worker) => Some(worker),
             Err(err) => {
-                eprintln!("deadbeef-rs: could not start remote control: {err}");
+                eprintln!("deadbeef-ng: could not start remote control: {err}");
                 None
             }
         });
@@ -510,7 +510,7 @@ fn run(
     let sleep_worker = match sleep::start(player.clone(), stop.clone(), sleep_enabled.clone()) {
         Ok(worker) => Some(worker),
         Err(err) => {
-            eprintln!("deadbeef-rs: sleep inhibition unavailable: {err}");
+            eprintln!("deadbeef-ng: sleep inhibition unavailable: {err}");
             None
         }
     };
@@ -624,7 +624,7 @@ fn run(
     let _ = playback.audio.join();
     if let Some(statistics) = statistics {
         if let Err(error) = statistics.finish() {
-            eprintln!("deadbeef-rs: could not save play statistics: {error}");
+            eprintln!("deadbeef-ng: could not save play statistics: {error}");
         }
     }
     #[cfg(feature = "gtk4")]
@@ -674,7 +674,7 @@ fn run(
         match (result, saved) {
             (Ok(()), Err(err)) => Err(err),
             (Err(err), Err(save_err)) => {
-                eprintln!("deadbeef-rs: {save_err}");
+                eprintln!("deadbeef-ng: {save_err}");
                 Err(err)
             }
             (result, Ok(())) => result,
@@ -683,7 +683,7 @@ fn run(
     #[cfg(not(target_os = "linux"))]
     {
         if let Err(err) = saved {
-            eprintln!("deadbeef-rs: {err}");
+            eprintln!("deadbeef-ng: {err}");
         }
         result
     }
@@ -759,7 +759,7 @@ fn join_local_imports(worker: thread::JoinHandle<()>) {
     } else {
         // A stalled filesystem call cannot be cancelled by Rust. The worker
         // sees shutdown at the next checkpoint and must not publish new work.
-        eprintln!("deadbeef-rs: media import has not acknowledged shutdown");
+        eprintln!("deadbeef-ng: media import has not acknowledged shutdown");
     }
 }
 
@@ -1181,7 +1181,7 @@ fn artwork_cache_directory(portable: Option<&Path>) -> Option<PathBuf> {
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join(".cache"))
         })
-        .map(|root| root.join("deadbeef-rs").join("album-artwork"))
+        .map(|root| root.join("deadbeef-ng").join("album-artwork"))
 }
 
 #[cfg(feature = "tray")]

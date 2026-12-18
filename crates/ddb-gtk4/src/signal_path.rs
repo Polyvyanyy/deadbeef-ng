@@ -818,7 +818,7 @@ mod tests {
         }
         gtk::init().unwrap();
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.signal_test")
+            .application_id("io.github.deadbeef_ng.signal_test")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gtk::gio::Cancellable::NONE).unwrap();

@@ -6,7 +6,7 @@ use std::{io, sync::Arc};
 pub use ddb_playlist::{CLIPBOARD_MAX_BYTES, CLIPBOARD_MAX_TRACKS};
 
 /// Offered for the native JSON variant of an exact playlist export.
-pub const NATIVE_PLAYLIST_MIME: &str = "application/vnd.deadbeef-rs.playlist+json";
+pub const NATIVE_PLAYLIST_MIME: &str = "application/vnd.deadbeef-ng.playlist+json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PastePosition {

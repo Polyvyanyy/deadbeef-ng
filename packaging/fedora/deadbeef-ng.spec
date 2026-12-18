@@ -2,7 +2,7 @@
 %bcond_with retro_codecs
 %bcond_with remote_api
 
-Name:           deadbeef-rs
+Name:           deadbeef-ng
 Version:        1.0.0
 Release:        4%{?dist}
 Summary:        Modular audio player for Linux
@@ -40,7 +40,7 @@ Requires:       hicolor-icon-theme
 Requires:       shared-mime-info
 
 %description
-DeaDBeeF RS is a modular audio player for Linux with playlists, cue sheets,
+DeaDBeeF-ng is a modular audio player for Linux with playlists, cue sheets,
 and native PipeWire and ALSA output.
 
 %prep
@@ -83,54 +83,54 @@ python3 packaging/collect-licenses.py --rust-notices fedora --project-notices \
     --feature remote-api \
 %endif
     %{buildroot}%{_licensedir}/%{name}/third-party
-install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" %{buildroot}%{_bindir}/deadbeef-rs
-install -Dm0644 assets/deadbeef-rs.desktop %{buildroot}%{_datadir}/applications/deadbeef-rs.desktop
-install -Dm0644 assets/deadbeef-rs-enqueue.desktop %{buildroot}%{_datadir}/applications/deadbeef-rs-enqueue.desktop
-install -Dm0644 assets/io.github.deadbeef_rs.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.deadbeef_rs.metainfo.xml
-install -Dm0644 assets/io.github.deadbeef_rs.mime.xml %{buildroot}%{_datadir}/mime/packages/io.github.deadbeef_rs.mime.xml
-install -Dm0644 assets/deadbeef-rs.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/deadbeef-rs.svg
-install -Dm0644 assets/deadbeef-rs.1 %{buildroot}%{_mandir}/man1/deadbeef-rs.1
-install -Dm0644 assets/completions/deadbeef-rs.bash %{buildroot}%{_datadir}/bash-completion/completions/deadbeef-rs
-install -Dm0644 assets/completions/_deadbeef-rs %{buildroot}%{_datadir}/zsh/site-functions/_deadbeef-rs
-install -Dm0644 assets/completions/deadbeef-rs.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/deadbeef-rs.fish
+install -Dm0755 "${CARGO_TARGET_DIR:-target}/release/deadbeef-ng" %{buildroot}%{_bindir}/deadbeef-ng
+install -Dm0644 assets/deadbeef-ng.desktop %{buildroot}%{_datadir}/applications/deadbeef-ng.desktop
+install -Dm0644 assets/deadbeef-ng-enqueue.desktop %{buildroot}%{_datadir}/applications/deadbeef-ng-enqueue.desktop
+install -Dm0644 assets/io.github.deadbeef_ng.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.deadbeef_ng.metainfo.xml
+install -Dm0644 assets/io.github.deadbeef_ng.mime.xml %{buildroot}%{_datadir}/mime/packages/io.github.deadbeef_ng.mime.xml
+install -Dm0644 assets/deadbeef-ng.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/deadbeef-ng.svg
+install -Dm0644 assets/deadbeef-ng.1 %{buildroot}%{_mandir}/man1/deadbeef-ng.1
+install -Dm0644 assets/completions/deadbeef-ng.bash %{buildroot}%{_datadir}/bash-completion/completions/deadbeef-ng
+install -Dm0644 assets/completions/_deadbeef-ng %{buildroot}%{_datadir}/zsh/site-functions/_deadbeef-ng
+install -Dm0644 assets/completions/deadbeef-ng.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/deadbeef-ng.fish
 
 %check
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_RELEASE_DEBUG=2
-"${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --version
-"${CARGO_TARGET_DIR:-target}/release/deadbeef-rs" --help
+"${CARGO_TARGET_DIR:-target}/release/deadbeef-ng" --version
+"${CARGO_TARGET_DIR:-target}/release/deadbeef-ng" --help
 python3 scripts/check-msrv.py --offline
 env -u DISPLAY -u WAYLAND_DISPLAY cargo test --release --workspace --offline --locked -- --skip live_pipewire
 
-desktop-file-validate assets/deadbeef-rs.desktop assets/deadbeef-rs-enqueue.desktop
-appstream-util validate-relax --nonet assets/io.github.deadbeef_rs.metainfo.xml
+desktop-file-validate assets/deadbeef-ng.desktop assets/deadbeef-ng-enqueue.desktop
+appstream-util validate-relax --nonet assets/io.github.deadbeef_ng.metainfo.xml
 
 %files
 %license %{_licensedir}/%{name}/LICENSE-MIT
 %license %{_licensedir}/%{name}/LICENSE-APACHE
 %license %{_licensedir}/%{name}/third-party
-%doc README.md CHANGELOG.md
-%{_bindir}/deadbeef-rs
-%{_datadir}/applications/deadbeef-rs.desktop
-%{_datadir}/applications/deadbeef-rs-enqueue.desktop
-%{_datadir}/metainfo/io.github.deadbeef_rs.metainfo.xml
-%{_datadir}/mime/packages/io.github.deadbeef_rs.mime.xml
-%{_datadir}/icons/hicolor/scalable/apps/deadbeef-rs.svg
-%{_mandir}/man1/deadbeef-rs.1*
-%{_datadir}/bash-completion/completions/deadbeef-rs
-%{_datadir}/zsh/site-functions/_deadbeef-rs
-%{_datadir}/fish/vendor_completions.d/deadbeef-rs.fish
+%doc README.md
+%{_bindir}/deadbeef-ng
+%{_datadir}/applications/deadbeef-ng.desktop
+%{_datadir}/applications/deadbeef-ng-enqueue.desktop
+%{_datadir}/metainfo/io.github.deadbeef_ng.metainfo.xml
+%{_datadir}/mime/packages/io.github.deadbeef_ng.mime.xml
+%{_datadir}/icons/hicolor/scalable/apps/deadbeef-ng.svg
+%{_mandir}/man1/deadbeef-ng.1*
+%{_datadir}/bash-completion/completions/deadbeef-ng
+%{_datadir}/zsh/site-functions/_deadbeef-ng
+%{_datadir}/fish/vendor_completions.d/deadbeef-ng.fish
 
 %changelog
-* Fri Dec 18 2026 deadbeef-rs contributors - 1.0.0-4
+* Fri Dec 18 2026 deadbeef-ng contributors - 1.0.0-4
 - anchor track right-click context menu at the pointer coordinates
-* Fri Dec 18 2026 deadbeef-rs contributors - 1.0.0-3
+* Fri Dec 18 2026 deadbeef-ng contributors - 1.0.0-3
 - remove classic mode toggle button from modern headerbar and fix AlertDialog Adwaita styling
-* Fri Dec 18 2026 deadbeef-rs contributors - 1.0.0-2
+* Fri Dec 18 2026 deadbeef-ng contributors - 1.0.0-2
 - fix player bar cover stretch/mode-switch jump, enlarge transport icons, guard library pagination and disable Track Properties in Library mode
-* Thu Dec 17 2026 deadbeef-rs contributors - 1.0.0-1
+* Thu Dec 17 2026 deadbeef-ng contributors - 1.0.0-1
 - prepare Linux 1.0.0 with offline vendored build inputs and desktop integration
-* Thu Dec 17 2026 deadbeef-rs contributors - 0.1.1-1
+* Thu Dec 17 2026 deadbeef-ng contributors - 0.1.1-1
 - prepare the local X11 FLAC/DSF maintenance release
-* Tue Dec 15 2026 deadbeef-rs contributors - 0.1.0-1
+* Tue Dec 15 2026 deadbeef-ng contributors - 0.1.0-1
 - add initial local package

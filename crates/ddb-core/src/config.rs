@@ -47,8 +47,8 @@ impl Paths {
                 })
         };
         Ok(Self {
-            preferences: root("XDG_CONFIG_HOME", ".config")?.join("deadbeef-rs/preferences.json"),
-            session: root("XDG_STATE_HOME", ".local/state")?.join("deadbeef-rs/session.json"),
+            preferences: root("XDG_CONFIG_HOME", ".config")?.join("deadbeef-ng/preferences.json"),
+            session: root("XDG_STATE_HOME", ".local/state")?.join("deadbeef-ng/session.json"),
         })
     }
 }

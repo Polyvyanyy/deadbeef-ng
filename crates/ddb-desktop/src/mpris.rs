@@ -9,7 +9,7 @@ use zbus::{
     zvariant::{ObjectPath, OwnedObjectPath, Value},
 };
 
-pub const NAME: &str = "org.mpris.MediaPlayer2.deadbeef_rs";
+pub const NAME: &str = "org.mpris.MediaPlayer2.deadbeef_ng";
 pub const PATH: &str = "/org/mpris/MediaPlayer2";
 
 struct Root {
@@ -76,7 +76,7 @@ impl Root {
     }
     #[zbus(property)]
     fn desktop_entry(&self) -> &str {
-        "deadbeef-rs"
+        "deadbeef-ng"
     }
     #[zbus(property)]
     fn supported_uri_schemes(&self) -> Vec<&str> {
@@ -609,7 +609,7 @@ mod tests {
         let root = blocking::Proxy::new(&connection, NAME, PATH, "org.mpris.MediaPlayer2").unwrap();
         assert_eq!(
             root.get_property::<String>("Identity").unwrap(),
-            "DeaDBeeF RS"
+            "DeaDBeeF-ng"
         );
         let proxy = blocking::Proxy::new(&connection, NAME, PATH, PLAYER_INTERFACE).unwrap();
         assert_eq!(

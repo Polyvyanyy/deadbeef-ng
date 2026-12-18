@@ -60,7 +60,7 @@ impl StatisticsWriter {
                         Ok(()) => written = changed,
                         Err(error) if finishing => return Err(error),
                         Err(error) => {
-                            eprintln!("deadbeef-rs: could not checkpoint play statistics: {error}")
+                            eprintln!("deadbeef-ng: could not checkpoint play statistics: {error}")
                         }
                     }
                 }

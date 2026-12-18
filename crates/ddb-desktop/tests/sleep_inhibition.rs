@@ -73,7 +73,7 @@ impl FakeLogind {
     fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> OwnedFd {
         assert_eq!(
             (what, who, why, mode),
-            ("sleep", "DeaDBeeF RS", "Playing audio", "block")
+            ("sleep", "DeaDBeeF-ng", "Playing audio", "block")
         );
         let (fd, peer) = UnixStream::pair().unwrap();
         self.0.lock().unwrap().push(peer);
@@ -96,7 +96,7 @@ struct FakeScreenSaver {
 #[zbus::interface(name = "org.freedesktop.ScreenSaver")]
 impl FakeScreenSaver {
     fn inhibit(&self, app: &str, reason: &str) -> u32 {
-        assert_eq!((app, reason), ("DeaDBeeF RS", "Playing audio"));
+        assert_eq!((app, reason), ("DeaDBeeF-ng", "Playing audio"));
         self.calls.lock().unwrap().push(Call::Inhibit);
         self.cookie
     }

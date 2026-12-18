@@ -1,4 +1,4 @@
-_deadbeef_rs()
+_deadbeef_ng()
 {
     local current previous
     current=${COMP_WORDS[COMP_CWORD]}
@@ -26,4 +26,4 @@ _deadbeef_rs()
         mapfile -t COMPREPLY < <(compgen -W "$options" -- "$current")
     fi
 }
-complete -o default -F _deadbeef_rs deadbeef-rs
+complete -o default -F _deadbeef_ng deadbeef-ng

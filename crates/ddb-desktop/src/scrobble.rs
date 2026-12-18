@@ -141,7 +141,7 @@ impl Credential {
     // listens. This domain-separated opaque value is not sent over the wire.
     fn queue_id(&self) -> String {
         let mut hash = Md5::new();
-        hash.update(b"deadbeef-rs/private-scrobble-queue/v1/");
+        hash.update(b"deadbeef-ng/private-scrobble-queue/v1/");
         match self {
             Self::LastFm {
                 key,
@@ -448,7 +448,7 @@ fn lastfm(credential: &Credential, listen: &Listen, kind: Kind) -> BTreeMap<Stri
 
 fn listenbrainz(listen: &Listen, kind: Kind) -> Value {
     let mut info = serde_json::Map::new();
-    info.insert("media_player".into(), "DeaDBeeF RS".into());
+    info.insert("media_player".into(), "DeaDBeeF-ng".into());
     if !listen.album_artist.is_empty() {
         info.insert(
             "release_artist_name".into(),

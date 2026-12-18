@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=DeaDBeeF RS
+Name=DeaDBeeF-ng
 GenericName=Audio Player
 GenericName[ko]=오디오 플레이어
 GenericName[ru]=Аудиоплеер
@@ -11,9 +11,9 @@ Comment[ko]=음악을 재생합니다
 Comment[ru]=Воспроизведение музыки
 Comment[zh_CN]=播放音乐
 Comment[zh_TW]=播放音樂
-Exec=deadbeef-rs -- %F
-Icon=deadbeef-rs
-StartupWMClass=io.github.deadbeef_rs
+Exec=deadbeef-ng -- %F
+Icon=deadbeef-ng
+StartupWMClass=io.github.deadbeef_ng
 Terminal=false
 Categories=AudioVideo;Audio;Player;GTK;
 MimeType=audio/flac;audio/x-flac+ogg;audio/mpeg;audio/ogg;audio/opus;audio/x-opus+ogg;audio/x-vorbis+ogg;audio/x-speex+ogg;audio/mp4;audio/wav;audio/x-wav;audio/vnd.wave;audio/x-aiff;audio/basic;audio/x-wavpack;audio/x-ape;audio/x-tta;audio/x-musepack;audio/x-ms-wma;audio/vnd.dts;audio/vnd.dts.hd;audio/midi;audio/x-mod;audio/x-xm;audio/x-it;audio/x-s3m;audio/x-dsf;audio/x-dff;application/x-sacd-iso;audio/x-mpegurl;application/vnd.apple.mpegurl;audio/x-scpls;application/xspf+xml;application/x-cue;
@@ -24,24 +24,24 @@ Actions=Play;Pause;PlayPause;Stop;Next;Previous;
 
 [Desktop Action Play]
 Name=Play
-Exec=deadbeef-rs --play
+Exec=deadbeef-ng --play
 
 [Desktop Action Pause]
 Name=Pause
-Exec=deadbeef-rs --pause
+Exec=deadbeef-ng --pause
 
 [Desktop Action PlayPause]
 Name=Play/Pause
-Exec=deadbeef-rs --play-pause
+Exec=deadbeef-ng --play-pause
 
 [Desktop Action Stop]
 Name=Stop
-Exec=deadbeef-rs --stop
+Exec=deadbeef-ng --stop
 
 [Desktop Action Next]
 Name=Next Track
-Exec=deadbeef-rs --next
+Exec=deadbeef-ng --next
 
 [Desktop Action Previous]
 Name=Previous Track
-Exec=deadbeef-rs --prev
+Exec=deadbeef-ng --prev

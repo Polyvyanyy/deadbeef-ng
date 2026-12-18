@@ -110,7 +110,7 @@ impl MediaLibrary {
             .spawn(move || worker.watch(stop, &player))
         {
             lock(&library.index).worker_available = false;
-            eprintln!("deadbeef-rs: media library worker unavailable: {error}");
+            eprintln!("deadbeef-ng: media library worker unavailable: {error}");
         }
         library
     }

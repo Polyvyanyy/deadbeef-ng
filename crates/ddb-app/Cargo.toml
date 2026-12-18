@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "deadbeef-rs"
+name = "deadbeef-ng"
 path = "src/main.rs"
 
 [features]

@@ -366,7 +366,7 @@ mod tests {
         }
         gtk::init().unwrap();
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.playlist_clipboard_test")
+            .application_id("io.github.deadbeef_ng.playlist_clipboard_test")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();

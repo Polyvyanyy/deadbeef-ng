@@ -1535,7 +1535,7 @@ mod tests {
         }
         gtk::init().unwrap();
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.converter_presets_test")
+            .application_id("io.github.deadbeef_ng.converter_presets_test")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
@@ -1666,7 +1666,7 @@ mod tests {
         }
         gtk::init().unwrap();
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.converter_test")
+            .application_id("io.github.deadbeef_ng.converter_test")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();

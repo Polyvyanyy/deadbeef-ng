@@ -89,7 +89,7 @@ impl StatusItem {
 
 fn icon(playback: PlaybackStatus) -> &'static str {
     match playback {
-        PlaybackStatus::Stopped => "deadbeef-rs",
+        PlaybackStatus::Stopped => "deadbeef-ng",
         PlaybackStatus::Playing | PlaybackStatus::Buffering => "media-playback-start",
         PlaybackStatus::Paused => "media-playback-pause",
     }
@@ -97,7 +97,7 @@ fn icon(playback: PlaybackStatus) -> &'static str {
 
 impl Tray for StatusItem {
     fn id(&self) -> String {
-        "deadbeef-rs".into()
+        "deadbeef-ng".into()
     }
     fn title(&self) -> String {
         crate::DISPLAY_NAME.into()

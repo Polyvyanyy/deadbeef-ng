@@ -140,7 +140,7 @@ pub(crate) fn read_media_tracks_checked(
         },
     )?;
     for note in result.warnings.into_iter().take(12) {
-        eprintln!("deadbeef-rs: {note}");
+        eprintln!("deadbeef-ng: {note}");
     }
     crate::chapters::expand_with_cue_priority_checked(
         result.tracks, options.cue, &paths, || progress(ddb_core::ImportStep::ExpandChapters),

@@ -243,7 +243,7 @@ impl MediaLibrary {
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) {
-                eprintln!("deadbeef-rs: {error}");
+                eprintln!("deadbeef-ng: {error}");
             }
         }
     }
@@ -272,7 +272,7 @@ impl MediaLibrary {
                 last_scan = None;
             }
             if let Err(error) = self.reopen_cached_view(key) {
-                eprintln!("deadbeef-rs: Could not reopen Media Library view: {error}");
+                eprintln!("deadbeef-ng: Could not reopen Media Library view: {error}");
             }
             let (reconcile_ready, scan_due) = {
                 let state = lock(&self.index);

@@ -227,7 +227,7 @@ fn expand_inner(
                     continue;
                 }
                 Err(error) if warnings < 8 && error.kind() != io::ErrorKind::Unsupported => {
-                    eprintln!("deadbeef-rs: embedded chapters were not expanded: {error}");
+                    eprintln!("deadbeef-ng: embedded chapters were not expanded: {error}");
                     warnings += 1;
                 }
                 _ => {}

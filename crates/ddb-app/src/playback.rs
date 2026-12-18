@@ -293,7 +293,7 @@ pub fn start(
         match crate::dsp_live::channel(&player, peq.clone(), profile.profile().bit_perfect) {
             Ok((sender, worker)) => (Some(sender), Some(worker)),
             Err(error) => {
-                eprintln!("deadbeef-rs: live DSP rack unavailable: {error}");
+                eprintln!("deadbeef-ng: live DSP rack unavailable: {error}");
                 (None, None)
             }
         }
@@ -408,7 +408,7 @@ pub fn start(
             |config| match crate::bookmarks::Coordinator::start(config) {
                 Ok(coordinator) => Some(coordinator),
                 Err(err) => {
-                    eprintln!("deadbeef-rs: playback bookmarks disabled: {err}");
+                    eprintln!("deadbeef-ng: playback bookmarks disabled: {err}");
                     None
                 }
             },
@@ -702,7 +702,7 @@ fn plan_with_cue_options(
             .get_or_init(|| match load_options() {
                 Ok(options) => Some(options),
                 Err(err) => {
-                    eprintln!("deadbeef-rs: CUE pregap reconstruction unavailable: {err}");
+                    eprintln!("deadbeef-ng: CUE pregap reconstruction unavailable: {err}");
                     None
                 }
             })
@@ -2269,7 +2269,7 @@ fn drive(
                         Ok(Completion::CoreChanged) => (),
                         Err(error) => {
                             eprintln!(
-                                "deadbeef-rs: could not finish the deferred DSD FIR plan: {error}"
+                                "deadbeef-ng: could not finish the deferred DSD FIR plan: {error}"
                             );
                         }
                     }
@@ -2330,7 +2330,7 @@ fn drive(
                     Ok(Completion::CoreChanged) => true,
                     Err(error) => {
                         eprintln!(
-                            "deadbeef-rs: could not finish the saved PCM processing plan: {error}"
+                            "deadbeef-ng: could not finish the saved PCM processing plan: {error}"
                         );
                         true
                     }
@@ -2343,7 +2343,7 @@ fn drive(
                         (&mut pcm_plan_control, pcm_admission.take())
                     {
                         if let Err(error) = owner.rollback(&mut audio, uncommitted) {
-                            eprintln!("deadbeef-rs: PCM plan rollback failed: {error}");
+                            eprintln!("deadbeef-ng: PCM plan rollback failed: {error}");
                         }
                     }
                     if let (Some(owner), Some(admission)) =
@@ -2353,7 +2353,7 @@ fn drive(
                     }
                     if let Some(admission) = dither_admission.take() {
                         if let Err(error) = admission.rollback(&mut audio) {
-                            eprintln!("deadbeef-rs: dither rollback failed: {error}");
+                            eprintln!("deadbeef-ng: dither rollback failed: {error}");
                         }
                     }
                     continue;
@@ -2421,13 +2421,13 @@ fn drive(
                 player.report_error(head.epoch, reason.clone())
             };
             if reported && headless {
-                eprintln!("deadbeef-rs: playback failed: {reason}");
+                eprintln!("deadbeef-ng: playback failed: {reason}");
             }
         }
         #[cfg(feature = "gtk4")]
         if let (Some(owner), Some(uncommitted)) = (&mut pcm_plan_control, pcm_admission) {
             if let Err(error) = owner.rollback(&mut audio, uncommitted) {
-                eprintln!("deadbeef-rs: PCM plan rollback failed: {error}");
+                eprintln!("deadbeef-ng: PCM plan rollback failed: {error}");
             }
         }
         #[cfg(all(feature = "gtk4", feature = "dsd"))]
@@ -2441,7 +2441,7 @@ fn drive(
         #[cfg(feature = "gtk4")]
         if let Some(admission) = dither_admission {
             if let Err(error) = admission.rollback(&mut audio) {
-                eprintln!("deadbeef-rs: dither rollback failed: {error}");
+                eprintln!("deadbeef-ng: dither rollback failed: {error}");
             }
         }
         // Stage only after authoritative Pause/Seek/Stop and this poll. The

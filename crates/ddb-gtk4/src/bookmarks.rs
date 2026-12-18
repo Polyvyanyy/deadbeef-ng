@@ -326,7 +326,7 @@ mod tests {
         }
         gtk::init().expect("run bookmark actions in private Xvfb");
         let app = gtk::Application::builder()
-            .application_id("io.github.deadbeef_rs.BookmarkTest")
+            .application_id("io.github.deadbeef_ng.BookmarkTest")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
