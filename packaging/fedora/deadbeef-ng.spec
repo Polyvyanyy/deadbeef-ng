@@ -4,7 +4,7 @@
 
 Name:           deadbeef-ng
 Version:        1.0.0
-Release:        4%{?dist}
+Release:        1%{?dist}
 Summary:        Modular audio player for Linux
 
 # Compiled Cargo dependencies, AppStream metadata and Fedora Rust notices.
@@ -120,17 +120,3 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_ng.metainfo.xml
 %{_datadir}/bash-completion/completions/deadbeef-ng
 %{_datadir}/zsh/site-functions/_deadbeef-ng
 %{_datadir}/fish/vendor_completions.d/deadbeef-ng.fish
-
-%changelog
-* Fri Dec 18 2026 deadbeef-ng contributors - 1.0.0-4
-- anchor track right-click context menu at the pointer coordinates
-* Fri Dec 18 2026 deadbeef-ng contributors - 1.0.0-3
-- remove classic mode toggle button from modern headerbar and fix AlertDialog Adwaita styling
-* Fri Dec 18 2026 deadbeef-ng contributors - 1.0.0-2
-- fix player bar cover stretch/mode-switch jump, enlarge transport icons, guard library pagination and disable Track Properties in Library mode
-* Thu Dec 17 2026 deadbeef-ng contributors - 1.0.0-1
-- prepare Linux 1.0.0 with offline vendored build inputs and desktop integration
-* Thu Dec 17 2026 deadbeef-ng contributors - 0.1.1-1
-- prepare the local X11 FLAC/DSF maintenance release
-* Tue Dec 15 2026 deadbeef-ng contributors - 0.1.0-1
-- add initial local package
