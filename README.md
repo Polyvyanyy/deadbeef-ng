@@ -6,10 +6,10 @@
 
 **A fast, modular Linux audio player written in Rust with a modern GNOME Adwaita GTK4 interface.**
 
-![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-dea584?logo=rust&logoColor=white)
-![GTK4](https://img.shields.io/badge/UI-GTK4%20%2F%20Adwaita-4a86cf?logo=gnome&logoColor=white)
-![Linux](https://img.shields.io/badge/Platform-Linux%20(PipeWire%20%2F%20ALSA)-333333?logo=linux&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-2ea44f)
+![Rust 1.82+](assets/badges/rust.svg)
+![GTK4 / Adwaita](assets/badges/gtk4.svg)
+![PipeWire / ALSA](assets/badges/audio.svg)
+![MIT / Apache-2.0](assets/badges/license.svg)
 
 [Features](#features) · [Supported Formats](#supported-formats) · [Building](#building-from-source) · [CLI](#command-line-interface) · [Packaging](#packaging) · [License](#license)
 

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="142" height="22" role="img" aria-label="UI: GTK4 / Adwaita">
+  <title>UI: GTK4 / Adwaita</title>
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#fff" stop-opacity=".12"/>
+    <stop offset="1" stop-opacity=".12"/>
+  </linearGradient>
+  <clipPath id="r">
+    <rect width="142" height="22" rx="4" fill="#fff"/>
+  </clipPath>
+  <g clip-path="url(#r)">
+    <rect width="30" height="22" fill="#3d3846"/>
+    <rect x="30" width="112" height="22" fill="#3584e4"/>
+    <rect width="142" height="22" fill="url(#s)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11" text-rendering="geometricPrecision">
+    <text x="15.0" y="15.5" fill="#000" fill-opacity=".3">UI</text>
+    <text x="15.0" y="14.5">UI</text>
+    <text x="86.0" y="15.5" fill="#000" fill-opacity=".3" font-weight="bold">GTK4 / Adwaita</text>
+    <text x="86.0" y="14.5" font-weight="bold">GTK4 / Adwaita</text>
+  </g>
+</svg>
