@@ -876,6 +876,7 @@ scrolledwindow.frame {
 }
 scrolledwindow.frame > list,
 scrolledwindow.frame > listview,
+scrolledwindow.frame > gridview,
 scrolledwindow.frame > textview,
 scrolledwindow.frame > viewport > list {
     border-radius: 9px;
@@ -1058,6 +1059,26 @@ treeview header button {
 .ddb-cover {
     border-radius: 10px;
     padding: 6px;
+}
+scrolledwindow.ddb-library-frame {
+    border-radius: 12px;
+}
+scrolledwindow.ddb-library-frame > gridview,
+scrolledwindow.ddb-library-frame > listview {
+    border-radius: 12px;
+}
+gridview.ddb-library-grid {
+    padding: 6px;
+}
+gridview > child {
+    border-radius: 12px;
+    padding: 3px;
+    margin: 3px;
+    transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+scrolledwindow.ddb-library-frame > listview > row {
+    border-radius: 8px;
+    margin: 1px 4px;
 }
 list.boxed-list {
     border-radius: 10px;
@@ -1529,6 +1550,7 @@ list.ddb-playlist,
 }
 listview > row:hover,
 list > row:hover,
+gridview > child:hover,
 .ddb-action-row:hover {
     background-color: rgba(255, 255, 255, 0.06);
 }
@@ -1538,6 +1560,11 @@ list > row:hover,
 listview > row:selected,
 list > row:selected {
     background-color: rgba(53, 132, 228, 0.26);
+    color: #ffffff;
+}
+gridview > child:selected {
+    background-color: rgba(53, 132, 228, 0.34);
+    box-shadow: inset 0 0 0 1.5px rgba(98, 160, 234, 0.72);
     color: #ffffff;
 }
 list > row label,
@@ -1877,6 +1904,7 @@ list.ddb-playlist,
 }
 listview > row:hover,
 list > row:hover,
+gridview > child:hover,
 .ddb-action-row:hover {
     background-color: rgba(0, 0, 0, 0.05);
 }
@@ -1886,6 +1914,11 @@ list > row:hover,
 listview > row:selected,
 list > row:selected {
     background-color: rgba(53, 132, 228, 0.16);
+    color: #1c71d8;
+}
+gridview > child:selected {
+    background-color: rgba(53, 132, 228, 0.20);
+    box-shadow: inset 0 0 0 1.5px rgba(53, 132, 228, 0.65);
     color: #1c71d8;
 }
 list > row label,

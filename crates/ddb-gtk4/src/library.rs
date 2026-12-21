@@ -704,13 +704,14 @@ fn cover_grid(
             }
         });
     });
-    gtk::GridView::builder()
+    let grid = gtk::GridView::builder()
         .model(selection)
         .factory(&factory)
         .min_columns(1)
         .max_columns(8)
-        .build()
-        .upcast()
+        .build();
+    grid.add_css_class("ddb-library-grid");
+    grid.upcast()
 }
 
 const PRESETS: [(&str, LibraryViewPreset); 4] = [
@@ -1498,12 +1499,21 @@ impl Panel {
             {
                 return;
             }
-            if let Err(error) = ask(service, FileRequest::LibrarySelect { selection, play }).await {
-                if let Some(this) = this
-                    .upgrade()
-                    .filter(|this| this.view_current(generation, revision))
-                {
-                    this.notice(&error);
+            match ask(service, FileRequest::LibrarySelect { selection, play }).await {
+                Ok(_) => {
+                    if play {
+                        if let Some(content) = this.upgrade().and_then(|this| this.content.upgrade()) {
+                            let _ = content.activate_action("win.show-tracks-view", None);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(this) = this
+                        .upgrade()
+                        .filter(|this| this.view_current(generation, revision))
+                    {
+                        this.notice(&error);
+                    }
                 }
             }
         });
@@ -2140,6 +2150,8 @@ pub fn panel(
         .vexpand(true)
         .hexpand(true)
         .build();
+    view.add_css_class("ddb-library-frame");
+    view.set_overflow(gtk::Overflow::Hidden);
     panel.append(&view);
     let state = Rc::new(Panel {
         service,

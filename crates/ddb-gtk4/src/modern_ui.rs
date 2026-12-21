@@ -1164,6 +1164,7 @@ impl ModernShell {
             gio::SimpleAction::new_stateful("toggle-modern-sidebar", None, &true.to_variant());
         let toggle_inspector_action =
             gio::SimpleAction::new_stateful("toggle-modern-inspector", None, &false.to_variant());
+        let show_tracks_action = gio::SimpleAction::new("show-tracks-view", None);
 
         for action in [
             &toggle_modern_action,
@@ -1172,6 +1173,7 @@ impl ModernShell {
             &set_scheme_action,
             &toggle_sidebar_action,
             &toggle_inspector_action,
+            &show_tracks_action,
         ] {
             window.add_action(action);
         }
@@ -1275,6 +1277,18 @@ impl ModernShell {
                     let mut s = sh.state.settings.get();
                     s.inspector_visible = !s.inspector_visible;
                     sh.update_settings(s, true);
+                }
+            });
+        }
+        {
+            let sh = Rc::downgrade(&shell);
+            let p = player.clone();
+            let f = files.clone();
+            show_tracks_action.connect_activate(move |_, _| {
+                if let Some(sh) = sh.upgrade() {
+                    if sh.state.settings.get().modern_ui {
+                        switch_view_impl(&sh.state, &sh.nav, &p, &f, "tracks");
+                    }
                 }
             });
         }
