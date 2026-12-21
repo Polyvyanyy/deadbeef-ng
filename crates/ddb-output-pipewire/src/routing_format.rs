@@ -16,7 +16,7 @@ use std::{
 
 const MAX_ENUM_FORMATS: u32 = 64;
 const MAX_ENDPOINTS: usize = 64;
-const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(300);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// AUX labels are ordinal lanes, not speaker-layout bits. Only layouts that
 /// preserve the given channel order are eligible for this transport alias.

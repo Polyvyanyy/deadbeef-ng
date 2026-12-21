@@ -40,6 +40,8 @@ mod routing_format;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const ITERATION: Duration = Duration::from_millis(8);
+const FORMAT_SETTLE_TIMEOUT: Duration = Duration::from_millis(350);
+const CLOCK_SETTLE_TIMEOUT: Duration = Duration::from_millis(2000);
 
 type Reply = Sender<Result<(), OutputError>>;
 type OpenReply = Sender<Result<(), OpenFailure>>;
@@ -790,9 +792,15 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
         .connect(spa::utils::Direction::Output, None, flags, &mut [pod])
         .map_err(backend)?;
     let opened = Instant::now();
+    let mut mismatch_at: Option<Instant> = None;
     while !negotiated.load(Ordering::Acquire) {
         if changed.get() {
-            return Err(OutputError::Unsupported(format));
+            let since = *mismatch_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= FORMAT_SETTLE_TIMEOUT {
+                return Err(OutputError::Unsupported(format));
+            }
+        } else {
+            mismatch_at = None;
         }
         if let Some(error) = fault.take() {
             return Err(OutputError::Unavailable(error));
@@ -953,7 +961,10 @@ fn run(task: Task, ready: &OpenReply) -> Result<(), OutputError> {
                 if waited && !evidence.volume_checked() {
                     return Err(backend("PipeWire DoP blocked: the selected sink could not be inspected for software volume."));
                 }
-            } else if exact_rate && waited && !clock.load(Ordering::Acquire) {
+            } else if exact_rate
+                && active_at.elapsed() >= CLOCK_SETTLE_TIMEOUT
+                && !clock.load(Ordering::Acquire)
+            {
                 return Err(OutputError::Unsupported(format));
             }
         }
