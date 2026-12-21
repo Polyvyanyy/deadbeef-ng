@@ -1129,6 +1129,11 @@ treeview header button {
     border-radius: 10px;
     padding: 6px;
 }
+.ddb-cover-placeholder {
+    border-radius: 8px;
+    background-color: alpha(currentColor, 0.055);
+    border: 1px solid alpha(currentColor, 0.08);
+}
 scrolledwindow.ddb-library-frame {
     border-radius: 12px;
 }

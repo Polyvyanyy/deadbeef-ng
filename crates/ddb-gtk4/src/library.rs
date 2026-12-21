@@ -619,13 +619,33 @@ fn cover_grid(
             let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
             panel.set_size_request(size + 8, size + 23);
             panel.add_css_class("ddb-cover");
-            panel.append(
-                &gtk::Picture::builder()
-                    .width_request(size)
-                    .height_request(size)
-                    .can_shrink(true)
-                    .build(),
-            );
+            let art = gtk::Stack::builder()
+                .hhomogeneous(true)
+                .vhomogeneous(true)
+                .transition_type(gtk::StackTransitionType::None)
+                .build();
+            art.set_size_request(size, size);
+            let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            placeholder.add_css_class("ddb-cover-placeholder");
+            placeholder.set_size_request(size, size);
+            placeholder.set_halign(gtk::Align::Fill);
+            placeholder.set_valign(gtk::Align::Fill);
+            let icon = gtk::Image::from_icon_name("media-optical-symbolic");
+            icon.set_pixel_size((size / 3).clamp(24, 72));
+            icon.set_halign(gtk::Align::Center);
+            icon.set_valign(gtk::Align::Center);
+            icon.set_vexpand(true);
+            icon.add_css_class("dim-label");
+            placeholder.append(&icon);
+            let picture = gtk::Picture::builder()
+                .width_request(size)
+                .height_request(size)
+                .can_shrink(true)
+                .build();
+            art.add_named(&placeholder, Some("placeholder"));
+            art.add_named(&picture, Some("art"));
+            art.set_visible_child_name("placeholder");
+            panel.append(&art);
             panel.append(&gtk::Label::builder().wrap(true).max_width_chars(20).build());
             row.set_child(Some(&panel));
         }
@@ -644,10 +664,14 @@ fn cover_grid(
         if let Some(label) = panel.last_child().and_downcast::<gtk::Label>() {
             label.set_label(&group_label(&group));
         }
-        let Some(picture) = panel.first_child().and_downcast::<gtk::Picture>() else {
+        let Some(art) = panel.first_child().and_downcast::<gtk::Stack>() else {
+            return;
+        };
+        let Some(picture) = art.child_by_name("art").and_downcast::<gtk::Picture>() else {
             return;
         };
         picture.set_paintable(None::<&gtk::gdk::Paintable>);
+        art.set_visible_child_name("placeholder");
         let path = group.artwork.clone();
         let target = LibrarySelection {
             revision: scope.revision,
@@ -700,6 +724,7 @@ fn cover_grid(
             if scope.current() && row.item().as_ref() == Some(item.upcast_ref()) {
                 if let Ok(Ok(texture)) = loaded {
                     picture.set_paintable(Some(&texture));
+                    art.set_visible_child_name("art");
                 }
             }
         });
