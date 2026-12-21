@@ -1072,6 +1072,24 @@ treeview header button {
     border-radius: 9999px;
     background-color: currentColor;
 }
+.ddb-status-pill button.ddb-scan-stop {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    margin: -2px -6px -2px 2px;
+    border-radius: 9999px;
+    color: inherit;
+    background-color: transparent;
+}
+.ddb-status-pill button.ddb-scan-stop:hover {
+    background-color: alpha(currentColor, 0.16);
+}
+.ddb-status-pill button.ddb-scan-stop:active {
+    background-color: alpha(currentColor, 0.26);
+}
+.ddb-status-pill button.ddb-scan-stop:disabled {
+    opacity: 0.45;
+}
 .ddb-library-toolbar {
     min-height: 34px;
 }

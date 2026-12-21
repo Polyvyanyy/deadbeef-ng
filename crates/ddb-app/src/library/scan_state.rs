@@ -236,6 +236,15 @@ impl MediaLibrary {
         Ok(())
     }
 
+    pub fn cancel_scan(&self) -> io::Result<()> {
+        let mut publication = lock(&self.index);
+        publication.automatic_scan = false;
+        if self.scanning.load(Ordering::Acquire) {
+            self.invalidate_scan()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn scan_work(&self) -> io::Result<Work> {
         let scope = lock(&self.roots);
         let publication = lock(&self.index);

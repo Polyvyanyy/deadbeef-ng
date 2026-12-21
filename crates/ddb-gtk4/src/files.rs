@@ -280,6 +280,7 @@ pub enum FileRequest {
     },
     LibraryAdd(PathBuf),
     LibraryRescan,
+    LibraryCancelScan,
     LibraryRuntimeStatus,
     LibraryRevision,
     LibraryPresetViewLoad,

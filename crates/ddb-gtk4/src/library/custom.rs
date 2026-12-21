@@ -1369,6 +1369,7 @@ mod tests {
             rendered_revision: Cell::new(None),
             runtime: Default::default(),
             runtime_controls: None,
+            stopping_scan: Cell::new(false),
             expansion: RefCell::default(),
             saved_expansion: Rc::default(),
             restoring_branches: Cell::new(false),

@@ -1236,6 +1236,7 @@ struct RuntimeControls {
     scanning_spinner: glib::WeakRef<gtk::Spinner>,
     scanning_label: glib::WeakRef<gtk::Label>,
     scanning_bar: glib::WeakRef<gtk::ProgressBar>,
+    scanning_stop: glib::WeakRef<gtk::Button>,
 }
 
 struct PresetControls {
@@ -1263,6 +1264,7 @@ struct Panel {
     rendered_revision: Cell<Option<u64>>,
     runtime: runtime::Runtime,
     runtime_controls: Option<RuntimeControls>,
+    stopping_scan: Cell<bool>,
     expansion: RefCell<expansion::Session>,
     saved_expansion: Rc<expansion::Durable>,
     restoring_branches: Cell<bool>,
@@ -1319,11 +1321,18 @@ impl Panel {
                     .runtime
                     .current()
                     .is_some_and(|status| status.mode == LibraryRuntimeMode::Scanning);
+            if !is_scanning {
+                self.stopping_scan.set(false);
+            }
+            let stopping = is_scanning && self.stopping_scan.get();
             if let Some(pill) = controls.scanning_box.upgrade() {
                 pill.set_visible(is_scanning);
             }
             if let Some(spinner) = controls.scanning_spinner.upgrade() {
                 spinner.set_spinning(is_scanning);
+            }
+            if let Some(stop_btn) = controls.scanning_stop.upgrade() {
+                stop_btn.set_sensitive(is_scanning && !stopping);
             }
             if let (Some(label), Some(bar)) = (
                 controls.scanning_label.upgrade(),
@@ -1334,13 +1343,19 @@ impl Panel {
                     if let Some(LibraryScanProgress { done, total }) = progress.filter(|p| p.total > 0) {
                         let clamped = done.min(total);
                         let pct = (clamped.saturating_mul(100) / total).min(100);
+                        let suffix = if stopping { " (stopping)" } else { "" };
                         label.set_label(&format!(
-                            "Refreshing Media Library… {clamped} / {total} ({pct}%)"
+                            "Refreshing Media Library… {clamped} / {total} ({pct}%){suffix}"
                         ));
                         bar.set_fraction((clamped as f64 / total as f64).clamp(0.0, 1.0));
                         bar.set_visible(true);
                     } else {
-                        label.set_label("Refreshing Media Library…");
+                        let text = if stopping {
+                            "Refreshing Media Library… (stopping)"
+                        } else {
+                            "Refreshing Media Library…"
+                        };
+                        label.set_label(text);
                         bar.set_visible(false);
                     }
                 } else {
@@ -2213,9 +2228,17 @@ fn build_panel(
     scanning_bar.set_width_request(76);
     scanning_bar.set_valign(gtk::Align::Center);
     scanning_bar.set_visible(false);
+    let scanning_stop = gtk::Button::from_icon_name("media-playback-stop-symbolic");
+    scanning_stop.add_css_class("flat");
+    scanning_stop.add_css_class("circular");
+    scanning_stop.add_css_class("ddb-scan-stop");
+    scanning_stop.set_valign(gtk::Align::Center);
+    scanning_stop.set_tooltip_text(Some("Stop scanning"));
+    scanning_stop.update_property(&[gtk::accessible::Property::Label("Stop scanning")]);
     scanning_pill.append(&scanning_spinner);
     scanning_pill.append(&scanning);
     scanning_pill.append(&scanning_bar);
+    scanning_pill.append(&scanning_stop);
     if !detach_scanning {
         panel.append(&scanning_pill);
     }
@@ -2276,7 +2299,9 @@ fn build_panel(
             scanning_spinner: scanning_spinner.downgrade(),
             scanning_label: scanning.downgrade(),
             scanning_bar: scanning_bar.downgrade(),
+            scanning_stop: scanning_stop.downgrade(),
         }),
+        stopping_scan: Cell::new(false),
         expansion: RefCell::default(),
         saved_expansion: Rc::default(),
         restoring_branches: Cell::new(false),
@@ -2423,6 +2448,28 @@ fn build_panel(
     search.connect_search_changed(move |_| {
         update.offset.set(0);
         update.refresh();
+    });
+    let update = state.clone();
+    scanning_stop.connect_clicked(move |_| {
+        let is_scanning = update.mapped()
+            && update
+                .runtime
+                .current()
+                .is_some_and(|status| status.mode == LibraryRuntimeMode::Scanning);
+        if !is_scanning || update.stopping_scan.replace(true) {
+            return;
+        }
+        update.sync_runtime_controls();
+        let update = update.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = ask(update.service.clone(), FileRequest::LibraryCancelScan).await;
+            if let Err(error) = result {
+                update.stopping_scan.set(false);
+                update.sync_runtime_controls();
+                update.notice(&error);
+            }
+            update.poll_runtime();
+        });
     });
     let update = state.clone();
     refresh.connect_clicked(move |_| {

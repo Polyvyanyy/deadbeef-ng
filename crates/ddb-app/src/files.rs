@@ -520,6 +520,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 | FileRequest::LibraryRevision
                 | FileRequest::LibraryRuntimeStatus
                 | FileRequest::LibraryRescan
+                | FileRequest::LibraryCancelScan
                 | FileRequest::SmartPlaylistEdit(_)
                 | FileRequest::SmartPlaylistPreview { .. }
         ) || release::is_background(&request)
@@ -1602,11 +1603,22 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
                     .add(&path)?,
                 #[cfg(feature = "medialib")]
-                FileRequest::LibraryRescan => self
+                FileRequest::LibraryRescan => match self
                     .library
                     .as_ref()
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
-                    .scan()?,
+                    .scan()
+                {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                },
+                #[cfg(feature = "medialib")]
+                FileRequest::LibraryCancelScan => self
+                    .library
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("media library is unavailable"))?
+                    .cancel_scan()?,
                 FileRequest::LibraryRuntimeStatus => {
                     use ddb_gtk4::files::{
                         LibraryRuntimeMode, LibraryRuntimeStatus, LibraryScanProgress,
@@ -1827,6 +1839,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                 #[cfg(not(feature = "medialib"))]
                 FileRequest::LibraryAdd(_)
                 | FileRequest::LibraryRescan
+                | FileRequest::LibraryCancelScan
                 | FileRequest::LibraryRevision
                 | FileRequest::LibraryGroups { .. }
                 | FileRequest::LibraryCustomPresets
