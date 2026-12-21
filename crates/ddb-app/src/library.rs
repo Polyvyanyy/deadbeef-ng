@@ -424,6 +424,14 @@ impl MediaLibrary {
         let tracks: Vec<_> = tracks.into_iter().map(|track| (*track).clone()).collect();
         let mut selection = lock(&self.selection);
         let state = player.snapshot();
+        let same_playing_selection = matches!(
+            state.playhead.status,
+            ddb_core::PlaybackStatus::Playing
+                | ddb_core::PlaybackStatus::Buffering
+                | ddb_core::PlaybackStatus::Paused
+        ) && state.playing.as_ref().is_some_and(|playing| {
+            tracks.iter().any(|track| track.key == playing.key)
+        });
         let tab = match selection.filter(|id| {
             state
                 .tabs
@@ -459,7 +467,7 @@ impl MediaLibrary {
             tab,
             entries: Vec::new(),
         })?;
-        if play {
+        if play && !same_playing_selection {
             let state = player.snapshot();
             if let Some(first) = state
                 .tabs
