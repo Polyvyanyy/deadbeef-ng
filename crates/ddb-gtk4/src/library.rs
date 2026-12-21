@@ -715,8 +715,8 @@ fn cover_grid(
     filter: String,
     scope: CoverScope,
     size: i32,
-    pending_open: Rc<Cell<u64>>,
     open_single: Rc<dyn Fn(u32)>,
+    play_album: Rc<dyn Fn(u32)>,
 ) -> gtk::Widget {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for group in groups {
@@ -724,6 +724,7 @@ fn cover_grid(
     }
     selection.set_model(Some(&store));
     let factory = gtk::SignalListItemFactory::new();
+    let sel_for_factory = selection.clone();
     factory.connect_setup(move |_, item| {
         if let Some(row) = item.downcast_ref::<gtk::ListItem>() {
             let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -772,6 +773,38 @@ fn cover_grid(
                 .child(&art)
                 .build();
             overlay.set_size_request(size, size);
+            let btn_size = (size / 3).clamp(28, 44);
+            let play_icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+            play_icon.set_pixel_size((size / 6).clamp(14, 22));
+            play_icon.set_halign(gtk::Align::Center);
+            play_icon.set_valign(gtk::Align::Center);
+            let play_btn = gtk::Button::builder()
+                .child(&play_icon)
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
+                .focus_on_click(false)
+                .tooltip_text("Play album")
+                .visible(false)
+                .build();
+            play_btn.set_size_request(btn_size, btn_size);
+            play_btn.add_css_class("circular");
+            play_btn.add_css_class("ddb-cover-play-btn");
+            let play_album_btn = play_album.clone();
+            let sel_play = sel_for_factory.clone();
+            let weak_row_play = row.downgrade();
+            play_btn.connect_clicked(move |_| {
+                let Some(row) = weak_row_play.upgrade() else {
+                    return;
+                };
+                let position = row.position();
+                if position == gtk::INVALID_LIST_POSITION {
+                    return;
+                }
+                sel_play.set_selected(position);
+                play_album_btn(position);
+            });
+            // Add the hover play button before `badge` so `overlay.last_child()` stays `badge`.
+            overlay.add_overlay(&play_btn);
             let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             badge.add_css_class("ddb-cover-playing-badge");
             badge.set_halign(gtk::Align::End);
@@ -801,21 +834,27 @@ fn cover_grid(
             label.set_size_request(size, -1);
             panel.append(&overlay);
             panel.append(&label);
-            let click = gtk::GestureClick::builder()
-                .button(1)
-                .propagation_phase(gtk::PropagationPhase::Capture)
-                .build();
-            let pending_press = pending_open.clone();
-            click.connect_pressed(move |_, n_press, _, _| {
-                if n_press >= 2 {
-                    pending_press.set(pending_press.get().wrapping_add(1));
+            let motion = gtk::EventControllerMotion::new();
+            let weak_play_enter = play_btn.downgrade();
+            motion.connect_enter(move |_, _, _| {
+                if let Some(btn) = weak_play_enter.upgrade() {
+                    btn.set_visible(true);
                 }
             });
-            let pending_release = pending_open.clone();
+            let weak_play_leave = play_btn.downgrade();
+            motion.connect_leave(move |_| {
+                if let Some(btn) = weak_play_leave.upgrade() {
+                    btn.set_visible(false);
+                }
+            });
+            panel.add_controller(motion);
+            // Bubble phase so clicking `play_btn` claims the event before opening Tracks without playback.
+            let click = gtk::GestureClick::builder().button(1).build();
             let open_single = open_single.clone();
+            let sel_click = sel_for_factory.clone();
             let weak_row = row.downgrade();
             let weak_panel = panel.downgrade();
-            click.connect_released(move |_, n_press, x, y| {
+            click.connect_released(move |gesture, n_press, x, y| {
                 if n_press != 1 {
                     return;
                 }
@@ -833,15 +872,9 @@ fn cover_grid(
                 if position == gtk::INVALID_LIST_POSITION {
                     return;
                 }
-                let stamp = pending_release.get().wrapping_add(1);
-                pending_release.set(stamp);
-                let pending = pending_release.clone();
-                let open = open_single.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(260), move || {
-                    if pending.get() == stamp {
-                        open(position);
-                    }
-                });
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                sel_click.set_selected(position);
+                open_single(position);
             });
             panel.add_controller(click);
             row.set_child(Some(&panel));
@@ -870,6 +903,9 @@ fn cover_grid(
         let Some(art) = overlay.child().and_downcast::<gtk::Stack>() else {
             return;
         };
+        if let Some(play_btn) = art.next_sibling().and_downcast::<gtk::Button>() {
+            play_btn.set_visible(false);
+        }
         let Some(picture) = art.child_by_name("art").and_downcast::<gtk::Picture>() else {
             return;
         };
@@ -2311,12 +2347,11 @@ impl Panel {
                         return;
                     }
                     this.has_more.set(page.has_more);
-                    let pending_open = Rc::new(Cell::new(0u64));
                     let child = if this.albums {
+                        let open_revision = page.revision;
                         let weak_open = Rc::downgrade(&this);
                         let sel_open = selection.clone();
                         let filter_open = filter.clone();
-                        let open_revision = page.revision;
                         let open_single: Rc<dyn Fn(u32)> = Rc::new(move |position| {
                             if let Some(this) = weak_open.upgrade() {
                                 this.select(
@@ -2326,6 +2361,22 @@ impl Panel {
                                     &sel_open,
                                     position,
                                     false,
+                                    true,
+                                );
+                            }
+                        });
+                        let weak_play = Rc::downgrade(&this);
+                        let sel_play = selection.clone();
+                        let filter_play = filter.clone();
+                        let play_album: Rc<dyn Fn(u32)> = Rc::new(move |position| {
+                            if let Some(this) = weak_play.upgrade() {
+                                this.select(
+                                    generation,
+                                    open_revision,
+                                    &filter_play,
+                                    &sel_play,
+                                    position,
+                                    true,
                                     true,
                                 );
                             }
@@ -2341,8 +2392,8 @@ impl Panel {
                                 revision: page.revision,
                             },
                             this.cover_size.get(),
-                            pending_open.clone(),
                             open_single,
+                            play_album,
                         )
                     } else {
                         folder_view(
@@ -2361,24 +2412,25 @@ impl Panel {
                     // Selection and activation are bound to the same displayed query.
                     let revision = page.revision;
                     this.rendered_revision.set(Some(revision));
-                    let weak = Rc::downgrade(&this);
-                    let selected_filter = filter.clone();
-                    selection.connect_selected_notify(move |selection| {
-                        if let Some(this) = weak.upgrade() {
-                            this.select(
-                                generation,
-                                revision,
-                                &selected_filter,
-                                selection,
-                                selection.selected(),
-                                false,
-                                false,
-                            );
-                        }
-                    });
+                    if !this.albums {
+                        let weak = Rc::downgrade(&this);
+                        let selected_filter = filter.clone();
+                        selection.connect_selected_notify(move |selection| {
+                            if let Some(this) = weak.upgrade() {
+                                this.select(
+                                    generation,
+                                    revision,
+                                    &selected_filter,
+                                    selection,
+                                    selection.selected(),
+                                    false,
+                                    false,
+                                );
+                            }
+                        });
+                    }
                     let weak = Rc::downgrade(&this);
                     let activate = move |position: u32| {
-                        pending_open.set(pending_open.get().wrapping_add(1));
                         if let Some(this) = weak.upgrade() {
                             this.select(
                                 generation,

@@ -1145,6 +1145,21 @@ treeview header button {
     color: #ffffff;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
+button.ddb-cover-play-btn {
+    padding: 0;
+    border-radius: 9999px;
+    border: none;
+    background-color: rgba(53, 132, 228, 0.92);
+    color: #ffffff;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42);
+}
+button.ddb-cover-play-btn:hover {
+    background-color: #3584e4;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+button.ddb-cover-play-btn:active {
+    background-color: #1c71d8;
+}
 scrolledwindow.ddb-library-frame {
     border-radius: 12px;
 }
