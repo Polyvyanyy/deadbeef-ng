@@ -40,6 +40,7 @@ pub struct Library {
     pub offline: BTreeSet<PathBuf>,
     revision: u64,
     search_index: Arc<std::collections::HashMap<TrackKey, String>>,
+    cue_covered_uris: Arc<HashSet<String>>,
 }
 
 impl PartialEq for Library {
@@ -88,6 +89,12 @@ enum RootIndex {
 
 impl RootIndex {
     fn files(&self) -> &[File] {
+        match self {
+            Self::Tracked { files, .. } | Self::Legacy(files) => files,
+        }
+    }
+
+    fn files_mut(&mut self) -> &mut [File] {
         match self {
             Self::Tracked { files, .. } | Self::Legacy(files) => files,
         }
@@ -589,10 +596,7 @@ impl Library {
                 );
             }
 
-            records.sort_by(|a, b| {
-                (&a.path, a.start, a.stream, a.end, &a.uri)
-                    .cmp(&(&b.path, b.start, b.stream, b.end, &b.uri))
-            });
+            sort_records(&mut records);
             check_cancelled(cancelled)?;
             let unchanged_root = plan
                 .root_path
@@ -645,7 +649,7 @@ impl Library {
         };
         let limit = limit.min(SMART_RESULT_LIMIT);
         let mut seen = HashSet::new();
-        for file in self.files.values().flat_map(RootIndex::files) {
+        for file in self.visible_files() {
             if !matches(file.smart_facts())
                 || !seen.insert((&file.uri, file.stream, file.start, file.end))
             {
@@ -662,10 +666,7 @@ impl Library {
 
     /// Read the exact source/range keys for one published index.
     pub fn track_keys(&self) -> impl Iterator<Item = TrackKey> + '_ {
-        self.files
-            .values()
-            .flat_map(RootIndex::files)
-            .map(File::key)
+        self.visible_files().map(File::key)
     }
 
     /// Highest-ranked results, stably ordered on ties, without cloning
@@ -679,7 +680,7 @@ impl Library {
         let mut seen = HashSet::new();
         let mut best = std::collections::BTreeMap::new();
         let mut matches = 0usize;
-        for (index, file) in self.files.values().flat_map(RootIndex::files).enumerate() {
+        for (index, file) in self.visible_files().enumerate() {
             let key = file.key();
             let Some(score) = rank(&key) else {
                 continue;
@@ -729,14 +730,28 @@ impl Library {
         text.to_lowercase()
     }
 
+    fn is_shadowed_by_cue(&self, file: &File) -> bool {
+        file.cue.is_none() && self.cue_covered_uris.contains(&file.uri)
+    }
+
+    fn visible_files(&self) -> impl Iterator<Item = &File> {
+        self.files
+            .values()
+            .flat_map(RootIndex::files)
+            .filter(|file| !self.is_shadowed_by_cue(file))
+    }
+
     fn rebuild_search_index(&mut self) {
-        self.search_index = Arc::new(
-            self.files
-                .values()
-                .flat_map(RootIndex::files)
-                .map(|file| (file.key(), Self::search_text(file)))
-                .collect(),
-        );
+        let mut search_index = HashMap::new();
+        let mut cue_covered_uris = HashSet::new();
+        for file in self.files.values().flat_map(RootIndex::files) {
+            if file.cue.is_some() {
+                cue_covered_uris.insert(file.uri.clone());
+            }
+            search_index.insert(file.key(), Self::search_text(file));
+        }
+        self.search_index = Arc::new(search_index);
+        self.cue_covered_uris = Arc::new(cue_covered_uris);
     }
 
     fn matching_files(&self, words: &str) -> impl Iterator<Item = &File> {
@@ -746,10 +761,7 @@ impl Library {
             .map(str::to_owned)
             .collect();
         let mut seen = HashSet::new();
-        self.files
-            .values()
-            .flat_map(RootIndex::files)
-            .filter(move |file| {
+        self.visible_files().filter(move |file| {
                 if !seen.insert(file.key()) {
                     return false;
                 }
@@ -844,7 +856,10 @@ impl Library {
         if bytes.len() as u64 > MAX_INDEX_BYTES {
             return Err(io::Error::other("library index exceeds size limit"));
         }
-        let files = serde_json::from_slice(&bytes)?;
+        let mut files: BTreeMap<PathBuf, RootIndex> = serde_json::from_slice(&bytes)?;
+        for root in files.values_mut() {
+            sort_records(root.files_mut());
+        }
         let mut library = Self {
             files,
             ..Self::default()
@@ -916,6 +931,27 @@ impl Query {
             .cloned()
             .collect()
     }
+}
+
+fn sort_records(records: &mut [File]) {
+    records.sort_by(|a, b| {
+        (
+            &a.path,
+            a.cue.as_ref().map(|(_, number, _)| *number),
+            a.start,
+            a.stream,
+            a.end,
+            &a.uri,
+        )
+            .cmp(&(
+                &b.path,
+                b.cue.as_ref().map(|(_, number, _)| *number),
+                b.start,
+                b.stream,
+                b.end,
+                &b.uri,
+            ))
+    });
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
@@ -1108,10 +1144,7 @@ fn scan(
             }
         }
     }
-    records.sort_by(|a, b| {
-        (&a.path, a.start, a.stream, a.end, &a.uri)
-            .cmp(&(&b.path, b.start, b.stream, b.end, &b.uri))
-    });
+    sort_records(&mut records);
     check_cancelled(cancelled)?;
     let after = root.path.canonicalize()?;
     if canonical_root != after || identity != RootIdentity::read(&after)? {
@@ -1631,6 +1664,91 @@ mod tests {
         };
         assert!(!previous.can_publish(&candidate(1, false)?));
         assert!(previous.can_publish(&candidate(3, true)?));
+        Ok(())
+    }
+
+    #[test]
+    fn cue_tracks_shadow_matching_whole_files_and_sort_by_track_number() -> io::Result<()> {
+        let scratch = Scratch::new("cue-shadow")?;
+        let media = scratch.0.join("album");
+        fs::create_dir(&media)?;
+        let track1 = media.join("01.flac");
+        let track2 = media.join("02.flac");
+        let bonus = media.join("03.flac");
+        let sheet = media.join("album.cue");
+        for file in [&track1, &track2, &bonus, &sheet] {
+            fs::write(file, [])?;
+        }
+        let make_track = |uri: &Path, end: Option<u64>, title: &str, cue: Option<CueRef>| Track {
+            key: TrackKey {
+                uri: uri.to_string_lossy().into_owned(),
+                stream: None,
+                range: TrackRange { start: 0, end },
+            },
+            sample_rate: Some(44_100),
+            tags: BTreeMap::from([
+                ("artist".into(), vec!["Artist".into()]),
+                ("album".into(), vec!["Album".into()]),
+                ("title".into(), vec![title.into()]),
+            ]),
+            cue,
+        };
+        let sheet_uri = sheet.to_string_lossy().into_owned();
+        let raw_files = vec![
+            File::new(track1.clone(), make_track(&track1, None, "Raw 1", None)),
+            File::new(track2.clone(), make_track(&track2, None, "Raw 2", None)),
+            File::new(bonus.clone(), make_track(&bonus, None, "Bonus", None)),
+            // Track 2 is shorter than track 1, so sorting by `end` would invert them.
+            File::new(
+                sheet.clone(),
+                make_track(
+                    &track2,
+                    Some(100),
+                    "Cue 2",
+                    Some(CueRef {
+                        sheet_uri: sheet_uri.clone(),
+                        number: 2,
+                        embedded: false,
+                    }),
+                ),
+            ),
+            File::new(
+                sheet.clone(),
+                make_track(
+                    &track1,
+                    Some(200),
+                    "Cue 1",
+                    Some(CueRef {
+                        sheet_uri,
+                        number: 1,
+                        embedded: false,
+                    }),
+                ),
+            ),
+        ];
+        // Simulate an older on-disk library.json where CUE entries were sorted by `end`.
+        let index = scratch.0.join("library.json");
+        fs::write(
+            &index,
+            serde_json::to_vec(&BTreeMap::from([(&media, raw_files)]))?,
+        )?;
+        let lib = Library::load(&index)?;
+        let album = GroupKey::Album(AlbumKey {
+            artist: Some("Artist".into()),
+            title: Some("Album".into()),
+        });
+        let query = lib.query(Group::Album, "");
+        let titles: Vec<_> = query
+            .group_tracks(&album)
+            .iter()
+            .map(|t| t.tags["title"][0].as_str())
+            .collect();
+        // `03.flac` sorts before `album.cue` by source path; within `album.cue`,
+        // tracks follow `cue.number` rather than `end`.
+        assert_eq!(titles, ["Bonus", "Cue 1", "Cue 2"]);
+        assert_eq!(lib.track_keys().count(), 3);
+        assert_eq!(lib.smart_entries(10, |_| true).tracks.len(), 3);
+        assert_eq!(lib.ranked_smart_entries(10, |_| Some(1)).tracks.len(), 3);
         Ok(())
     }
 }
