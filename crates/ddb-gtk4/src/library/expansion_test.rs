@@ -90,6 +90,7 @@ impl FileControl for Probe {
                     generation: 1,
                     mode: LibraryRuntimeMode::Ready,
                     revision: Some(current),
+                    progress: None,
                 })
             }
             FileRequest::LibraryGroups {

@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -129,11 +129,17 @@ pub(super) struct Work {
     cold: bool,
 }
 
-struct Lease<'a>(&'a AtomicBool);
+struct Lease<'a> {
+    scanning: &'a AtomicBool,
+    done: &'a AtomicU64,
+    total: &'a AtomicU64,
+}
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.scanning.store(false, Ordering::Release);
     }
 }
 
@@ -286,10 +292,11 @@ impl MediaLibrary {
         &self,
         probe: impl Fn(&Path) -> io::Result<Vec<ddb_medialib::ProbedTrack>>,
     ) -> io::Result<()> {
-        self.scan_with_for(None, probe)
+        self.scan_with_until_for(None, probe)
     }
 
-    pub(super) fn scan_with_for(
+    #[cfg(test)]
+    fn scan_with_until_for(
         &self,
         expected: Option<super::lifecycle::WatchScope>,
         probe: impl Fn(&Path) -> io::Result<Vec<ddb_medialib::ProbedTrack>>,
@@ -302,7 +309,84 @@ impl MediaLibrary {
                     "Media Library scan is already running",
                 )
             })?;
-        let _lease = Lease(&self.scanning);
+        self.scan_done.store(0, Ordering::Relaxed);
+        self.scan_total.store(0, Ordering::Relaxed);
+        let _lease = Lease {
+            scanning: &self.scanning,
+            done: &self.scan_done,
+            total: &self.scan_total,
+        };
+        let work = self.scan_work()?;
+        if expected.is_some_and(|key| key != (work.activation, work.scope.generation)) {
+            return Err(superseded());
+        }
+        let cancelled = || self.cancellation.load(Ordering::Acquire) != work.cancellation;
+        let before = witnesses(&work.scope, &cancelled)?;
+        let cache = self.paths.session.with_file_name("library.json");
+        let mut index = if work.cold {
+            Library::load(&cache).unwrap_or_default()
+        } else {
+            (*work.previous).clone()
+        };
+        index.refresh_with_formats_until(&work.scope, &probe, &cancelled)?;
+        let changed = &index != work.previous.as_ref();
+        if !work.pending && !changed {
+            let mut publication = lock(&self.index);
+            if !self.matches_scan(&publication, &work) {
+                return Err(superseded());
+            }
+            publication.automatic_scan = false;
+            publication.reconcile = true;
+            return Ok(());
+        }
+        if work.pending && index.revision() == work.previous.revision() {
+            index.advance_scope_revision()?;
+        }
+        if cancelled() {
+            return Err(superseded());
+        }
+        let stage = if changed {
+            match CacheStage::new(&index, &cache) {
+                Ok(stage) => Some(stage),
+                Err(error) => {
+                    eprintln!("deadbeef-ng: library index wasn't prepared: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if witnesses(&work.scope, &cancelled)? != before {
+            return Err(io::Error::other(
+                "Media Library folders changed during the scan; scan again",
+            ));
+        }
+        if !self.publish_scan(&work, Arc::new(index), stage) {
+            return Err(superseded());
+        }
+        Ok(())
+    }
+
+    pub(super) fn scan_with_for(
+        &self,
+        expected: Option<super::lifecycle::WatchScope>,
+        probe: impl Fn(&Path) -> io::Result<Vec<ddb_medialib::ProbedTrack>> + Sync,
+    ) -> io::Result<()> {
+        self.scanning
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Media Library scan is already running",
+                )
+            })?;
+        self.scan_done.store(0, Ordering::Relaxed);
+        self.scan_total.store(0, Ordering::Relaxed);
+        let _lease = Lease {
+            scanning: &self.scanning,
+            done: &self.scan_done,
+            total: &self.scan_total,
+        };
         let work = self.scan_work()?;
         if expected.is_some_and(|key| key != (work.activation, work.scope.generation)) {
             return Err(superseded());
@@ -317,7 +401,10 @@ impl MediaLibrary {
         } else {
             (*work.previous).clone()
         };
-        index.refresh_with_formats_until(&work.scope, &probe, &cancelled)?;
+        index.refresh_with_formats_parallel(&work.scope, &probe, &cancelled, &|p| {
+            self.scan_done.store(p.done, Ordering::Relaxed);
+            self.scan_total.store(p.total, Ordering::Relaxed);
+        })?;
         let changed = &index != work.previous.as_ref();
         if !work.pending && !changed {
             let mut publication = lock(&self.index);

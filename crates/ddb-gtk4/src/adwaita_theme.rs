@@ -1062,6 +1062,16 @@ treeview header button {
     font-size: 12px;
     font-weight: 600;
 }
+.ddb-scan-progress trough {
+    min-height: 4px;
+    border-radius: 9999px;
+    background-color: alpha(currentColor, 0.20);
+}
+.ddb-scan-progress progress {
+    min-height: 4px;
+    border-radius: 9999px;
+    background-color: currentColor;
+}
 .ddb-library-toolbar {
     min-height: 34px;
 }

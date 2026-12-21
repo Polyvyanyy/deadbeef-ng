@@ -1608,11 +1608,14 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                     .ok_or_else(|| io::Error::other("media library is unavailable"))?
                     .scan()?,
                 FileRequest::LibraryRuntimeStatus => {
-                    use ddb_gtk4::files::{LibraryRuntimeMode, LibraryRuntimeStatus};
+                    use ddb_gtk4::files::{
+                        LibraryRuntimeMode, LibraryRuntimeStatus, LibraryScanProgress,
+                    };
                     let status = LibraryRuntimeStatus {
                         generation: 0,
                         mode: LibraryRuntimeMode::Unavailable,
                         revision: None,
+                        progress: None,
                     };
                     #[cfg(feature = "medialib")]
                     let status = self.library.as_ref().map_or(status, |library| {
@@ -1621,6 +1624,7 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                             generation,
                             mode,
                             revision,
+                            progress,
                         } = library.status();
                         let mode = match mode {
                             LibraryMode::Disabled => LibraryRuntimeMode::Disabled,
@@ -1634,6 +1638,8 @@ impl ddb_gtk4::files::FileControl for GtkFiles {
                             generation,
                             mode,
                             revision,
+                            progress: progress
+                                .map(|(done, total)| LibraryScanProgress { done, total }),
                         }
                     });
                     return Ok(FileReply::LibraryRuntimeStatus(status));

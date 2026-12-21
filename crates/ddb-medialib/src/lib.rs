@@ -13,12 +13,16 @@ pub use tree_presets::{PresetAlbumKey, PresetKey, PresetQuery, TreePreset};
 use ddb_plugin_api::{CueRef, Encoding, Format, TagMap, Track, TrackKey, TrackRange};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_INDEX_BYTES: u64 = 512 * 1024 * 1024;
@@ -179,6 +183,37 @@ pub struct SmartEntries {
     pub truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    fn is_stable(&self, now_sec: i64) -> bool {
+        now_sec.saturating_sub(self.mtime_sec) >= 2 && now_sec.saturating_sub(self.ctime_sec) >= 2
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct File {
     path: PathBuf,
@@ -191,6 +226,8 @@ struct File {
     cue: Option<(String, u32, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_format: Option<IndexedFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<FileStamp>,
 }
 
 impl File {
@@ -211,6 +248,7 @@ impl File {
             tags,
             cue: cue.map(|cue| (cue.sheet_uri, cue.number, cue.embedded)),
             source_format: None,
+            stamp: None,
         }
     }
 
@@ -220,6 +258,12 @@ impl File {
             .source_format
             .filter(|format| format.validate().is_ok())
             .map(IndexedFormat::from);
+        file
+    }
+
+    fn with_format_and_stamp(path: PathBuf, probed: ProbedTrack, stamp: FileStamp) -> Self {
+        let mut file = Self::with_format(path, probed);
+        file.stamp = Some(stamp);
         file
     }
 
@@ -368,6 +412,213 @@ impl Library {
                 }
             }
         }
+        if self.offline != offline {
+            self.offline = offline;
+            changed = true;
+        }
+        if changed {
+            self.rebuild_search_index();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        check_cancelled(cancelled)
+    }
+
+    /// Scan a private working copy using incremental file stamps, non-audio
+    /// skipping, bounded parallel probing, and progress callbacks.
+    pub fn refresh_with_formats_parallel(
+        &mut self,
+        roots: &[Root],
+        probe: &(dyn Fn(&Path) -> io::Result<Vec<ProbedTrack>> + Sync),
+        cancelled: &(dyn Fn() -> bool + Sync),
+        progress: &(dyn Fn(ScanProgress) + Sync),
+    ) -> io::Result<()> {
+        check_cancelled(cancelled)?;
+        progress(ScanProgress { done: 0, total: 0 });
+        let mut changed = self.retain_configured_roots(roots);
+        let mut offline = BTreeSet::new();
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+
+        struct PlannedRoot {
+            root_path: PathBuf,
+            canonical_root: PathBuf,
+            identity: RootIdentity,
+            cached: Vec<File>,
+            to_probe: Vec<(PathBuf, FileStamp)>,
+        }
+
+        let mut planned = Vec::with_capacity(roots.len());
+        for root in roots {
+            check_cancelled(cancelled)?;
+            let previous = self.files.get(&root.path);
+            let discovered = match discover_files(root, previous, cancelled) {
+                Ok(v) => v,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
+                Err(_) => {
+                    offline.insert(root.path.clone());
+                    continue;
+                }
+            };
+            let (canonical_root, identity, files) = discovered;
+            let mut prev_map: HashMap<&Path, Vec<&File>> = HashMap::new();
+            if let Some(prev) = previous {
+                for f in prev.files() {
+                    prev_map.entry(f.path.as_path()).or_default().push(f);
+                }
+            }
+
+            let mut current_cue_paths: HashSet<&Path> = HashSet::new();
+            let mut dirty_cue_dirs: HashSet<PathBuf> = HashSet::new();
+            for (path, stamp) in &files {
+                if is_cue(path) {
+                    current_cue_paths.insert(path.as_path());
+                    let unchanged = stamp.is_stable(now_sec)
+                        && prev_map.get(path.as_path()).is_some_and(|entries| {
+                            !entries.is_empty() && entries.iter().all(|e| e.stamp == Some(*stamp))
+                        });
+                    if !unchanged {
+                        if let Some(dir) = path.parent() {
+                            dirty_cue_dirs.insert(dir.to_path_buf());
+                        }
+                    }
+                }
+            }
+            for prev_path in prev_map.keys() {
+                if is_cue(prev_path) && !current_cue_paths.contains(prev_path) {
+                    if let Some(dir) = prev_path.parent() {
+                        dirty_cue_dirs.insert(dir.to_path_buf());
+                    }
+                }
+            }
+
+            let mut cached = Vec::new();
+            let mut to_probe = Vec::new();
+            for (path, stamp) in files {
+                let cue_file = is_cue(&path);
+                let in_dirty_dir = path
+                    .parent()
+                    .is_some_and(|dir| dirty_cue_dirs.contains(dir));
+                let can_reuse = !cue_file
+                    && !in_dirty_dir
+                    && stamp.is_stable(now_sec)
+                    && prev_map.get(path.as_path()).is_some_and(|entries| {
+                        !entries.is_empty() && entries.iter().all(|e| e.stamp == Some(stamp))
+                    });
+                if can_reuse {
+                    if let Some(entries) = prev_map.get(path.as_path()) {
+                        cached.extend(entries.iter().map(|e| (*e).clone()));
+                    }
+                } else {
+                    to_probe.push((path, stamp));
+                }
+            }
+
+            planned.push(PlannedRoot {
+                root_path: root.path.clone(),
+                canonical_root,
+                identity,
+                cached,
+                to_probe,
+            });
+        }
+
+        let total: u64 = planned.iter().map(|r| r.to_probe.len() as u64).sum();
+        progress(ScanProgress { done: 0, total });
+        let done = AtomicU64::new(0);
+
+        for plan in planned {
+            check_cancelled(cancelled)?;
+            let mut records = plan.cached;
+            if !plan.to_probe.is_empty() {
+                let to_probe = &plan.to_probe;
+                let workers = std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(to_probe.len());
+                let cursor = AtomicUsize::new(0);
+                let probed_out: Mutex<Vec<File>> = Mutex::new(Vec::new());
+                let aborted: Mutex<Option<io::Error>> = Mutex::new(None);
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                if idx >= to_probe.len() {
+                                    break;
+                                }
+                                if let Err(err) = check_cancelled(cancelled) {
+                                    let mut guard = aborted
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if guard.is_none() {
+                                        *guard = Some(err);
+                                    }
+                                    break;
+                                }
+                                let (ref path, stamp) = to_probe[idx];
+                                if let Ok(tracks) = probe(path) {
+                                    local.extend(tracks.into_iter().map(|track| {
+                                        File::with_format_and_stamp(path.clone(), track, stamp)
+                                    }));
+                                }
+                                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                progress(ScanProgress { done: d, total });
+                            }
+                            if !local.is_empty() {
+                                let mut guard = probed_out
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.extend(local);
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = aborted
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    return Err(err);
+                }
+                records.extend(
+                    probed_out
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            }
+
+            records.sort_by(|a, b| {
+                (&a.path, a.start, a.stream, a.end, &a.uri)
+                    .cmp(&(&b.path, b.start, b.stream, b.end, &b.uri))
+            });
+            check_cancelled(cancelled)?;
+            let unchanged_root = plan
+                .root_path
+                .canonicalize()
+                .ok()
+                .zip(plan.root_path.canonicalize().ok().and_then(|p| RootIdentity::read(&p).ok()))
+                .is_some_and(|(after, id)| plan.canonical_root == after && plan.identity == id);
+            if !unchanged_root {
+                offline.insert(plan.root_path);
+                continue;
+            }
+            let next_index = RootIndex::Tracked {
+                identity: plan.identity,
+                files: records,
+            };
+            let previous = self.files.get(&plan.root_path);
+            if previous.is_none_or(|prev| prev.can_publish(&next_index)) {
+                if previous != Some(&next_index) {
+                    self.files.insert(plan.root_path, next_index);
+                    changed = true;
+                }
+            } else {
+                offline.insert(plan.root_path);
+            }
+        }
+
         if self.offline != offline {
             self.offline = offline;
             changed = true;
@@ -664,6 +915,128 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn is_cue(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+}
+
+fn is_ignored_non_audio(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            ".ds_store" | "thumbs.db" | ".directory" | "desktop.ini"
+        ) {
+            return true;
+        }
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "svg"
+            | "ico"
+            | "avif"
+            | "heic"
+            | "pdf"
+            | "txt"
+            | "log"
+            | "md5"
+            | "sha1"
+            | "sha256"
+            | "sha512"
+            | "sfv"
+            | "nfo"
+            | "accurip"
+            | "m3u"
+            | "m3u8"
+            | "pls"
+            | "xspf"
+            | "dbpl"
+            | "ini"
+            | "db"
+            | "json"
+            | "xml"
+            | "html"
+            | "htm"
+            | "md"
+            | "rtf"
+            | "doc"
+            | "docx"
+            | "lrc"
+            | "srt"
+            | "ass"
+            | "vtt"
+            | "torrent"
+            | "par2"
+            | "url"
+            | "desktop"
+            | "exe"
+            | "dll"
+            | "sh"
+            | "py"
+    )
+}
+
+fn discover_files(
+    root: &Root,
+    previous: Option<&RootIndex>,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<(PathBuf, RootIdentity, Vec<(PathBuf, FileStamp)>)> {
+    check_cancelled(cancelled)?;
+    let canonical_root = root.path.canonicalize()?;
+    let identity = RootIdentity::read(&canonical_root)?;
+    if previous.is_some_and(|previous| previous.exposes_underlying_dir(identity)) {
+        return Err(io::Error::other("library volume is not mounted"));
+    }
+    let mut pending = vec![canonical_root.clone()];
+    let mut visited = HashSet::new();
+    let mut files = Vec::new();
+    while let Some(path) = pending.pop() {
+        check_cancelled(cancelled)?;
+        let info = fs::symlink_metadata(&path)?;
+        let resolved = if info.is_symlink() {
+            if !root.follow_links {
+                continue;
+            }
+            let Ok(target) = path.canonicalize() else {
+                continue;
+            };
+            if !target.starts_with(&canonical_root) {
+                continue;
+            }
+            target
+        } else {
+            path
+        };
+        let meta = fs::metadata(&resolved)?;
+        if !visited.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        if meta.is_dir() {
+            let mut children = Vec::new();
+            for entry in fs::read_dir(&resolved)? {
+                check_cancelled(cancelled)?;
+                children.push(entry?.path());
+            }
+            children.sort_unstable();
+            pending.extend(children.into_iter().rev());
+        } else if meta.is_file() && !is_ignored_non_audio(&resolved) {
+            files.push((resolved, FileStamp::from_metadata(&meta)));
+        }
+    }
+    Ok((canonical_root, identity, files))
 }
 
 fn scan(

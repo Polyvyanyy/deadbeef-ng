@@ -2253,7 +2253,7 @@ mod gtk_settings {
                         .map(PathBuf::from)
                         .filter(|p| p.is_absolute())
                         .collect(),
-                    scan_library_on_startup: enabled("medialib", "scan_on_startup", true),
+                    scan_library_on_startup: enabled("medialib", "scan_on_startup", false),
                     follow_library_links: enabled("medialib", "follow_links", false),
                     notifications: enabled("desktop", "notifications", false),
                     #[cfg(feature = "notifications")]

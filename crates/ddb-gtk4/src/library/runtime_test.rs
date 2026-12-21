@@ -18,6 +18,7 @@ fn status(
         generation,
         mode,
         revision,
+        progress: None,
     }
 }
 

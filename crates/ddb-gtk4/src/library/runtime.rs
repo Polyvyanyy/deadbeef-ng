@@ -71,6 +71,9 @@ impl Runtime {
         if !matches!(status.mode, Mode::Ready | Mode::Scanning) {
             status.revision = None;
         }
+        if status.mode != Mode::Scanning {
+            status.progress = None;
+        }
         if self
             .last
             .get()
@@ -85,8 +88,12 @@ impl Runtime {
             Change::Ignore
         } else if before.is_some_and(|before| before.generation != status.generation) {
             Change::Reset
-        } else if status.revision.is_some()
-            && old.is_some_and(|old| old.revision == status.revision)
+        } else if (status.revision.is_some()
+            && old.is_some_and(|old| old.revision == status.revision))
+            || (status.mode == Mode::Scanning
+                && old.is_some_and(|old| {
+                    old.mode == Mode::Scanning && old.revision == status.revision
+                }))
         {
             // A current-scope rescan can keep serving the committed index.
             // Do not replace the view or collapse its rows just to show progress.
@@ -101,6 +108,7 @@ impl Runtime {
             generation: self.last.get().map_or(0, |status| status.generation),
             mode: Mode::Unavailable,
             revision: None,
+            progress: None,
         }
     }
 
@@ -130,6 +138,7 @@ mod tests {
             generation,
             mode,
             revision,
+            progress: None,
         }
     }
 

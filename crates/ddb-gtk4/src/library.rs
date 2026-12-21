@@ -1,8 +1,8 @@
 use crate::files::{
     ask, FileControl, FileReply, FileRequest, LibraryCustomFolderScope, LibraryCustomPreset,
     LibraryCustomTree, LibraryFolderTrack, LibraryGroup, LibraryGroupKey, LibraryPresetKey,
-    LibraryPresetNode, LibraryRuntimeMode, LibraryRuntimeStatus, LibrarySelection,
-    LibraryStockCatalog, LibraryStockPreset, LibraryStockScope, LibraryStockTree,
+    LibraryPresetNode, LibraryRuntimeMode, LibraryRuntimeStatus, LibraryScanProgress,
+    LibrarySelection, LibraryStockCatalog, LibraryStockPreset, LibraryStockScope, LibraryStockTree,
     LibraryViewPreset,
 };
 use gtk::{gio, glib, prelude::*};
@@ -1234,6 +1234,8 @@ struct RuntimeControls {
     next: glib::WeakRef<gtk::Button>,
     scanning_box: glib::WeakRef<gtk::Box>,
     scanning_spinner: glib::WeakRef<gtk::Spinner>,
+    scanning_label: glib::WeakRef<gtk::Label>,
+    scanning_bar: glib::WeakRef<gtk::ProgressBar>,
 }
 
 struct PresetControls {
@@ -1312,7 +1314,7 @@ impl Panel {
                     pager.set_visible(browse && (has_prev || has_next));
                 }
             }
-            let is_scanning = browse
+            let is_scanning = self.mapped()
                 && self
                     .runtime
                     .current()
@@ -1322,6 +1324,28 @@ impl Panel {
             }
             if let Some(spinner) = controls.scanning_spinner.upgrade() {
                 spinner.set_spinning(is_scanning);
+            }
+            if let (Some(label), Some(bar)) = (
+                controls.scanning_label.upgrade(),
+                controls.scanning_bar.upgrade(),
+            ) {
+                if is_scanning {
+                    let progress = self.runtime.current().and_then(|s| s.progress);
+                    if let Some(LibraryScanProgress { done, total }) = progress.filter(|p| p.total > 0) {
+                        let clamped = done.min(total);
+                        let pct = (clamped.saturating_mul(100) / total).min(100);
+                        label.set_label(&format!(
+                            "Refreshing Media Library… {clamped} / {total} ({pct}%)"
+                        ));
+                        bar.set_fraction((clamped as f64 / total as f64).clamp(0.0, 1.0));
+                        bar.set_visible(true);
+                    } else {
+                        label.set_label("Refreshing Media Library…");
+                        bar.set_visible(false);
+                    }
+                } else {
+                    bar.set_visible(false);
+                }
             }
         }
         if let Some(controls) = &self.preset_controls {
@@ -2184,8 +2208,14 @@ fn build_panel(
         .label("Refreshing Media Library…")
         .xalign(0.0)
         .build();
+    let scanning_bar = gtk::ProgressBar::new();
+    scanning_bar.add_css_class("ddb-scan-progress");
+    scanning_bar.set_width_request(76);
+    scanning_bar.set_valign(gtk::Align::Center);
+    scanning_bar.set_visible(false);
     scanning_pill.append(&scanning_spinner);
     scanning_pill.append(&scanning);
+    scanning_pill.append(&scanning_bar);
     if !detach_scanning {
         panel.append(&scanning_pill);
     }
@@ -2244,6 +2274,8 @@ fn build_panel(
             next: next.downgrade(),
             scanning_box: scanning_pill.downgrade(),
             scanning_spinner: scanning_spinner.downgrade(),
+            scanning_label: scanning.downgrade(),
+            scanning_bar: scanning_bar.downgrade(),
         }),
         expansion: RefCell::default(),
         saved_expansion: Rc::default(),
@@ -2371,11 +2403,20 @@ fn build_panel(
         });
     }
     let visible = Rc::downgrade(&state);
-    glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+    let poll_tick = Cell::new(0u8);
+    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
         let Some(state) = visible.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        state.poll_runtime();
+        let tick = poll_tick.get().wrapping_add(1);
+        poll_tick.set(tick);
+        let is_scanning = state
+            .runtime
+            .current()
+            .is_some_and(|s| s.mode == LibraryRuntimeMode::Scanning);
+        if is_scanning || tick % 4 == 0 {
+            state.poll_runtime();
+        }
         glib::ControlFlow::Continue
     });
     let update = state.clone();
@@ -2692,6 +2733,7 @@ mod tests {
                             } else {
                                 72
                             }),
+                            progress: None,
                         }))
                     }
                     FileRequest::LibraryPresetChildren {

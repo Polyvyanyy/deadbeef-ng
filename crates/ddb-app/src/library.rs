@@ -37,6 +37,8 @@ pub struct MediaLibrary {
     roots: Mutex<Scope>,
     index: Mutex<Publication>,
     scanning: AtomicBool,
+    scan_done: AtomicU64,
+    scan_total: AtomicU64,
     cancellation: AtomicU64,
     lifecycle_wake: Condvar,
     selection: Mutex<Option<PlaylistId>>,
@@ -83,7 +85,7 @@ impl MediaLibrary {
         let startup = settings
             .and_then(|cfg| cfg.get("scan_on_startup"))
             .and_then(|value| value.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let enabled = crate::preferences::library_enabled(prefs);
         let cached_index = if enabled {
             Library::load(&paths.session.with_file_name("library.json"))
@@ -138,6 +140,8 @@ impl MediaLibrary {
             roots: Mutex::new(roots),
             index: Mutex::new(Publication::new(index, enabled, scan_on_launch)),
             scanning: AtomicBool::new(false),
+            scan_done: AtomicU64::new(0),
+            scan_total: AtomicU64::new(0),
             cancellation: AtomicU64::new(0),
             lifecycle_wake: Condvar::new(),
             selection: Mutex::new(selection),

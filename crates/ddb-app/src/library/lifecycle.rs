@@ -29,6 +29,7 @@ pub(crate) struct LibraryStatus {
     pub(crate) generation: u64,
     pub(crate) mode: LibraryMode,
     pub(crate) revision: Option<u64>,
+    pub(crate) progress: Option<(u64, u64)>,
 }
 
 impl MediaLibrary {
@@ -121,6 +122,12 @@ impl MediaLibrary {
             generation: state.activation,
             mode,
             revision: state.ready().then_some(state.index.revision()),
+            progress: scanning.then(|| {
+                (
+                    self.scan_done.load(Ordering::Relaxed),
+                    self.scan_total.load(Ordering::Relaxed),
+                )
+            }),
         }
     }
 

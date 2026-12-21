@@ -566,11 +566,18 @@ pub enum LibraryRuntimeMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryScanProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LibraryRuntimeStatus {
     pub generation: u64,
     pub mode: LibraryRuntimeMode,
     /// Ready, or the still-usable committed index during a same-scope scan.
     pub revision: Option<u64>,
+    pub progress: Option<LibraryScanProgress>,
 }
 
 /// One exact playlist row, including stream/range identity for local CUE tracks.
