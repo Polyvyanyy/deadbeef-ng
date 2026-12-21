@@ -94,6 +94,7 @@ struct Editor {
     enabled: gtk::CheckButton,
     preamp: gtk::Scale,
     bands: [gtk::Scale; SUPER_EQ_BANDS],
+    preset_dd: gtk::DropDown,
     feedback: gtk::Label,
     preview_text: gtk::Label,
     apply_preview: gtk::Button,
@@ -157,7 +158,7 @@ fn gain_control(parent: &gtk::Box, label: &str, accessible: &str, preamp: bool) 
     value.add_css_class("numeric");
     value.add_css_class("ddb-eq-band-val");
     value.add_css_class("dim-label");
-    value.set_width_chars(4);
+    value.set_width_chars(5);
     let caption = gtk::Label::new(Some(label));
     caption.set_tooltip_text(Some(accessible));
     caption.add_css_class("ddb-eq-freq");
@@ -312,7 +313,7 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
             return;
         }
         let fg = widget.color();
-        let dark = fg.red() > 0.5;
+        let dark = crate::adwaita_theme::is_dark(widget);
         let left = 34.0;
         let right = 12.0;
         let top = 11.0;
@@ -619,7 +620,7 @@ impl Editor {
         top_card.add_css_class("ddb-pref-card");
         top_card.set_valign(gtk::Align::Center);
         let sw_lbl = gtk::Label::builder()
-            .label("Equalizer")
+            .label("Enable")
             .valign(gtk::Align::Center)
             .build();
         sw_lbl.add_css_class("heading");
@@ -714,7 +715,10 @@ impl Editor {
             .height_request(20)
             .build();
         feedback.add_css_class("dim-label");
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        footer.add_css_class("ddb-prefs-footer");
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_hexpand(true);
         actions.set_halign(gtk::Align::End);
         let retry = gtk::Button::with_label("Retry Save");
         let discard = gtk::Button::with_label("Discard Unsaved Edits");
@@ -727,9 +731,10 @@ impl Editor {
         actions.append(&retry);
         actions.append(&discard);
         actions.append(&close);
+        footer.append(&actions);
         root.append(&help);
         root.append(&feedback);
-        root.append(&actions);
+        root.append(&footer);
 
         let editor = Rc::new(Self {
             sheet: sheet.downgrade(),
@@ -738,6 +743,7 @@ impl Editor {
             enabled,
             preamp,
             bands,
+            preset_dd,
             feedback,
             preview_text,
             apply_preview,
@@ -857,6 +863,14 @@ impl Editor {
                     editor.applying_values.set(true);
                     editor.enabled.set_active(values.enabled);
                     editor.set_preset(values.preset);
+                    let matched = EQ_PRESETS.iter().position(|p| {
+                        (p.preamp - values.preset.preamp_db()).abs() < 0.05
+                            && p.bands
+                                .iter()
+                                .zip(values.preset.bands_db())
+                                .all(|(a, b)| (a - b).abs() < 0.05)
+                    });
+                    editor.preset_dd.set_selected(matched.map_or(0, |i| (i + 1) as u32));
                     editor.applying_values.set(false);
                     editor.controls.set_sensitive(true);
                     editor.status("Equalizer settings loaded.", false);
@@ -1346,7 +1360,7 @@ pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileCon
         .tooltip_text("Enable 18-band Equalizer globally")
         .build();
     let en_label = gtk::Label::builder()
-        .label("Equalizer")
+        .label("Enable")
         .valign(gtk::Align::Center)
         .build();
     en_label.add_css_class("heading");

@@ -641,7 +641,7 @@ pub(crate) fn panel(parent: &gtk::Window, service: Arc<dyn FileControl>) -> gtk:
             "Configure SF2 soundbank for MIDI synthesis",
         ),
         (
-            "network-cellular-signal-excellent-symbolic",
+            "audio-card-symbolic",
             "Audio Buffer and Recovery…",
             "Playback buffer sizing and stream error recovery",
         ),

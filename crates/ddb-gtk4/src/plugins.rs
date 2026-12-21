@@ -312,6 +312,7 @@ pub(crate) fn append_page(
     let license = words.buffer();
     let license_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .has_frame(true)
         .child(&words)
         .build();
     detail.add_titled(&license_scroll, Some("license"), "License");
@@ -319,6 +320,7 @@ pub(crate) fn append_page(
     let config = interior();
     config.append(&label("Open the existing preferences for this module."));
     let open_settings = gtk::Button::with_label("Open Settings");
+    open_settings.add_css_class("ddb-pill-btn");
     open_settings.set_halign(gtk::Align::Start);
     config.append(&open_settings);
     let configuration = detail.add_titled(&config, Some("configuration"), "Configuration");

@@ -162,7 +162,7 @@ pub(super) fn check_gtk_lifecycle() {
         .unwrap()
     };
     let refresh = button("Refresh");
-    let add = button("Add folder…");
+    let add = button("Add Folder…");
     let scrolled = library
         .last_child()
         .and_downcast::<gtk::ScrolledWindow>()

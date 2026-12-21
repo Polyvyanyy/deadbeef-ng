@@ -258,9 +258,11 @@ impl DspPage {
         self.feedback.set_label(value);
         self.feedback.set_visible(!value.is_empty());
         if error {
-            self.feedback.add_css_class("heading");
+            self.feedback.add_css_class("error");
+            self.feedback.remove_css_class("dim-label");
         } else {
-            self.feedback.remove_css_class("heading");
+            self.feedback.remove_css_class("error");
+            self.feedback.add_css_class("dim-label");
         }
     }
 

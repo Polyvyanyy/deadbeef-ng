@@ -2616,7 +2616,7 @@ fn build_panel(
         panel.append(&picker);
         picker
     });
-    let add = gtk::Button::with_label("Add folder…");
+    let add = gtk::Button::with_label("Add Folder…");
     add.add_css_class("ddb-pill-btn");
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.add_css_class("ddb-pill-btn");
@@ -2656,7 +2656,7 @@ fn build_panel(
     });
     panel.append(&tools);
     let scanning_pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    scanning_pill.add_css_class("ddb-status-pill");
+    scanning_pill.add_css_class("ddb-scan-pill");
     scanning_pill.set_valign(gtk::Align::Center);
     scanning_pill.set_halign(gtk::Align::Start);
     scanning_pill.set_visible(false);

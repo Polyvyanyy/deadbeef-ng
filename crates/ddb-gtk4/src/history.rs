@@ -193,6 +193,10 @@ impl History {
         let scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
             .hexpand(true)
+            .has_frame(true)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(10)
             .child(&view)
             .build();
         let empty = gtk::Label::new(None);
@@ -202,18 +206,21 @@ impl History {
         stack.add_named(&scroll, Some("rows"));
         root.append(&stack);
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        actions.set_margin_start(8);
-        actions.set_margin_end(8);
-        actions.set_margin_bottom(5);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_margin_start(12);
+        actions.set_margin_end(12);
+        actions.set_margin_top(4);
+        actions.set_margin_bottom(8);
         let status = label(0.0, 0);
         status.set_hexpand(true);
         let play = gtk::Button::with_label("Play Selected");
+        play.add_css_class("ddb-pill-primary");
         play.set_tooltip_text(Some("Replay the same playlist entry, if it still exists."));
         let clear = gtk::Button::with_label("Clear History…");
+        clear.add_css_class("ddb-pill-btn");
         actions.append(&status);
-        actions.append(&play);
         actions.append(&clear);
+        actions.append(&play);
         root.append(&actions);
 
         let pane = Rc::new(Pane {
@@ -474,14 +481,17 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, history: Rc<History>) {
         };
         let (width, height) = crate::preferences::preference_size(&parent);
         let panel = history.panel();
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        panel.set_vexpand(true);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&panel);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        footer.add_css_class("ddb-prefs-footer");
         let button = gtk::Button::with_label("Close");
         button.add_css_class("ddb-pill-btn");
+        button.set_hexpand(true);
         button.set_halign(gtk::Align::End);
-        button.set_margin_end(10);
-        button.set_margin_bottom(8);
-        body.append(&button);
+        footer.append(&button);
+        body.append(&footer);
         let dialog = crate::overlay_dialog::Sheet::new(
             &parent,
             "Last Played",

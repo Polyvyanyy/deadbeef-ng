@@ -145,7 +145,7 @@ impl PlaylistSettings {
         };
         // Retain the classic minimum widths, but let Title use the
         // available space until the user manually fixes its width.
-        for (column, width) in settings.columns.iter_mut().zip([5, 17, 6, 17, 10]) {
+        for (column, width) in settings.columns.iter_mut().zip([5, 28, 7, 18, 10]) {
             column.width_chars = Some(width);
         }
         settings
@@ -1014,8 +1014,8 @@ fn column_chars(column: &Column) -> i32 {
         match column.title.as_str() {
             _ if column.is_playback_marker() => 6,
             "♪" => 3,
-            "Track" => 6,
-            "Artist / Album" => 23,
+            "Track" => 7,
+            "Artist / Album" => 31,
             _ if column.right_aligned => 9,
             _ if column.expand => 22,
             _ => 14,
@@ -1595,7 +1595,13 @@ fn shell_submenu(
                 let item = gtk::Button::builder()
                     .label(&action.label)
                     .has_frame(false)
+                    .focus_on_click(false)
                     .build();
+                item.add_css_class("ddb-menu-item");
+                if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+                    label.set_xalign(0.0);
+                    label.set_hexpand(true);
+                }
                 let (parent, popup, model, service, target) = (
                     parent.clone(),
                     popup.clone(),
@@ -2958,20 +2964,26 @@ impl PlaylistPane {
         let status = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(pango::EllipsizeMode::End)
+            .visible(false)
             .build();
+        status.add_css_class("dim-label");
+        status.connect_notify_local(Some("label"), |lbl, _| {
+            lbl.set_visible(!lbl.label().is_empty());
+        });
         let search = gtk::SearchEntry::new();
         search.set_hexpand(true);
         search.set_placeholder_text(Some("Search tracks (for example artist:Evans)"));
         let mode =
             gtk::DropDown::from_strings(&["Text", "Fuzzy", "Wildcards", "Regular expression"]);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.append(&search);
-        row.append(&status);
         row.append(&mode);
+        row.append(&status);
         // The visibility notification also fires for programmatic hides.
         // Handle user dismissal explicitly instead of committing from it.
         let close_search = gtk::Button::from_icon_name("window-close-symbolic");
         close_search.add_css_class("flat");
+        close_search.add_css_class("circular");
         close_search.set_tooltip_text(Some("Close search"));
         close_search.update_property(&[gtk::accessible::Property::Label("Close search")]);
         row.append(&close_search);

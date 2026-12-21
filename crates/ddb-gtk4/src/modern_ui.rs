@@ -22,7 +22,7 @@ const VIEWS: &[(&str, &str, &str)] = &[
     ("library", "Library", "folder-music-symbolic"),
     ("queue", "Queue", "media-playlist-consecutive-symbolic"),
     ("lyrics", "Lyrics", "format-justify-left-symbolic"),
-    ("equalizer", "EQ", "network-cellular-signal-excellent-symbolic"),
+    ("equalizer", "EQ", crate::adwaita_theme::EQUALIZER_ICON),
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -655,9 +655,15 @@ impl ModernShell {
                 .hexpand(true)
                 .build(),
         );
+        let recent_ext = gtk::Image::from_icon_name("go-next-symbolic");
+        recent_ext.set_pixel_size(13);
+        recent_ext.add_css_class("dim-label");
+        recent_ext.set_valign(gtk::Align::Center);
+        recent_row.append(&recent_ext);
         let recent_btn = gtk::Button::builder()
             .child(&recent_row)
             .focus_on_click(false)
+            .tooltip_text("Open Last Played History")
             .action_name("win.last-played")
             .build();
         recent_btn.add_css_class("flat");
@@ -823,7 +829,7 @@ impl ModernShell {
         banner_title.add_css_class("ddb-title-1");
         let banner_sub_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let banner_subtitle = gtk::Label::builder()
-            .label("0 tracks | 0:00:00 total playtime")
+            .label("0 tracks · 0:00:00 total playtime")
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
@@ -868,7 +874,7 @@ impl ModernShell {
                 let _ = p.try_command(Command::SetShuffle(next));
             });
         }
-        let (add_inner, _, _) = pill_btn_content("list-add-symbolic", "Add Music");
+        let (add_inner, _, _) = pill_btn_content("list-add-symbolic", "Add Music…");
         let add_music_btn = gtk::Button::builder()
             .child(&add_inner)
             .action_name("win.add-files")
@@ -1445,13 +1451,16 @@ impl ModernShell {
         } else {
             adwaita_theme::resolve_dark(s.color_scheme)
         };
-        let theme_icon = if dark {
-            "weather-clear-symbolic"
+        let (theme_icon, theme_tip) = if dark {
+            ("weather-clear-symbolic", "Switch to Light Theme")
         } else {
-            "weather-clear-night-symbolic"
+            ("weather-clear-night-symbolic", "Switch to Dark Theme")
         };
         if self.state.theme_btn.icon_name().as_deref() != Some(theme_icon) {
             self.state.theme_btn.set_icon_name(theme_icon);
+        }
+        if self.state.theme_btn.tooltip_text().as_deref() != Some(theme_tip) {
+            self.state.theme_btn.set_tooltip_text(Some(theme_tip));
         }
 
         let scheme_key = match s.color_scheme {
@@ -1477,8 +1486,9 @@ impl ModernShell {
     }
 
     pub fn refresh_totals(&self, totals_text: &str) {
-        if self.banner_subtitle.label() != totals_text {
-            self.banner_subtitle.set_label(totals_text);
+        let formatted = totals_text.replace(" | ", " · ");
+        if self.banner_subtitle.label() != formatted {
+            self.banner_subtitle.set_label(&formatted);
         }
     }
 
@@ -1619,7 +1629,12 @@ impl ModernShell {
                     self.inspector.year_genre.set_label(&year_genre);
                 }
             }
-            let codec = head.source_codec.map_or("PCM / Raw", |c| c.label());
+            let is_dsd = head
+                .source_format
+                .is_some_and(|f| matches!(f.encoding, Encoding::DsdMsb));
+            let codec = head
+                .source_codec
+                .map_or(if is_dsd { "DSD" } else { "PCM" }, |c| c.label());
             if self.inspector.codec.label() != codec {
                 self.inspector.codec.set_label(codec);
             }
@@ -1640,13 +1655,16 @@ impl ModernShell {
                 .filter(|&r| r > 0)
                 .unwrap_or(head.rate_hz);
             let rate_str = if rate > 0 {
-                format!("{rate} Hz")
+                adwaita_theme::format_sample_rate(rate)
             } else {
                 "—".to_owned()
             };
             if self.inspector.rate.label() != rate_str {
                 self.inspector.rate.set_label(&rate_str);
             }
+            self.inspector
+                .rate
+                .set_tooltip_text((rate > 0).then(|| format!("{rate} Hz")).as_deref());
             let ch_str = match head.source_format.map(|f| f.channels) {
                 Some(1) => "Mono".to_owned(),
                 Some(2) => "Stereo".to_owned(),

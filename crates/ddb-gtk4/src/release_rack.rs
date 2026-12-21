@@ -534,25 +534,72 @@ async fn dialog(
         .child(&inventory)
         .build();
     area.append(&scroll);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    area.append(&buttons);
+    let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let choice = gtk::DropDown::from_strings(&STAGES);
-    buttons.append(&choice);
-    for (label, id) in [
-        ("Add", 1),
-        ("Configure", 2),
-        ("Remove", 3),
-        ("Move Up", 4),
-        ("Move Down", 5),
-    ] {
+    choice.set_hexpand(true);
+    let add_btn = gtk::Button::with_label("Add");
+    add_btn.add_css_class("ddb-pill-btn");
+    {
+        let weak = dialog.downgrade();
+        add_btn.connect_clicked(move |_| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.response(gtk::ResponseType::Other(1));
+            }
+        });
+    }
+    add_row.append(&choice);
+    add_row.append(&add_btn);
+    area.append(&add_row);
+
+    let edit_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mk_btn = |label: &str, id: u16| {
         let button = gtk::Button::with_label(label);
+        button.add_css_class("ddb-pill-btn");
         let weak = dialog.downgrade();
         button.connect_clicked(move |_| {
             if let Some(dialog) = weak.upgrade() {
                 dialog.response(gtk::ResponseType::Other(id));
             }
         });
-        buttons.append(&button);
+        button
+    };
+    let configure_btn = mk_btn("Configure", 2);
+    let remove_btn = mk_btn("Remove", 3);
+    let move_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    move_group.add_css_class("linked");
+    let up_btn = mk_btn("Move Up", 4);
+    let down_btn = mk_btn("Move Down", 5);
+    move_group.append(&up_btn);
+    move_group.append(&down_btn);
+    edit_row.append(&configure_btn);
+    edit_row.append(&remove_btn);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    edit_row.append(&spacer);
+    edit_row.append(&move_group);
+    area.append(&edit_row);
+
+    let sync_btns = {
+        let cfg = configure_btn.clone();
+        let rem = remove_btn.clone();
+        let up = up_btn.clone();
+        let down = down_btn.clone();
+        move |list: &gtk::ListBox, len: usize| {
+            let sel = list.selected_row().map(|r| r.index());
+            let has = sel.is_some_and(|i| i >= 0 && (i as usize) < len);
+            cfg.set_sensitive(has);
+            rem.set_sensitive(has);
+            up.set_sensitive(sel.is_some_and(|i| i > 0));
+            down.set_sensitive(sel.is_some_and(|i| i >= 0 && (i as usize) + 1 < len));
+        }
+    };
+    let count_rc = std::rc::Rc::new(std::cell::Cell::new(rack.stages.len()));
+    {
+        let sync = sync_btns.clone();
+        let c = count_rc.clone();
+        inventory.connect_selected_rows_changed(move |list| {
+            sync(list, c.get());
+        });
     }
     let status = selected_label("");
     area.append(&status);
@@ -575,7 +622,9 @@ async fn dialog(
             row_lbl.set_margin_end(10);
             inventory.append(&row_lbl);
         }
+        count_rc.set(rack.stages.len());
         inventory.select_row(inventory.row_at_index(selected).as_ref());
+        sync_btns(&inventory, rack.stages.len());
         let answer = dialog.run_future().await;
         selected = inventory.selected_row().map_or(-1, |row| row.index());
         let index = usize::try_from(selected)

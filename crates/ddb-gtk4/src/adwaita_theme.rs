@@ -18,6 +18,70 @@ static TOPLEVEL_HOOKED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static SWITCH_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static ADWAITA_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    static LAST_APPLIED: RefCell<Option<(bool, bool)>> = const { RefCell::new(None) };
+}
+
+pub(crate) const EQUALIZER_ICON: &str = "ddb-equalizer-symbolic";
+
+const EQUALIZER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <rect x="2" y="2" width="2" height="12" rx="1" opacity="0.38"/>
+    <rect x="7" y="2" width="2" height="12" rx="1" opacity="0.38"/>
+    <rect x="12" y="2" width="2" height="12" rx="1" opacity="0.38"/>
+    <rect x="2" y="9" width="2" height="5" rx="1"/>
+    <rect x="7" y="4" width="2" height="10" rx="1"/>
+    <rect x="12" y="7" width="2" height="7" rx="1"/>
+    <circle cx="3" cy="9" r="2"/>
+    <circle cx="8" cy="4" r="2"/>
+    <circle cx="13" cy="7" r="2"/>
+  </g>
+</svg>
+"##;
+
+fn install_bundled_icons(display: &gtk::gdk::Display) {
+    let base = std::env::temp_dir().join("deadbeef-ng-icons");
+    let dir = base.join("hicolor/scalable/actions");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let svg_path = dir.join("ddb-equalizer-symbolic.svg");
+        if std::fs::read_to_string(&svg_path).ok().as_deref() != Some(EQUALIZER_SVG) {
+            let _ = std::fs::write(&svg_path, EQUALIZER_SVG);
+        }
+        let theme = gtk::IconTheme::for_display(display);
+        let paths = theme.search_path();
+        if !paths.iter().any(|p| p == &base) {
+            theme.add_search_path(&base);
+        }
+    }
+}
+
+/// Format audio sample rates cleanly for display (e.g. 5.6 MHz, 44.1 kHz, 96 kHz).
+pub(crate) fn format_sample_rate(hz: u32) -> String {
+    if hz >= 1_000_000 {
+        format!("{:.1} MHz", hz as f64 / 1_000_000.0)
+    } else if hz >= 1_000 {
+        let khz = hz as f64 / 1_000.0;
+        if (khz - khz.round()).abs() < 0.05 {
+            format!("{} kHz", khz.round() as u32)
+        } else {
+            format!("{khz:.1} kHz")
+        }
+    } else {
+        format!("{hz} Hz")
+    }
+}
+
+/// Determine whether a widget sits inside a dark Adwaita theme surface.
+pub(crate) fn is_dark(widget: &impl IsA<gtk::Widget>) -> bool {
+    if let Some(win) = widget.as_ref().root().and_downcast::<gtk::Window>() {
+        if win.has_css_class("ddb-adw-dark") {
+            return true;
+        }
+        if win.has_css_class("ddb-adw-light") {
+            return false;
+        }
+    }
+    let c = widget.as_ref().color();
+    (0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()) > 0.5
 }
 
 fn read_color_scheme_nick(settings: &gtk::Settings) -> Option<String> {
@@ -61,6 +125,7 @@ pub(crate) fn install(window: &gtk::ApplicationWindow) {
         let _ = initial_settings(&settings);
     }
     let display = gtk::prelude::WidgetExt::display(window);
+    install_bundled_icons(&display);
     SWITCH_PROVIDER.with(|slot| {
         if slot.borrow().is_none() {
             let p = gtk::CssProvider::new();
@@ -153,30 +218,57 @@ pub(crate) fn apply(
         }
     }
 
-    ADWAITA_PROVIDER.with(|slot| {
-        if let Some(p) = slot.borrow().as_ref() {
-            if modern {
-                let css = format!(
-                    "{ADWAITA_BASE_CSS}\n{}",
-                    if dark { ADWAITA_DARK_CSS } else { ADWAITA_LIGHT_CSS }
-                );
-                p.load_from_data(&css);
-            } else {
-                p.load_from_data("");
-            }
+    let changed = LAST_APPLIED.with(|slot| {
+        let next = (modern, dark);
+        if *slot.borrow() == Some(next) {
+            false
+        } else {
+            *slot.borrow_mut() = Some(next);
+            true
         }
     });
+    if changed {
+        ADWAITA_PROVIDER.with(|slot| {
+            if let Some(p) = slot.borrow().as_ref() {
+                if modern {
+                    let css = format!(
+                        "{ADWAITA_BASE_CSS}\n{}",
+                        if dark { ADWAITA_DARK_CSS } else { ADWAITA_LIGHT_CSS }
+                    );
+                    p.load_from_data(&css);
+                } else {
+                    p.load_from_data("");
+                }
+            }
+        });
+    }
 
-    for (class, active) in [
-        ("ddb-modern", modern),
-        ("ddb-adw-dark", modern && dark),
-        ("ddb-adw-light", modern && !dark),
-    ] {
-        if window.has_css_class(class) != active {
-            if active {
-                window.add_css_class(class);
-            } else {
-                window.remove_css_class(class);
+    let sync_window_classes = |win: &gtk::Window| {
+        for (class, active) in [
+            ("ddb-modern", modern),
+            ("ddb-adw-dark", modern && dark),
+            ("ddb-adw-light", modern && !dark),
+        ] {
+            if win.has_css_class(class) != active {
+                if active {
+                    win.add_css_class(class);
+                } else {
+                    win.remove_css_class(class);
+                }
+            }
+        }
+    };
+    sync_window_classes(window.upcast_ref());
+    if changed {
+        let toplevels = gtk::Window::toplevels();
+        for idx in 0..toplevels.n_items() {
+            if let Some(win) = toplevels.item(idx).and_downcast::<gtk::Window>() {
+                if win.as_ptr() != window.upcast_ref::<gtk::Window>().as_ptr() {
+                    if modern {
+                        decorate_window(&win, "");
+                    }
+                    sync_window_classes(&win);
+                }
             }
         }
     }
@@ -363,6 +455,13 @@ headerbar.ddb-adw-headerbar menubutton > button {
     outline-style: none;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
+headerbar.ddb-adw-headerbar button.circular,
+button.circular {
+    border-radius: 9999px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+}
 headerbar.ddb-adw-headerbar windowcontrols > button {
     min-width: 24px;
     min-height: 24px;
@@ -511,6 +610,10 @@ button.suggested-action:hover {
 button.suggested-action:active {
     background-color: #1c71d8;
 }
+.ddb-pill-primary:disabled,
+button.suggested-action:disabled {
+    box-shadow: none;
+}
 button.destructive-action {
     border-radius: 9999px;
     padding: 4px 14px;
@@ -601,10 +704,9 @@ scale trough {
     border: none;
     background-image: none;
     background-color: alpha(currentColor, 0.18);
-    transition: min-height 120ms ease;
 }
 .ddb-seek-scale:hover trough {
-    min-height: 6px;
+    background-color: alpha(currentColor, 0.25);
 }
 .ddb-seek-scale highlight,
 .ddb-volume-scale highlight,
@@ -777,16 +879,27 @@ spinbutton:disabled,
 dropdown > button:disabled {
     opacity: 0.48;
 }
-box.linked > button {
+box.linked > button,
+box.linked > button.ddb-pill-btn {
     border-radius: 0;
 }
-box.linked > button:first-child {
+box.linked > button:first-child,
+box.linked > button.ddb-pill-btn:first-child {
     border-top-left-radius: 7px;
     border-bottom-left-radius: 7px;
 }
-box.linked > button:last-child {
+box.linked > button:last-child,
+box.linked > button.ddb-pill-btn:last-child {
     border-top-right-radius: 7px;
     border-bottom-right-radius: 7px;
+}
+box.linked > button.ddb-pill-btn:first-child {
+    border-top-left-radius: 9999px;
+    border-bottom-left-radius: 9999px;
+}
+box.linked > button.ddb-pill-btn:last-child {
+    border-top-right-radius: 9999px;
+    border-bottom-right-radius: 9999px;
 }
 entry,
 searchentry,
@@ -938,7 +1051,7 @@ popover menubutton.ddb-menu-item > button {
     padding: 5px 10px;
     min-height: 28px;
     font-size: 13px;
-    font-weight: 500;
+    font-weight: 400;
     border: none;
     box-shadow: none;
     background-image: none;
@@ -990,7 +1103,6 @@ popover.menu accelerator {
     font-size: 11.5px;
     font-weight: 700;
     background-color: alpha(#3584e4, 0.16);
-    color: #3584e4;
 }
 .ddb-eq-curve {
     border-radius: 10px;
@@ -1056,7 +1168,7 @@ treeview header button {
     margin-bottom: 10px;
     border-bottom: 1px solid alpha(currentColor, 0.08);
 }
-.ddb-status-pill {
+.ddb-scan-pill {
     border-radius: 9999px;
     padding: 5px 12px;
     font-size: 12px;
@@ -1072,7 +1184,7 @@ treeview header button {
     border-radius: 9999px;
     background-color: currentColor;
 }
-.ddb-status-pill button.ddb-scan-stop {
+.ddb-scan-pill button.ddb-scan-stop {
     min-width: 22px;
     min-height: 22px;
     padding: 0;
@@ -1081,13 +1193,13 @@ treeview header button {
     color: inherit;
     background-color: transparent;
 }
-.ddb-status-pill button.ddb-scan-stop:hover {
+.ddb-scan-pill button.ddb-scan-stop:hover {
     background-color: alpha(currentColor, 0.16);
 }
-.ddb-status-pill button.ddb-scan-stop:active {
+.ddb-scan-pill button.ddb-scan-stop:active {
     background-color: alpha(currentColor, 0.26);
 }
-.ddb-status-pill button.ddb-scan-stop:disabled {
+.ddb-scan-pill button.ddb-scan-stop:disabled {
     opacity: 0.45;
 }
 .ddb-library-toolbar {
@@ -1262,6 +1374,12 @@ window.ddb-has-overlay > headerbar {
     border-radius: 14px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.34), 0 0 0 1px alpha(currentColor, 0.10);
 }
+.ddb-overlay-card > headerbar.ddb-adw-headerbar {
+    border-radius: 13px 13px 0 0;
+}
+.ddb-runtime-banner {
+    border-top: 1px solid alpha(currentColor, 0.08);
+}
 window.ddb-adw-light .ddb-overlay-card {
     background-color: #f5f5f7;
     color: #242429;
@@ -1367,11 +1485,29 @@ window, dialog {
 window.ddb-modern {
     border: none;
 }
-label, button, menubutton > button, checkbutton {
+button, menubutton > button, checkbutton {
     color: #ffffff;
 }
-image {
-    color: rgba(255, 255, 255, 0.88);
+.accent {
+    color: #78aeed;
+}
+.error {
+    color: #ff7b63;
+}
+entry.error,
+searchentry.error,
+spinbutton.error {
+    border-color: #ff7b63;
+}
+image.warning,
+label.warning {
+    color: #f6d32d;
+    background-color: transparent;
+    border: none;
+    padding: 0;
+}
+.ddb-about-version {
+    color: #99c1f1;
 }
 .dim-label {
     color: rgba(255, 255, 255, 0.62);
@@ -1399,6 +1535,13 @@ headerbar.ddb-adw-headerbar button.toggle.flat:checked {
 }
 headerbar.ddb-adw-headerbar button.toggle:checked image {
     color: #78aeed;
+}
+headerbar.ddb-adw-headerbar button.circular,
+button.circular {
+    border-radius: 9999px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
 }
 headerbar.ddb-adw-headerbar windowcontrols > button {
     background-color: rgba(255, 255, 255, 0.08);
@@ -1503,6 +1646,9 @@ button.flat:focus-visible {
 .ddb-pill-btn.active {
     background-color: rgba(53, 132, 228, 0.22);
     border-color: transparent;
+}
+.ddb-pill-btn.active:hover:not(:disabled) {
+    background-color: rgba(53, 132, 228, 0.30);
 }
 .ddb-pill-btn.active label,
 .ddb-pill-btn.active image {
@@ -1675,7 +1821,13 @@ gridview > child:selected {
     color: #99c1f1;
     font-weight: 600;
 }
-.ddb-status-pill {
+.ddb-pref-card list.boxed-list,
+.ddb-inspector-card list.boxed-list,
+.ddb-pref-card textview,
+.ddb-pref-card textview > text {
+    background-color: transparent;
+}
+.ddb-scan-pill {
     background-color: rgba(53, 132, 228, 0.18);
     border: 1px solid rgba(98, 160, 234, 0.34);
     color: #99c1f1;
@@ -1713,14 +1865,26 @@ tooltip {
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.14);
 }
-.warning {
+box.warning,
+.ddb-runtime-banner {
     background-color: rgba(229, 165, 10, 0.16);
     border: 1px solid rgba(229, 165, 10, 0.35);
     border-radius: 8px;
     padding: 6px 10px;
 }
+.ddb-runtime-banner {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 2px 6px;
+}
 .ddb-prefs-footer {
     background-color: #26262a;
+}
+.ddb-overlay-card > headerbar.ddb-adw-headerbar {
+    background-color: #2a2a2f;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
 }
 ";
 
@@ -1733,11 +1897,32 @@ window, dialog {
 window.ddb-modern {
     border: none;
 }
-label, button, menubutton > button, checkbutton {
+button, menubutton > button, checkbutton {
     color: #242429;
 }
-image {
-    color: rgba(0, 0, 0, 0.82);
+.accent {
+    color: #1c71d8;
+}
+.error {
+    color: #c01c28;
+}
+entry.error,
+searchentry.error,
+spinbutton.error {
+    border-color: #c01c28;
+}
+image.warning,
+label.warning {
+    color: #986a44;
+    background-color: transparent;
+    border: none;
+    padding: 0;
+}
+.ddb-about-version {
+    color: #1c71d8;
+}
+scale slider {
+    border: 1px solid rgba(0, 0, 0, 0.16);
 }
 .dim-label {
     color: rgba(0, 0, 0, 0.58);
@@ -1765,6 +1950,13 @@ headerbar.ddb-adw-headerbar button.toggle.flat:checked {
 }
 headerbar.ddb-adw-headerbar button.toggle:checked image {
     color: #1c71d8;
+}
+headerbar.ddb-adw-headerbar button.circular,
+button.circular {
+    border-radius: 9999px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
 }
 headerbar.ddb-adw-headerbar windowcontrols > button {
     background-color: rgba(0, 0, 0, 0.06);
@@ -1869,6 +2061,9 @@ button.flat:focus-visible {
 .ddb-pill-btn.active {
     background-color: rgba(53, 132, 228, 0.16);
     border-color: transparent;
+}
+.ddb-pill-btn.active:hover:not(:disabled) {
+    background-color: rgba(53, 132, 228, 0.24);
 }
 .ddb-pill-btn.active label,
 .ddb-pill-btn.active image {
@@ -2042,7 +2237,13 @@ gridview > child:selected {
     color: #1c71d8;
     font-weight: 600;
 }
-.ddb-status-pill {
+.ddb-pref-card list.boxed-list,
+.ddb-inspector-card list.boxed-list,
+.ddb-pref-card textview,
+.ddb-pref-card textview > text {
+    background-color: transparent;
+}
+.ddb-scan-pill {
     background-color: rgba(53, 132, 228, 0.12);
     border: 1px solid rgba(53, 132, 228, 0.28);
     color: #1c71d8;
@@ -2080,14 +2281,26 @@ tooltip {
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.12);
 }
-.warning {
+box.warning,
+.ddb-runtime-banner {
     background-color: rgba(229, 165, 10, 0.15);
     border: 1px solid rgba(152, 106, 68, 0.35);
     border-radius: 8px;
     padding: 6px 10px;
 }
+.ddb-runtime-banner {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 2px 6px;
+}
 .ddb-prefs-footer {
     background-color: #f2f2f5;
+}
+.ddb-overlay-card > headerbar.ddb-adw-headerbar {
+    background-color: #f2f2f5;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.09);
 }
 ";
 

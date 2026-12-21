@@ -205,18 +205,26 @@ impl PlayerLog {
         body.append(
             &gtk::ScrolledWindow::builder()
                 .vexpand(true)
+                .has_frame(true)
                 .child(&view)
                 .build(),
         );
+        let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        wrap.append(&body);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        footer.add_css_class("ddb-prefs-footer");
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_hexpand(true);
         buttons.set_halign(gtk::Align::End);
         let clear = gtk::Button::with_label("Clear");
         let copy = gtk::Button::with_label("Copy");
         let close = gtk::Button::with_label("Close");
         for button in [&clear, &copy, &close] {
+            button.add_css_class("ddb-pill-btn");
             buttons.append(button);
         }
-        body.append(&buttons);
+        footer.append(&buttons);
+        wrap.append(&footer);
         self.copy.set(Some(&copy));
         self.clear.set(Some(&clear));
 
@@ -227,7 +235,7 @@ impl PlayerLog {
             420,
             false,
         );
-        window.set_child(Some(&body));
+        window.set_child(Some(&wrap));
         window.set_default_widget(Some(&close));
         let weak = window.downgrade();
         close.connect_clicked(move |_| {

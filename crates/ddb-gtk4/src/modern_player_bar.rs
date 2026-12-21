@@ -241,7 +241,7 @@ impl ModernPlayerBar {
         seek_row.set_margin_end(4);
         let elapsed_label = gtk::Label::builder()
             .label("0:00")
-            .width_chars(6)
+            .width_chars(7)
             .xalign(1.0)
             .valign(gtk::Align::Center)
             .build();
@@ -259,7 +259,7 @@ impl ModernPlayerBar {
         let show_remaining = Rc::new(Cell::new(false));
         let duration_label = gtk::Label::builder()
             .label("0:00")
-            .width_chars(7)
+            .width_chars(8)
             .xalign(0.0)
             .valign(gtk::Align::Center)
             .build();
@@ -430,7 +430,7 @@ impl ModernPlayerBar {
             queue_btn.connect_clicked(move |_| sw("queue"));
         }
 
-        let eq_btn = icon_btn("network-cellular-signal-excellent-symbolic", "Equalizer");
+        let eq_btn = icon_btn(crate::adwaita_theme::EQUALIZER_ICON, "Equalizer");
         {
             let sw = switch_view;
             eq_btn.connect_clicked(move |_| sw("equalizer"));
@@ -466,7 +466,7 @@ impl ModernPlayerBar {
                 if w <= 8.0 || h <= 6.0 {
                     return;
                 }
-                let dark = area.color().red() > 0.5;
+                let dark = crate::adwaita_theme::is_dark(area);
                 let writable = wr_draw.get();
                 let active_ui = hov_draw.get() || drg_draw.get();
                 let bars: usize = 15;
@@ -772,7 +772,7 @@ impl ModernPlayerBar {
     ) {
         let playback = crate::model::PlaybackControlsView::from(state);
         let head = playback.playhead;
-        self.stop_btn.set_sensitive(true);
+        self.stop_btn.set_sensitive(head.status != PlaybackStatus::Stopped);
 
         let play_icon = if matches!(head.status, PlaybackStatus::Playing | PlaybackStatus::Buffering)
         {

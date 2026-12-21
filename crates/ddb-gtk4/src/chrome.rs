@@ -624,6 +624,7 @@ pub(crate) fn menu_with_model(
         &modern_primary,
         &[
             ("Open File(s)…", "win.open-media"),
+            ("Add Files…", "win.add-files"),
             ("Add Folder…", "win.add-folder"),
             ("Save Playlist", "win.save-playlist"),
             ("Save Playlist As…", "win.save-playlist-as"),
@@ -647,6 +648,7 @@ pub(crate) fn menu_with_model(
     }
     crate::playlist_edit::append_sort(&pl_sub);
     section(&pl_sub, &[("Clear Playlist…", "win.clear-playlist")]);
+    section(&pl_sub, &[("Close Playlist", "win.close-playlist")]);
     if window.lookup_action("relocate-playlist").is_some() {
         section(&pl_sub, &[("Relocate…", "win.relocate-playlist")]);
     }
@@ -691,17 +693,22 @@ pub(crate) fn menu_with_model(
     sub_section.append_submenu(Some("Playlist"), &pl_sub);
     sub_section.append_submenu(Some("Playback"), &pb_sub);
     sub_section.append_submenu(Some("Tools"), &tools_sub);
+    let theme_sub = gio::Menu::new();
+    theme_sub.append(Some("System"), Some("win.set-adwaita-scheme::auto"));
+    theme_sub.append(Some("Light"), Some("win.set-adwaita-scheme::light"));
+    theme_sub.append(Some("Dark"), Some("win.set-adwaita-scheme::dark"));
+    sub_section.append_submenu(Some("Appearance"), &theme_sub);
     modern_primary.append_section(None, &sub_section);
 
-    section(
-        &modern_primary,
-        &[
-            ("Preferences", "win.preferences"),
-            ("Switch to Classic UI", "win.switch-to-classic-ui"),
-            (&format!("About {DISPLAY_NAME}"), "win.about-player"),
-            ("Quit", "win.quit-player"),
-        ],
-    );
+    let app_section = gio::Menu::new();
+    app_section.append(Some("Preferences…"), Some("win.preferences"));
+    if window.lookup_action("shortcuts").is_some() {
+        app_section.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    }
+    app_section.append(Some("Switch to Classic UI"), Some("win.switch-to-classic-ui"));
+    app_section.append(Some(&format!("About {DISPLAY_NAME}")), Some("win.about-player"));
+    app_section.append(Some("Quit"), Some("win.quit-player"));
+    modern_primary.append_section(None, &app_section);
     (bar, modern_primary)
 }
 
@@ -748,7 +755,7 @@ fn show_about_dialog(parent: &gtk::ApplicationWindow) {
     card.add_css_class("ddb-pref-card");
     card.set_margin_top(6);
     for (key, value) in [
-        ("Interface", "GTK4 / Libadwaita 1.7"),
+        ("Interface", "GTK4 (Adwaita styling)"),
         ("Audio Engine", "Rust modular PCM & DSD"),
         ("License", "GPL-2.0 / LGPL-2.1"),
     ] {

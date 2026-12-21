@@ -164,6 +164,7 @@ impl Action {
         expression.set_text(&initial.expression);
         body.append(
             &gtk::ScrolledWindow::builder()
+                .has_frame(true)
                 .child(&field)
                 .min_content_height(95)
                 .vexpand(true)
@@ -179,14 +180,23 @@ impl Action {
         body.append(&order);
         let feedback = note(warning.unwrap_or(""));
         body.append(&feedback);
+        let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.set_vexpand(true);
+        wrap.append(&body);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        footer.add_css_class("ddb-prefs-footer");
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_hexpand(true);
         buttons.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
+        cancel.add_css_class("ddb-pill-btn");
         let sort = gtk::Button::with_label("Sort");
         sort.add_css_class("suggested-action");
+        sort.add_css_class("ddb-pill-primary");
         buttons.append(&cancel);
         buttons.append(&sort);
-        body.append(&buttons);
+        footer.append(&buttons);
+        wrap.append(&footer);
         let dialog = crate::overlay_dialog::Sheet::new(
             &parent,
             "Custom Sort",
@@ -194,7 +204,7 @@ impl Action {
             310,
             false,
         );
-        dialog.set_child(Some(&body));
+        dialog.set_child(Some(&wrap));
         dialog.set_default_widget(Some(&sort));
         let weak_dialog = dialog.downgrade();
         cancel.connect_clicked(move |_| {

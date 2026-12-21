@@ -556,6 +556,7 @@ fn stream_picker(
             };
             if streams.len() < 2 {
                 status.set_text("This file does not contain multiple supported audio streams.");
+                button.set_sensitive(true);
                 return;
             }
             status.set_text("");

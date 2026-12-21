@@ -315,18 +315,20 @@ impl Dialog {
                 .child(&content)
                 .build(),
         );
-        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        footer.set_halign(gtk::Align::End);
-        footer.set_margin_top(8);
-        footer.set_margin_bottom(8);
-        footer.set_margin_end(12);
+        footer.add_css_class("ddb-prefs-footer");
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_hexpand(true);
+        buttons.set_halign(gtk::Align::End);
         let close = gtk::Button::with_label("Close");
+        close.add_css_class("ddb-pill-btn");
         let start = gtk::Button::with_label("Start Blind Comparison");
         start.add_css_class("suggested-action");
+        start.add_css_class("ddb-pill-primary");
         start.set_sensitive(false);
-        footer.append(&close);
-        footer.append(&start);
+        buttons.append(&close);
+        buttons.append(&start);
+        footer.append(&buttons);
         body.append(&footer);
         let window = match parent {
             Some(parent) => crate::overlay_dialog::Sheet::new(

@@ -1321,7 +1321,7 @@ fn category_meta(title: &str) -> (&'static str, &'static str) {
         "Sound" => ("audio-speakers-symbolic", "Output device, DSD, sample rate and precision"),
         "Playback" => ("media-playback-start-symbolic", "ReplayGain, incoming files, bookmarks and CUE"),
         "DSP" => (
-            "network-cellular-signal-excellent-symbolic",
+            crate::adwaita_theme::EQUALIZER_ICON,
             "Equalizer, convolver, crossfeed and dithering",
         ),
         "Desktop & Files" => ("folder-symbolic", "File browser, session, playlists and trash"),
@@ -1372,11 +1372,14 @@ fn install_adwaita_shell(
 
     let title_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
     title_box.set_valign(gtk::Align::Center);
+    title_box.set_margin_top(4);
+    title_box.set_margin_bottom(4);
     let pref_title = gtk::Label::new(Some("Preferences"));
-    pref_title.add_css_class("heading");
+    pref_title.add_css_class("title");
     let pref_sub = gtk::Label::new(Some("Sound"));
     pref_sub.add_css_class("dim-label");
     pref_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    pref_sub.set_max_width_chars(56);
     title_box.append(&pref_title);
     title_box.append(&pref_sub);
     sheet.set_header_title_widget(Some(&title_box));
@@ -1452,12 +1455,28 @@ fn install_adwaita_shell(
         entries.push((idx, label_text, subtitle.to_owned(), btn, hay));
     }
 
+    let nav_empty = gtk::Label::builder()
+        .label("No matching preferences")
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .margin_top(16)
+        .margin_start(8)
+        .margin_end(8)
+        .visible(false)
+        .build();
+    nav_empty.add_css_class("dim-label");
+    nav_list.append(&nav_empty);
+
     let nav_entries = entries.clone();
     search.connect_search_changed(move |entry| {
         let q = entry.text().trim().to_lowercase();
+        let mut any = false;
         for (_, _, _, btn, hay) in &nav_entries {
-            btn.set_visible(q.is_empty() || hay.contains(&q));
+            let show = q.is_empty() || hay.contains(&q);
+            btn.set_visible(show);
+            any |= show;
         }
+        nav_empty.set_visible(!any);
     });
 
     let pt = pref_title.downgrade();
@@ -1589,10 +1608,13 @@ fn build_sheet(
         lbl.set_visible(!lbl.label().is_empty());
     });
     let refresh_devices = gtk::Button::builder()
-        .label("Refresh Devices")
+        .icon_name("view-refresh-symbolic")
         .valign(gtk::Align::Center)
         .tooltip_text("Refresh audio output devices")
         .build();
+    refresh_devices.add_css_class("ddb-pill-btn");
+    refresh_devices.add_css_class("circular");
+    refresh_devices.update_property(&[gtk::accessible::Property::Label("Refresh Devices")]);
     let dsd = gtk::DropDown::from_strings(&[
         "Auto (convert DSD to PCM)",
         "Native DSD",
@@ -1811,9 +1833,10 @@ fn build_sheet(
         }
     });
     footer.append(&status);
-    footer.append(&local_keys.footer);
     footer.append(&close);
+    footer.append(&local_keys.footer);
     footer.append(&save);
+    sheet.set_default_widget(Some(&save));
     root.append(&footer);
     if crate::adwaita_theme::is_modern() {
         install_adwaita_shell(&sheet, &root, &tabs, &footer, &close, &save);

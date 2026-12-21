@@ -82,7 +82,7 @@ pub(crate) fn append_sort(parent: &gio::Menu) {
     ] {
         options.append(Some(caption), Some(action));
     }
-    parent.append_submenu(Some("Sort by"), &options);
+    parent.append_submenu(Some("Sort By"), &options);
 }
 
 fn confirm_clear(window: &gtk::ApplicationWindow, notice: &gtk::Label, player: Arc<dyn Control>) {
@@ -133,16 +133,23 @@ fn confirm_edit(
     explanation.set_wrap(true);
     explanation.set_xalign(0.0);
     body.append(&explanation);
+    let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    wrap.append(&body);
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    footer.add_css_class("ddb-prefs-footer");
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_hexpand(true);
     buttons.set_halign(gtk::Align::End);
     let cancel = gtk::Button::with_label("Cancel");
+    cancel.add_css_class("ddb-pill-btn");
     buttons.append(&cancel);
     let confirm = gtk::Button::with_label(action);
     confirm.add_css_class("destructive-action");
     buttons.append(&confirm);
-    body.append(&buttons);
+    footer.append(&buttons);
+    wrap.append(&footer);
     let dialog = crate::overlay_dialog::Sheet::new(window, title, 420, -1, false);
-    dialog.set_child(Some(&body));
+    dialog.set_child(Some(&wrap));
     dialog.set_default_widget(Some(&cancel));
     let close = dialog.downgrade();
     cancel.connect_clicked(move |_| {

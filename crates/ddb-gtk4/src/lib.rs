@@ -156,7 +156,7 @@ fn session_notice_banner(notice: SessionStartupNotice) -> gtk::Box {
     let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
     icon.set_valign(gtk::Align::Start);
     let label = gtk::Label::new(Some(&format!(
-        "{text} To keep a playlist, use File → Save playlist as…"
+        "{text} To keep a playlist, use File → Save Playlist As…"
     )));
     label.set_wrap(true);
     label.set_xalign(0.0);

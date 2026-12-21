@@ -662,7 +662,7 @@ mod tests {
                 .iter()
                 .map(|column| column.width_chars)
                 .collect::<Vec<_>>(),
-            [Some(5), Some(17), Some(6), Some(17), Some(10)]
+            [Some(5), Some(28), Some(7), Some(18), Some(10)]
         );
         assert_eq!(
             settings

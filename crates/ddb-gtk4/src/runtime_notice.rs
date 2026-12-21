@@ -23,6 +23,7 @@ impl RuntimeNotice {
         let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
         icon.add_css_class("warning");
         let dismiss = gtk::Button::with_label("Dismiss");
+        dismiss.add_css_class("ddb-pill-btn");
         dismiss.set_widget_name("runtime-error-dismiss");
         dismiss.set_tooltip_text(Some("Dismiss this error"));
 
@@ -30,6 +31,7 @@ impl RuntimeNotice {
         // dismiss button; the button remains reachable by keyboard.
         dismiss.set_focus_on_click(false);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("ddb-runtime-banner");
         row.set_margin_top(5);
         row.set_margin_bottom(5);
         row.set_margin_start(10);

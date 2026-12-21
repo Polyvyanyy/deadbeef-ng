@@ -124,8 +124,8 @@ impl View {
             lines.retain(|line| line.start_ms.is_some());
             lines.sort_by_key(|line| line.start_ms);
         }
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
+        while let Some(row) = self.list.row_at_index(0) {
+            self.list.remove(&row);
         }
         for line in &lines {
             let label = selected_label(&line.text);
@@ -191,23 +191,44 @@ pub(crate) fn panel(
     service: Arc<dyn FileControl>,
     player: Arc<dyn Control>,
 ) -> gtk::Box {
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    top_row.set_valign(gtk::Align::Center);
+    let status = selected_label("Start playing a track, or load an LRC file.");
+    status.set_hexpand(true);
     let load = gtk::Button::builder()
         .label("Load LRC…")
-        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
         .build();
-    load.add_css_class("ddb-pill-btn");
-    let status = selected_label("Start playing a track, or load an LRC file.");
+    load.add_css_class("ddb-pill-primary");
+    top_row.append(&status);
+    top_row.append(&load);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .build();
+    let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    empty.add_css_class("ddb-empty-state");
+    empty.set_halign(gtk::Align::Center);
+    empty.set_valign(gtk::Align::Center);
+    let empty_icon = gtk::Image::from_icon_name("format-justify-left-symbolic");
+    empty_icon.set_pixel_size(40);
+    empty_icon.add_css_class("dim-label");
+    let empty_title = gtk::Label::new(Some("No Lyrics Loaded"));
+    empty_title.add_css_class("ddb-title-2");
+    let empty_sub = gtk::Label::new(Some("Embedded lyrics appear automatically when available, or load a local .lrc file."));
+    empty_sub.add_css_class("dim-label");
+    empty_sub.set_wrap(true);
+    empty_sub.set_justify(gtk::Justification::Center);
+    empty.append(&empty_icon);
+    empty.append(&empty_title);
+    empty.append(&empty_sub);
+    list.set_placeholder(Some(&empty));
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .has_frame(true)
         .child(&list)
         .build();
-    root.append(&load);
-    root.append(&status);
+    root.append(&top_row);
     root.append(&scroll);
     let view = Rc::new(View {
         list,

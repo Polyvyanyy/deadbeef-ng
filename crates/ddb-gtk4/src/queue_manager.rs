@@ -80,8 +80,8 @@ impl Queue {
         let serial = self.serial.get().wrapping_add(1);
         self.serial.set(serial);
         self.displayed.replace(view.clone());
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
+        while let Some(row) = self.list.row_at_index(0) {
+            self.list.remove(&row);
         }
         let entries = state
             .tabs
@@ -161,10 +161,22 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Multiple)
         .build();
-    let empty = gtk::Label::new(Some("Queue is empty"));
-    empty.add_css_class("dim-label");
-    empty.set_margin_top(18);
-    empty.set_margin_bottom(18);
+    let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    empty.add_css_class("ddb-empty-state");
+    empty.set_halign(gtk::Align::Center);
+    empty.set_valign(gtk::Align::Center);
+    let empty_icon = gtk::Image::from_icon_name("media-playlist-consecutive-symbolic");
+    empty_icon.set_pixel_size(40);
+    empty_icon.add_css_class("dim-label");
+    let empty_title = gtk::Label::new(Some("Queue Is Empty"));
+    empty_title.add_css_class("ddb-title-2");
+    let empty_sub = gtk::Label::new(Some("Right-click a track in the playlist to add it to the playback queue."));
+    empty_sub.add_css_class("dim-label");
+    empty_sub.set_wrap(true);
+    empty_sub.set_justify(gtk::Justification::Center);
+    empty.append(&empty_icon);
+    empty.append(&empty_title);
+    empty.append(&empty_sub);
     list.set_placeholder(Some(&empty));
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -173,16 +185,27 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
         .child(&list)
         .build();
     root.append(&scroll);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_valign(gtk::Align::Center);
+    let move_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    move_group.add_css_class("linked");
     let up = gtk::Button::with_label("Move Up");
     let down = gtk::Button::with_label("Move Down");
+    up.add_css_class("ddb-pill-btn");
+    down.add_css_class("ddb-pill-btn");
+    move_group.append(&up);
+    move_group.append(&down);
+    buttons.append(&move_group);
     let remove = gtk::Button::with_label("Remove Selected");
     let clear = gtk::Button::with_label("Clear Queue");
-    for button in [&up, &down, &remove, &clear] {
-        button.add_css_class("ddb-pill-btn");
-        buttons.append(button);
-    }
+    remove.add_css_class("ddb-pill-btn");
+    clear.add_css_class("ddb-pill-btn");
+    clear.set_tooltip_text(Some("Remove all upcoming tracks from the queue"));
+    buttons.append(&remove);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    buttons.append(&spacer);
+    buttons.append(&clear);
     root.append(&buttons);
     let feedback = selected_label("");
     root.append(&feedback);
@@ -263,18 +286,25 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, player: Arc<dyn Control>)
         let Some(parent) = parent.upgrade() else {
             return;
         };
+        let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let contents = panel(player.clone());
+        contents.set_vexpand(true);
         contents.set_margin_top(12);
-        contents.set_margin_bottom(12);
-        contents.set_margin_start(12);
-        contents.set_margin_end(12);
+        contents.set_margin_bottom(10);
+        contents.set_margin_start(14);
+        contents.set_margin_end(14);
+        wrap.append(&contents);
         let sheet =
             crate::overlay_dialog::Sheet::new(&parent, "Playback Queue", 620, 390, true);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        footer.add_css_class("ddb-prefs-footer");
         let close = gtk::Button::with_label("Close");
         close.add_css_class("ddb-pill-btn");
+        close.set_hexpand(true);
         close.set_halign(gtk::Align::End);
-        contents.append(&close);
-        sheet.set_child(Some(&contents));
+        footer.append(&close);
+        wrap.append(&footer);
+        sheet.set_child(Some(&wrap));
         let dialog = sheet.downgrade();
         close.connect_clicked(move |_| {
             if let Some(dialog) = dialog.upgrade() {

@@ -557,7 +557,11 @@ async fn preset_editor(
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Save Preset", gtk::ResponseType::Accept);
     let area = dialog.content_area();
-    area.set_spacing(6);
+    area.set_spacing(8);
+    area.set_margin_top(12);
+    area.set_margin_bottom(12);
+    area.set_margin_start(14);
+    area.set_margin_end(14);
     let name = entry_form("Name", existing.map_or("", |p| p.name.as_str()));
     let (command, args, suffix) = match existing.map(|p| &p.codec) {
         Some(ConversionCodec::Command {
@@ -577,6 +581,7 @@ async fn preset_editor(
     arguments.buffer().set_text(&args);
     let scroll = gtk::ScrolledWindow::builder()
         .min_content_height(110)
+        .has_frame(true)
         .child(&arguments)
         .build();
     append_field(&area, "Name", &name);

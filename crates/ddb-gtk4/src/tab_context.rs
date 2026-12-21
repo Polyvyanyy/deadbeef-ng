@@ -255,7 +255,12 @@ impl TabContext {
         message.set_wrap(true);
         message.add_css_class("error");
         body.append(&message);
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        wrap.append(&body);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        footer.add_css_class("ddb-prefs-footer");
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_hexpand(true);
         buttons.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
         cancel.add_css_class("ddb-pill-btn");
@@ -264,8 +269,9 @@ impl TabContext {
         okay.add_css_class("ddb-pill-primary");
         buttons.append(&cancel);
         buttons.append(&okay);
-        body.append(&buttons);
-        dialog.set_child(Some(&body));
+        footer.append(&buttons);
+        wrap.append(&footer);
+        dialog.set_child(Some(&wrap));
         dialog.set_default_widget(Some(&okay));
         let weak = dialog.downgrade();
         cancel.connect_clicked(move |_| {

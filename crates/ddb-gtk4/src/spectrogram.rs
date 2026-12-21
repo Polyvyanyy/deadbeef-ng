@@ -237,8 +237,10 @@ impl Plot {
         );
         match self.dsd {
             Some(dsd) => format!(
-                "{header}\nDSD: {} Hz/ch → {} Hz PCM for analysis. FIR cutoff: {} Hz; regions above it are shaded. No data above the PCM Nyquist frequency.",
-                dsd.source_bit_rate_hz, self.shape.rate_hz, dsd.cutoff_hz
+                "{header}\nDSD: {}/ch → {} PCM for analysis. FIR cutoff: {} Hz; regions above it are shaded. No data above the PCM Nyquist frequency.",
+                crate::adwaita_theme::format_sample_rate(dsd.source_bit_rate_hz),
+                crate::adwaita_theme::format_sample_rate(self.shape.rate_hz),
+                dsd.cutoff_hz
             ),
             None => header,
         }

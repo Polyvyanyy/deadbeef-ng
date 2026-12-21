@@ -177,21 +177,24 @@ fn present(
         .build();
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.set_margin_top(8);
-    footer.set_margin_bottom(8);
-    footer.set_margin_end(10);
-    footer.set_halign(gtk::Align::End);
+    footer.add_css_class("ddb-prefs-footer");
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_hexpand(true);
+    buttons.set_halign(gtk::Align::End);
     let close = gtk::Button::with_label("Close");
+    close.add_css_class("ddb-pill-btn");
     let preview = gtk::Button::with_label("Preview");
+    preview.add_css_class("ddb-pill-btn");
     let apply = gtk::Button::with_label("Apply");
     apply.add_css_class("suggested-action");
+    apply.add_css_class("ddb-pill-primary");
     apply.set_sensitive(false);
     for button in [&close, &preview, &apply] {
-        footer.append(button);
+        buttons.append(button);
     }
+    footer.append(&buttons);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&scroll);
-    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     body.append(&footer);
     let dialog = crate::overlay_dialog::Sheet::new(
         parent,

@@ -314,14 +314,14 @@ fn channels(channels: u16) -> String {
 }
 
 fn source_format(format: Format) -> String {
-    let (name, unit) = match format.encoding {
-        Encoding::S32 { valid_bits } => (format!("{valid_bits}-bit PCM"), "Hz"),
-        Encoding::F32 => ("Float PCM (decoded)".into(), "Hz"),
-        Encoding::DsdMsb => ("DSD".into(), "Hz per channel"),
+    let rate_text = crate::adwaita_theme::format_sample_rate(format.rate);
+    let (name, suffix) = match format.encoding {
+        Encoding::S32 { valid_bits } => (format!("{valid_bits}-bit PCM"), ""),
+        Encoding::F32 => ("Float PCM (decoded)".into(), ""),
+        Encoding::DsdMsb => ("DSD".into(), " per channel"),
     };
     format!(
-        "{name} · {} {unit} · {}",
-        format.rate,
+        "{name} · {rate_text}{suffix} · {}",
         channels(format.channels)
     )
 }
@@ -511,6 +511,13 @@ impl Dialog {
                 gtk::prelude::WidgetExt::display(button)
                     .clipboard()
                     .set_text(&text.label());
+                button.set_label("Copied!");
+                let weak_btn = button.downgrade();
+                gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                    if let Some(btn) = weak_btn.upgrade() {
+                        btn.set_label("Copy Example");
+                    }
+                });
             }
         });
         hint.append(&copy);
@@ -682,7 +689,7 @@ mod tests {
         };
         assert_eq!(
             source_format(source),
-            "DSD · 2822400 Hz per channel · stereo"
+            "DSD · 2.8 MHz per channel · stereo"
         );
         assert!(wire_format(wire).contains("176400 Hz carrier"));
         let graph = GraphView {

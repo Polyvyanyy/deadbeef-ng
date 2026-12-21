@@ -127,10 +127,13 @@ impl Browser {
                     return;
                 };
                 let popup = gtk::Popover::new();
+                popup.set_has_arrow(false);
+                popup.add_css_class("menu");
+                popup.add_css_class("ddb-context-menu");
                 popup.set_parent(&anchor);
                 popup.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                 popup.connect_closed(|popup| popup.unparent());
-                let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
                 for (name, new, operation) in [
                     ("Play", false, BrowserImportDisposition::Play),
                     (
@@ -141,7 +144,16 @@ impl Browser {
                     ("Add to New Playlist", true, BrowserImportDisposition::Add),
                     ("Enqueue", false, BrowserImportDisposition::Enqueue),
                 ] {
-                    let item = gtk::Button::builder().label(name).has_frame(false).build();
+                    let item = gtk::Button::builder()
+                        .label(name)
+                        .has_frame(false)
+                        .focus_on_click(false)
+                        .build();
+                    item.add_css_class("ddb-menu-item");
+                    if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+                        label.set_xalign(0.0);
+                        label.set_hexpand(true);
+                    }
                     let (path, owner, popup) =
                         (path.clone(), Rc::downgrade(&owner), popup.downgrade());
                     item.connect_clicked(move |_| {
