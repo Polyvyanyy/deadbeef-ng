@@ -616,15 +616,23 @@ fn cover_grid(
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
         if let Some(row) = item.downcast_ref::<gtk::ListItem>() {
-            let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            panel.set_size_request(size + 8, size + 23);
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            panel.set_size_request(size + 12, -1);
+            panel.set_halign(gtk::Align::Fill);
+            panel.set_valign(gtk::Align::Fill);
             panel.add_css_class("ddb-cover");
             let art = gtk::Stack::builder()
                 .hhomogeneous(true)
                 .vhomogeneous(true)
                 .transition_type(gtk::StackTransitionType::None)
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Start)
+                .hexpand(false)
+                .vexpand(false)
                 .build();
             art.set_size_request(size, size);
+            art.set_overflow(gtk::Overflow::Hidden);
+            art.add_css_class("ddb-cover-art");
             let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
             placeholder.add_css_class("ddb-cover-placeholder");
             placeholder.set_size_request(size, size);
@@ -641,12 +649,25 @@ fn cover_grid(
                 .width_request(size)
                 .height_request(size)
                 .can_shrink(true)
+                .content_fit(gtk::ContentFit::Cover)
                 .build();
             art.add_named(&placeholder, Some("placeholder"));
             art.add_named(&picture, Some("art"));
             art.set_visible_child_name("placeholder");
+            let label = gtk::Label::builder()
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .max_width_chars((size / 7).max(8))
+                .lines(2)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .xalign(0.0)
+                .yalign(0.0)
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Start)
+                .build();
+            label.set_size_request(size, -1);
             panel.append(&art);
-            panel.append(&gtk::Label::builder().wrap(true).max_width_chars(20).build());
+            panel.append(&label);
             row.set_child(Some(&panel));
         }
     });
@@ -662,7 +683,9 @@ fn cover_grid(
         };
         let group = item.borrow::<LibraryGroup>();
         if let Some(label) = panel.last_child().and_downcast::<gtk::Label>() {
-            label.set_label(&group_label(&group));
+            let text = group_label(&group);
+            label.set_label(&text);
+            label.set_tooltip_text(Some(&text));
         }
         let Some(art) = panel.first_child().and_downcast::<gtk::Stack>() else {
             return;
