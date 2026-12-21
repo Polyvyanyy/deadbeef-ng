@@ -782,8 +782,8 @@ impl Library {
                     .into_iter()
                     .map(GroupKey::Name)
                     .collect(),
-                Group::Album => vec![GroupKey::Album(AlbumKey {
-                    artist: first_tag(
+                Group::Album => {
+                    let artist = first_tag(
                         &file.tags,
                         &[
                             "album artist",
@@ -793,9 +793,15 @@ impl Library {
                             "composer",
                             "performer",
                         ],
-                    ),
-                    title: first_tag(&file.tags, &["album", "venue"]),
-                })],
+                    );
+                    let title = first_tag(&file.tags, &["album", "venue"]).or_else(|| {
+                        artist
+                            .is_none()
+                            .then(|| folder_display_name(&file.path))
+                            .flatten()
+                    });
+                    vec![GroupKey::Album(AlbumKey { artist, title })]
+                }
             };
             for key in keys {
                 entries.entry(key).or_default().push(track.clone());
@@ -862,6 +868,12 @@ fn tags(tags: &TagMap, name: &str) -> Vec<String> {
         .unwrap_or_else(|| BTreeSet::from(["Unknown".into()]))
         .into_iter()
         .collect()
+}
+
+fn folder_display_name(path: &Path) -> Option<String> {
+    let name = path.parent()?.file_name()?.to_string_lossy();
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn first_tag(tags: &TagMap, names: &[&str]) -> Option<String> {

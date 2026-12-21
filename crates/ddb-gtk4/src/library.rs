@@ -80,12 +80,12 @@ fn group_at(model: &gio::ListModel, position: u32) -> Option<LibraryGroupKey> {
 
 fn group_label(group: &LibraryGroup) -> String {
     match &group.key {
-        LibraryGroupKey::Album { artist, title } => format!(
-            "{} – {} ({})",
-            artist.as_deref().unwrap_or("Unknown Artist"),
-            title.as_deref().unwrap_or("Unknown Album"),
-            group.track_count
-        ),
+        LibraryGroupKey::Album { artist, title } => match (artist.as_deref(), title.as_deref()) {
+            (Some(artist), Some(title)) => format!("{artist} – {title} ({})", group.track_count),
+            (None, Some(title)) => format!("{title} ({})", group.track_count),
+            (Some(artist), None) => format!("{artist} – Unknown Album ({})", group.track_count),
+            (None, None) => format!("Unknown Artist – Unknown Album ({})", group.track_count),
+        },
         LibraryGroupKey::Folder { path, .. } | LibraryGroupKey::FolderTrack { path, .. } => {
             format!("{} ({})", path.display(), group.track_count)
         }
@@ -625,16 +625,29 @@ impl PlayingAlbum {
                     (!value.is_empty()).then(|| value.to_owned())
                 })
         };
+        let artist = first(&[
+            "album artist",
+            "albumartist",
+            "band",
+            "artist",
+            "composer",
+            "performer",
+        ]);
+        let title = first(&["album", "venue"]).or_else(|| {
+            if artist.is_some() {
+                return None;
+            }
+            let uri = track.key.uri.strip_prefix("file://").unwrap_or(&track.key.uri);
+            let name = std::path::Path::new(uri)
+                .parent()?
+                .file_name()?
+                .to_string_lossy();
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         Some(Self {
-            artist: first(&[
-                "album artist",
-                "albumartist",
-                "band",
-                "artist",
-                "composer",
-                "performer",
-            ]),
-            title: first(&["album", "venue"]),
+            artist,
+            title,
             paused,
         })
     }
