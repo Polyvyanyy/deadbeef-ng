@@ -929,15 +929,30 @@ fn cover_grid(
             }
         }
         let group = item.borrow::<LibraryGroup>();
+        let path = group.artwork.clone();
+        let key = group.key.clone();
+        drop(group);
+        let pixels = size.saturating_mul(picture.scale_factor().max(1)).min(640);
+        let cache_key = match &key {
+            LibraryGroupKey::Album { artist, title } => {
+                Some((scope.revision, artist.clone(), title.clone(), pixels))
+            }
+            _ => None,
+        };
+        if let (Some(owner), Some(ck)) = (scope.panel.upgrade(), cache_key.as_ref()) {
+            if let Some(texture) = owner.texture_cache.borrow().get(ck).cloned() {
+                picture.set_paintable(Some(&texture));
+                art.set_visible_child_name("art");
+                return;
+            }
+        }
         picture.set_paintable(None::<&gtk::gdk::Paintable>);
         art.set_visible_child_name("placeholder");
-        let path = group.artwork.clone();
         let target = LibrarySelection {
             revision: scope.revision,
             filter: filter.clone(),
-            key: group.key.clone(),
+            key,
         };
-        let pixels = size.saturating_mul(picture.scale_factor().max(1)).min(640);
         let weak_item = item.downgrade();
         let weak_row = row.downgrade();
         let service = service.clone();
@@ -982,6 +997,14 @@ fn cover_grid(
             };
             if scope.current() && row.item().as_ref() == Some(item.upcast_ref()) {
                 if let Ok(Ok(texture)) = loaded {
+                    if let (Some(owner), Some(ck)) = (scope.panel.upgrade(), cache_key) {
+                        let mut cache = owner.texture_cache.borrow_mut();
+                        cache.retain(|(rev, ..), _| *rev == scope.revision);
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                        cache.insert(ck, texture.clone());
+                    }
                     picture.set_paintable(Some(&texture));
                     art.set_visible_child_name("art");
                 }
@@ -1547,6 +1570,10 @@ struct Panel {
     has_more: Cell<bool>,
     generation: Cell<u64>,
     rendered_revision: Cell<Option<u64>>,
+    retained_grid: Cell<Option<(u64, u64)>>,
+    texture_cache: RefCell<
+        std::collections::HashMap<(u64, Option<String>, Option<String>, i32), gtk::gdk::Texture>,
+    >,
     runtime: runtime::Runtime,
     runtime_controls: Option<RuntimeControls>,
     stopping_scan: Cell<bool>,
@@ -1669,6 +1696,7 @@ impl Panel {
     }
 
     fn status_placeholder(&self) {
+        self.retained_grid.set(None);
         self.invalidate_view();
         self.notice("");
         if let Some(content) = self.content.upgrade() {
@@ -1681,6 +1709,7 @@ impl Panel {
 
     fn apply_runtime(self: &Rc<Self>, status: LibraryRuntimeStatus) {
         use runtime::Change;
+        let retained = self.retained_grid.take();
         match self.runtime.accept(status) {
             Change::Ignore => return,
             Change::Controls => {
@@ -1688,10 +1717,28 @@ impl Panel {
                 return;
             }
             Change::Reset => {
+                self.texture_cache.borrow_mut().clear();
                 self.expansion.borrow_mut().clear();
                 self.offset.set(0);
             }
-            Change::Refresh => {}
+            Change::Refresh => {
+                if self.albums
+                    && matches!(
+                        status.mode,
+                        LibraryRuntimeMode::Ready | LibraryRuntimeMode::Scanning
+                    )
+                    && status.revision.is_some()
+                    && retained == status.revision.map(|rev| (status.generation, rev))
+                    && self
+                        .content
+                        .upgrade()
+                        .and_then(|c| c.child())
+                        .is_some_and(|w| w.is::<gtk::GridView>())
+                {
+                    self.sync_runtime_controls();
+                    return;
+                }
+            }
         }
         self.sync_runtime_controls();
         let browse = self.can_browse();
@@ -2472,15 +2519,27 @@ pub fn write_preview_thumbnail(
     let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(source, max_edge, max_edge, true)
         .map_err(|err| std::io::Error::other(format!("thumbnail decode failed: {err}")))?;
     let flattened = if pixbuf.has_alpha() {
-        pixbuf.composite_color_simple(
-            pixbuf.width(),
-            pixbuf.height(),
-            gtk::gdk_pixbuf::InterpType::Nearest,
-            255,
-            16,
-            0x242429,
-            0x242429,
-        )
+        let width = pixbuf.width();
+        let height = pixbuf.height();
+        // Flatten onto an opaque RGB pixbuf because glycin's JPEG encoder rejects Rgba8.
+        gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, width, height)
+            .map(|rgb| {
+                rgb.fill(0x2424_29ff);
+                pixbuf.composite(
+                    &rgb,
+                    0,
+                    0,
+                    width,
+                    height,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    gtk::gdk_pixbuf::InterpType::Nearest,
+                    255,
+                );
+                rgb
+            })
     } else {
         None
     };
@@ -2672,6 +2731,8 @@ fn build_panel(
         has_more: Cell::new(false),
         generation: Cell::new(0),
         rendered_revision: Cell::new(None),
+        retained_grid: Cell::new(None),
+        texture_cache: RefCell::default(),
         runtime: runtime::Runtime::default(),
         runtime_controls: Some(RuntimeControls {
             add: add.downgrade(),
@@ -2805,7 +2866,16 @@ fn build_panel(
     let visible = Rc::downgrade(&state);
     view.connect_map(move |_| {
         if let Some(state) = visible.upgrade() {
-            state.status_placeholder();
+            let keep_grid = state.albums
+                && state.retained_grid.get().is_some()
+                && state
+                    .content
+                    .upgrade()
+                    .and_then(|c| c.child())
+                    .is_some_and(|w| w.is::<gtk::GridView>());
+            if !keep_grid {
+                state.status_placeholder();
+            }
             if !state.albums {
                 let weak = Rc::downgrade(&state);
                 state.saved_expansion.load(state.service.clone(), move || {
@@ -2820,8 +2890,33 @@ fn build_panel(
     let visible = Rc::downgrade(&state);
     view.connect_unmap(move |_| {
         if let Some(state) = visible.upgrade() {
+            let retain = if state.albums {
+                state
+                    .runtime
+                    .current()
+                    .filter(|s| {
+                        matches!(
+                            s.mode,
+                            LibraryRuntimeMode::Ready | LibraryRuntimeMode::Scanning
+                        )
+                    })
+                    .zip(state.rendered_revision.get())
+                    .filter(|_| {
+                        state
+                            .content
+                            .upgrade()
+                            .and_then(|c| c.child())
+                            .is_some_and(|w| w.is::<gtk::GridView>())
+                    })
+                    .map(|(status, rev)| (status.generation, rev))
+            } else {
+                None
+            };
+            state.retained_grid.set(retain);
             state.runtime.unmap();
-            state.invalidate_view();
+            if retain.is_none() {
+                state.invalidate_view();
+            }
             state.sync_runtime_controls();
         }
     });

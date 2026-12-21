@@ -1367,6 +1367,8 @@ mod tests {
             has_more: Cell::new(false),
             generation: Cell::new(0),
             rendered_revision: Cell::new(None),
+            retained_grid: Cell::new(None),
+            texture_cache: RefCell::default(),
             runtime: Default::default(),
             runtime_controls: None,
             stopping_scan: Cell::new(false),
