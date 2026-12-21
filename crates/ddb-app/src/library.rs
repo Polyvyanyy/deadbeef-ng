@@ -705,8 +705,13 @@ mod tests {
         library.select(&player, selection.clone(), false)?;
         let selected = player.snapshot();
         assert_eq!(selected.tabs[0].entries, originals);
-        assert_eq!(selected.tabs[1].entries.len(), 1);
+        assert_eq!(selected.tabs[1].entries.len(), 2);
         assert_eq!(selected.tabs[1].entries[0].track.tags["title"], ["Current"]);
+        assert_eq!(selected.tabs[1].entries[1].track.tags["title"], ["Other"]);
+        assert_eq!(
+            selected.tabs[1].selected.as_ref(),
+            [selected.tabs[1].entries[0].id]
+        );
         assert!(selected.playing.is_none());
         assert!(selected.queue.is_empty());
 
