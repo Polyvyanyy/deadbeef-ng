@@ -179,17 +179,9 @@ impl MediaLibrary {
         Ok(self.status())
     }
 
-    fn watch_settings(&self) -> Option<(WatchScope, Scope)> {
-        let scope = lock(&self.roots);
+    fn watch_settings(&self) -> Option<WatchScope> {
         let state = lock(&self.index);
-        state
-            .enabled
-            .then(|| ((state.activation, state.desired), scope.clone()))
-    }
-
-    fn watch_scope_is(&self, key: WatchScope) -> bool {
-        let state = lock(&self.index);
-        state.enabled && (state.activation, state.desired) == key
+        state.enabled.then_some((state.activation, state.desired))
     }
 
     fn mark_watching(&self, key: WatchScope) -> bool {
@@ -257,24 +249,19 @@ impl MediaLibrary {
 
     pub(super) fn watch(&self, stop: Arc<AtomicBool>, player: &Player) {
         let mut binding = None;
-        let mut watcher = None;
         let mut last_scan = None;
         let mut reconcile = Reconciler::default();
         while !stop.load(Ordering::Acquire) {
-            let Some((key, scope)) = self.watch_settings() else {
-                // Release the notify registrations before reporting Disabled.
-                watcher = None;
+            let Some(key) = self.watch_settings() else {
                 binding = None;
                 last_scan = None;
                 self.park_disabled(&stop);
                 continue;
             };
             if binding != Some(key) {
-                drop(watcher.take());
                 if !self.mark_watching(key) {
                     continue;
                 }
-                watcher = ddb_medialib::watch(&scope).ok();
                 binding = Some(key);
                 last_scan = None;
             }
@@ -285,10 +272,7 @@ impl MediaLibrary {
                 let state = lock(&self.index);
                 let current = state.enabled && (state.activation, state.desired) == key;
                 let ready = current && state.ready() && state.reconcile;
-                (
-                    ready,
-                    current && (state.automatic_scan || ready && !state.index.offline.is_empty()),
-                )
+                (ready, current && state.automatic_scan)
             };
             if reconcile_ready {
                 reconcile.update(self, player);
@@ -299,31 +283,14 @@ impl MediaLibrary {
                 last_scan = Some(Instant::now());
                 self.scan_watched(key);
             }
-            if let Some((_, events)) = &watcher {
-                if events.recv_timeout(Duration::from_millis(250)).is_ok()
-                    && self.watch_scope_is(key)
-                {
-                    // Wait for a quiet window, but never let sustained
-                    // downloads or tag edits starve the next rescan.
-                    let deadline = Instant::now() + Duration::from_millis(1_500);
-                    while self.watch_scope_is(key) && !stop.load(Ordering::Acquire) {
-                        let wait = deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(200));
-                        if wait.is_zero() || events.recv_timeout(wait).is_err() {
-                            break;
-                        }
-                    }
-                    if self.watch_scope_is(key) && !stop.load(Ordering::Acquire) {
-                        last_scan = Some(Instant::now());
-                        self.scan_watched(key);
-                    }
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(250));
-            }
+            // No filesystem watcher or offline-root polling: rescan only when
+            // explicitly requested by the user (or after adding a folder).
+            let state = lock(&self.index);
+            drop(
+                self.lifecycle_wake
+                    .wait_timeout(state, Duration::from_millis(250)),
+            );
         }
-        drop(watcher);
         let mut state = lock(&self.index);
         state.watching = false;
         state.worker_available = false;
