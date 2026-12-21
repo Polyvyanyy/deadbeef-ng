@@ -715,6 +715,8 @@ fn cover_grid(
     filter: String,
     scope: CoverScope,
     size: i32,
+    pending_open: Rc<Cell<u64>>,
+    open_single: Rc<dyn Fn(u32)>,
 ) -> gtk::Widget {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for group in groups {
@@ -799,6 +801,49 @@ fn cover_grid(
             label.set_size_request(size, -1);
             panel.append(&overlay);
             panel.append(&label);
+            let click = gtk::GestureClick::builder()
+                .button(1)
+                .propagation_phase(gtk::PropagationPhase::Capture)
+                .build();
+            let pending_press = pending_open.clone();
+            click.connect_pressed(move |_, n_press, _, _| {
+                if n_press >= 2 {
+                    pending_press.set(pending_press.get().wrapping_add(1));
+                }
+            });
+            let pending_release = pending_open.clone();
+            let open_single = open_single.clone();
+            let weak_row = row.downgrade();
+            let weak_panel = panel.downgrade();
+            click.connect_released(move |_, n_press, x, y| {
+                if n_press != 1 {
+                    return;
+                }
+                let (Some(row), Some(panel)) = (weak_row.upgrade(), weak_panel.upgrade()) else {
+                    return;
+                };
+                if x < 0.0
+                    || y < 0.0
+                    || x > f64::from(panel.width())
+                    || y > f64::from(panel.height())
+                {
+                    return;
+                }
+                let position = row.position();
+                if position == gtk::INVALID_LIST_POSITION {
+                    return;
+                }
+                let stamp = pending_release.get().wrapping_add(1);
+                pending_release.set(stamp);
+                let pending = pending_release.clone();
+                let open = open_single.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(260), move || {
+                    if pending.get() == stamp {
+                        open(position);
+                    }
+                });
+            });
+            panel.add_controller(click);
             row.set_child(Some(&panel));
         }
     });
@@ -1246,6 +1291,7 @@ impl PresetTree {
                             view: self.view,
                             node: node.key.clone(),
                         },
+                        activate,
                         activate,
                     );
                 }
@@ -1697,6 +1743,7 @@ impl Panel {
         model: &gtk::SingleSelection,
         position: u32,
         play: bool,
+        open_tracks: bool,
     ) {
         if !self.view_current(generation, revision) {
             return;
@@ -1704,7 +1751,7 @@ impl Panel {
         let Some(key) = model.model().and_then(|model| group_at(&model, position)) else {
             return;
         };
-        self.select_key(generation, revision, filter, key, play);
+        self.select_key(generation, revision, filter, key, play, open_tracks);
     }
 
     fn select_key(
@@ -1714,6 +1761,7 @@ impl Panel {
         filter: &str,
         key: LibraryGroupKey,
         play: bool,
+        open_tracks: bool,
     ) {
         if self.restoring_branches.get()
             || !self.view_current(generation, revision)
@@ -1757,7 +1805,7 @@ impl Panel {
             }
             match ask(service, FileRequest::LibrarySelect { selection, play }).await {
                 Ok(_) => {
-                    if play {
+                    if open_tracks {
                         if let Some(content) = this.upgrade().and_then(|this| this.content.upgrade()) {
                             let _ = content.activate_action("win.show-tracks-view", None);
                         }
@@ -2263,7 +2311,25 @@ impl Panel {
                         return;
                     }
                     this.has_more.set(page.has_more);
+                    let pending_open = Rc::new(Cell::new(0u64));
                     let child = if this.albums {
+                        let weak_open = Rc::downgrade(&this);
+                        let sel_open = selection.clone();
+                        let filter_open = filter.clone();
+                        let open_revision = page.revision;
+                        let open_single: Rc<dyn Fn(u32)> = Rc::new(move |position| {
+                            if let Some(this) = weak_open.upgrade() {
+                                this.select(
+                                    generation,
+                                    open_revision,
+                                    &filter_open,
+                                    &sel_open,
+                                    position,
+                                    false,
+                                    true,
+                                );
+                            }
+                        });
                         cover_grid(
                             page.groups,
                             &selection,
@@ -2275,6 +2341,8 @@ impl Panel {
                                 revision: page.revision,
                             },
                             this.cover_size.get(),
+                            pending_open.clone(),
+                            open_single,
                         )
                     } else {
                         folder_view(
@@ -2304,13 +2372,23 @@ impl Panel {
                                 selection,
                                 selection.selected(),
                                 false,
+                                false,
                             );
                         }
                     });
                     let weak = Rc::downgrade(&this);
                     let activate = move |position: u32| {
+                        pending_open.set(pending_open.get().wrapping_add(1));
                         if let Some(this) = weak.upgrade() {
-                            this.select(generation, revision, &filter, &selection, position, true);
+                            this.select(
+                                generation,
+                                revision,
+                                &filter,
+                                &selection,
+                                position,
+                                true,
+                                true,
+                            );
                         }
                     };
                     if let Some(view) = child.downcast_ref::<gtk::GridView>() {
