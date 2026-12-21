@@ -2427,23 +2427,27 @@ fn build_panel(
             }
         });
     }
-    let visible = Rc::downgrade(&state);
-    let poll_tick = Cell::new(0u8);
-    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-        let Some(state) = visible.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let tick = poll_tick.get().wrapping_add(1);
-        poll_tick.set(tick);
-        let is_scanning = state
-            .runtime
-            .current()
-            .is_some_and(|s| s.mode == LibraryRuntimeMode::Scanning);
-        if is_scanning || tick % 4 == 0 {
-            state.poll_runtime();
-        }
-        glib::ControlFlow::Continue
-    });
+    fn schedule_runtime_poll(visible: Weak<Panel>, delay: std::time::Duration) {
+        glib::timeout_add_local_once(delay, move || {
+            let Some(state) = visible.upgrade() else {
+                return;
+            };
+            let is_scanning = state
+                .runtime
+                .current()
+                .is_some_and(|s| s.mode == LibraryRuntimeMode::Scanning);
+            if state.mapped() {
+                state.poll_runtime();
+            }
+            let next = if is_scanning {
+                std::time::Duration::from_millis(250)
+            } else {
+                std::time::Duration::from_millis(1000)
+            };
+            schedule_runtime_poll(Rc::downgrade(&state), next);
+        });
+    }
+    schedule_runtime_poll(Rc::downgrade(&state), std::time::Duration::from_millis(250));
     let update = state.clone();
     search.connect_search_changed(move |_| {
         update.offset.set(0);

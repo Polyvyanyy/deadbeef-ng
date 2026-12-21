@@ -1065,6 +1065,7 @@ fn drive(
     let mut configured_overrides = Vec::new();
     #[cfg(feature = "gtk4")]
     let mut requested_resume: Option<BookmarkResume> = None;
+    let playback_events = player.subscribe(16);
     while !stop.load(Ordering::Acquire) {
         player.poll_sleep_timer();
         if last_radio_poll.elapsed() >= Duration::from_millis(250) {
@@ -2581,7 +2582,19 @@ fn drive(
                 );
             }
         }
-        thread::sleep(audio.producer_service_interval());
+        match player.snapshot().playhead.status {
+            PlaybackStatus::Stopped => {
+                let _ = playback_events.recv_timeout(Duration::from_millis(100));
+                while playback_events.try_recv().is_ok() {}
+            }
+            PlaybackStatus::Paused => {
+                let _ = playback_events.recv_timeout(Duration::from_millis(50));
+                while playback_events.try_recv().is_ok() {}
+            }
+            PlaybackStatus::Playing | PlaybackStatus::Buffering => {
+                thread::sleep(audio.producer_service_interval());
+            }
+        }
     }
     #[cfg(feature = "gtk4")]
     drop(abx);

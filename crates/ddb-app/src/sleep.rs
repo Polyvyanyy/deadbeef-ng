@@ -50,7 +50,14 @@ pub fn start(
                     }
                     previously_requested = want;
                 }
-                let _ = events.recv_timeout(Duration::from_millis(50));
+                let wait = if want {
+                    retry
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(500))
+                } else {
+                    Duration::from_millis(500)
+                };
+                let _ = events.recv_timeout(wait);
                 // Coalesce the playback position updates. The policy reads the current
                 // snapshot on every cycle rather than depending on all transitions.
                 let _ = events.try_iter().take(16).count();

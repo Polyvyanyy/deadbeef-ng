@@ -522,7 +522,7 @@ fn run(
 
     let result = if headless {
         while !stop.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(100));
         }
         Ok(())
     } else {
@@ -815,7 +815,7 @@ fn serve(
                 }
                 Err(error) => { let _ = client.reply(Reply::Error(error.to_string())); }
             },
-            Ok(None) | Err(_) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -1261,7 +1261,14 @@ fn start_desktop(
             let events = player.subscribe(32);
             let mut previous = player.snapshot();
             while !stop.load(Ordering::Acquire) {
-                let first = events.recv_timeout(Duration::from_millis(40)).ok();
+                let mut wait = Duration::from_millis(500);
+                #[cfg(all(feature = "notifications", feature = "gtk4", target_os = "linux"))]
+                if let Some(limit) = cover_wait {
+                    wait = limit
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(wait);
+                }
+                let first = events.recv_timeout(wait).ok();
                 let next = player.snapshot();
                 #[cfg(all(feature = "gtk4", target_os = "linux", any(feature = "mpris", feature = "notifications")))]
                 if let Some((worker, (preferences, cache))) = &artwork {

@@ -204,7 +204,11 @@ pub fn attach(stop: Arc<AtomicBool>) -> io::Result<(Arc<Lens>, Feed, JoinHandle<
             let mut fading = None;
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Acquire) {
-                let timeout = next_tick.saturating_duration_since(Instant::now());
+                let timeout = if fading.is_none() && dirty.is_none() {
+                    Duration::from_millis(250)
+                } else {
+                    next_tick.saturating_duration_since(Instant::now())
+                };
                 match receiver.recv_timeout(timeout) {
                     Ok(mut packet) => {
                         if consumer.request.load(Ordering::Acquire) == packet.request

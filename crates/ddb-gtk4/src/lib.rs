@@ -66,15 +66,17 @@ mod trash;
 mod waveform_seek;
 pub mod window_title;
 
-use ddb_core::{Command, Control, Event};
+use ddb_core::{Command, Control, Event, PlaybackStatus};
 use gtk::{gio, glib, prelude::*};
 use model::PlaylistModel;
 use std::{
+    cell::RefCell,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const APPLICATION_ID: &str = "io.github.deadbeef_ng";
@@ -400,15 +402,16 @@ pub fn run_with_window_commands(
         let mut version = None;
         let mut previous_tabs = Vec::new();
         let mut playing_tab = appearance_runtime.playing_tab_marker();
-        glib::timeout_add_local(Duration::from_millis(33), move || {
-            let Some(window) = weak_window.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
+        let mut last_idle_refresh = Instant::now();
+        let mut last_totals = String::new();
+        let tick: Rc<RefCell<Box<dyn FnMut() -> Option<Duration>>>> =
+            Rc::new(RefCell::new(Box::new(move || -> Option<Duration> {
+            let window = weak_window.upgrade()?;
             if stop.load(Ordering::Relaxed) {
                 if let Some(app) = weak_app.upgrade() {
                     app.quit();
                 }
-                return glib::ControlFlow::Break;
+                return None;
             }
             if raise.swap(false, Ordering::Relaxed) {
                 window.present();
@@ -425,6 +428,44 @@ pub fn run_with_window_commands(
                 }
             }
             let state = player.snapshot();
+            let active_playback = matches!(
+                state.playhead.status,
+                PlaybackStatus::Playing | PlaybackStatus::Buffering
+            );
+            let next_delay = if active_playback && window.is_visible() {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_millis(200)
+            };
+            let totals_text = totals.label().to_string();
+            if version == Some(state.version) {
+                // Palette policy can change after Save even with identical
+                // player state. Refresh occasionally when idle instead of 30 Hz.
+                if totals_text != last_totals
+                    || last_idle_refresh.elapsed() >= Duration::from_millis(500)
+                {
+                    last_totals = totals_text;
+                    last_idle_refresh = Instant::now();
+                    window_titles.refresh(&window, &state);
+                    let text = presentation
+                        .text(&state)
+                        .unwrap_or_else(|| chrome::playback_status(&state.playhead));
+                    if status.label() != text {
+                        status.set_label(&text);
+                    }
+                    playing_tab.refresh(
+                        &state,
+                        &tabs,
+                        previous_tabs.iter().map(|(id, _, _)| *id),
+                        false,
+                    );
+                    modern_shell.refresh_tick(&state, &last_totals);
+                }
+                return Some(next_delay);
+            }
+            version = Some(state.version);
+            last_totals = totals_text;
+            last_idle_refresh = Instant::now();
             window_titles.refresh(&window, &state);
             track_follow(&state);
             let text = presentation
@@ -433,19 +474,6 @@ pub fn run_with_window_commands(
             if status.label() != text {
                 status.set_label(&text);
             }
-            if version == Some(state.version) {
-                // Palette policy can change after Save even with identical
-                // player state. Do not replace tabs or playlist models here.
-                playing_tab.refresh(
-                    &state,
-                    &tabs,
-                    previous_tabs.iter().map(|(id, _, _)| *id),
-                    false,
-                );
-                modern_shell.refresh_tick(&state, &totals.label());
-                return glib::ControlFlow::Continue;
-            }
-            version = Some(state.version);
             let descriptors: Vec<_> = state
                 .tabs
                 .iter()
@@ -514,8 +542,20 @@ pub fn run_with_window_commands(
                 &tab_context,
                 &player,
             );
-            glib::ControlFlow::Continue
-        });
+            Some(next_delay)
+            })));
+        fn schedule_ui_tick(
+            tick: Rc<RefCell<Box<dyn FnMut() -> Option<Duration>>>>,
+            delay: Duration,
+        ) {
+            glib::timeout_add_local_once(delay, move || {
+                let next = (tick.borrow_mut())();
+                if let Some(delay) = next {
+                    schedule_ui_tick(tick, delay);
+                }
+            });
+        }
+        schedule_ui_tick(tick, Duration::from_millis(33));
         window.present();
     });
     app.run_with_args::<&str>(&[])

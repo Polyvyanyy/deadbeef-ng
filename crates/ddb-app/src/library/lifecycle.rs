@@ -288,7 +288,7 @@ impl MediaLibrary {
             let state = lock(&self.index);
             drop(
                 self.lifecycle_wake
-                    .wait_timeout(state, Duration::from_millis(250)),
+                    .wait_timeout(state, Duration::from_millis(1000)),
             );
         }
         let mut state = lock(&self.index);

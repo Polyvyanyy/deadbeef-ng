@@ -108,9 +108,9 @@ impl Prepared {
                                 clients.push(worker);
                             }
                         }
-                        Ok(_) => thread::sleep(Duration::from_millis(20)),
+                        Ok(_) => thread::sleep(Duration::from_millis(100)),
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20))
+                            thread::sleep(Duration::from_millis(100))
                         }
                         Err(_) => break,
                     }
