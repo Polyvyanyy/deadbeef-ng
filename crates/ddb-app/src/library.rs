@@ -343,6 +343,7 @@ impl MediaLibrary {
             ));
         }
         let mut custom = None;
+        let mut focus_key = None;
         let tracks = match selection.key {
             LibraryGroupKey::CustomFolder { scope, node } => {
                 return self.select_custom_folder(
@@ -366,9 +367,19 @@ impl MediaLibrary {
                 custom = Some(record);
                 tracks
             }
-            LibraryGroupKey::Album { artist, title } => index
-                .query(Group::Album, &selection.filter)
-                .selection([&GroupKey::Album(AlbumKey { artist, title })]),
+            LibraryGroupKey::Album { artist, title } => {
+                let key = GroupKey::Album(AlbumKey { artist, title });
+                let full = index.query(Group::Album, "").selection([&key]);
+                if !selection.filter.trim().is_empty() {
+                    let filtered = index
+                        .query(Group::Album, &selection.filter)
+                        .selection([&key]);
+                    if !filtered.is_empty() && filtered.len() < full.len() {
+                        focus_key = Some(filtered[0].key.clone());
+                    }
+                }
+                full
+            }
             LibraryGroupKey::Folder { root, path } => {
                 self.check_unscoped_stock(LibraryViewPreset::Folders)?;
                 self.select_folder(&index, &root, &path, &selection.filter)?
@@ -387,7 +398,9 @@ impl MediaLibrary {
                 self.with_custom_record(&record, || self.publish_selection(player, tracks, play))
             });
         }
-        self.with_current_index(&index, || self.publish_selection(player, tracks, play))
+        self.with_current_index(&index, || {
+            self.publish_selection_focus(player, tracks, focus_key, play)
+        })
     }
 
     fn select_folder(
@@ -416,6 +429,16 @@ impl MediaLibrary {
         tracks: Vec<Arc<ddb_plugin_api::Track>>,
         play: bool,
     ) -> io::Result<()> {
+        self.publish_selection_focus(player, tracks, None, play)
+    }
+
+    fn publish_selection_focus(
+        &self,
+        player: &Player,
+        tracks: Vec<Arc<ddb_plugin_api::Track>>,
+        focus_key: Option<ddb_plugin_api::TrackKey>,
+        play: bool,
+    ) -> io::Result<()> {
         if tracks.is_empty() {
             return Err(io::Error::other(
                 "This library selection has no matching tracks.",
@@ -429,8 +452,9 @@ impl MediaLibrary {
             ddb_core::PlaybackStatus::Playing
                 | ddb_core::PlaybackStatus::Buffering
                 | ddb_core::PlaybackStatus::Paused
-        ) && state.playing.as_ref().is_some_and(|playing| {
-            tracks.iter().any(|track| track.key == playing.key)
+        ) && state.playing.as_ref().is_some_and(|playing| match &focus_key {
+            Some(key) => &playing.key == key,
+            None => tracks.iter().any(|track| track.key == playing.key),
         });
         let tab = match selection.filter(|id| {
             state
@@ -463,19 +487,22 @@ impl MediaLibrary {
         {
             player.apply(Command::Replace { tab, tracks })?;
         }
+        let state = player.snapshot();
+        let tab_view = state.tabs.iter().find(|t| t.id == tab);
+        let focus_entry = focus_key.as_ref().and_then(|key| {
+            tab_view
+                .and_then(|t| t.entries.iter().find(|entry| &entry.track.key == key))
+                .map(|entry| entry.id)
+        });
         player.apply(Command::Select {
             tab,
-            entries: Vec::new(),
+            entries: focus_entry.into_iter().collect(),
         })?;
         if play && !same_playing_selection {
-            let state = player.snapshot();
-            if let Some(first) = state
-                .tabs
-                .iter()
-                .find(|t| t.id == tab)
-                .and_then(|t| t.entries.first())
+            if let Some(target_id) =
+                focus_entry.or_else(|| tab_view.and_then(|t| t.entries.first()).map(|e| e.id))
             {
-                player.apply(Command::PlayEntry(first.id))?;
+                player.apply(Command::PlayEntry(target_id))?;
             }
         }
         Ok(())
