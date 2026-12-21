@@ -192,15 +192,27 @@ fn pill_btn_content(icon: &str, label: &str) -> (gtk::Box, gtk::Image, gtk::Labe
 }
 
 fn view_header(title: &str, subtitle: &str) -> gtk::Box {
-    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    box_.add_css_class("ddb-view-header");
+    view_header_with_end(title, subtitle, None)
+}
+
+fn view_header_with_end(title: &str, subtitle: &str, end: Option<&gtk::Widget>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("ddb-view-header");
+    row.set_valign(gtk::Align::Center);
+    let left = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    left.set_hexpand(true);
     let h = gtk::Label::builder().label(title).xalign(0.0).build();
     h.add_css_class("ddb-title-1");
     let s = gtk::Label::builder().label(subtitle).xalign(0.0).build();
     s.add_css_class("dim-label");
-    box_.append(&h);
-    box_.append(&s);
-    box_
+    left.append(&h);
+    left.append(&s);
+    row.append(&left);
+    if let Some(widget) = end {
+        widget.set_valign(gtk::Align::Center);
+        row.append(widget);
+    }
+    row
 }
 
 fn empty_playlist_page(
@@ -1793,36 +1805,55 @@ fn switch_view_impl(
                 2 => ("Lyrics", "Synchronized and embedded song lyrics"),
                 _ => ("Equalizer", "18-band graphic equalizer and preamp"),
             };
-            nav.slots[idx].append(&view_header(title, sub));
-            let panel: gtk::Widget = match idx {
+            let (header, panel): (gtk::Box, gtk::Widget) = match idx {
                 0 => match (files, state.window.upgrade()) {
-                    (Some(f), Some(w)) => crate::library::panel(&w, f.clone(), true).upcast(),
-                    _ => unavailable_panel(
-                        "Media Library Unavailable",
-                        "Media library service is not active in this session.",
-                    )
-                    .upcast(),
-                },
-                1 => crate::queue_manager::panel(player.clone()).upcast(),
-                2 => match (files, state.window.upgrade()) {
                     (Some(f), Some(w)) => {
-                        crate::lyrics::panel(&w, f.clone(), player.clone()).upcast()
+                        let (panel, scanning_pill) =
+                            crate::library::panel_with_header_status(&w, f.clone(), true);
+                        (
+                            view_header_with_end(title, sub, Some(scanning_pill.upcast_ref())),
+                            panel.upcast(),
+                        )
                     }
-                    _ => unavailable_panel(
-                        "Lyrics Unavailable",
-                        "File service is not active in this session.",
-                    )
-                    .upcast(),
+                    _ => (
+                        view_header(title, sub),
+                        unavailable_panel(
+                            "Media Library Unavailable",
+                            "Media library service is not active in this session.",
+                        )
+                        .upcast(),
+                    ),
                 },
-                _ => match files {
-                    Some(f) => crate::equalizer::panel(player.clone(), f.clone()).upcast(),
-                    None => unavailable_panel(
-                        "Equalizer Unavailable",
-                        "DSP settings service is not active in this session.",
-                    )
-                    .upcast(),
-                },
+                1 => (
+                    view_header(title, sub),
+                    crate::queue_manager::panel(player.clone()).upcast(),
+                ),
+                2 => (
+                    view_header(title, sub),
+                    match (files, state.window.upgrade()) {
+                        (Some(f), Some(w)) => {
+                            crate::lyrics::panel(&w, f.clone(), player.clone()).upcast()
+                        }
+                        _ => unavailable_panel(
+                            "Lyrics Unavailable",
+                            "File service is not active in this session.",
+                        )
+                        .upcast(),
+                    },
+                ),
+                _ => (
+                    view_header(title, sub),
+                    match files {
+                        Some(f) => crate::equalizer::panel(player.clone(), f.clone()).upcast(),
+                        None => unavailable_panel(
+                            "Equalizer Unavailable",
+                            "DSP settings service is not active in this session.",
+                        )
+                        .upcast(),
+                    },
+                ),
             };
+            nav.slots[idx].append(&header);
             nav.slots[idx].append(&panel);
             mounted[idx] = true;
         }

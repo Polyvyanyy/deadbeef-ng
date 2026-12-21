@@ -1229,9 +1229,11 @@ impl PresetTree {
 struct RuntimeControls {
     add: glib::WeakRef<gtk::Button>,
     refresh: glib::WeakRef<gtk::Button>,
+    pager: glib::WeakRef<gtk::Box>,
     previous: glib::WeakRef<gtk::Button>,
     next: glib::WeakRef<gtk::Button>,
-    scanning: glib::WeakRef<gtk::Label>,
+    scanning_box: glib::WeakRef<gtk::Box>,
+    scanning_spinner: glib::WeakRef<gtk::Spinner>,
 }
 
 struct PresetControls {
@@ -1297,20 +1299,29 @@ impl Panel {
             {
                 button.set_sensitive(can_scan);
             }
+            let has_prev = self.offset.get() > 0;
+            let has_next = self.has_more.get();
             if let Some(previous) = controls.previous.upgrade() {
-                previous.set_sensitive(browse && self.offset.get() > 0);
+                previous.set_sensitive(browse && has_prev);
             }
             if let Some(next) = controls.next.upgrade() {
-                next.set_sensitive(browse && self.has_more.get());
+                next.set_sensitive(browse && has_next);
             }
-            if let Some(label) = controls.scanning.upgrade() {
-                label.set_visible(
-                    browse
-                        && self
-                            .runtime
-                            .current()
-                            .is_some_and(|status| status.mode == LibraryRuntimeMode::Scanning),
-                );
+            if let Some(pager) = controls.pager.upgrade() {
+                if self.albums {
+                    pager.set_visible(browse && (has_prev || has_next));
+                }
+            }
+            let is_scanning = browse
+                && self
+                    .runtime
+                    .current()
+                    .is_some_and(|status| status.mode == LibraryRuntimeMode::Scanning);
+            if let Some(pill) = controls.scanning_box.upgrade() {
+                pill.set_visible(is_scanning);
+            }
+            if let Some(spinner) = controls.scanning_spinner.upgrade() {
+                spinner.set_spinning(is_scanning);
             }
         }
         if let Some(controls) = &self.preset_controls {
@@ -1429,6 +1440,7 @@ impl Panel {
 
     fn notice(&self, message: &str) {
         if let Some(label) = self.notice.upgrade() {
+            label.set_visible(!message.is_empty());
             label.set_label(message);
         }
     }
@@ -2078,15 +2090,43 @@ pub fn panel(
     service: Arc<dyn FileControl>,
     albums: bool,
 ) -> gtk::Box {
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    build_panel(window, service, albums, false).0
+}
+
+pub(crate) fn panel_with_header_status(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    albums: bool,
+) -> (gtk::Box, gtk::Box) {
+    build_panel(window, service, albums, true)
+}
+
+fn build_panel(
+    window: &gtk::ApplicationWindow,
+    service: Arc<dyn FileControl>,
+    albums: bool,
+    detach_scanning: bool,
+) -> (gtk::Box, gtk::Box) {
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, if albums { 10 } else { 6 });
     panel.set_vexpand(true);
-    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let tools = gtk::Box::new(gtk::Orientation::Horizontal, if albums { 8 } else { 6 });
     tools.set_valign(gtk::Align::Center);
+    if albums {
+        tools.add_css_class("ddb-library-toolbar");
+    }
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search library"));
-    search.set_width_chars(12);
-    search.set_hexpand(true);
-    panel.append(&search);
+    search.set_valign(gtk::Align::Center);
+    if albums {
+        search.set_width_chars(22);
+        search.set_width_request(240);
+        search.set_hexpand(false);
+        tools.append(&search);
+    } else {
+        search.set_width_chars(12);
+        search.set_hexpand(true);
+        panel.append(&search);
+    }
     let picker = (!albums).then(|| {
         let picker = gtk::DropDown::from_strings(&PRESETS.map(|(name, _)| name));
         picker.update_property(&[gtk::accessible::Property::Label("Media library tree view")]);
@@ -2098,6 +2138,7 @@ pub fn panel(
     add.add_css_class("ddb-pill-btn");
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.add_css_class("ddb-pill-btn");
+    refresh.add_css_class("ddb-icon-pill-btn");
     refresh.set_tooltip_text(Some("Refresh"));
     refresh.update_property(&[gtk::accessible::Property::Label("Refresh")]);
     let prev = gtk::Button::from_icon_name("go-previous-symbolic");
@@ -2113,7 +2154,11 @@ pub fn panel(
     tools.append(&refresh);
     let pager = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     pager.add_css_class("linked");
+    pager.add_css_class("ddb-library-pager");
     pager.set_valign(gtk::Align::Center);
+    if albums {
+        pager.set_visible(false);
+    }
     pager.append(&prev);
     pager.append(&next);
     tools.append(&pager);
@@ -2128,14 +2173,27 @@ pub fn panel(
         edit
     });
     panel.append(&tools);
+    let scanning_pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    scanning_pill.add_css_class("ddb-status-pill");
+    scanning_pill.set_valign(gtk::Align::Center);
+    scanning_pill.set_halign(gtk::Align::Start);
+    scanning_pill.set_visible(false);
+    let scanning_spinner = gtk::Spinner::new();
+    scanning_spinner.set_size_request(14, 14);
     let scanning = gtk::Label::builder()
         .label("Refreshing Media Library…")
         .xalign(0.0)
+        .build();
+    scanning_pill.append(&scanning_spinner);
+    scanning_pill.append(&scanning);
+    if !detach_scanning {
+        panel.append(&scanning_pill);
+    }
+    let notice = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
         .visible(false)
         .build();
-    scanning.add_css_class("dim-label");
-    panel.append(&scanning);
-    let notice = gtk::Label::builder().xalign(0.0).wrap(true).build();
     panel.append(&notice);
     let preset_notice = gtk::Label::builder()
         .xalign(0.0)
@@ -2181,9 +2239,11 @@ pub fn panel(
         runtime_controls: Some(RuntimeControls {
             add: add.downgrade(),
             refresh: refresh.downgrade(),
+            pager: pager.downgrade(),
             previous: prev.downgrade(),
             next: next.downgrade(),
-            scanning: scanning.downgrade(),
+            scanning_box: scanning_pill.downgrade(),
+            scanning_spinner: scanning_spinner.downgrade(),
         }),
         expansion: RefCell::default(),
         saved_expansion: Rc::default(),
@@ -2389,7 +2449,7 @@ pub fn panel(
             state.finish_folder_action(scope, result, true);
         });
     });
-    panel
+    (panel, scanning_pill)
 }
 
 #[cfg(test)]

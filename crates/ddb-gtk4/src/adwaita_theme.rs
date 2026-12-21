@@ -1052,9 +1052,44 @@ treeview header button {
     padding: 3px 8px;
 }
 .ddb-view-header {
-    padding-bottom: 8px;
-    margin-bottom: 8px;
+    padding-bottom: 10px;
+    margin-bottom: 10px;
     border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.ddb-status-pill {
+    border-radius: 9999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.ddb-library-toolbar {
+    min-height: 34px;
+}
+.ddb-library-toolbar searchentry {
+    min-height: 32px;
+    border-radius: 9999px;
+    padding-left: 10px;
+    padding-right: 10px;
+}
+.ddb-library-toolbar button.ddb-pill-btn {
+    min-height: 32px;
+    padding: 0 14px;
+}
+.ddb-library-toolbar button.ddb-icon-pill-btn {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+}
+.ddb-library-pager > button {
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 10px;
+}
+.ddb-library-pager > button:first-child {
+    border-radius: 9999px 0 0 9999px;
+}
+.ddb-library-pager > button:last-child {
+    border-radius: 0 9999px 9999px 0;
 }
 .ddb-cover {
     border-radius: 10px;
@@ -1567,6 +1602,11 @@ gridview > child:selected {
     box-shadow: inset 0 0 0 1.5px rgba(98, 160, 234, 0.72);
     color: #ffffff;
 }
+.ddb-status-pill {
+    background-color: rgba(53, 132, 228, 0.18);
+    border: 1px solid rgba(98, 160, 234, 0.34);
+    color: #99c1f1;
+}
 list > row label,
 listview > row label {
     color: #f2f2f4;
@@ -1919,6 +1959,11 @@ list > row:selected {
 gridview > child:selected {
     background-color: rgba(53, 132, 228, 0.20);
     box-shadow: inset 0 0 0 1.5px rgba(53, 132, 228, 0.65);
+    color: #1c71d8;
+}
+.ddb-status-pill {
+    background-color: rgba(53, 132, 228, 0.12);
+    border: 1px solid rgba(53, 132, 228, 0.28);
     color: #1c71d8;
 }
 list > row label,
