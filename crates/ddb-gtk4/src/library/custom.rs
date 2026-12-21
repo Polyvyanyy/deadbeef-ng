@@ -1370,6 +1370,8 @@ mod tests {
             runtime: Default::default(),
             runtime_controls: None,
             stopping_scan: Cell::new(false),
+            playing_album: RefCell::default(),
+            playing_cards: RefCell::default(),
             expansion: RefCell::default(),
             saved_expansion: Rc::default(),
             restoring_branches: Cell::new(false),

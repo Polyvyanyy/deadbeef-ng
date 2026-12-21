@@ -1137,6 +1137,14 @@ treeview header button {
     background-color: alpha(currentColor, 0.055);
     border: 1px solid alpha(currentColor, 0.08);
 }
+.ddb-cover-playing-badge {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 9999px;
+    background-color: #3584e4;
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
 scrolledwindow.ddb-library-frame {
     border-radius: 12px;
 }
@@ -1644,6 +1652,14 @@ gridview > child:selected {
     box-shadow: inset 0 0 0 1.5px rgba(98, 160, 234, 0.72);
     color: #ffffff;
 }
+.ddb-cover.playing {
+    background-color: rgba(53, 132, 228, 0.16);
+    box-shadow: inset 0 0 0 1.5px rgba(98, 160, 234, 0.62);
+}
+.ddb-cover.playing label {
+    color: #99c1f1;
+    font-weight: 600;
+}
 .ddb-status-pill {
     background-color: rgba(53, 132, 228, 0.18);
     border: 1px solid rgba(98, 160, 234, 0.34);
@@ -2002,6 +2018,14 @@ gridview > child:selected {
     background-color: rgba(53, 132, 228, 0.20);
     box-shadow: inset 0 0 0 1.5px rgba(53, 132, 228, 0.65);
     color: #1c71d8;
+}
+.ddb-cover.playing {
+    background-color: rgba(53, 132, 228, 0.12);
+    box-shadow: inset 0 0 0 1.5px rgba(53, 132, 228, 0.52);
+}
+.ddb-cover.playing label {
+    color: #1c71d8;
+    font-weight: 600;
 }
 .ddb-status-pill {
     background-color: rgba(53, 132, 228, 0.12);

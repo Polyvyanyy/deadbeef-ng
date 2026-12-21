@@ -600,6 +600,101 @@ impl CoverScope {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PlayingAlbum {
+    artist: Option<String>,
+    title: Option<String>,
+    paused: bool,
+}
+
+impl PlayingAlbum {
+    fn from_snapshot(state: &ddb_core::Snapshot) -> Option<Self> {
+        let paused = match state.playhead.status {
+            ddb_core::PlaybackStatus::Playing | ddb_core::PlaybackStatus::Buffering => false,
+            ddb_core::PlaybackStatus::Paused => true,
+            ddb_core::PlaybackStatus::Stopped => return None,
+        };
+        let track = state.playing.as_ref()?;
+        let first = |names: &[&str]| {
+            names
+                .iter()
+                .filter_map(|name| track.tags.get(*name))
+                .flatten()
+                .find_map(|value| {
+                    let value = value.trim();
+                    (!value.is_empty()).then(|| value.to_owned())
+                })
+        };
+        Some(Self {
+            artist: first(&[
+                "album artist",
+                "albumartist",
+                "band",
+                "artist",
+                "composer",
+                "performer",
+            ]),
+            title: first(&["album", "venue"]),
+            paused,
+        })
+    }
+
+    fn matches(&self, key: &LibraryGroupKey) -> bool {
+        matches!(
+            key,
+            LibraryGroupKey::Album { artist, title }
+                if artist == &self.artist && title == &self.title
+        )
+    }
+}
+
+struct PlayingCard {
+    row: glib::WeakRef<gtk::ListItem>,
+    item: glib::WeakRef<glib::BoxedAnyObject>,
+    panel: glib::WeakRef<gtk::Box>,
+    badge: glib::WeakRef<gtk::Box>,
+    icon: glib::WeakRef<gtk::Image>,
+}
+
+impl PlayingCard {
+    fn sync(&self, playing: Option<&PlayingAlbum>) -> bool {
+        let (Some(row), Some(item), Some(panel), Some(badge), Some(icon)) = (
+            self.row.upgrade(),
+            self.item.upgrade(),
+            self.panel.upgrade(),
+            self.badge.upgrade(),
+            self.icon.upgrade(),
+        ) else {
+            return false;
+        };
+        if row.item().as_ref() != Some(item.upcast_ref()) {
+            return false;
+        }
+        let group = item.borrow::<LibraryGroup>();
+        let matched = playing.filter(|p| p.matches(&group.key));
+        let active = matched.is_some();
+        if panel.has_css_class("playing") != active {
+            if active {
+                panel.add_css_class("playing");
+            } else {
+                panel.remove_css_class("playing");
+            }
+        }
+        badge.set_visible(active);
+        if let Some(p) = matched {
+            let name = if p.paused {
+                "media-playback-pause-symbolic"
+            } else {
+                "audio-volume-high-symbolic"
+            };
+            if icon.icon_name().as_deref() != Some(name) {
+                icon.set_icon_name(Some(name));
+            }
+        }
+        true
+    }
+}
+
 fn cover_grid(
     groups: Vec<LibraryGroup>,
     selection: &gtk::SingleSelection,
@@ -654,6 +749,29 @@ fn cover_grid(
             art.add_named(&placeholder, Some("placeholder"));
             art.add_named(&picture, Some("art"));
             art.set_visible_child_name("placeholder");
+            let overlay = gtk::Overlay::builder()
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Start)
+                .hexpand(false)
+                .vexpand(false)
+                .child(&art)
+                .build();
+            overlay.set_size_request(size, size);
+            let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            badge.add_css_class("ddb-cover-playing-badge");
+            badge.set_halign(gtk::Align::End);
+            badge.set_valign(gtk::Align::End);
+            badge.set_margin_end(6);
+            badge.set_margin_bottom(6);
+            badge.set_visible(false);
+            let badge_icon = gtk::Image::from_icon_name("audio-volume-high-symbolic");
+            badge_icon.set_pixel_size(13);
+            badge_icon.set_halign(gtk::Align::Center);
+            badge_icon.set_valign(gtk::Align::Center);
+            badge_icon.set_hexpand(true);
+            badge_icon.set_vexpand(true);
+            badge.append(&badge_icon);
+            overlay.add_overlay(&badge);
             let label = gtk::Label::builder()
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -666,7 +784,7 @@ fn cover_grid(
                 .valign(gtk::Align::Start)
                 .build();
             label.set_size_request(size, -1);
-            panel.append(&art);
+            panel.append(&overlay);
             panel.append(&label);
             row.set_child(Some(&panel));
         }
@@ -687,12 +805,36 @@ fn cover_grid(
             label.set_label(&text);
             label.set_tooltip_text(Some(&text));
         }
-        let Some(art) = panel.first_child().and_downcast::<gtk::Stack>() else {
+        drop(group);
+        let Some(overlay) = panel.first_child().and_downcast::<gtk::Overlay>() else {
+            return;
+        };
+        let Some(art) = overlay.child().and_downcast::<gtk::Stack>() else {
             return;
         };
         let Some(picture) = art.child_by_name("art").and_downcast::<gtk::Picture>() else {
             return;
         };
+        if let Some(owner) = scope.panel.upgrade() {
+            if let Some(badge) = overlay.last_child().and_downcast::<gtk::Box>() {
+                if let Some(icon) = badge.first_child().and_downcast::<gtk::Image>() {
+                    let card = PlayingCard {
+                        row: row.downgrade(),
+                        item: item.downgrade(),
+                        panel: panel.downgrade(),
+                        badge: badge.downgrade(),
+                        icon: icon.downgrade(),
+                    };
+                    let playing = owner.playing_album.borrow();
+                    if card.sync(playing.as_ref()) {
+                        let mut cards = owner.playing_cards.borrow_mut();
+                        cards.retain(|c| c.row.upgrade().is_some_and(|r| &r != row));
+                        cards.push(card);
+                    }
+                }
+            }
+        }
+        let group = item.borrow::<LibraryGroup>();
         picture.set_paintable(None::<&gtk::gdk::Paintable>);
         art.set_visible_child_name("placeholder");
         let path = group.artwork.clone();
@@ -1313,6 +1455,8 @@ struct Panel {
     runtime: runtime::Runtime,
     runtime_controls: Option<RuntimeControls>,
     stopping_scan: Cell<bool>,
+    playing_album: RefCell<Option<PlayingAlbum>>,
+    playing_cards: RefCell<Vec<PlayingCard>>,
     expansion: RefCell<expansion::Session>,
     saved_expansion: Rc<expansion::Durable>,
     restoring_branches: Cell<bool>,
@@ -2184,7 +2328,7 @@ pub(crate) fn panel_with_header_status(
     window: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,
     albums: bool,
-) -> (gtk::Box, gtk::Box) {
+) -> (gtk::Box, gtk::Box, Rc<dyn Fn(&ddb_core::Snapshot)>) {
     build_panel(window, service, albums, true)
 }
 
@@ -2193,7 +2337,7 @@ fn build_panel(
     service: Arc<dyn FileControl>,
     albums: bool,
     detach_scanning: bool,
-) -> (gtk::Box, gtk::Box) {
+) -> (gtk::Box, gtk::Box, Rc<dyn Fn(&ddb_core::Snapshot)>) {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, if albums { 10 } else { 6 });
     panel.set_vexpand(true);
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, if albums { 8 } else { 6 });
@@ -2350,6 +2494,8 @@ fn build_panel(
             scanning_stop: scanning_stop.downgrade(),
         }),
         stopping_scan: Cell::new(false),
+        playing_album: RefCell::default(),
+        playing_cards: RefCell::default(),
         expansion: RefCell::default(),
         saved_expansion: Rc::default(),
         restoring_branches: Cell::new(false),
@@ -2602,6 +2748,7 @@ fn build_panel(
         update.refresh();
     });
     let window = window.downgrade();
+    let playing_weak = Rc::downgrade(&state);
     add.connect_clicked(move |_| {
         let Some(window) = window.upgrade() else {
             return;
@@ -2636,7 +2783,22 @@ fn build_panel(
             state.finish_folder_action(scope, result, true);
         });
     });
-    (panel, scanning_pill)
+    let update_playing: Rc<dyn Fn(&ddb_core::Snapshot)> = Rc::new(move |snapshot| {
+        let Some(panel) = playing_weak.upgrade() else {
+            return;
+        };
+        let next = PlayingAlbum::from_snapshot(snapshot);
+        if *panel.playing_album.borrow() == next {
+            return;
+        }
+        *panel.playing_album.borrow_mut() = next;
+        let playing = panel.playing_album.borrow();
+        panel
+            .playing_cards
+            .borrow_mut()
+            .retain(|card| card.sync(playing.as_ref()));
+    });
+    (panel, scanning_pill, update_playing)
 }
 
 #[cfg(test)]

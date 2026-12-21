@@ -83,6 +83,7 @@ struct ShellState {
     theme_btn: gtk::Button,
     main_stack: gtk::Stack,
     files: Option<Arc<dyn FileControl>>,
+    library_playing: RefCell<Option<Rc<dyn Fn(&Snapshot)>>>,
 }
 
 pub(crate) struct ModernShell {
@@ -1019,6 +1020,7 @@ impl ModernShell {
             theme_btn: theme_btn.clone(),
             main_stack: main_stack.clone(),
             files: files.clone(),
+            library_playing: RefCell::default(),
         });
         state.player_bar_revealer.connect_child_revealed_notify(|rev| {
             if !rev.reveals_child() && !rev.is_child_revealed() {
@@ -1576,6 +1578,9 @@ impl ModernShell {
 
         self.refresh_inspector(state);
         self.refresh_playlists(state, tab_context, player);
+        if let Some(update) = self.state.library_playing.borrow().as_ref() {
+            update(state);
+        }
     }
 
     fn refresh_inspector(&self, state: &Snapshot) {
@@ -1808,8 +1813,10 @@ fn switch_view_impl(
             let (header, panel): (gtk::Box, gtk::Widget) = match idx {
                 0 => match (files, state.window.upgrade()) {
                     (Some(f), Some(w)) => {
-                        let (panel, scanning_pill) =
+                        let (panel, scanning_pill, update_playing) =
                             crate::library::panel_with_header_status(&w, f.clone(), true);
+                        update_playing(&player.snapshot());
+                        *state.library_playing.borrow_mut() = Some(update_playing);
                         (
                             view_header_with_end(title, sub, Some(scanning_pill.upcast_ref())),
                             panel.upcast(),
