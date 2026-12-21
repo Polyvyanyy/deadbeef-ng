@@ -2311,61 +2311,108 @@ fn build_panel(
         search: search.downgrade(),
     });
     if albums {
+        const COVER_SIZES: [i32; 7] = [64, 96, 128, 160, 192, 224, 256];
+        const DEFAULT_COVER_INDEX: usize = 2; // 128 px
+
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         tools.append(&spacer);
 
-        let cover_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let cover_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         cover_box.set_valign(gtk::Align::Center);
         let cover_icon = gtk::Image::from_icon_name("image-x-generic-symbolic");
         cover_icon.add_css_class("dim-label");
         cover_icon.set_valign(gtk::Align::Center);
-        let cover_lbl = gtk::Label::builder()
-            .label("Cover size")
-            .valign(gtk::Align::Center)
-            .build();
-        cover_lbl.add_css_class("dim-label");
-        let size = gtk::Scale::with_range(gtk::Orientation::Horizontal, 64.0, 256.0, 8.0);
-        size.set_value(128.0);
-        size.set_width_request(118);
-        size.set_valign(gtk::Align::Center);
-        size.set_tooltip_text(Some("Album cover thumbnail size (64–256 px)"));
-        size.update_property(&[gtk::accessible::Property::Label("Cover size")]);
-        let size_readout = gtk::Label::builder()
-            .label("128 px")
-            .width_chars(6)
-            .xalign(0.0)
-            .valign(gtk::Align::Center)
-            .build();
-        size_readout.add_css_class("dim-label");
-        size_readout.add_css_class("numeric");
+        cover_icon.set_tooltip_text(Some("Cover size"));
+
+        let stepper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        stepper.add_css_class("linked");
+        stepper.add_css_class("ddb-library-pager");
+        stepper.add_css_class("ddb-cover-stepper");
+        stepper.set_valign(gtk::Align::Center);
+        stepper.set_tooltip_text(Some("Cover size (64–256 px, step 32 px)"));
+
+        let zoom_out = gtk::Button::from_icon_name("zoom-out-symbolic");
+        zoom_out.set_tooltip_text(Some("Smaller covers"));
+        zoom_out.update_property(&[gtk::accessible::Property::Label("Smaller covers")]);
+
+        let reset_btn = gtk::Button::with_label("128 px");
+        reset_btn.add_css_class("numeric");
+        reset_btn.add_css_class("ddb-cover-readout");
+        reset_btn.set_tooltip_text(Some("Reset cover size to 128 px"));
+        reset_btn.update_property(&[gtk::accessible::Property::Label("Reset cover size to 128 px")]);
+
+        let zoom_in = gtk::Button::from_icon_name("zoom-in-symbolic");
+        zoom_in.set_tooltip_text(Some("Larger covers"));
+        zoom_in.update_property(&[gtk::accessible::Property::Label("Larger covers")]);
+
+        stepper.append(&zoom_out);
+        stepper.append(&reset_btn);
+        stepper.append(&zoom_in);
         cover_box.append(&cover_icon);
-        cover_box.append(&cover_lbl);
-        cover_box.append(&size);
-        cover_box.append(&size_readout);
+        cover_box.append(&stepper);
         tools.append(&cover_box);
 
-        let state = Rc::downgrade(&state);
+        let index = Rc::new(Cell::new(DEFAULT_COVER_INDEX));
         let resize = Rc::new(Cell::new(0u64));
-        let readout = size_readout.downgrade();
-        size.connect_value_changed(move |size| {
-            let px = size.value() as i32;
-            if let Some(lbl) = readout.upgrade() {
-                lbl.set_label(&format!("{px} px"));
-            }
-            let Some(panel) = state.upgrade() else { return };
-            panel.cover_size.set(px);
-            let stamp = resize.get().wrapping_add(1);
-            resize.set(stamp);
-            let (state, resize) = (state.clone(), resize.clone());
-            glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
-                if resize.get() == stamp {
-                    if let Some(state) = state.upgrade() {
-                        state.refresh();
-                    }
+        let state = Rc::downgrade(&state);
+        let apply_cover_size: Rc<dyn Fn(usize)> = {
+            let index = index.clone();
+            let resize = resize.clone();
+            let state = state.clone();
+            let zoom_out = zoom_out.downgrade();
+            let zoom_in = zoom_in.downgrade();
+            let reset_btn = reset_btn.downgrade();
+            Rc::new(move |next_idx: usize| {
+                let idx = next_idx.min(COVER_SIZES.len() - 1);
+                let px = COVER_SIZES[idx];
+                index.set(idx);
+                if let Some(btn) = reset_btn.upgrade() {
+                    btn.set_label(&format!("{px} px"));
                 }
+                if let Some(btn) = zoom_out.upgrade() {
+                    btn.set_sensitive(idx > 0);
+                }
+                if let Some(btn) = zoom_in.upgrade() {
+                    btn.set_sensitive(idx + 1 < COVER_SIZES.len());
+                }
+                let Some(panel) = state.upgrade() else { return };
+                if panel.cover_size.get() == px {
+                    return;
+                }
+                panel.cover_size.set(px);
+                let stamp = resize.get().wrapping_add(1);
+                resize.set(stamp);
+                let (state, resize) = (state.clone(), resize.clone());
+                glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                    if resize.get() == stamp {
+                        if let Some(state) = state.upgrade() {
+                            state.refresh();
+                        }
+                    }
+                });
+            })
+        };
+        {
+            let index = index.clone();
+            let apply = apply_cover_size.clone();
+            zoom_out.connect_clicked(move |_| {
+                apply(index.get().saturating_sub(1));
             });
-        });
+        }
+        {
+            let index = index.clone();
+            let apply = apply_cover_size.clone();
+            zoom_in.connect_clicked(move |_| {
+                apply((index.get() + 1).min(COVER_SIZES.len() - 1));
+            });
+        }
+        {
+            let apply = apply_cover_size.clone();
+            reset_btn.connect_clicked(move |_| {
+                apply(DEFAULT_COVER_INDEX);
+            });
+        }
     }
     state.status_placeholder();
     state.sync_runtime_controls();

@@ -1119,6 +1119,12 @@ treeview header button {
 .ddb-library-pager > button:last-child {
     border-radius: 0 9999px 9999px 0;
 }
+.ddb-cover-stepper > button.ddb-cover-readout {
+    min-width: 64px;
+    padding: 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+}
 .ddb-cover {
     border-radius: 10px;
     padding: 6px;
