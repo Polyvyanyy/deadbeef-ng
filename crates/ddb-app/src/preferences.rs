@@ -329,7 +329,7 @@ pub fn resume_requested(prefs: &Preferences) -> Option<bool> {
         .core
         .get("resume_paused")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(true);
     let resume = prefs
         .core
         .get("resume_previous_session")
@@ -2206,7 +2206,7 @@ mod gtk_settings {
                         .core
                         .get("resume_paused")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                        .unwrap_or(true),
                     stop_after_policy: stop_after_policy(prefs),
                     bookmark_autosave,
                     bookmark_min_duration_seconds,
