@@ -414,6 +414,12 @@ impl MediaLibrary {
             self.scan_done.store(p.done, Ordering::Relaxed);
             self.scan_total.store(p.total, Ordering::Relaxed);
         })?;
+        if let Some(thumb_dir) = self.thumb_dir.as_deref() {
+            super::warm_preview_thumbnails(&index, &work.scope, thumb_dir, &cancelled);
+            if cancelled() {
+                return Err(superseded());
+            }
+        }
         let changed = &index != work.previous.as_ref();
         if !work.pending && !changed {
             let mut publication = lock(&self.index);
@@ -619,6 +625,7 @@ mod tests {
                 preferences: scratch.path().join("preferences.json"),
                 session: scratch.path().join("session.json"),
             },
+            None,
             Scope::new([root.clone()], false),
             None,
             None,

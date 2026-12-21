@@ -577,6 +577,7 @@ fn run(
             let front = if let Some(paths) = paths {
                 front.with_library(library::MediaLibrary::start(
                     paths,
+                    library_thumb_cache_directory(portable_root.as_deref()),
                     &prefs,
                     stop.clone(),
                     player.clone(),
@@ -1182,6 +1183,23 @@ fn artwork_cache_directory(portable: Option<&Path>) -> Option<PathBuf> {
                 .map(|path| path.join(".cache"))
         })
         .map(|root| root.join("deadbeef-ng").join("album-artwork"))
+}
+
+#[cfg(feature = "medialib")]
+fn library_thumb_cache_directory(portable: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = portable {
+        return Some(root.join("cache").join("library-thumbs"));
+    }
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".cache"))
+        })
+        .map(|root| root.join("deadbeef-ng").join("library-thumbs"))
 }
 
 #[cfg(feature = "tray")]

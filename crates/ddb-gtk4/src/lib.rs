@@ -31,6 +31,7 @@ mod incoming_files_preferences;
 mod keyboard_nav;
 pub mod layout;
 mod library;
+pub use library::write_preview_thumbnail;
 mod live_visual;
 mod lyrics;
 mod migration;

@@ -2459,6 +2459,55 @@ impl Panel {
     }
 }
 
+/// Decode a local cover image (without needing a GTK display) and atomically
+/// save a downscaled JPEG thumbnail capped at `max_edge` pixels per side.
+pub fn write_preview_thumbnail(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+    max_edge: i32,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(source, max_edge, max_edge, true)
+        .map_err(|err| std::io::Error::other(format!("thumbnail decode failed: {err}")))?;
+    let flattened = if pixbuf.has_alpha() {
+        pixbuf.composite_color_simple(
+            pixbuf.width(),
+            pixbuf.height(),
+            gtk::gdk_pixbuf::InterpType::Nearest,
+            255,
+            16,
+            0x242429,
+            0x242429,
+        )
+    } else {
+        None
+    };
+    let out = flattened.as_ref().unwrap_or(&pixbuf);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::other("invalid thumbnail destination path"))?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let saved = out
+        .savev(&tmp, "jpeg", &[("quality", "88")])
+        .map_err(|err| std::io::Error::other(format!("thumbnail encode failed: {err}")));
+    if let Err(err) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn panel(
     window: &gtk::ApplicationWindow,
     service: Arc<dyn FileControl>,

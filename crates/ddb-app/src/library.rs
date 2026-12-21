@@ -31,9 +31,14 @@ use std::{
 
 const SELECTION: &str = "Media Library Selection";
 const PAGE: usize = 512;
+const MAX_PREVIEW_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RAW_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+const THUMB_THRESHOLD_BYTES: u64 = 1024 * 1024;
+const THUMB_MAX_EDGE: i32 = 512;
 
 pub struct MediaLibrary {
     paths: Paths,
+    thumb_dir: Option<PathBuf>,
     roots: Mutex<Scope>,
     index: Mutex<Publication>,
     scanning: AtomicBool,
@@ -58,6 +63,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl MediaLibrary {
     pub fn start(
         paths: Paths,
+        thumb_dir: Option<PathBuf>,
         prefs: &Preferences,
         stop: Arc<AtomicBool>,
         player: Arc<Player>,
@@ -100,6 +106,7 @@ impl MediaLibrary {
         let scan_on_launch = enabled && startup && !roots.is_empty();
         let library = Arc::new(Self::with_lifecycle(
             paths,
+            thumb_dir,
             roots,
             cached_index,
             selection,
@@ -124,11 +131,12 @@ impl MediaLibrary {
         index: Library,
         selection: Option<PlaylistId>,
     ) -> Self {
-        Self::with_lifecycle(paths, roots, Some(index), selection, true, false)
+        Self::with_lifecycle(paths, None, roots, Some(index), selection, true, false)
     }
 
     fn with_lifecycle(
         paths: Paths,
+        thumb_dir: Option<PathBuf>,
         roots: Scope,
         index: Option<Library>,
         selection: Option<PlaylistId>,
@@ -137,6 +145,7 @@ impl MediaLibrary {
     ) -> Self {
         Self {
             paths,
+            thumb_dir,
             roots: Mutex::new(roots),
             index: Mutex::new(Publication::new(index, enabled, scan_on_launch)),
             scanning: AtomicBool::new(false),
@@ -323,7 +332,7 @@ impl MediaLibrary {
         else {
             return Ok(None);
         };
-        let artwork = album_artwork(&file, &root.path);
+        let artwork = album_artwork_with_thumbs(&file, &root.path, self.thumb_dir.as_deref());
         // A removed root or new revision cannot publish an old thumbnail.
         // The index pointer and its configured root scope are published
         // together; readiness also rejects an in-flight settings change.
@@ -523,44 +532,171 @@ impl MediaLibrary {
 
 /// Import and index the format from the same native decoder open. Each
 /// imported image is probed once even when it yields several CUE ranges.
-fn album_artwork(file: &Path, root: &Path) -> Option<LibraryArtwork> {
-    use ddb_desktop::artwork::{self, Artwork};
+fn read_embedded_artwork(canonical: &Path) -> io::Result<Option<Vec<u8>>> {
     const MAX_EMBEDDED: usize = 4 * 1024 * 1024;
+    let uri = canonical
+        .to_str()
+        .ok_or_else(|| io::Error::other("Non-UTF-8 artwork path"))?;
+    let (source, _) = ddb_vfs::open_local_with_metadata(uri)?;
+    let tags = ddb_tags::read(
+        source,
+        &ddb_tags::Options {
+            include_artwork: true,
+            ..Default::default()
+        },
+    )?;
+    let raster = |pic: &ddb_tags::Artwork| {
+        let bytes = &pic.bytes;
+        bytes.len() <= MAX_EMBEDDED
+            && (bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                || bytes.starts_with(b"\xff\xd8\xff")
+                || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice())))
+    };
+    Ok(tags
+        .artwork
+        .into_iter()
+        .filter(raster)
+        .min_by_key(|pic| u8::from(pic.picture_type != 3))
+        .map(|pic| pic.bytes))
+}
+
+fn thumb_cache_path(thumb_dir: &Path, source: &Path, meta: &std::fs::Metadata) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let fnv = |seed: u64, bytes: &[u8]| -> u64 {
+        let mut h = seed;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    let mut key = Vec::new();
+    key.extend_from_slice(source.as_os_str().as_bytes());
+    key.extend_from_slice(&meta.len().to_le_bytes());
+    key.extend_from_slice(&meta.mtime().to_le_bytes());
+    key.extend_from_slice(&meta.mtime_nsec().to_le_bytes());
+    let h1 = fnv(0xcbf2_9ce4_8422_2325, &key);
+    let h2 = fnv(0x8422_2325_cbf2_9ce4, &key);
+    thumb_dir.join(format!("{h1:016x}{h2:016x}.jpg"))
+}
+
+fn ensure_preview_thumbnail(source: &Path, thumb_dir: Option<&Path>) -> Option<PathBuf> {
+    let meta = std::fs::metadata(source).ok()?;
+    let len = meta.len();
+    if len <= THUMB_THRESHOLD_BYTES {
+        return Some(source.to_path_buf());
+    }
+    if let Some(dir) = thumb_dir {
+        let dest = thumb_cache_path(dir, source, &meta);
+        if dest.is_file() {
+            return Some(dest);
+        }
+        match ddb_gtk4::write_preview_thumbnail(source, &dest, THUMB_MAX_EDGE) {
+            Ok(()) => return Some(dest),
+            Err(err) => {
+                eprintln!(
+                    "deadbeef-ng: preview thumbnail skipped for {}: {err}",
+                    source.display()
+                );
+            }
+        }
+    }
+    (len <= MAX_RAW_PREVIEW_BYTES).then(|| source.to_path_buf())
+}
+
+fn album_artwork(file: &Path, root: &Path) -> Option<LibraryArtwork> {
+    album_artwork_with_thumbs(file, root, None)
+}
+
+fn album_artwork_with_thumbs(
+    file: &Path,
+    root: &Path,
+    thumb_dir: Option<&Path>,
+) -> Option<LibraryArtwork> {
+    use ddb_desktop::artwork::{self, Artwork};
     let canonical = file.canonicalize().ok()?;
     let root = root.canonicalize().ok()?;
     if !canonical.starts_with(&root) {
         return None;
     }
-    artwork::resolve(&canonical, &root, artwork::DEFAULT_PRIORITY, || {
-        let uri = canonical
-            .to_str()
-            .ok_or_else(|| io::Error::other("Non-UTF-8 artwork path"))?;
-        let (source, _) = ddb_vfs::open_local_with_metadata(uri)?;
-        let tags = ddb_tags::read(
-            source,
-            &ddb_tags::Options {
-                include_artwork: true,
-                ..Default::default()
-            },
-        )?;
-        let raster = |pic: &ddb_tags::Artwork| {
-            let bytes = &pic.bytes;
-            bytes.len() <= MAX_EMBEDDED
-                && (bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-                    || bytes.starts_with(b"\xff\xd8\xff")
-                    || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice())))
+    artwork::resolve_with_limit(
+        &canonical,
+        &root,
+        artwork::DEFAULT_PRIORITY,
+        MAX_PREVIEW_SOURCE_BYTES,
+        || read_embedded_artwork(&canonical),
+    )
+    .and_then(|found| match found {
+        Artwork::LocalFile(path) => {
+            ensure_preview_thumbnail(&path, thumb_dir).map(LibraryArtwork::LocalFile)
+        }
+        Artwork::Embedded(bytes) => Some(LibraryArtwork::Embedded(bytes.into())),
+    })
+}
+
+/// Generate preview thumbnails during indexing, strictly for the single winning
+/// oversized local cover image of each album directory (never side scans like
+/// Back/Gatefold/Insert and never rewriting already-cached thumbnails).
+fn warm_preview_thumbnails(
+    index: &Library,
+    scope: &Scope,
+    thumb_dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+) {
+    use ddb_desktop::artwork::{self, Artwork};
+    use std::collections::HashSet;
+    let query = index.query(Group::Album, "");
+    let mut seen_dirs = HashSet::new();
+    for (group, _) in query.groups(0, usize::MAX) {
+        if cancelled() {
+            return;
+        }
+        let Some(track) = query.group_tracks(group).first() else {
+            continue;
         };
-        Ok(tags
-            .artwork
-            .into_iter()
-            .filter(raster)
-            .min_by_key(|pic| u8::from(pic.picture_type != 3))
-            .map(|pic| pic.bytes))
-    })
-    .map(|found| match found {
-        Artwork::LocalFile(path) => LibraryArtwork::LocalFile(path),
-        Artwork::Embedded(bytes) => LibraryArtwork::Embedded(bytes.into()),
-    })
+        let Ok(raw_path) = ddb_vfs::local_path(&track.key.uri) else {
+            continue;
+        };
+        let Ok(file) = raw_path.canonicalize() else {
+            continue;
+        };
+        let Some(dir) = file.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        if !seen_dirs.insert(dir) {
+            continue;
+        }
+        let Some(root) = scope
+            .iter()
+            .filter(|root| file.starts_with(&root.path))
+            .max_by_key(|root| root.path.components().count())
+        else {
+            continue;
+        };
+        // Fast path: skip directories whose winning local candidate isn't oversized
+        // (or already has a cached thumbnail) without reading any audio tags.
+        let Some(Artwork::LocalFile(candidate)) = artwork::resolve_with_limit(
+            &file,
+            &root.path,
+            artwork::DEFAULT_PRIORITY,
+            MAX_PREVIEW_SOURCE_BYTES,
+            || Ok(None),
+        ) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if meta.len() <= THUMB_THRESHOLD_BYTES {
+            continue;
+        }
+        let dest = thumb_cache_path(thumb_dir, &candidate, &meta);
+        if dest.is_file() {
+            continue;
+        }
+        let _ = album_artwork_with_thumbs(&file, &root.path, Some(thumb_dir));
+    }
 }
 
 fn probe_file(path: &Path, options: &ddb_core::ImportOptions) -> io::Result<Vec<ProbedTrack>> {
@@ -943,6 +1079,51 @@ mod artwork_tests {
         assert!(
             matches!(album_artwork(&media, &root), Some(LibraryArtwork::LocalFile(found)) if found == local)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn vinyl_stem_match_picks_shortest_clean_scan_and_respects_size_caps() -> io::Result<()> {
+        use ddb_desktop::artwork::{self, Artwork};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("music");
+        let album = root
+            .join("Billie Eilish [Vinyl]")
+            .join("When We All Fall Asleep (2019)");
+        fs::create_dir_all(&album)?;
+        let media = album.join("Billie Eilish - When We All Fall Asleep, Where Do We Go.flac");
+        fs::write(&media, b"stub")?;
+        let front =
+            album.join("Billie Eilish - When We All Fall Asleep, Where Do We Go [B0029729-01].png");
+        fs::write(&front, b"stub")?;
+        // Make the winning scan exceed the 16 MiB raw cap without allocating 17 MiB.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&front)?
+            .set_len(MAX_RAW_PREVIEW_BYTES + 1024)?;
+        for noise in [
+            "Billie Eilish - When We All Fall Asleep, Where Do We Go [B0029729-01]-Back.png",
+            "Billie Eilish - When We All Fall Asleep, Where Do We Go [B0029729-01]-Gatefold.png",
+            "Billie Eilish - When We All Fall Asleep, Where Do We Go [B0029729-01]-Insert.png",
+            "Jolly Roger.png",
+        ] {
+            fs::write(album.join(noise), b"noise")?;
+        }
+        // Default `artwork::resolve` keeps its 16 MiB cap so raw callers skip huge scans.
+        assert!(artwork::resolve(&media, &root, artwork::DEFAULT_PRIORITY, || Ok(None)).is_none());
+        // Preview resolver selects only the shortest clean stem match even above 16 MiB.
+        assert!(matches!(
+            artwork::resolve_with_limit(
+                &media,
+                &root,
+                artwork::DEFAULT_PRIORITY,
+                MAX_PREVIEW_SOURCE_BYTES,
+                || Ok(None),
+            ),
+            Some(Artwork::LocalFile(found)) if found == front
+        ));
+        // If thumbnail generation is unavailable, an oversized scan is never returned raw.
+        assert!(ensure_preview_thumbnail(&front, None).is_none());
         Ok(())
     }
 }
