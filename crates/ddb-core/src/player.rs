@@ -597,6 +597,7 @@ struct State {
     next_id: u64,
     request_id: u64,
     version: u64,
+    durable_version: u64,
     view_authority: u64,
     view_active: PlaylistId,
     follow_pending_from: Option<u64>,
@@ -662,6 +663,7 @@ impl State {
             next_id: 2,
             request_id: 0,
             version: 0,
+            durable_version: 0,
             view_authority: 0,
             view_active: PlaylistId(1),
             follow_pending_from: None,
@@ -743,6 +745,14 @@ impl State {
     }
 
     fn changed(&mut self) {
+        self.changed_inner(true);
+    }
+
+    fn changed_transient(&mut self) {
+        self.changed_inner(false);
+    }
+
+    fn changed_inner(&mut self, durable: bool) {
         if self.view_active != self.active {
             if self.playhead.status == PlaybackStatus::Stopped {
                 self.select_playlist_modes(self.active);
@@ -751,6 +761,9 @@ impl State {
             self.note_view_intent();
         }
         self.version = self.version.wrapping_add(1);
+        if durable {
+            self.durable_version = self.durable_version.wrapping_add(1);
+        }
         self.notify(Event::Changed {
             version: self.version,
         });
@@ -4109,6 +4122,12 @@ impl Player {
         state.changed();
     }
 
+    /// Monotonic revision for durable session state. Excludes transient
+    /// playback-position ticks so background recovery does not rewrite disk.
+    pub fn session_version(&self) -> u64 {
+        self.lock().durable_version
+    }
+
     pub fn report_position(&self, epoch: u64, frames: u64) -> bool {
         self.report_position_inner(epoch, frames, true)
     }
@@ -4162,7 +4181,7 @@ impl Player {
             let generation = state.seek_generation();
             state.wrap_repeat_at(epoch, generation, position);
         }
-        state.changed();
+        state.changed_transient();
         true
     }
 

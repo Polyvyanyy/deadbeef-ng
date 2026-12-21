@@ -8,7 +8,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_FILES: usize = 128;
@@ -137,7 +137,8 @@ fn read_cache(
         return Err(invalid());
     }
     let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_ENTRY {
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_ENTRY {
         return Err(invalid());
     }
     let mut reader = BufReader::new(&file).lines();
@@ -164,7 +165,15 @@ fn read_cache(
     if peaks.len() != count {
         return Err(invalid());
     }
-    let _ = file.set_times(FileTimes::new().set_modified(SystemTime::now()));
+    let now = SystemTime::now();
+    let stale = metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_none_or(|age| age >= Duration::from_secs(3600));
+    if stale {
+        let _ = file.set_times(FileTimes::new().set_modified(now));
+    }
     Ok(WaveformOverview::from_verified_cache(
         format,
         start,

@@ -603,11 +603,26 @@ fn cache_album_image(
     let mut hash = DefaultHasher::new();
     image.hash(&mut hash);
     let name = format!("cover-{:016x}-{}.{extension}", hash.finish(), image.len());
+    let path = cache.join(&name);
+    match ddb_vfs::GuardedLocalFile::read(&path, MAX_ALBUM_ART as u64) {
+        Ok(existing) => {
+            if existing.bytes() != image {
+                return Err(io::Error::other(
+                    "The cover cache contains a conflicting image",
+                ));
+            }
+            if !recheck() {
+                return Err(gallery_changed());
+            }
+            return Ok(path);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(cache)?;
-    let path = cache.join(&name);
     match publish_album_image(cache, &name, image, recheck) {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

@@ -51,7 +51,7 @@ impl StatisticsWriter {
             .name("play-statistics".into())
             .spawn(move || loop {
                 let finishing = !matches!(
-                    pending.recv_timeout(Duration::from_secs(30)),
+                    pending.recv_timeout(Duration::from_secs(300)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 );
                 let changed = player.statistics_revision();

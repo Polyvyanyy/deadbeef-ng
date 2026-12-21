@@ -160,18 +160,18 @@ impl SessionAutosave {
     /// Only the profile owner should start this worker. The final guarded
     /// save stays independent, and making a checkpoint never blocks GTK.
     pub(crate) fn start(path: PathBuf, player: std::sync::Arc<Player>) -> io::Result<Self> {
-        use ddb_core::{Control, RecoverySessionBase};
+        use ddb_core::RecoverySessionBase;
         use std::{sync::mpsc, time::Duration};
         let base = RecoverySessionBase::observe(&path)?;
         let (stop, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("session-autosave".into())
             .spawn(move || {
-                let mut saved = player.snapshot().version;
+                let mut saved = player.session_version();
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    receiver.recv_timeout(Duration::from_secs(30))
+                    receiver.recv_timeout(Duration::from_secs(120))
                 {
-                    let version = player.snapshot().version;
+                    let version = player.session_version();
                     if version == saved {
                         continue;
                     }
