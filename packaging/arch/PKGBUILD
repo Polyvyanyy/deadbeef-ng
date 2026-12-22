@@ -1,5 +1,5 @@
 pkgname=deadbeef-ng
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc='Modular audio player for Linux'
 arch=('x86_64')

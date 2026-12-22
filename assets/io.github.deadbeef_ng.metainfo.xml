@@ -44,6 +44,16 @@
     <mediatype>application/x-cue</mediatype>
   </provides>
   <releases>
+    <release version="1.0.1" date="2026-12-22">
+      <description>
+        <ul>
+          <li>Adwaita UX/UI polish across headerbar, sidebar, inspector, menus, equalizer, queue, lyrics, preferences, and dialogs.</li>
+          <li>Allow replaying Last Played tracks across all open playlists and directly from disk into a Last Played playlist.</li>
+          <li>Faster parallel Library scanning with progress/stop controls, 512 px RGB JPEG cover thumbnails, square placeholders, and instant album opening.</li>
+          <li>Improved CUE sheet album handling, DSD sample rate formatting and PipeWire Native DSD settle timing, and reduced idle CPU/disk activity.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-17">
       <description>
         <p>Linux release with native audio output, GTK4 playlist workflows, expanded audio formats, metadata tools, and optional desktop services.</p>

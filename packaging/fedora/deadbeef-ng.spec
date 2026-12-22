@@ -3,7 +3,7 @@
 %bcond_with remote_api
 
 Name:           deadbeef-ng
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Modular audio player for Linux
 
