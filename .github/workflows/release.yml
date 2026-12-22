@@ -212,3 +212,50 @@ jobs:
               --title "DeaDBeeF-ng ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
+
+  publish-copr:
+    name: Submit SRPM to Fedora COPR
+    needs: [build-rpm, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    container:
+      image: registry.fedoraproject.org/fedora:44
+    permissions:
+      contents: read
+
+    steps:
+      - name: Install copr-cli
+        run: dnf install -y --setopt=install_weak_deps=False copr-cli
+
+      - name: Download Fedora 44 SRPM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fedora-44-rpm
+          path: copr-assets
+
+      - name: Submit SRPM to COPR
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+          COPR_PROJECT: polyvyanyy/deadbeef-ng
+        run: |
+          if [[ -z "${COPR_CONFIG}" ]]; then
+            echo "::notice::COPR_CONFIG secret is not configured; skipping COPR submission."
+            exit 0
+          fi
+          mkdir -p "$HOME/.config"
+          umask 077
+          if printf '%s\n' "$COPR_CONFIG" | grep -qx '\[copr-cli\]'; then
+            printf '%s\n' "$COPR_CONFIG" > "$HOME/.config/copr"
+          else
+            {
+              echo "[copr-cli]"
+              printf '%s\n' "$COPR_CONFIG"
+            } > "$HOME/.config/copr"
+          fi
+          srpm="$(find copr-assets -maxdepth 1 -name 'deadbeef-ng-*.src.rpm' | head -n1)"
+          if [[ -z "$srpm" ]]; then
+            echo "::error::No SRPM found in copr-assets/"
+            exit 1
+          fi
+          echo "Submitting ${srpm} to ${COPR_PROJECT}"
+          copr-cli build --nowait "$COPR_PROJECT" "$srpm"
