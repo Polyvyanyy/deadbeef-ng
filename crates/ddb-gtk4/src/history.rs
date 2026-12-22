@@ -4,11 +4,41 @@ use ddb_core::{BusyOrClosed, Command, Control, Event, RecentTrack, RequestId};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     path::Path,
     rc::{Rc, Weak},
     sync::{mpsc::Receiver, Arc},
     time::{Duration, SystemTime},
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Availability {
+    InPlaylist,
+    OnDisk,
+    Stream,
+    MissingFile,
+}
+
+impl Availability {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InPlaylist => "In playlist",
+            Self::OnDisk => "On disk",
+            Self::Stream => "Stream",
+            Self::MissingFile => "File missing",
+        }
+    }
+
+    fn playable(self) -> bool {
+        !matches!(self, Self::MissingFile)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HistoryRow {
+    track: RecentTrack,
+    availability: Availability,
+}
 
 const LIMIT: usize = 1000;
 const REFRESH: Duration = Duration::from_millis(600);
@@ -74,15 +104,11 @@ fn factory() -> gtk::SignalListItemFactory {
         ) else {
             return;
         };
-        let row = values.borrow::<RecentTrack>();
-        let availability = if row.available.is_some() {
-            "In playlist"
-        } else {
-            "Unavailable"
-        };
-        let date = played_at(row.played_at);
+        let row = values.borrow::<HistoryRow>();
+        let availability = row.availability.label();
+        let date = played_at(row.track.played_at);
         let mut child = widget.first_child();
-        for text in [title(&row), &date, availability] {
+        for text in [title(&row.track), &date, availability] {
             let Some(label) = child.take().and_downcast::<gtk::Label>() else {
                 break;
             };
@@ -90,7 +116,7 @@ fn factory() -> gtk::SignalListItemFactory {
             label.set_tooltip_text(Some(text));
             child = label.next_sibling();
         }
-        if row.available.is_some() {
+        if row.availability.playable() {
             widget.remove_css_class("dim-label");
         } else {
             widget.add_css_class("dim-label");
@@ -115,11 +141,11 @@ impl Pane {
         self.stack.is_mapped()
     }
 
-    fn selected(&self) -> Option<RecentTrack> {
+    fn selected(&self) -> Option<HistoryRow> {
         self.selection
             .selected_item()
             .and_downcast::<glib::BoxedAnyObject>()
-            .map(|item| item.borrow::<RecentTrack>().clone())
+            .map(|item| item.borrow::<HistoryRow>().clone())
     }
 
     fn update(&self, loaded: bool) {
@@ -133,14 +159,14 @@ impl Pane {
         });
         self.clear.set_sensitive(count != 0);
         self.play
-            .set_sensitive(self.selected().is_some_and(|row| row.available.is_some()));
+            .set_sensitive(self.selected().is_some_and(|row| row.availability.playable()));
     }
 }
 
 pub(crate) struct History {
     control: Arc<dyn Control>,
     events: Receiver<Event>,
-    rows: RefCell<Arc<[RecentTrack]>>,
+    rows: RefCell<Vec<HistoryRow>>,
     model: gio::ListStore,
     panes: RefCell<Vec<Weak<Pane>>>,
     tick: Cell<Option<glib::SourceId>>,
@@ -157,7 +183,7 @@ impl History {
         Rc::new(Self {
             control,
             events,
-            rows: RefCell::new(Arc::from([])),
+            rows: RefCell::new(Vec::new()),
             model: gio::ListStore::new::<glib::BoxedAnyObject>(),
             panes: RefCell::new(Vec::new()),
             tick: Cell::new(None),
@@ -176,7 +202,9 @@ impl History {
         let (heading, [title, date, availability]) = row_widgets();
         title.set_label("Last Played");
         date.set_label("Played at (local)");
-        availability.set_label("Playlist entry");
+        availability.set_label("Availability");
+        heading.set_margin_start(12);
+        heading.set_margin_end(12);
         heading.add_css_class("ddb-playlist-header");
         root.append(&heading);
 
@@ -215,7 +243,9 @@ impl History {
         status.set_hexpand(true);
         let play = gtk::Button::with_label("Play Selected");
         play.add_css_class("ddb-pill-primary");
-        play.set_tooltip_text(Some("Replay the same playlist entry, if it still exists."));
+        play.set_tooltip_text(Some(
+            "Play from any open playlist, or re-add from disk into the Last Played playlist.",
+        ));
         let clear = gtk::Button::with_label("Clear History…");
         clear.add_css_class("ddb-pill-btn");
         actions.append(&status);
@@ -249,7 +279,7 @@ impl History {
         play.connect_clicked(move |_| {
             if let (Some(pane), Some(hub)) = (target.upgrade(), hub.upgrade()) {
                 if let Some(row) = pane.selected() {
-                    hub.replay(&pane, &row);
+                    hub.replay(&pane, &row.track);
                 }
             }
         });
@@ -258,7 +288,7 @@ impl History {
         view.connect_activate(move |_, index| {
             if let (Some(pane), Some(hub)) = (target.upgrade(), hub.upgrade()) {
                 if let Some(item) = hub.model.item(index).and_downcast::<glib::BoxedAnyObject>() {
-                    hub.replay(&pane, &item.borrow::<RecentTrack>());
+                    hub.replay(&pane, &item.borrow::<HistoryRow>().track);
                 }
             }
         });
@@ -336,7 +366,45 @@ impl History {
             let changes = self.changes.get();
             let weak = Rc::downgrade(self);
             glib::MainContext::default().spawn_local(async move {
-                let rows = gio::spawn_blocking(move || control.recent_history(LIMIT)).await;
+                let rows = gio::spawn_blocking(move || {
+                    let recent = control.recent_history(LIMIT);
+                    let live_keys: HashSet<_> = control
+                        .snapshot()
+                        .tabs
+                        .iter()
+                        .flat_map(|tab| tab.entries.iter().map(|entry| entry.track.key.clone()))
+                        .collect();
+                    let mut disk_cache: HashMap<String, bool> = HashMap::new();
+                    recent
+                        .iter()
+                        .map(|track| {
+                            let availability = if track.available.is_some()
+                                || live_keys.contains(track.track_key())
+                            {
+                                Availability::InPlaylist
+                            } else {
+                                let uri = &track.track_key().uri;
+                                if uri.contains("://") {
+                                    Availability::Stream
+                                } else {
+                                    let exists = *disk_cache
+                                        .entry(uri.clone())
+                                        .or_insert_with(|| Path::new(uri).is_file());
+                                    if exists {
+                                        Availability::OnDisk
+                                    } else {
+                                        Availability::MissingFile
+                                    }
+                                }
+                            };
+                            HistoryRow {
+                                track: track.clone(),
+                                availability,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
                 let Some(hub) = weak.upgrade() else { return };
                 hub.busy.set(false);
                 if hub.changes.get() == changes {
@@ -350,7 +418,7 @@ impl History {
         true
     }
 
-    fn apply(&self, new_rows: Arc<[RecentTrack]>) {
+    fn apply(&self, new_rows: Vec<HistoryRow>) {
         let views: Vec<_> = self
             .panes
             .borrow()
@@ -359,7 +427,14 @@ impl History {
             .map(|pane| (pane.selected(), pane))
             .collect();
         self.loaded.set(true);
-        if self.rows.borrow().as_ref() != new_rows.as_ref() {
+        let unchanged = {
+            let current = self.rows.borrow();
+            current.len() == new_rows.len()
+                && current.iter().zip(&new_rows).all(|(a, b)| {
+                    a.track == b.track && a.availability == b.availability
+                })
+        };
+        if !unchanged {
             let objects: Vec<_> = new_rows
                 .iter()
                 .cloned()
@@ -369,8 +444,8 @@ impl History {
             for (previous, pane) in &views {
                 let index = previous.as_ref().and_then(|previous| {
                     let mut rows = new_rows.iter().enumerate().filter(|(_, row)| {
-                        previous.played_at == row.played_at
-                            && previous.track_key() == row.track_key()
+                        previous.track.played_at == row.track.played_at
+                            && previous.track.track_key() == row.track.track_key()
                     });
                     let index = rows.next()?.0;
                     rows.next().is_none().then_some(index as u32)
@@ -402,9 +477,21 @@ impl History {
     fn replay(self: &Rc<Self>, pane: &Pane, row: &RecentTrack) {
         if let Some(command) = row.play_command() {
             self.submit(pane, command);
+            return;
+        }
+        let key = row.track_key();
+        let in_tabs = self
+            .control
+            .snapshot()
+            .tabs
+            .iter()
+            .any(|tab| tab.entries.iter().any(|entry| entry.track.key == *key));
+        let playable = in_tabs || key.uri.contains("://") || Path::new(&key.uri).is_file();
+        if playable {
+            self.submit(pane, Command::PlayHistoryTrack { key: key.clone() });
         } else {
             pane.status
-                .set_label("This exact playlist entry is no longer available.");
+                .set_label("This file is no longer available.");
         }
     }
 
@@ -591,10 +678,10 @@ mod tests {
         let pane = history.panes.borrow()[0].upgrade().unwrap();
         window.present();
         await_gtk(|| history.model.n_items() == 2);
-        assert_eq!(title(&history.rows.borrow()[0]), "Second Range");
-        assert_eq!(title(&history.rows.borrow()[1]), "First Range");
+        assert_eq!(title(&history.rows.borrow()[0].track), "Second Range");
+        assert_eq!(title(&history.rows.borrow()[1].track), "First Range");
         assert_ne!(
-            played_at(history.rows.borrow()[0].played_at),
+            played_at(history.rows.borrow()[0].track.played_at),
             "Time unknown"
         );
         assert!(!pane.play.is_sensitive());
@@ -608,7 +695,7 @@ mod tests {
         player.try_command(Command::Stop).unwrap();
 
         pane.selection.set_selected(0);
-        let remembered = pane.selected().unwrap();
+        let remembered = pane.selected().unwrap().track;
         assert_eq!(remembered.available.as_ref().unwrap().entry_id, second);
         player.remove_entries(tab, &[second]).unwrap();
         assert!(remembered.play_command().is_some()); // The widget still holds a stale copy.
@@ -621,8 +708,8 @@ mod tests {
                     .label()
                     .contains("no longer has this playlist entry")
         });
-        assert_eq!(title(&pane.selected().unwrap()), "Second Range");
-        assert!(pane.selected().unwrap().available.is_none());
+        assert_eq!(title(&pane.selected().unwrap().track), "Second Range");
+        assert!(pane.selected().unwrap().track.available.is_none());
         assert_eq!(player.snapshot().tabs[0].entries[0].id, first);
 
         history.submit(&pane, Command::ClearHistory);

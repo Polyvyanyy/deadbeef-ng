@@ -135,6 +135,11 @@ pub enum Command {
         entry: EntryId,
         key: TrackKey,
     },
+    /// Replay a logged track from any live playlist entry matching `key`, or
+    /// re-add it from the recorded track into a "Last Played" playlist tab.
+    PlayHistoryTrack {
+        key: TrackKey,
+    },
     /// Clear playback history and Previous navigation, not the current session.
     ClearHistory,
     Pause,

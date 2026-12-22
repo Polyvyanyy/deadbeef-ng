@@ -2378,6 +2378,69 @@ impl State {
                     .ok_or_else(|| bad("played track no longer has this playlist entry"))?;
                 self.start_entry(tab, target);
             }
+            Command::PlayHistoryTrack { key } => {
+                let live = self
+                    .tabs
+                    .get(&self.active)
+                    .and_then(|tab| {
+                        tab.data
+                            .entries
+                            .iter()
+                            .find(|entry| entry.track.key == key)
+                            .map(|entry| (self.active, entry.clone()))
+                    })
+                    .or_else(|| {
+                        self.tabs.iter().find_map(|(&tab_id, tab)| {
+                            tab.data
+                                .entries
+                                .iter()
+                                .find(|entry| entry.track.key == key)
+                                .map(|entry| (tab_id, entry.clone()))
+                        })
+                    });
+                if let Some((tab, target)) = live {
+                    self.start_entry(tab, target);
+                } else {
+                    let recorded = self
+                        .recent
+                        .iter()
+                        .rev()
+                        .find(|row| row.entry.track.key == key)
+                        .map(|row| row.entry.track.as_ref().clone())
+                        .ok_or_else(|| bad("played track is no longer in history"))?;
+                    if !recorded.key.uri.contains("://")
+                        && !std::path::Path::new(&recorded.key.uri).is_file()
+                    {
+                        return Err(bad("source file is no longer available"));
+                    }
+                    let history_tab = match self.tabs.iter().find_map(|(&tab_id, tab)| {
+                        (tab.data.title == "Last Played" && !tab.locked && tab.smart.is_none())
+                            .then_some(tab_id)
+                    }) {
+                        Some(id) => id,
+                        None => {
+                            let id = PlaylistId(self.id()?);
+                            self.tabs.insert(id, Tab::new(id, "Last Played".into()));
+                            self.order_dirty = true;
+                            id
+                        }
+                    };
+                    self.insert(history_tab, None, vec![recorded], false)?;
+                    let target = self
+                        .tabs
+                        .get(&history_tab)
+                        .and_then(|tab| {
+                            tab.data
+                                .entries
+                                .iter()
+                                .rev()
+                                .find(|entry| entry.track.key == key)
+                                .cloned()
+                        })
+                        .ok_or_else(|| bad("could not insert track into Last Played playlist"))?;
+                    self.start_entry(history_tab, target);
+                }
+            }
             Command::ClearHistory => {
                 self.recent.clear();
                 self.history_cursor = None;
@@ -6984,6 +7047,71 @@ mod tests {
         let removed = control.recent_history(1);
         assert!(removed[0].available.is_none());
         assert_eq!(removed[0].recorded_title(), Some("Original title"));
+        Ok(())
+    }
+
+    #[test]
+    fn play_history_track_matches_by_key_across_tabs_or_readds_from_disk() -> io::Result<()> {
+        let player = Player::new();
+        let tab = player.snapshot().active.unwrap();
+        let other = player.create_tab("Other")?;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ddb-history-replay-{unique}.flac"));
+        std::fs::write(&path, b"dummy")?;
+        let uri = path.to_string_lossy().into_owned();
+        let key = TrackKey {
+            uri: uri.clone(),
+            stream: None,
+            range: Default::default(),
+        };
+        let track = Track {
+            key: key.clone(),
+            sample_rate: Some(44_100),
+            tags: TagMap::from([("title".into(), vec!["Saved Track".into()])]),
+            cue: None,
+        };
+        player.apply(Command::Insert {
+            tab,
+            at: None,
+            tracks: vec![track.clone()],
+        })?;
+        let original = player.snapshot().tabs.iter().find(|t| t.id == tab).unwrap().entries[0].id;
+        play_audibly(&player, original)?;
+        player.apply(Command::Stop)?;
+
+        // Case 1: Original entry removed, same TrackKey re-inserted in another tab.
+        player.remove_entries(tab, &[original])?;
+        player.apply(Command::Insert {
+            tab: other,
+            at: None,
+            tracks: vec![track],
+        })?;
+        let replacement = player.snapshot().tabs.iter().find(|t| t.id == other).unwrap().entries[0].id;
+        assert_ne!(original, replacement);
+        player.apply(Command::PlayHistoryTrack { key: key.clone() })?;
+        assert_eq!(player.snapshot().playhead.entry, Some(replacement));
+        assert_eq!(player.snapshot().playhead.status, PlaybackStatus::Buffering);
+
+        // Case 2: Removed from all tabs, file still exists on disk -> added to "Last Played" tab.
+        player.apply(Command::Stop)?;
+        player.remove_entries(other, &[replacement])?;
+        player.apply(Command::Select { tab, entries: vec![] })?;
+        player.apply(Command::PlayHistoryTrack { key: key.clone() })?;
+        let snap = player.snapshot();
+        let hist_tab = snap.tabs.iter().find(|t| t.title == "Last Played").unwrap();
+        assert_eq!(snap.active, Some(hist_tab.id));
+        assert!(snap.tabs.iter().any(|t| t.id == tab && t.entries.is_empty()));
+        assert_eq!(hist_tab.entries.len(), 1);
+        assert_eq!(snap.playhead.entry, Some(hist_tab.entries[0].id));
+
+        // Case 3: Removed from all tabs and deleted from disk -> clean error.
+        let _ = std::fs::remove_file(&path);
+        player.apply(Command::Stop)?;
+        player.remove_entries(hist_tab.id, &[hist_tab.entries[0].id])?;
+        assert!(player.apply(Command::PlayHistoryTrack { key }).is_err());
         Ok(())
     }
 

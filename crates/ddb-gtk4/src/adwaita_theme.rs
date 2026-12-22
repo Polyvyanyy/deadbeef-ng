@@ -614,6 +614,12 @@ button.suggested-action:active {
 button.suggested-action:disabled {
     box-shadow: none;
 }
+.ddb-pill-primary:disabled label,
+.ddb-pill-primary:disabled image,
+button.suggested-action:disabled label,
+button.suggested-action:disabled image {
+    color: #ffffff;
+}
 button.destructive-action {
     border-radius: 9999px;
     padding: 4px 14px;
