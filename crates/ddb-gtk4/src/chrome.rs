@@ -707,7 +707,6 @@ pub(crate) fn menu_with_model(
     }
     app_section.append(Some("Switch to Classic UI"), Some("win.switch-to-classic-ui"));
     app_section.append(Some(&format!("About {DISPLAY_NAME}")), Some("win.about-player"));
-    app_section.append(Some("Quit"), Some("win.quit-player"));
     modern_primary.append_section(None, &app_section);
     (bar, modern_primary)
 }
@@ -716,9 +715,10 @@ fn show_about_dialog(parent: &gtk::ApplicationWindow) {
     let about = adw::AboutDialog::builder()
         .application_name(DISPLAY_NAME)
         .application_icon("deadbeef-ng")
-        .developer_name("DeaDBeeF-ng contributors")
+        .developer_name("DeaDBeeF-ng Contributors")
+        .copyright("© DeaDBeeF-ng Contributors")
         .version(env!("CARGO_PKG_VERSION"))
-        .comments("A fast, modular Linux audio player written in Rust with native libadwaita interface.")
+        .comments("Fast, modular Linux audio player.")
         .license_type(gtk::License::MitX11)
         .build();
     about.add_legal_section(

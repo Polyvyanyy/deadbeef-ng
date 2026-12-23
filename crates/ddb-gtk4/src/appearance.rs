@@ -1,6 +1,6 @@
 //! Appearance settings that affect the player, not the desktop theme.
 use crate::{
-    files::{AppearanceSettings, PlaylistDensity},
+    files::{AppearanceSettings, PlaylistDensity, UiAccentColor, UiThemePalette},
     live_visual::LivePaint,
     playlist::PlaybackTextPalette,
     preferences::{heading, note, page, pref_card},
@@ -209,6 +209,148 @@ fn adwaita_appearance_section(widget: &gtk::Box, win: &gtk::ApplicationWindow) {
         cards_row.append(b);
     }
     card.append(&cards_row);
+
+    let palette_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    palette_sep.set_margin_top(6);
+    palette_sep.set_margin_bottom(2);
+    card.append(&palette_sep);
+
+    let active_palette = crate::modern_ui::current_palette_key(win);
+    let palette_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    palette_row.add_css_class("ddb-pref-row");
+    let palette_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    palette_text.set_hexpand(true);
+    let palette_title = gtk::Label::builder()
+        .label("Color Palette")
+        .xalign(0.0)
+        .build();
+    let palette_sub = note("Use DeaDBeeF-ng studio colors or native GNOME Adwaita");
+    palette_text.append(&palette_title);
+    palette_text.append(&palette_sub);
+
+    let palette_toggle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    palette_toggle.add_css_class("linked");
+    palette_toggle.set_valign(gtk::Align::Center);
+    let ddb_btn = gtk::ToggleButton::with_label(UiThemePalette::DeaDBeeF.label());
+    let gnome_btn = gtk::ToggleButton::with_label(UiThemePalette::Gnome.label());
+    gnome_btn.set_group(Some(&ddb_btn));
+    if UiThemePalette::from_key(&active_palette) == UiThemePalette::Gnome {
+        gnome_btn.set_active(true);
+    } else {
+        ddb_btn.set_active(true);
+    }
+    for (palette, btn) in [
+        (UiThemePalette::DeaDBeeF, &ddb_btn),
+        (UiThemePalette::Gnome, &gnome_btn),
+    ] {
+        let weak = win.downgrade();
+        btn.connect_toggled(move |b| {
+            if !b.is_active() {
+                return;
+            }
+            if let Some(w) = weak.upgrade() {
+                let _ = gtk::prelude::WidgetExt::activate_action(
+                    &w,
+                    "win.set-adwaita-palette",
+                    Some(&palette.as_key().to_variant()),
+                );
+            }
+        });
+    }
+    palette_toggle.append(&ddb_btn);
+    palette_toggle.append(&gnome_btn);
+    palette_row.append(&palette_text);
+    palette_row.append(&palette_toggle);
+    card.append(&palette_row);
+
+    let accent_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    accent_sep.set_margin_top(6);
+    accent_sep.set_margin_bottom(2);
+    card.append(&accent_sep);
+
+    let active_accent = crate::modern_ui::current_accent_key(win);
+    let accent_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    accent_box.set_margin_top(2);
+    accent_box.set_margin_bottom(2);
+
+    let accent_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let accent_title = gtk::Label::builder()
+        .label("Accent Color")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let current_accent_label = gtk::Label::builder()
+        .label(UiAccentColor::from_key(&active_accent).label())
+        .xalign(1.0)
+        .build();
+    current_accent_label.add_css_class("dim-label");
+    accent_header.append(&accent_title);
+    accent_header.append(&current_accent_label);
+    accent_box.append(&accent_header);
+
+    let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    swatch_row.set_halign(gtk::Align::Center);
+    swatch_row.add_css_class("ddb-accent-row");
+
+    let mut swatches: Vec<(UiAccentColor, gtk::Button)> = Vec::with_capacity(UiAccentColor::ALL.len());
+    for color in UiAccentColor::ALL {
+        if color == UiAccentColor::Blue {
+            let vsep = gtk::Separator::new(gtk::Orientation::Vertical);
+            vsep.set_margin_top(6);
+            vsep.set_margin_bottom(6);
+            vsep.set_margin_start(4);
+            vsep.set_margin_end(4);
+            swatch_row.append(&vsep);
+        }
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("ddb-accent-dot");
+        let tip = if color == UiAccentColor::System {
+            "System (Default)"
+        } else {
+            color.label()
+        };
+        let btn = gtk::Button::builder()
+            .child(&dot)
+            .tooltip_text(tip)
+            .build();
+        btn.add_css_class("ddb-accent-swatch");
+        btn.add_css_class(&format!("ddb-accent-{}", color.as_key()));
+        btn.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Accent color: {}",
+            color.label()
+        ))]);
+        if active_accent == color.as_key() {
+            btn.add_css_class("active");
+        }
+        swatch_row.append(&btn);
+        swatches.push((color, btn));
+    }
+
+    for (color, btn) in &swatches {
+        let all = swatches.clone();
+        let target = *color;
+        let weak = win.downgrade();
+        let lbl = current_accent_label.clone();
+        btn.connect_clicked(move |_| {
+            for (c, other) in &all {
+                if *c == target {
+                    other.add_css_class("active");
+                } else {
+                    other.remove_css_class("active");
+                }
+            }
+            lbl.set_label(target.label());
+            if let Some(w) = weak.upgrade() {
+                let _ = gtk::prelude::WidgetExt::activate_action(
+                    &w,
+                    "win.set-adwaita-accent",
+                    Some(&target.as_key().to_variant()),
+                );
+            }
+        });
+    }
+    accent_box.append(&swatch_row);
+    card.append(&accent_box);
 
     let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
     sep.set_margin_top(6);

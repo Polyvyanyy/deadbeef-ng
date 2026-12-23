@@ -191,38 +191,55 @@ pub(crate) fn panel(
     service: Arc<dyn FileControl>,
     player: Arc<dyn Control>,
 ) -> gtk::Box {
+    let modern = crate::adwaita_theme::is_modern();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     top_row.set_valign(gtk::Align::Center);
-    let status = selected_label("Start playing a track, or load an LRC file.");
+    let status = selected_label(if modern {
+        ""
+    } else {
+        "Start playing a track, or load an LRC file."
+    });
     status.set_hexpand(true);
     let load = gtk::Button::builder()
         .label("Load LRC…")
         .valign(gtk::Align::Center)
         .build();
-    load.add_css_class("ddb-pill-primary");
+    load.add_css_class(if modern { "suggested-action" } else { "ddb-pill-primary" });
     top_row.append(&status);
     top_row.append(&load);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .build();
-    let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    empty.add_css_class("ddb-empty-state");
-    empty.set_halign(gtk::Align::Center);
-    empty.set_valign(gtk::Align::Center);
-    let empty_icon = gtk::Image::from_icon_name("format-justify-left-symbolic");
-    empty_icon.set_pixel_size(40);
-    empty_icon.add_css_class("dim-label");
-    let empty_title = gtk::Label::new(Some("No Lyrics Loaded"));
-    empty_title.add_css_class("ddb-title-2");
-    let empty_sub = gtk::Label::new(Some("Embedded lyrics appear automatically when available, or load a local .lrc file."));
-    empty_sub.add_css_class("dim-label");
-    empty_sub.set_wrap(true);
-    empty_sub.set_justify(gtk::Justification::Center);
-    empty.append(&empty_icon);
-    empty.append(&empty_title);
-    empty.append(&empty_sub);
-    list.set_placeholder(Some(&empty));
+    if modern {
+        let empty = adw::StatusPage::builder()
+            .icon_name("format-justify-left-symbolic")
+            .title("No Lyrics Loaded")
+            .description("Embedded lyrics appear automatically when available, or load a local .lrc file.")
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        empty.add_css_class("compact");
+        list.set_placeholder(Some(&empty));
+    } else {
+        let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        empty.add_css_class("ddb-empty-state");
+        empty.set_halign(gtk::Align::Center);
+        empty.set_valign(gtk::Align::Center);
+        let empty_icon = gtk::Image::from_icon_name("format-justify-left-symbolic");
+        empty_icon.set_pixel_size(40);
+        empty_icon.add_css_class("dim-label");
+        let empty_title = gtk::Label::new(Some("No Lyrics Loaded"));
+        empty_title.add_css_class("ddb-title-2");
+        let empty_sub = gtk::Label::new(Some("Embedded lyrics appear automatically when available, or load a local .lrc file."));
+        empty_sub.add_css_class("dim-label");
+        empty_sub.set_wrap(true);
+        empty_sub.set_justify(gtk::Justification::Center);
+        empty.append(&empty_icon);
+        empty.append(&empty_title);
+        empty.append(&empty_sub);
+        list.set_placeholder(Some(&empty));
+    }
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .has_frame(true)
@@ -333,7 +350,7 @@ pub(crate) fn panel(
                     };
                     match reply {
                         Ok(BatchTwoReply::Lyrics(lines)) => {
-                            view.status.set_text(if lines.is_empty() {
+                            view.status.set_text(if lines.is_empty() && !modern {
                                 "No lyrics found. Load an LRC file to add them here."
                             } else {
                                 ""
@@ -347,8 +364,11 @@ pub(crate) fn panel(
                     }
                 });
             } else {
-                view.status
-                    .set_text("Start playing a track, or load an LRC file.");
+                view.status.set_text(if modern {
+                    ""
+                } else {
+                    "Start playing a track, or load an LRC file."
+                });
             }
         }
         if snapshot.playhead.rate_hz > 0 {

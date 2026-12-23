@@ -196,6 +196,10 @@ impl History {
     }
 
     pub(crate) fn panel(self: &Rc<Self>) -> gtk::Box {
+        self.panel_with_close(None)
+    }
+
+    fn panel_with_close(self: &Rc<Self>, close: Option<&gtk::Button>) -> gtk::Box {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
         root.set_vexpand(true);
         root.set_hexpand(true);
@@ -235,21 +239,34 @@ impl History {
         root.append(&stack);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        actions.set_margin_start(12);
-        actions.set_margin_end(12);
-        actions.set_margin_top(4);
-        actions.set_margin_bottom(8);
+        if close.is_some() && crate::adwaita_theme::is_modern() {
+            actions.add_css_class("ddb-prefs-footer");
+        } else {
+            actions.set_margin_start(12);
+            actions.set_margin_end(12);
+            actions.set_margin_top(4);
+            actions.set_margin_bottom(8);
+        }
         let status = label(0.0, 0);
         status.set_hexpand(true);
         let play = gtk::Button::with_label("Play Selected");
-        play.add_css_class("ddb-pill-primary");
+        if crate::adwaita_theme::is_modern() {
+            play.add_css_class("suggested-action");
+        } else {
+            play.add_css_class("ddb-pill-primary");
+        }
         play.set_tooltip_text(Some(
             "Play from any open playlist, or re-add from disk into the Last Played playlist.",
         ));
         let clear = gtk::Button::with_label("Clear History…");
-        clear.add_css_class("ddb-pill-btn");
+        if !crate::adwaita_theme::is_modern() {
+            clear.add_css_class("ddb-pill-btn");
+        }
         actions.append(&status);
         actions.append(&clear);
+        if let Some(close_btn) = close {
+            actions.append(close_btn);
+        }
         actions.append(&play);
         root.append(&actions);
 
@@ -572,18 +589,27 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, history: Rc<History>) {
             return;
         };
         let (width, height) = crate::preferences::preference_size(&parent);
-        let panel = history.panel();
-        panel.set_vexpand(true);
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        body.append(&panel);
-        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        footer.add_css_class("ddb-prefs-footer");
         let button = gtk::Button::with_label("Close");
-        button.add_css_class("ddb-pill-btn");
-        button.set_hexpand(true);
-        button.set_halign(gtk::Align::End);
-        footer.append(&button);
-        body.append(&footer);
+        if !crate::adwaita_theme::is_modern() {
+            button.add_css_class("ddb-pill-btn");
+        }
+        let body = if crate::adwaita_theme::is_modern() {
+            let panel = history.panel_with_close(Some(&button));
+            panel.set_vexpand(true);
+            panel
+        } else {
+            let panel = history.panel();
+            panel.set_vexpand(true);
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            body.append(&panel);
+            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            footer.add_css_class("ddb-prefs-footer");
+            button.set_hexpand(true);
+            button.set_halign(gtk::Align::End);
+            footer.append(&button);
+            body.append(&footer);
+            body
+        };
         let dialog = crate::overlay_dialog::Sheet::new(
             &parent,
             "Last Played",

@@ -1486,15 +1486,51 @@ fn install_adwaita_shell(
             .hexpand(true)
             .vexpand(true)
             .build();
-        let wrapper_group = adw::PreferencesGroup::new();
-        wrapper_group.add(&inner);
-        pref_page.add(&wrapper_group);
+        // Flatten pref_card() wrappers so adw::PreferencesGroup sits directly inside
+        // adw::PreferencesPage without double-nesting groups.
+        if let Some(container) = inner.downcast_ref::<gtk::Box>() {
+            let mut pending: Option<adw::PreferencesGroup> = None;
+            let flush = |pref_page: &adw::PreferencesPage, pending: &mut Option<adw::PreferencesGroup>| {
+                if let Some(group) = pending.take() {
+                    pref_page.add(&group);
+                }
+            };
+            while let Some(child) = container.first_child() {
+                container.remove(&child);
+                if let Some(group) = child.downcast_ref::<adw::PreferencesGroup>() {
+                    flush(&pref_page, &mut pending);
+                    pref_page.add(group);
+                } else if let Some(b) = child.downcast_ref::<gtk::Box>() {
+                    let only = b
+                        .first_child()
+                        .filter(|first| first.next_sibling().is_none());
+                    if let Some(group) = only.and_downcast::<adw::PreferencesGroup>() {
+                        b.remove(&group);
+                        flush(&pref_page, &mut pending);
+                        pref_page.add(&group);
+                        continue;
+                    }
+                    let group = pending.get_or_insert_with(adw::PreferencesGroup::new);
+                    group.add(&child);
+                } else {
+                    let group = pending.get_or_insert_with(adw::PreferencesGroup::new);
+                    group.add(&child);
+                }
+            }
+            flush(&pref_page, &mut pending);
+        } else if let Some(group) = inner.downcast_ref::<adw::PreferencesGroup>() {
+            pref_page.add(group);
+        } else {
+            let wrapper_group = adw::PreferencesGroup::new();
+            wrapper_group.add(&inner);
+            pref_page.add(&wrapper_group);
+        }
         let page_name = format!("pref-page-{idx}");
         view_stack.add_titled_with_icon(&pref_page, Some(&page_name), &label_text, icon);
 
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row_box.set_margin_top(6);
-        row_box.set_margin_bottom(6);
+        row_box.set_margin_top(3);
+        row_box.set_margin_bottom(3);
         row_box.set_margin_start(6);
         row_box.set_margin_end(6);
         let img = gtk::Image::from_icon_name(icon);
@@ -1522,19 +1558,42 @@ fn install_adwaita_shell(
     let nav_entries = entries.clone();
     let nav_scroll_w = nav_scroll.downgrade();
     let nav_empty_w = nav_empty.downgrade();
+    let nav_list_w = nav_list.downgrade();
     search.connect_search_changed(move |entry| {
         let q = entry.text().trim().to_lowercase();
         let mut any = false;
+        let mut first_visible: Option<&gtk::ListBoxRow> = None;
         for (_, _, _, row, hay) in &nav_entries {
             let show = q.is_empty() || hay.contains(&q);
             row.set_visible(show);
+            if show && first_visible.is_none() {
+                first_visible = Some(row);
+            }
             any |= show;
+        }
+        if let Some(list) = nav_list_w.upgrade() {
+            let selected_hidden = list.selected_row().is_some_and(|sel| !sel.is_visible());
+            if selected_hidden {
+                if let Some(row) = first_visible {
+                    list.select_row(Some(row));
+                }
+            }
         }
         if let Some(sc) = nav_scroll_w.upgrade() {
             sc.set_visible(any);
         }
         if let Some(em) = nav_empty_w.upgrade() {
             em.set_visible(!any);
+        }
+    });
+    let nav_entries_act = entries.clone();
+    let nav_list_act = nav_list.downgrade();
+    search.connect_activate(move |_| {
+        if let Some(list) = nav_list_act.upgrade() {
+            if let Some((_, _, _, row, _)) = nav_entries_act.iter().find(|(_, _, _, r, _)| r.is_visible()) {
+                list.select_row(Some(row));
+                row.grab_focus();
+            }
         }
     });
 
@@ -1555,12 +1614,25 @@ fn install_adwaita_shell(
         });
     }
 
+    // Keep Close anchored right before the primary action (Save or Apply) on every tab.
+    let hotkeys_apply = hotkeys_footer.last_child().and_downcast::<gtk::Button>();
+    if let Some(apply_btn) = &hotkeys_apply {
+        hotkeys_footer.remove(apply_btn);
+        apply_btn.set_visible(false);
+    }
+    footer.remove(hotkeys_footer);
+    footer.insert_child_after(hotkeys_footer, Some(status));
+    if let Some(apply_btn) = &hotkeys_apply {
+        footer.insert_child_after(apply_btn, Some(close));
+    }
+
     let wt = window_title.downgrade();
     let vs = view_stack.downgrade();
     let nl = nav_list.downgrade();
     let weak_save = save.downgrade();
     let weak_status = status.downgrade();
     let weak_controls = hotkeys_footer.downgrade();
+    let weak_apply = hotkeys_apply.as_ref().map(glib::object::ObjectExt::downgrade);
     tabs.connect_switch_page(move |_, _, page_num| {
         if let Some(stack) = vs.upgrade() {
             stack.set_visible_child_name(&format!("pref-page-{page_num}"));
@@ -1574,6 +1646,9 @@ fn install_adwaita_shell(
         }
         if let Some(controls) = weak_controls.upgrade() {
             controls.set_visible(local);
+        }
+        if let Some(apply_btn) = weak_apply.as_ref().and_then(glib::WeakRef::upgrade) {
+            apply_btn.set_visible(local);
         }
         for &(idx, ref title, ref sub, ref row, _) in &entries {
             if idx == page_num {
@@ -1598,8 +1673,6 @@ fn install_adwaita_shell(
     root.prepend(&split);
 
     footer.add_css_class("ddb-prefs-footer");
-    close.add_css_class("ddb-pill-btn");
-    save.add_css_class("ddb-pill-primary");
     view_stack
 }
 
@@ -1701,7 +1774,7 @@ fn build_sheet(
         .valign(gtk::Align::Center)
         .tooltip_text("Refresh audio output devices")
         .build();
-    refresh_devices.add_css_class("ddb-pill-btn");
+    refresh_devices.add_css_class("flat");
     refresh_devices.add_css_class("circular");
     refresh_devices.update_property(&[gtk::accessible::Property::Label("Refresh Devices")]);
     let dsd = gtk::DropDown::from_strings(&[
@@ -1741,19 +1814,34 @@ fn build_sheet(
     });
     audio.append(&out_group);
 
-    let (rate_group, rate_card) = pref_card("", None);
+    let modern_prefs = crate::adwaita_theme::is_modern();
+    let (rate_group, rate_card) = pref_card(if modern_prefs { "PCM sample rate" } else { "" }, None);
     let pcm_rate = RateEditor::new(
         snapshot.values.pcm_rate,
         snapshot.pcm_rate_warning.as_deref(),
     );
+    if modern_prefs {
+        if let Some(lbl) = pcm_rate.widget.first_child().and_downcast::<gtk::Label>() {
+            if lbl.has_css_class("title-4") || lbl.has_css_class("heading") {
+                lbl.set_visible(false);
+            }
+        }
+    }
     rate_card.append(&pcm_rate.widget);
     audio.append(&rate_group);
 
-    let (prec_group, prec_card) = pref_card("", None);
+    let (prec_group, prec_card) = pref_card(if modern_prefs { "PCM bit depth" } else { "" }, None);
     let pcm_precision = PrecisionEditor::new(
         snapshot.values.pcm_precision,
         snapshot.pcm_precision_warning.as_deref(),
     );
+    if modern_prefs {
+        if let Some(lbl) = pcm_precision.widget.first_child().and_downcast::<gtk::Label>() {
+            if lbl.has_css_class("title-4") || lbl.has_css_class("heading") {
+                lbl.set_visible(false);
+            }
+        }
+    }
     prec_card.append(&pcm_precision.widget);
     audio.append(&prec_group);
 
@@ -2480,7 +2568,13 @@ mod tests {
         let ov = crate::overlay_dialog::OverlayHost::install(&win, &tv);
         adw::prelude::AdwApplicationWindowExt::set_content(&adw_win, Some(&ov));
         crate::adwaita_theme::install(&win);
-        crate::adwaita_theme::apply(&win, true, crate::files::UiColorScheme::Dark);
+        crate::adwaita_theme::apply(
+            &win,
+            true,
+            crate::files::UiColorScheme::Dark,
+            crate::files::UiThemePalette::DeaDBeeF,
+            crate::files::UiAccentColor::System,
+        );
         win.present();
 
         let seed = PreferencesValues {

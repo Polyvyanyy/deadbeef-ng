@@ -937,10 +937,117 @@ pub enum UiColorScheme {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiThemePalette {
+    #[default]
+    DeaDBeeF,
+    Gnome,
+}
+
+impl UiThemePalette {
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::DeaDBeeF => "deadbeef",
+            Self::Gnome => "gnome",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "gnome" => Self::Gnome,
+            _ => Self::DeaDBeeF,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DeaDBeeF => "DeaDBeeF",
+            Self::Gnome => "GNOME",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiAccentColor {
+    #[default]
+    System,
+    Blue,
+    Teal,
+    Green,
+    Yellow,
+    Orange,
+    Red,
+    Pink,
+    Purple,
+    Slate,
+}
+
+impl UiAccentColor {
+    pub const ALL: [Self; 10] = [
+        Self::System,
+        Self::Blue,
+        Self::Teal,
+        Self::Green,
+        Self::Yellow,
+        Self::Orange,
+        Self::Red,
+        Self::Pink,
+        Self::Purple,
+        Self::Slate,
+    ];
+
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Blue => "blue",
+            Self::Teal => "teal",
+            Self::Green => "green",
+            Self::Yellow => "yellow",
+            Self::Orange => "orange",
+            Self::Red => "red",
+            Self::Pink => "pink",
+            Self::Purple => "purple",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "blue" => Self::Blue,
+            "teal" => Self::Teal,
+            "green" => Self::Green,
+            "yellow" => Self::Yellow,
+            "orange" => Self::Orange,
+            "red" => Self::Red,
+            "pink" => Self::Pink,
+            "purple" => Self::Purple,
+            "slate" => Self::Slate,
+            _ => Self::System,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Blue => "Blue",
+            Self::Teal => "Teal",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::Orange => "Orange",
+            Self::Red => "Red",
+            Self::Pink => "Pink",
+            Self::Purple => "Purple",
+            Self::Slate => "Slate",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiChromeSettings {
     pub modern_ui: bool,
     pub color_scheme: UiColorScheme,
+    pub theme_palette: UiThemePalette,
+    pub accent_color: UiAccentColor,
     pub sidebar_visible: bool,
     pub inspector_visible: bool,
 }
@@ -950,6 +1057,8 @@ impl Default for UiChromeSettings {
         Self {
             modern_ui: true,
             color_scheme: UiColorScheme::Auto,
+            theme_palette: UiThemePalette::DeaDBeeF,
+            accent_color: UiAccentColor::System,
             sidebar_visible: true,
             inspector_visible: false,
         }

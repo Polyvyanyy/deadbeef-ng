@@ -159,6 +159,7 @@ impl Sheet {
             dialog.add_css_class("ddb-adw-dialog");
 
             let toolbar = adw::ToolbarView::new();
+            toolbar.set_top_bar_style(adw::ToolbarStyle::RaisedBorder);
             let headerbar = adw::HeaderBar::builder()
                 .show_start_title_buttons(false)
                 .show_end_title_buttons(true)
@@ -227,14 +228,29 @@ impl Sheet {
             keys.connect_key_pressed(move |_, key, _, _| {
                 if key == gdk::Key::Escape {
                     if let Some(entry) = entry_w.upgrade() {
-                        let rec = entry
-                            .dialog
-                            .focus()
+                        let focus = entry.dialog.focus();
+                        let rec = focus
+                            .as_ref()
                             .is_some_and(|w| w.widget_name() == "ddb-hotkey-capture");
                         if rec {
                             return glib::Propagation::Proceed;
                         }
-                        if let Some(esc) = entry.on_escape.borrow().as_ref().cloned() {
+                        let has_search_text = focus.as_ref().is_some_and(|w| {
+                            if let Some(se) = w.downcast_ref::<gtk::SearchEntry>() {
+                                !se.text().is_empty()
+                            } else if let Some(txt) = w.downcast_ref::<gtk::Text>() {
+                                txt.parent()
+                                    .and_downcast::<gtk::SearchEntry>()
+                                    .is_some_and(|se| !se.text().is_empty())
+                            } else {
+                                false
+                            }
+                        });
+                        if has_search_text {
+                            return glib::Propagation::Proceed;
+                        }
+                        let esc = entry.on_escape.borrow().as_ref().cloned();
+                        if let Some(esc) = esc {
                             esc();
                             return glib::Propagation::Stop;
                         }

@@ -2617,10 +2617,12 @@ fn build_panel(
         picker
     });
     let add = gtk::Button::with_label("Add Folder…");
-    add.add_css_class("ddb-pill-btn");
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
-    refresh.add_css_class("ddb-pill-btn");
-    refresh.add_css_class("ddb-icon-pill-btn");
+    if !albums {
+        add.add_css_class("ddb-pill-btn");
+        refresh.add_css_class("ddb-pill-btn");
+        refresh.add_css_class("ddb-icon-pill-btn");
+    }
     refresh.set_tooltip_text(Some("Refresh"));
     refresh.update_property(&[gtk::accessible::Property::Label("Refresh")]);
     let prev = gtk::Button::from_icon_name("go-previous-symbolic");
@@ -2779,7 +2781,7 @@ fn build_panel(
         stepper.set_valign(gtk::Align::Center);
         stepper.set_tooltip_text(Some("Cover size (64–256 px, step 32 px)"));
 
-        let zoom_out = gtk::Button::from_icon_name("zoom-out-symbolic");
+        let zoom_out = gtk::Button::from_icon_name("list-remove-symbolic");
         zoom_out.set_tooltip_text(Some("Smaller covers"));
         zoom_out.update_property(&[gtk::accessible::Property::Label("Smaller covers")]);
 
@@ -2789,7 +2791,7 @@ fn build_panel(
         reset_btn.set_tooltip_text(Some("Reset cover size to 128 px"));
         reset_btn.update_property(&[gtk::accessible::Property::Label("Reset cover size to 128 px")]);
 
-        let zoom_in = gtk::Button::from_icon_name("zoom-in-symbolic");
+        let zoom_in = gtk::Button::from_icon_name("list-add-symbolic");
         zoom_in.set_tooltip_text(Some("Larger covers"));
         zoom_in.update_property(&[gtk::accessible::Property::Label("Larger covers")]);
 

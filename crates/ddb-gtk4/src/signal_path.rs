@@ -457,6 +457,9 @@ impl Dialog {
         body.set_margin_start(15);
         body.set_margin_end(15);
         let current = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        if crate::adwaita_theme::is_modern() {
+            current.add_css_class("ddb-pref-card");
+        }
         let inactive = gtk::Label::builder()
             .label("No active playback path. Start playback to see the signal path.")
             .halign(gtk::Align::Center)
@@ -503,7 +506,9 @@ impl Dialog {
         frame.set_child(Some(&config));
         hint.append(&frame);
         let copy = gtk::Button::with_label("Copy Example");
-        copy.add_css_class("ddb-pill-btn");
+        if !crate::adwaita_theme::is_modern() {
+            copy.add_css_class("ddb-pill-btn");
+        }
         copy.set_halign(gtk::Align::Start);
         let text = config.downgrade();
         copy.connect_clicked(move |button| {
@@ -533,7 +538,9 @@ impl Dialog {
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         footer.add_css_class("ddb-prefs-footer");
         let close = gtk::Button::with_label("Close");
-        close.add_css_class("ddb-pill-btn");
+        if !crate::adwaita_theme::is_modern() {
+            close.add_css_class("ddb-pill-btn");
+        }
         close.set_hexpand(true);
         close.set_halign(gtk::Align::End);
         footer.append(&close);

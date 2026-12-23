@@ -4,7 +4,7 @@
 
 Name:           deadbeef-ng
 Version:        1.0.1
-Release:        1%{?dist}
+Release:        3%{?dist}
 Summary:        Modular audio player for Linux
 
 # Compiled Cargo dependencies, AppStream metadata and Fedora Rust notices.

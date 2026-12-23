@@ -161,23 +161,36 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Multiple)
         .build();
-    let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    empty.add_css_class("ddb-empty-state");
-    empty.set_halign(gtk::Align::Center);
-    empty.set_valign(gtk::Align::Center);
-    let empty_icon = gtk::Image::from_icon_name("media-playlist-consecutive-symbolic");
-    empty_icon.set_pixel_size(40);
-    empty_icon.add_css_class("dim-label");
-    let empty_title = gtk::Label::new(Some("Queue Is Empty"));
-    empty_title.add_css_class("ddb-title-2");
-    let empty_sub = gtk::Label::new(Some("Right-click a track in the playlist to add it to the playback queue."));
-    empty_sub.add_css_class("dim-label");
-    empty_sub.set_wrap(true);
-    empty_sub.set_justify(gtk::Justification::Center);
-    empty.append(&empty_icon);
-    empty.append(&empty_title);
-    empty.append(&empty_sub);
-    list.set_placeholder(Some(&empty));
+    let modern = crate::adwaita_theme::is_modern();
+    if modern {
+        let empty = adw::StatusPage::builder()
+            .icon_name("media-playlist-consecutive-symbolic")
+            .title("Queue Is Empty")
+            .description("Right-click a track in the playlist to add it to the playback queue.")
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        empty.add_css_class("compact");
+        list.set_placeholder(Some(&empty));
+    } else {
+        let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        empty.add_css_class("ddb-empty-state");
+        empty.set_halign(gtk::Align::Center);
+        empty.set_valign(gtk::Align::Center);
+        let empty_icon = gtk::Image::from_icon_name("media-playlist-consecutive-symbolic");
+        empty_icon.set_pixel_size(40);
+        empty_icon.add_css_class("dim-label");
+        let empty_title = gtk::Label::new(Some("Queue Is Empty"));
+        empty_title.add_css_class("ddb-title-2");
+        let empty_sub = gtk::Label::new(Some("Right-click a track in the playlist to add it to the playback queue."));
+        empty_sub.add_css_class("dim-label");
+        empty_sub.set_wrap(true);
+        empty_sub.set_justify(gtk::Justification::Center);
+        empty.append(&empty_icon);
+        empty.append(&empty_title);
+        empty.append(&empty_sub);
+        list.set_placeholder(Some(&empty));
+    }
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .has_frame(true)
@@ -191,15 +204,19 @@ pub(crate) fn panel(player: Arc<dyn Control>) -> gtk::Box {
     move_group.add_css_class("linked");
     let up = gtk::Button::with_label("Move Up");
     let down = gtk::Button::with_label("Move Down");
-    up.add_css_class("ddb-pill-btn");
-    down.add_css_class("ddb-pill-btn");
+    if !modern {
+        up.add_css_class("ddb-pill-btn");
+        down.add_css_class("ddb-pill-btn");
+    }
     move_group.append(&up);
     move_group.append(&down);
     buttons.append(&move_group);
     let remove = gtk::Button::with_label("Remove Selected");
     let clear = gtk::Button::with_label("Clear Queue");
-    remove.add_css_class("ddb-pill-btn");
-    clear.add_css_class("ddb-pill-btn");
+    if !modern {
+        remove.add_css_class("ddb-pill-btn");
+        clear.add_css_class("ddb-pill-btn");
+    }
     clear.set_tooltip_text(Some("Remove all upcoming tracks from the queue"));
     buttons.append(&remove);
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -299,7 +316,9 @@ pub(crate) fn install(window: &gtk::ApplicationWindow, player: Arc<dyn Control>)
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         footer.add_css_class("ddb-prefs-footer");
         let close = gtk::Button::with_label("Close");
-        close.add_css_class("ddb-pill-btn");
+        if !crate::adwaita_theme::is_modern() {
+            close.add_css_class("ddb-pill-btn");
+        }
         close.set_hexpand(true);
         close.set_halign(gtk::Align::End);
         footer.append(&close);

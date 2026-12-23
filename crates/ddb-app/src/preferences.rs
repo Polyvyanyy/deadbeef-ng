@@ -345,7 +345,7 @@ pub fn prevent_sleep(prefs: &Preferences) -> bool {
         .get("desktop")
         .and_then(|desktop| desktop.get("prevent_sleep_while_playing"))
         .and_then(|value| value.as_bool())
-        == Some(true)
+        .unwrap_or(true)
 }
 
 #[cfg(feature = "dsd")]
@@ -824,7 +824,7 @@ mod gtk_settings {
     };
     use ddb_gtk4::files::{
         DspPresetInfo, DspRackSetting, DspRackStage, PcmPrecisionOverride, PcmPrecisionSetting,
-        UiChromeSettings, UiColorScheme,
+        UiAccentColor, UiChromeSettings, UiColorScheme, UiThemePalette,
     };
     use ddb_gtk4::hotkeys::{self, HotkeyBinding, HotkeysSnapshot};
     use ddb_gtk4::window_title::{TitleFormats, WindowTitleMode};
@@ -2315,6 +2315,16 @@ mod gtk_settings {
                 Some("dark") => UiColorScheme::Dark,
                 _ => UiColorScheme::Auto,
             };
+            let theme_palette = values
+                .get("theme_palette")
+                .and_then(serde_json::Value::as_str)
+                .map(UiThemePalette::from_key)
+                .unwrap_or(defaults.theme_palette);
+            let accent_color = values
+                .get("accent_color")
+                .and_then(serde_json::Value::as_str)
+                .map(UiAccentColor::from_key)
+                .unwrap_or(defaults.accent_color);
             let sidebar_visible = values
                 .get("sidebar_visible")
                 .and_then(serde_json::Value::as_bool)
@@ -2326,6 +2336,8 @@ mod gtk_settings {
             Ok(UiChromeSettings {
                 modern_ui,
                 color_scheme,
+                theme_palette,
+                accent_color,
                 sidebar_visible,
                 inspector_visible,
             })
@@ -2340,6 +2352,16 @@ mod gtk_settings {
             };
             prefs.set(Some("modern_ui"), "modern_ui", value.modern_ui.into());
             prefs.set(Some("modern_ui"), "color_scheme", scheme.into());
+            prefs.set(
+                Some("modern_ui"),
+                "theme_palette",
+                value.theme_palette.as_key().into(),
+            );
+            prefs.set(
+                Some("modern_ui"),
+                "accent_color",
+                value.accent_color.as_key().into(),
+            );
             prefs.set(
                 Some("modern_ui"),
                 "sidebar_visible",
@@ -3931,6 +3953,16 @@ mod gtk_settings {
         }
 
         #[test]
+        fn prevent_sleep_defaults_to_true_and_respects_explicit_false() {
+            let mut prefs = Preferences::default();
+            assert!(prevent_sleep(&prefs));
+            prefs.set(Some("desktop"), "prevent_sleep_while_playing", false.into());
+            assert!(!prevent_sleep(&prefs));
+            prefs.set(Some("desktop"), "prevent_sleep_while_playing", true.into());
+            assert!(prevent_sleep(&prefs));
+        }
+
+        #[test]
         fn ui_chrome_settings_persist_defaults_and_preserve_unrelated_keys() -> io::Result<()> {
             let tmp = tempfile::tempdir()?;
             let path = tmp.path().join("preferences.json");
@@ -3942,6 +3974,8 @@ mod gtk_settings {
             let saved = UiChromeSettings {
                 modern_ui: false,
                 color_scheme: UiColorScheme::Dark,
+                theme_palette: UiThemePalette::Gnome,
+                accent_color: UiAccentColor::Green,
                 sidebar_visible: false,
                 inspector_visible: true,
             };

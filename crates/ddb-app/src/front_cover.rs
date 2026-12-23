@@ -452,13 +452,14 @@ fn no_art() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "No album artwork was found")
 }
 
-pub(crate) fn album_artwork_preview(
+pub(crate) fn album_artwork_preview_with_thumbs(
     player: &Player,
     target: &TrackActionTarget,
     settings: &ddb_desktop::services::Settings,
+    thumb_dir: Option<&Path>,
 ) -> io::Result<Option<Arc<[u8]>>> {
     let scope = GalleryScope::capture_any(&player.snapshot(), target)?;
-    let image = match resolve_album_image(&scope.track, settings) {
+    let image = match resolve_album_preview_image(&scope.track, settings, thumb_dir) {
         Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
         result => result?,
     };
@@ -466,6 +467,47 @@ pub(crate) fn album_artwork_preview(
         return Err(gallery_changed());
     }
     Ok(image.map(|(bytes, _)| bytes))
+}
+
+fn resolve_album_preview_image(
+    track: &Track,
+    settings: &ddb_desktop::services::Settings,
+    thumb_dir: Option<&Path>,
+) -> io::Result<Option<AlbumImage>> {
+    #[cfg(feature = "medialib")]
+    if thumb_dir.is_some() {
+        let track = gallery_media(track)?;
+        let path = Path::new(&track.key.uri);
+        let root = ddb_desktop::artwork::album_root(path).ok_or_else(gallery_path_error)?;
+        let priority = settings
+            .cover_priority
+            .map(ddb_desktop::artwork::Source::from);
+        for source in priority {
+            if let Some(art) = ddb_desktop::artwork::resolve_with_limit(
+                path,
+                root,
+                &[source],
+                crate::library::MAX_PREVIEW_SOURCE_BYTES,
+                || ddb_tags::read_artwork_path(path, 3).map(|art| art.map(|image| image.bytes)),
+            ) {
+                let candidate = match art {
+                    ddb_desktop::artwork::Artwork::LocalFile(local_path) => {
+                        match crate::library::ensure_preview_thumbnail(&local_path, thumb_dir) {
+                            Some(preview) => ddb_desktop::artwork::Artwork::LocalFile(preview),
+                            None => continue,
+                        }
+                    }
+                    embedded @ ddb_desktop::artwork::Artwork::Embedded(_) => embedded,
+                };
+                if let Ok((bytes, extension)) = album_image(candidate) {
+                    return Ok(Some((Arc::from(bytes), extension)));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    let _ = thumb_dir;
+    resolve_album_image(track, settings)
 }
 
 fn album_image(image: ddb_desktop::artwork::Artwork) -> io::Result<(Vec<u8>, &'static str)> {

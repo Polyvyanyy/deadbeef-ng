@@ -3,14 +3,15 @@ use crate::{
     adwaita_theme, batch_two_ui, chrome,
     files::{
         ask, BrowserImportDisposition, BrowserImportTarget, FileControl, FileReply, FileRequest,
-        UiChromeSettings, UiColorScheme,
+        UiAccentColor, UiChromeSettings, UiColorScheme, UiThemePalette,
     },
     modern_player_bar::{track_meta, ArtView, ModernPlayerBar},
     tab_context::TabContext,
 };
+use adw::prelude::*;
 use ddb_core::{Command, Control, PlaybackStatus, ShuffleMode, Snapshot};
 use ddb_plugin_api::{Encoding, PlaylistId};
-use gtk::{gio, glib, prelude::*};
+use gtk::{gio, glib};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -63,10 +64,14 @@ struct ShellState {
     last_modern: Cell<Option<bool>>,
     active_view: RefCell<String>,
     syncing_chrome: Cell<bool>,
+    applying_theme: Cell<bool>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     classic_top: gtk::Revealer,
     classic_footer_wrap: gtk::Revealer,
     titlebar: gtk::Stack,
+    title_stack: gtk::Stack,
+    window_title: adw::WindowTitle,
+    active_playlist_title: RefCell<String>,
     sidebar_revealer: gtk::Revealer,
     inspector_revealer: gtk::Revealer,
     body_paned: gtk::Paned,
@@ -75,12 +80,12 @@ struct ShellState {
     inspector_width: Cell<i32>,
     center_column: gtk::Box,
     banner_revealer: gtk::Revealer,
+    banner_actions: gtk::Box,
     player_bar_revealer: gtk::Revealer,
     tracks_stack: gtk::Stack,
     player_bar_ref: std::cell::OnceCell<Rc<ModernPlayerBar>>,
     sidebar_toggle: gtk::ToggleButton,
     inspector_toggle: gtk::ToggleButton,
-    theme_btn: gtk::Button,
     main_stack: gtk::Stack,
     files: Option<Arc<dyn FileControl>>,
     library_playing: RefCell<Option<Rc<dyn Fn(&Snapshot)>>>,
@@ -109,6 +114,8 @@ pub(crate) struct ModernShell {
     toggle_modern_action: gio::SimpleAction,
     toggle_theme_action: gio::SimpleAction,
     set_scheme_action: gio::SimpleAction,
+    set_palette_action: gio::SimpleAction,
+    set_accent_action: gio::SimpleAction,
     toggle_sidebar_action: gio::SimpleAction,
     toggle_inspector_action: gio::SimpleAction,
 }
@@ -119,6 +126,22 @@ pub(crate) fn current_scheme_key(window: &gtk::ApplicationWindow) -> String {
         .and_then(|a| a.state())
         .and_then(|v| v.str().map(str::to_owned))
         .unwrap_or_else(|| "auto".to_owned())
+}
+
+pub(crate) fn current_palette_key(window: &gtk::ApplicationWindow) -> String {
+    window
+        .lookup_action("set-adwaita-palette")
+        .and_then(|a| a.state())
+        .and_then(|v| v.str().map(str::to_owned))
+        .unwrap_or_else(|| "deadbeef".to_owned())
+}
+
+pub(crate) fn current_accent_key(window: &gtk::ApplicationWindow) -> String {
+    window
+        .lookup_action("set-adwaita-accent")
+        .and_then(|a| a.state())
+        .and_then(|v| v.str().map(str::to_owned))
+        .unwrap_or_else(|| "system".to_owned())
 }
 
 fn mode_pill_button(label: &str) -> gtk::Button {
@@ -160,23 +183,58 @@ fn quick_add_menu(smart_playlists: bool) -> gio::Menu {
     menu
 }
 
-fn unavailable_panel(title: &str, detail: &str) -> gtk::Box {
-    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    box_.set_valign(gtk::Align::Center);
-    box_.set_halign(gtk::Align::Center);
-    box_.set_margin_top(32);
-    box_.set_margin_bottom(32);
-    let icon = gtk::Image::from_icon_name("dialog-information-symbolic");
-    icon.set_pixel_size(40);
-    icon.add_css_class("dim-label");
-    let heading = gtk::Label::new(Some(title));
-    heading.add_css_class("ddb-title-2");
-    let sub = gtk::Label::new(Some(detail));
-    sub.add_css_class("dim-label");
-    box_.append(&icon);
-    box_.append(&heading);
-    box_.append(&sub);
-    box_
+fn view_display_name(id: &str) -> &'static str {
+    match id {
+        "library" => "Music Library",
+        "queue" => "Playback Queue",
+        "lyrics" => "Lyrics",
+        "equalizer" => "Equalizer",
+        _ => "Tracks",
+    }
+}
+
+fn sync_header_title(state: &ShellState) {
+    let modern = state.settings.get().modern_ui;
+    let show_sidebar = modern && state.settings.get().sidebar_visible;
+    state
+        .title_stack
+        .set_visible_child_name(if show_sidebar { "title" } else { "switcher" });
+    let active_view = state.active_view.borrow();
+    if active_view.as_str() == "tracks" {
+        let pl = state.active_playlist_title.borrow();
+        let title = if pl.is_empty() { "DeaDBeeF-ng" } else { pl.as_str() };
+        state.window_title.set_title(title);
+        state.window_title.set_subtitle("DeaDBeeF-ng");
+    } else {
+        state.window_title.set_title(view_display_name(&active_view));
+        state.window_title.set_subtitle("DeaDBeeF-ng");
+    }
+}
+
+fn find_search_entry(root: &gtk::Widget) -> Option<gtk::SearchEntry> {
+    if let Some(entry) = root.downcast_ref::<gtk::SearchEntry>() {
+        return Some(entry.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(item) = child {
+        if let Some(found) = find_search_entry(&item) {
+            return Some(found);
+        }
+        child = item.next_sibling();
+    }
+    None
+}
+
+fn unavailable_panel(title: &str, detail: &str) -> adw::StatusPage {
+    let page = adw::StatusPage::builder()
+        .icon_name("dialog-information-symbolic")
+        .title(title)
+        .description(detail)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    page.add_css_class("compact");
+    page
 }
 
 fn pill_btn_content(icon: &str, label: &str) -> (gtk::Box, gtk::Image, gtk::Label) {
@@ -220,48 +278,34 @@ fn empty_playlist_page(
     player: &Arc<dyn Control>,
     files: &Option<Arc<dyn FileControl>>,
     notice: &gtk::Label,
-) -> gtk::Box {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    page.add_css_class("ddb-empty-state");
-    page.set_valign(gtk::Align::Center);
-    page.set_halign(gtk::Align::Center);
-    page.set_vexpand(true);
-    page.set_hexpand(true);
-
-    let icon = gtk::Image::from_icon_name("folder-music-symbolic");
-    icon.set_pixel_size(64);
-    icon.add_css_class("dim-label");
-    let title = gtk::Label::new(Some("Your playlist is empty"));
-    title.add_css_class("ddb-title-1");
-    let sub = gtk::Label::builder()
-        .label("Drag and drop audio files here, or add music from your folders.")
-        .wrap(true)
-        .justify(gtk::Justification::Center)
-        .build();
-    sub.add_css_class("dim-label");
-
+) -> adw::StatusPage {
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     actions.set_halign(gtk::Align::Center);
-    actions.set_margin_top(6);
     let (add_c, _, _) = pill_btn_content("list-add-symbolic", "Add Files…");
     let add_files = gtk::Button::builder()
         .child(&add_c)
         .action_name("win.add-files")
         .build();
-    add_files.add_css_class("ddb-pill-primary");
+    add_files.add_css_class("pill");
+    add_files.add_css_class("suggested-action");
     let (dir_c, _, _) = pill_btn_content("folder-music-symbolic", "Add Folder…");
     let add_folder = gtk::Button::builder()
         .child(&dir_c)
         .action_name("win.add-folder")
         .build();
-    add_folder.add_css_class("ddb-pill-btn");
+    add_folder.add_css_class("pill");
     actions.append(&add_files);
     actions.append(&add_folder);
 
-    page.append(&icon);
-    page.append(&title);
-    page.append(&sub);
-    page.append(&actions);
+    let page = adw::StatusPage::builder()
+        .icon_name("folder-music-symbolic")
+        .title("Your Playlist Is Empty")
+        .description("Drag and drop audio files here, or add music from your folders.")
+        .child(&actions)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    page.add_css_class("ddb-empty-state");
 
     if let Some(service) = files {
         let service = service.clone();
@@ -344,6 +388,7 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
         .label("Not Playing")
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .build();
     title.add_css_class("ddb-title-2");
     let artist = gtk::Label::builder()
@@ -382,11 +427,11 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
     let (r_rate, rate) = inspector_row("Sample rate");
     let (r_ch, channels) = inspector_row("Channels");
     let (r_br, bitrate) = inspector_row("Bitrate");
+    r_br.add_css_class("last-row");
     for r in [r_codec, r_fmt, r_rate, r_ch, r_br] {
         fmt_card.append(&r);
     }
     let sp_btn = gtk::Button::with_label("Open Signal Path…");
-    sp_btn.add_css_class("ddb-pill-btn");
     sp_btn.set_margin_top(4);
     let trigger = signal_btn.downgrade();
     sp_btn.connect_clicked(move |_| {
@@ -416,7 +461,6 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
             .action_name(action)
             .hexpand(true)
             .build();
-        btn.add_css_class("ddb-pill-btn");
         ab_row.append(&btn);
     }
     tools_card.append(&ab_row);
@@ -429,7 +473,6 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
             .label(label)
             .action_name(action)
             .build();
-        btn.add_css_class("ddb-pill-btn");
         tools_card.append(&btn);
     }
     if has_files {
@@ -437,7 +480,6 @@ fn build_inspector(signal_btn: &gtk::Button, has_files: bool) -> (gtk::ScrolledW
             .label("DSP Rack Presets…")
             .action_name("win.named-dsp-racks")
             .build();
-        dsp_btn.add_css_class("ddb-pill-btn");
         tools_card.append(&dsp_btn);
     }
     root.append(&tools_card);
@@ -499,6 +541,7 @@ impl ModernShell {
             .tooltip_text("Toggle Navigation Sidebar")
             .build();
         sidebar_toggle.add_css_class("flat");
+        sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Toggle Navigation Sidebar")]);
         let smart = files.as_ref().is_some_and(|f| f.can_edit_smart_playlists());
         let add_menu = gtk::MenuButton::builder()
             .icon_name("list-add-symbolic")
@@ -508,10 +551,13 @@ impl ModernShell {
             .has_frame(false)
             .menu_model(&quick_add_menu(smart))
             .build();
+        add_menu.update_property(&[gtk::accessible::Property::Label("Add Music or Playlist")]);
         modern_hb.pack_start(&sidebar_toggle);
         modern_hb.pack_start(&add_menu);
 
-        // Center View Switcher (flat GNOME AdwViewSwitcher)
+        // Title widget: native adw::WindowTitle when sidebar is shown,
+        // view switcher when sidebar is collapsed (no duplicated navigation).
+        let window_title = adw::WindowTitle::new("DeaDBeeF-ng", "");
         let switcher_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         switcher_box.add_css_class("ddb-view-switcher");
         switcher_box.set_valign(gtk::Align::Center);
@@ -545,7 +591,18 @@ impl ModernShell {
             switcher_box.append(&btn);
             switcher_btns.push((id, btn));
         }
-        modern_hb.set_title_widget(Some(&switcher_box));
+        let title_stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(160)
+            .hhomogeneous(false)
+            .vhomogeneous(true)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Fill)
+            .build();
+        title_stack.add_named(&window_title, Some("title"));
+        title_stack.add_named(&switcher_box, Some("switcher"));
+        title_stack.set_visible_child_name("title");
+        modern_hb.set_title_widget(Some(&title_stack));
 
         // Right-side HeaderBar controls (packed right-to-left in GTK4)
         let primary_menu_btn = gtk::MenuButton::builder()
@@ -557,14 +614,7 @@ impl ModernShell {
             .valign(gtk::Align::Center)
             .has_frame(false)
             .build();
-        let theme_btn = gtk::Button::builder()
-            .icon_name("weather-clear-night-symbolic")
-            .action_name("win.toggle-adwaita-theme")
-            .focus_on_click(false)
-            .valign(gtk::Align::Center)
-            .tooltip_text("Toggle Dark / Light Adwaita Theme")
-            .build();
-        theme_btn.add_css_class("flat");
+        primary_menu_btn.update_property(&[gtk::accessible::Property::Label("Main Menu")]);
 
         let inspector_toggle = gtk::ToggleButton::builder()
             .icon_name("sidebar-show-right-symbolic")
@@ -574,17 +624,18 @@ impl ModernShell {
             .tooltip_text("Toggle Now Playing Panel")
             .build();
         inspector_toggle.add_css_class("flat");
+        inspector_toggle.update_property(&[gtk::accessible::Property::Label("Toggle Now Playing Panel")]);
 
         let search_btn = gtk::Button::builder()
             .icon_name("system-search-symbolic")
             .focus_on_click(false)
             .valign(gtk::Align::Center)
-            .tooltip_text("Search Playlist (Ctrl+F)")
+            .tooltip_text("Search (Ctrl+F)")
             .build();
         search_btn.add_css_class("flat");
+        search_btn.update_property(&[gtk::accessible::Property::Label("Search")]);
 
         modern_hb.pack_end(&primary_menu_btn);
-        modern_hb.pack_end(&theme_btn);
         modern_hb.pack_end(&inspector_toggle);
         modern_hb.pack_end(&search_btn);
         titlebar.add_named(&modern_hb, Some("modern"));
@@ -704,6 +755,7 @@ impl ModernShell {
             .build();
         new_pl.add_css_class("flat");
         new_pl.add_css_class("ddb-icon-btn");
+        new_pl.update_property(&[gtk::accessible::Property::Label("New playlist")]);
         pl_header.append(&pl_title);
         pl_header.append(&new_pl);
         pl_pane.append(&pl_header);
@@ -791,6 +843,7 @@ impl ModernShell {
             .build();
         sb_prefs.add_css_class("flat");
         sb_prefs.add_css_class("ddb-icon-btn");
+        sb_prefs.update_property(&[gtk::accessible::Property::Label("Preferences")]);
         sb_footer.append(&sb_signal);
         sb_footer.append(&sb_prefs);
         sidebar_box.append(&sb_footer);
@@ -992,6 +1045,16 @@ impl ModernShell {
         body.set_hexpand(true);
         body.append(&right_paned);
 
+        let accent_probe = gtk::Box::builder()
+            .width_request(0)
+            .height_request(0)
+            .can_target(false)
+            .focusable(false)
+            .build();
+        accent_probe.add_css_class("ddb-sys-accent-probe");
+        body.append(&accent_probe);
+        adwaita_theme::register_accent_probe(&accent_probe);
+
         let nav = Rc::new(NavHandles {
             switcher_btns,
             sidebar_btns,
@@ -1007,10 +1070,14 @@ impl ModernShell {
             last_modern: Cell::new(None),
             active_view: RefCell::new("tracks".to_owned()),
             syncing_chrome: Cell::new(false),
+            applying_theme: Cell::new(false),
             window: window.downgrade(),
             classic_top,
             classic_footer_wrap,
             titlebar: titlebar.clone(),
+            title_stack,
+            window_title,
+            active_playlist_title: RefCell::new(String::new()),
             sidebar_revealer: sidebar_revealer.clone(),
             inspector_revealer: inspector_revealer.clone(),
             body_paned: body_paned.clone(),
@@ -1019,6 +1086,7 @@ impl ModernShell {
             inspector_width: Cell::new(268),
             center_column,
             banner_revealer,
+            banner_actions,
             player_bar_revealer: gtk::Revealer::builder()
                 .transition_type(gtk::RevealerTransitionType::SlideUp)
                 .transition_duration(200)
@@ -1029,7 +1097,6 @@ impl ModernShell {
             player_bar_ref: std::cell::OnceCell::new(),
             sidebar_toggle: sidebar_toggle.clone(),
             inspector_toggle: inspector_toggle.clone(),
-            theme_btn: theme_btn.clone(),
             main_stack: main_stack.clone(),
             files: files.clone(),
             library_playing: RefCell::default(),
@@ -1078,7 +1145,8 @@ impl ModernShell {
         state.player_bar_revealer.set_child(Some(&player_bar.widget));
         let _ = state.player_bar_ref.set(player_bar.clone());
 
-        // Connect headerbar search button -> switch to Tracks & trigger Find
+        // Connect headerbar search button: focus Library search when in Library,
+        // otherwise switch to Tracks and trigger Find.
         {
             let nav = nav.clone();
             let st = state.clone();
@@ -1086,6 +1154,12 @@ impl ModernShell {
             let f = files.clone();
             let weak_w = window.downgrade();
             search_btn.connect_clicked(move |_| {
+                if *st.active_view.borrow() == "library" {
+                    if let Some(entry) = find_search_entry(nav.slots[0].upcast_ref()) {
+                        entry.grab_focus();
+                        return;
+                    }
+                }
                 switch_view_impl(&st, &nav, &p, &f, "tracks");
                 if let Some(w) = weak_w.upgrade() {
                     let _ = gtk::prelude::WidgetExt::activate_action(
@@ -1186,6 +1260,16 @@ impl ModernShell {
             Some(glib::VariantTy::STRING),
             &"auto".to_variant(),
         );
+        let set_palette_action = gio::SimpleAction::new_stateful(
+            "set-adwaita-palette",
+            Some(glib::VariantTy::STRING),
+            &"deadbeef".to_variant(),
+        );
+        let set_accent_action = gio::SimpleAction::new_stateful(
+            "set-adwaita-accent",
+            Some(glib::VariantTy::STRING),
+            &"system".to_variant(),
+        );
         let toggle_sidebar_action =
             gio::SimpleAction::new_stateful("toggle-modern-sidebar", None, &true.to_variant());
         let toggle_inspector_action =
@@ -1197,6 +1281,8 @@ impl ModernShell {
             &switch_to_classic_action,
             &toggle_theme_action,
             &set_scheme_action,
+            &set_palette_action,
+            &set_accent_action,
             &toggle_sidebar_action,
             &toggle_inspector_action,
             &show_tracks_action,
@@ -1230,6 +1316,8 @@ impl ModernShell {
             toggle_modern_action: toggle_modern_action.clone(),
             toggle_theme_action: toggle_theme_action.clone(),
             set_scheme_action: set_scheme_action.clone(),
+            set_palette_action: set_palette_action.clone(),
+            set_accent_action: set_accent_action.clone(),
             toggle_sidebar_action: toggle_sidebar_action.clone(),
             toggle_inspector_action: toggle_inspector_action.clone(),
         });
@@ -1261,7 +1349,7 @@ impl ModernShell {
             toggle_theme_action.connect_activate(move |_, _| {
                 if let Some(sh) = sh.upgrade() {
                     let mut s = sh.state.settings.get();
-                    let currently_dark = adwaita_theme::resolve_dark(s.color_scheme);
+                    let currently_dark = adw::StyleManager::default().is_dark();
                     s.color_scheme = if currently_dark {
                         UiColorScheme::Light
                     } else {
@@ -1284,6 +1372,65 @@ impl ModernShell {
                     _ => UiColorScheme::Auto,
                 };
                 sh.update_settings(s, true);
+            });
+        }
+        {
+            let sh = Rc::downgrade(&shell);
+            set_palette_action.connect_activate(move |_, param| {
+                let Some(sh) = sh.upgrade() else {
+                    return;
+                };
+                let mut s = sh.state.settings.get();
+                s.theme_palette = param
+                    .and_then(|v| v.str())
+                    .map(UiThemePalette::from_key)
+                    .unwrap_or(UiThemePalette::DeaDBeeF);
+                sh.update_settings(s, true);
+            });
+        }
+        {
+            let sh = Rc::downgrade(&shell);
+            set_accent_action.connect_activate(move |_, param| {
+                let Some(sh) = sh.upgrade() else {
+                    return;
+                };
+                let mut s = sh.state.settings.get();
+                s.accent_color = param
+                    .and_then(|v| v.str())
+                    .map(UiAccentColor::from_key)
+                    .unwrap_or(UiAccentColor::System);
+                sh.update_settings(s, true);
+            });
+        }
+        {
+            let mgr = adw::StyleManager::default();
+            let sh = Rc::downgrade(&shell);
+            mgr.connect_dark_notify(move |_| {
+                if let Some(sh) = sh.upgrade() {
+                    if !sh.state.applying_theme.get()
+                        && sh.state.settings.get().color_scheme == UiColorScheme::Auto
+                    {
+                        sh.apply_state();
+                    }
+                }
+            });
+            let sh = Rc::downgrade(&shell);
+            mgr.connect_accent_color_rgba_notify(move |_| {
+                if let Some(sh) = sh.upgrade() {
+                    if !sh.state.applying_theme.get()
+                        && sh.state.settings.get().accent_color == UiAccentColor::System
+                    {
+                        sh.apply_state();
+                    }
+                }
+            });
+            let sh = Rc::downgrade(&shell);
+            accent_probe.connect_map(move |_| {
+                if let Some(sh) = sh.upgrade() {
+                    if !sh.state.applying_theme.get() {
+                        sh.apply_state();
+                    }
+                }
             });
         }
         {
@@ -1445,7 +1592,15 @@ impl ModernShell {
         }
 
         let dark = if let Some(window) = self.state.window.upgrade() {
-            let dark = adwaita_theme::apply(&window, modern, s.color_scheme);
+            self.state.applying_theme.set(true);
+            let dark = adwaita_theme::apply(
+                &window,
+                modern,
+                s.color_scheme,
+                s.theme_palette,
+                s.accent_color,
+            );
+            self.state.applying_theme.set(false);
             if mode_switched {
                 let _ = gtk::prelude::WidgetExt::activate_action(
                     &window,
@@ -1457,17 +1612,9 @@ impl ModernShell {
         } else {
             adwaita_theme::resolve_dark(s.color_scheme)
         };
-        let (theme_icon, theme_tip) = if dark {
-            ("weather-clear-symbolic", "Switch to Light Theme")
-        } else {
-            ("weather-clear-night-symbolic", "Switch to Dark Theme")
-        };
-        if self.state.theme_btn.icon_name().as_deref() != Some(theme_icon) {
-            self.state.theme_btn.set_icon_name(theme_icon);
-        }
-        if self.state.theme_btn.tooltip_text().as_deref() != Some(theme_tip) {
-            self.state.theme_btn.set_tooltip_text(Some(theme_tip));
-        }
+        sync_header_title(&self.state);
+        self.player_bar.queue_redraw();
+        self.nav.slots[3].queue_draw();
 
         let scheme_key = match s.color_scheme {
             UiColorScheme::Auto => "auto",
@@ -1478,6 +1625,10 @@ impl ModernShell {
         self.toggle_modern_action.set_state(&modern.to_variant());
         self.toggle_theme_action.set_state(&dark.to_variant());
         self.set_scheme_action.set_state(&scheme_key.to_variant());
+        self.set_palette_action
+            .set_state(&s.theme_palette.as_key().to_variant());
+        self.set_accent_action
+            .set_state(&s.accent_color.as_key().to_variant());
         self.toggle_sidebar_action
             .set_state(&s.sidebar_visible.to_variant());
         self.toggle_inspector_action
@@ -1538,7 +1689,12 @@ impl ModernShell {
         if self.banner_title.label() != active_title {
             self.banner_title.set_label(active_title);
         }
+        if self.state.active_playlist_title.borrow().as_str() != active_title {
+            *self.state.active_playlist_title.borrow_mut() = active_title.to_owned();
+            sync_header_title(&self.state);
+        }
         let empty = active_tab.is_none_or(|t| t.entries.is_empty());
+        self.state.banner_actions.set_visible(!empty);
         self.state
             .tracks_stack
             .set_visible_child_name(if empty { "empty" } else { "list" });
@@ -1896,6 +2052,7 @@ fn switch_view_impl(
 
     *state.active_view.borrow_mut() = target.to_owned();
     state.main_stack.set_visible_child_name(target);
+    sync_header_title(state);
     let modern = state.settings.get().modern_ui;
     sync_track_properties_action(state, modern, target);
     let show_banner = modern && target == "tracks";

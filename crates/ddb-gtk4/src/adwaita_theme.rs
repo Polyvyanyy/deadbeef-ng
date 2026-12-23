@@ -1,5 +1,5 @@
 //! Authentic GNOME HIG / Libadwaita styling & `adw::StyleManager` integration.
-use crate::files::UiColorScheme;
+use crate::files::{UiAccentColor, UiColorScheme, UiThemePalette};
 use adw::prelude::*;
 use gtk::glib;
 use std::{
@@ -19,7 +19,322 @@ static TOPLEVEL_HOOKED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static SWITCH_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static ADWAITA_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
-    static LAST_APPLIED: RefCell<Option<(bool, bool)>> = const { RefCell::new(None) };
+    static OVERRIDE_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    static ACCENT_PROBE: RefCell<Option<gtk::Widget>> = const { RefCell::new(None) };
+    static SYSTEM_ACCENT_HEX: RefCell<Option<(u8, u8, u8)>> = const { RefCell::new(None) };
+    static LAST_APPLIED: RefCell<Option<(bool, UiColorScheme, UiThemePalette, UiAccentColor, bool)>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) fn register_accent_probe(widget: &impl IsA<gtk::Widget>) {
+    ACCENT_PROBE.with(|slot| {
+        *slot.borrow_mut() = Some(widget.clone().upcast());
+    });
+}
+
+fn probe_system_accent_rgb() -> (u8, u8, u8) {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let from_probe = ACCENT_PROBE.with(|slot| {
+        slot.borrow().as_ref().and_then(|w| {
+            let rgba = w.color();
+            (rgba.alpha() > 0.01).then(|| (to_u8(rgba.red()), to_u8(rgba.green()), to_u8(rgba.blue())))
+        })
+    });
+    if let Some(rgb) = from_probe {
+        return rgb;
+    }
+    let mgr_rgba = adw::StyleManager::default().accent_color_rgba();
+    if mgr_rgba.alpha() > 0.01 {
+        return (
+            to_u8(mgr_rgba.red()),
+            to_u8(mgr_rgba.green()),
+            to_u8(mgr_rgba.blue()),
+        );
+    }
+    (0x35, 0x84, 0xe4)
+}
+
+fn format_hex(rgb: (u8, u8, u8)) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
+}
+
+fn push_token_pair(out: &mut String, root: &mut String, name: &str, value: &str) {
+    let var_name = name.replace('_', "-");
+    out.push_str(&format!("@define-color {name} {value};\n"));
+    root.push_str(&format!("    --{var_name}: {value};\n"));
+}
+
+fn accent_preset(accent: UiAccentColor) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    // (bg, fg, text_light, text_dark) — official GNOME 47+ / Libadwaita 1.6 palette
+    match accent {
+        UiAccentColor::System => None,
+        UiAccentColor::Blue => Some(("#3584e4", "#ffffff", "#1c71d8", "#78aeed")),
+        UiAccentColor::Teal => Some(("#2190a4", "#ffffff", "#1b7889", "#6bc6d6")),
+        UiAccentColor::Green => Some(("#3a944a", "#ffffff", "#2e7d3c", "#7bd48a")),
+        UiAccentColor::Yellow => Some(("#c88800", "#ffffff", "#906200", "#f5c211")),
+        UiAccentColor::Orange => Some(("#ed5b00", "#ffffff", "#c44b00", "#ffa348")),
+        UiAccentColor::Red => Some(("#e62d42", "#ffffff", "#c01c28", "#ff7b89")),
+        UiAccentColor::Pink => Some(("#d56199", "#ffffff", "#b33d78", "#f29ec6")),
+        UiAccentColor::Purple => Some(("#9141ac", "#ffffff", "#7a2e94", "#dc8add")),
+        UiAccentColor::Slate => Some(("#6f8396", "#ffffff", "#55687a", "#9db0c2")),
+    }
+}
+
+fn push_tokens(defs: &mut String, root: &mut String, pairs: &[(&str, &str)]) {
+    for (k, v) in pairs {
+        push_token_pair(defs, root, k, v);
+    }
+}
+
+const ADWAITA_LIGHT_TOKENS: &[(&str, &str)] = &[
+    ("window_bg_color", "#fafafa"),
+    ("window_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("view_bg_color", "#ffffff"),
+    ("view_fg_color", "#000000"),
+    ("headerbar_bg_color", "#ffffff"),
+    ("headerbar_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("headerbar_backdrop_color", "#fafafa"),
+    ("headerbar_border_color", "rgba(0, 0, 6, 0.8)"),
+    ("headerbar_shade_color", "rgba(0, 0, 6, 0.12)"),
+    ("card_bg_color", "#ffffff"),
+    ("card_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("card_shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("dialog_bg_color", "#fafafa"),
+    ("dialog_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("popover_bg_color", "#ffffff"),
+    ("popover_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("popover_shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("sidebar_bg_color", "#ebebed"),
+    ("sidebar_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("sidebar_backdrop_color", "#f2f2f4"),
+    ("sidebar_border_color", "rgba(0, 0, 6, 0.07)"),
+    ("sidebar_shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("secondary_sidebar_bg_color", "#f3f3f5"),
+    ("secondary_sidebar_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("secondary_sidebar_backdrop_color", "#f6f6fa"),
+    ("overview_bg_color", "#f0f0f2"),
+    ("overview_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("scrollbar_outline_color", "#ffffff"),
+    ("destructive_bg_color", "#e01b24"),
+    ("destructive_fg_color", "#ffffff"),
+    ("error_bg_color", "#e01b24"),
+    ("error_fg_color", "#ffffff"),
+    ("error_color", "#c01c28"),
+    ("warning_bg_color", "#e5a50a"),
+    ("warning_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("warning_color", "#9c6e03"),
+    ("success_bg_color", "#2ec27e"),
+    ("success_fg_color", "#ffffff"),
+    ("success_color", "#1b8553"),
+    ("theme_unfocused_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("theme_unfocused_text_color", "#000000"),
+    ("theme_unfocused_bg_color", "#fafafa"),
+    ("theme_unfocused_base_color", "#ffffff"),
+];
+
+const ADWAITA_DARK_TOKENS: &[(&str, &str)] = &[
+    ("window_bg_color", "#222226"),
+    ("window_fg_color", "#ffffff"),
+    ("view_bg_color", "#1d1d20"),
+    ("view_fg_color", "#ffffff"),
+    ("headerbar_bg_color", "#2e2e32"),
+    ("headerbar_fg_color", "#ffffff"),
+    ("headerbar_backdrop_color", "#222226"),
+    ("headerbar_border_color", "#ffffff"),
+    ("headerbar_shade_color", "rgba(0, 0, 6, 0.36)"),
+    ("card_bg_color", "rgba(255, 255, 255, 0.08)"),
+    ("card_fg_color", "#ffffff"),
+    ("card_shade_color", "rgba(0, 0, 6, 0.36)"),
+    ("dialog_bg_color", "#36363a"),
+    ("dialog_fg_color", "#ffffff"),
+    ("popover_bg_color", "#36363a"),
+    ("popover_fg_color", "#ffffff"),
+    ("popover_shade_color", "rgba(0, 0, 6, 0.25)"),
+    ("sidebar_bg_color", "#2e2e32"),
+    ("sidebar_fg_color", "#ffffff"),
+    ("sidebar_backdrop_color", "#28282c"),
+    ("sidebar_border_color", "rgba(0, 0, 6, 0.36)"),
+    ("sidebar_shade_color", "rgba(0, 0, 6, 0.25)"),
+    ("secondary_sidebar_bg_color", "#28282c"),
+    ("secondary_sidebar_fg_color", "#ffffff"),
+    ("secondary_sidebar_backdrop_color", "#252529"),
+    ("overview_bg_color", "#28282c"),
+    ("overview_fg_color", "#ffffff"),
+    ("shade_color", "rgba(0, 0, 6, 0.25)"),
+    ("scrollbar_outline_color", "rgba(0, 0, 6, 0.5)"),
+    ("destructive_bg_color", "#c01c28"),
+    ("destructive_fg_color", "#ffffff"),
+    ("error_bg_color", "#c01c28"),
+    ("error_fg_color", "#ffffff"),
+    ("error_color", "#ff7b89"),
+    ("warning_bg_color", "#cd9309"),
+    ("warning_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("warning_color", "#f8e45c"),
+    ("success_bg_color", "#26a269"),
+    ("success_fg_color", "#ffffff"),
+    ("success_color", "#8ff0a4"),
+    ("theme_unfocused_fg_color", "#ffffff"),
+    ("theme_unfocused_text_color", "#ffffff"),
+    ("theme_unfocused_bg_color", "#222226"),
+    ("theme_unfocused_base_color", "#1d1d20"),
+];
+
+const DEADBEEF_DARK_TOKENS: &[(&str, &str)] = &[
+    ("window_bg_color", "#222226"),
+    ("window_fg_color", "#ffffff"),
+    ("view_bg_color", "#1e1e22"),
+    ("view_fg_color", "#ffffff"),
+    ("headerbar_bg_color", "#28282c"),
+    ("headerbar_fg_color", "#ffffff"),
+    ("headerbar_backdrop_color", "#242428"),
+    ("headerbar_border_color", "#ffffff"),
+    ("headerbar_shade_color", "rgba(0, 0, 6, 0.36)"),
+    ("card_bg_color", "#303036"),
+    ("card_fg_color", "#ffffff"),
+    ("card_shade_color", "rgba(0, 0, 6, 0.36)"),
+    ("dialog_bg_color", "#222226"),
+    ("dialog_fg_color", "#ffffff"),
+    ("popover_bg_color", "#2e2e34"),
+    ("popover_fg_color", "#ffffff"),
+    ("popover_shade_color", "rgba(0, 0, 6, 0.28)"),
+    ("sidebar_bg_color", "#2c2c30"),
+    ("sidebar_fg_color", "#ffffff"),
+    ("sidebar_backdrop_color", "#26262a"),
+    ("sidebar_border_color", "rgba(0, 0, 6, 0.36)"),
+    ("sidebar_shade_color", "rgba(0, 0, 6, 0.25)"),
+    ("secondary_sidebar_bg_color", "#26262a"),
+    ("secondary_sidebar_fg_color", "#ffffff"),
+    ("secondary_sidebar_backdrop_color", "#232327"),
+    ("overview_bg_color", "#26262a"),
+    ("overview_fg_color", "#ffffff"),
+    ("shade_color", "rgba(0, 0, 6, 0.28)"),
+    ("scrollbar_outline_color", "rgba(0, 0, 6, 0.5)"),
+    ("destructive_bg_color", "#c01c28"),
+    ("destructive_fg_color", "#ffffff"),
+    ("error_bg_color", "#c01c28"),
+    ("error_fg_color", "#ffffff"),
+    ("error_color", "#ff7b63"),
+    ("warning_bg_color", "#cd9309"),
+    ("warning_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("warning_color", "#f6d32d"),
+    ("success_bg_color", "#26a269"),
+    ("success_fg_color", "#ffffff"),
+    ("success_color", "#33d17a"),
+    ("theme_unfocused_fg_color", "#ffffff"),
+    ("theme_unfocused_text_color", "#ffffff"),
+    ("theme_unfocused_bg_color", "#222226"),
+    ("theme_unfocused_base_color", "#1e1e22"),
+];
+
+const DEADBEEF_LIGHT_TOKENS: &[(&str, &str)] = &[
+    ("window_bg_color", "#f5f5f7"),
+    ("window_fg_color", "#242429"),
+    ("view_bg_color", "#ffffff"),
+    ("view_fg_color", "#242429"),
+    ("headerbar_bg_color", "#f2f2f5"),
+    ("headerbar_fg_color", "#242429"),
+    ("headerbar_backdrop_color", "#ededf1"),
+    ("headerbar_border_color", "rgba(0, 0, 6, 0.8)"),
+    ("headerbar_shade_color", "rgba(0, 0, 6, 0.12)"),
+    ("card_bg_color", "#ffffff"),
+    ("card_fg_color", "#242429"),
+    ("card_shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("dialog_bg_color", "#f5f5f7"),
+    ("dialog_fg_color", "#242429"),
+    ("popover_bg_color", "#ffffff"),
+    ("popover_fg_color", "#242429"),
+    ("popover_shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("sidebar_bg_color", "#ececef"),
+    ("sidebar_fg_color", "#242429"),
+    ("sidebar_backdrop_color", "#e6e6ea"),
+    ("sidebar_border_color", "rgba(0, 0, 6, 0.08)"),
+    ("sidebar_shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("secondary_sidebar_bg_color", "#f2f2f5"),
+    ("secondary_sidebar_fg_color", "#242429"),
+    ("secondary_sidebar_backdrop_color", "#ededf1"),
+    ("overview_bg_color", "#ececef"),
+    ("overview_fg_color", "#242429"),
+    ("shade_color", "rgba(0, 0, 6, 0.07)"),
+    ("scrollbar_outline_color", "#ffffff"),
+    ("destructive_bg_color", "#e01b24"),
+    ("destructive_fg_color", "#ffffff"),
+    ("error_bg_color", "#e01b24"),
+    ("error_fg_color", "#ffffff"),
+    ("error_color", "#c01c28"),
+    ("warning_bg_color", "#e5a50a"),
+    ("warning_fg_color", "rgba(0, 0, 6, 0.8)"),
+    ("warning_color", "#986a44"),
+    ("success_bg_color", "#2ec27e"),
+    ("success_fg_color", "#ffffff"),
+    ("success_color", "#1b8553"),
+    ("theme_unfocused_fg_color", "#242429"),
+    ("theme_unfocused_text_color", "#242429"),
+    ("theme_unfocused_bg_color", "#f5f5f7"),
+    ("theme_unfocused_base_color", "#ffffff"),
+];
+
+fn build_override_css(
+    scheme: UiColorScheme,
+    palette: UiThemePalette,
+    accent: UiAccentColor,
+    dark: bool,
+    sys_rgb: (u8, u8, u8),
+) -> String {
+    let mut defs = String::new();
+    let mut root = String::new();
+    let sys_hex = format_hex(sys_rgb);
+    root.push_str(&format!("    --ddb-system-accent: {sys_hex};\n"));
+
+    match palette {
+        UiThemePalette::DeaDBeeF => {
+            if dark {
+                push_tokens(&mut defs, &mut root, DEADBEEF_DARK_TOKENS);
+            } else {
+                push_tokens(&mut defs, &mut root, DEADBEEF_LIGHT_TOKENS);
+            }
+        }
+        UiThemePalette::Gnome => match scheme {
+            UiColorScheme::Auto => {}
+            UiColorScheme::Light => push_tokens(&mut defs, &mut root, ADWAITA_LIGHT_TOKENS),
+            UiColorScheme::Dark => push_tokens(&mut defs, &mut root, ADWAITA_DARK_TOKENS),
+        },
+    }
+
+    match accent_preset(accent) {
+        None => {
+            if !dark {
+                let lum = 0.2126 * (f64::from(sys_rgb.0) / 255.0)
+                    + 0.7152 * (f64::from(sys_rgb.1) / 255.0)
+                    + 0.0722 * (f64::from(sys_rgb.2) / 255.0);
+                if lum > 0.45 {
+                    let dark_rgb = (
+                        (f64::from(sys_rgb.0) * 0.62).round().clamp(0.0, 255.0) as u8,
+                        (f64::from(sys_rgb.1) * 0.62).round().clamp(0.0, 255.0) as u8,
+                        (f64::from(sys_rgb.2) * 0.62).round().clamp(0.0, 255.0) as u8,
+                    );
+                    let darkened = format_hex(dark_rgb);
+                    push_token_pair(&mut defs, &mut root, "accent_color", &darkened);
+                }
+            }
+        }
+        Some((bg, fg, text_light, text_dark)) => {
+            let text = if dark { text_dark } else { text_light };
+            for (k, v) in [
+                ("accent_bg_color", bg),
+                ("accent_fg_color", fg),
+                ("accent_color", text),
+                ("theme_selected_bg_color", bg),
+                ("theme_selected_fg_color", fg),
+                ("theme_unfocused_selected_bg_color", bg),
+                ("theme_unfocused_selected_fg_color", fg),
+            ] {
+                push_token_pair(&mut defs, &mut root, k, v);
+            }
+        }
+    }
+
+    format!("{defs}\n:root {{\n{root}}}\n")
 }
 
 pub(crate) const EQUALIZER_ICON: &str = "ddb-equalizer-symbolic";
@@ -159,6 +474,17 @@ pub(crate) fn install(window: &gtk::ApplicationWindow) {
             *slot.borrow_mut() = Some(p);
         }
     });
+    OVERRIDE_PROVIDER.with(|slot| {
+        if slot.borrow().is_none() {
+            let p = gtk::CssProvider::new();
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &p,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+            *slot.borrow_mut() = Some(p);
+        }
+    });
     if !TOPLEVEL_HOOKED.swap(true, Ordering::AcqRel) {
         gtk::Window::toplevels().connect_items_changed(|model, pos, _, added| {
             if !is_modern() || added == 0 {
@@ -200,6 +526,8 @@ pub(crate) fn apply(
     window: &gtk::ApplicationWindow,
     modern: bool,
     scheme: UiColorScheme,
+    palette: UiThemePalette,
+    accent: UiAccentColor,
 ) -> bool {
     let _ = adw::init();
     MODERN_ACTIVE.store(modern, Ordering::Relaxed);
@@ -207,7 +535,21 @@ pub(crate) fn apply(
     let dark = if modern {
         if let Some(settings) = gtk::Settings::default() {
             let _ = initial_settings(&settings);
-            if settings.gtk_icon_theme_name().as_deref() != Some("Adwaita") {
+            let theme = gtk::IconTheme::for_display(&gtk::prelude::WidgetExt::display(window));
+            let missing_core = [
+                "sidebar-show-symbolic",
+                "sidebar-show-right-symbolic",
+                "audio-speakers-symbolic",
+                "folder-music-symbolic",
+                "media-playlist-consecutive-symbolic",
+                "applications-graphics-symbolic",
+                "network-wired-symbolic",
+                "input-keyboard-symbolic",
+                "preferences-other-symbolic",
+            ]
+            .iter()
+            .any(|icon| !theme.has_icon(icon));
+            if missing_core && settings.gtk_icon_theme_name().as_deref() != Some("Adwaita") {
                 settings.set_gtk_icon_theme_name(Some("Adwaita"));
             }
         }
@@ -219,7 +561,11 @@ pub(crate) fn apply(
         if mgr.color_scheme() != adw_scheme {
             mgr.set_color_scheme(adw_scheme);
         }
-        mgr.is_dark()
+        match scheme {
+            UiColorScheme::Auto => mgr.is_dark(),
+            UiColorScheme::Light => false,
+            UiColorScheme::Dark => true,
+        }
     } else {
         if mgr.color_scheme() != adw::ColorScheme::Default {
             mgr.set_color_scheme(adw::ColorScheme::Default);
@@ -244,7 +590,7 @@ pub(crate) fn apply(
     };
 
     let changed = LAST_APPLIED.with(|slot| {
-        let next = (modern, dark);
+        let next = (modern, scheme, palette, accent, dark);
         if *slot.borrow() == Some(next) {
             false
         } else {
@@ -252,18 +598,50 @@ pub(crate) fn apply(
             true
         }
     });
-    if changed {
-        ADWAITA_PROVIDER.with(|slot| {
-            if let Some(p) = slot.borrow().as_ref() {
-                if modern {
-                    let css = format!(
-                        "{ADWAITA_BASE_CSS}\n{}",
-                        if dark { ADWAITA_DARK_CSS } else { ADWAITA_LIGHT_CSS }
-                    );
-                    p.load_from_data(&css);
-                } else {
+    if modern {
+        if changed {
+            ADWAITA_PROVIDER.with(|slot| {
+                if let Some(p) = slot.borrow().as_ref() {
+                    p.load_from_data(ADWAITA_MODERN_CSS);
+                }
+            });
+        }
+        let need_probe = accent == UiAccentColor::System
+            || SYSTEM_ACCENT_HEX.with(|slot| slot.borrow().is_none());
+        let cleared_for_probe = if need_probe {
+            OVERRIDE_PROVIDER.with(|slot| {
+                if let Some(p) = slot.borrow().as_ref() {
                     p.load_from_data("");
                 }
+            });
+            let probed = probe_system_accent_rgb();
+            SYSTEM_ACCENT_HEX.with(|slot| {
+                *slot.borrow_mut() = Some(probed);
+            });
+            true
+        } else {
+            false
+        };
+        if changed || cleared_for_probe {
+            let sys_rgb = SYSTEM_ACCENT_HEX
+                .with(|slot| *slot.borrow())
+                .unwrap_or((0x35, 0x84, 0xe4));
+            let css = build_override_css(scheme, palette, accent, dark, sys_rgb);
+            OVERRIDE_PROVIDER.with(|slot| {
+                if let Some(p) = slot.borrow().as_ref() {
+                    p.load_from_data(&css);
+                }
+            });
+        }
+    } else if changed {
+        ADWAITA_PROVIDER.with(|slot| {
+            if let Some(p) = slot.borrow().as_ref() {
+                p.load_from_data("");
+            }
+        });
+        OVERRIDE_PROVIDER.with(|slot| {
+            if let Some(p) = slot.borrow().as_ref() {
+                p.load_from_data("");
             }
         });
     }
@@ -273,6 +651,7 @@ pub(crate) fn apply(
             ("ddb-modern", modern),
             ("ddb-adw-dark", modern && dark),
             ("ddb-adw-light", modern && !dark),
+            ("ddb-palette-deadbeef", modern && palette == UiThemePalette::DeaDBeeF),
         ] {
             if win.has_css_class(class) != active {
                 if active {
@@ -294,6 +673,7 @@ pub(crate) fn apply(
                     }
                     sync_window_classes(&win);
                 }
+                win.queue_draw();
             }
         }
     }
@@ -420,22 +800,10 @@ window:not(.ddb-modern) headerbar.ddb-classic-headerbar windowcontrols > button 
 }
 ";
 
-const ADWAITA_BASE_CSS: &str = "
-/* --- Libadwaita 1.7 Base Typography & Surfaces --- */
-window, dialog {
-    font-family: \"Adwaita Sans\", \"Cantarell\", \"Inter\", system-ui, sans-serif;
-    outline-style: none;
-}
-window.csd {
-    border-radius: 12px;
-}
-window.csd.maximized,
-window.csd.fullscreen,
-window.csd.tiled {
-    border-radius: 0;
-}
-.dim-label {
-    opacity: 0.62;
+const ADWAITA_MODERN_CSS: &str = "
+/* --- Semantic Libadwaita 1.6+ Styles (no global native-widget overrides) --- */
+.ddb-accent-fg {
+    color: var(--accent-color);
 }
 .ddb-title-1 {
     font-size: 18px;
@@ -449,67 +817,15 @@ window.csd.tiled {
     font-size: 10.5px;
     font-weight: 700;
     letter-spacing: 0.06em;
-    opacity: 0.58;
+    opacity: 0.60;
     margin: 4px 10px 3px 10px;
 }
 
-/* --- HeaderBar, Window Controls & Flat GNOME AdwViewSwitcher --- */
-headerbar.ddb-adw-headerbar {
-    min-height: 42px;
-    padding: 0 6px;
-    border-radius: 12px 12px 0 0;
-    box-shadow: none;
-    background-image: none;
-    border-top: none;
-    border-left: none;
-    border-right: none;
-}
+/* --- HeaderBar View Switcher (shown when sidebar is collapsed) --- */
 headerbar.ddb-adw-headerbar.ddb-flat-headerbar,
 headerbar.ddb-adw-headerbar.ddb-flat-headerbar:backdrop {
     background-color: transparent;
     border-bottom: none;
-}
-window.maximized headerbar.ddb-adw-headerbar,
-window.fullscreen headerbar.ddb-adw-headerbar,
-window.tiled headerbar.ddb-adw-headerbar {
-    border-radius: 0;
-}
-headerbar.ddb-adw-headerbar button,
-headerbar.ddb-adw-headerbar menubutton > button {
-    border-radius: 7px;
-    min-height: 28px;
-    min-width: 28px;
-    padding: 3px 6px;
-    border: none;
-    background-image: none;
-    background-color: transparent;
-    box-shadow: none;
-    outline-style: none;
-    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
-}
-headerbar.ddb-adw-headerbar button.circular,
-button.circular {
-    border-radius: 9999px;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0;
-}
-headerbar.ddb-adw-headerbar windowcontrols > button {
-    min-width: 24px;
-    min-height: 24px;
-    padding: 0;
-    margin: 9px 3px;
-    border-radius: 9999px;
-    border: none;
-    box-shadow: none;
-    background-image: none;
-    transition: background-color 140ms ease, color 140ms ease;
-}
-headerbar.ddb-adw-headerbar windowcontrols > button > image {
-    min-width: 16px;
-    min-height: 16px;
-    padding: 0;
-    margin: 0;
 }
 .ddb-view-switcher {
     background-color: transparent;
@@ -519,7 +835,7 @@ headerbar.ddb-adw-headerbar windowcontrols > button > image {
 }
 headerbar.ddb-adw-headerbar .ddb-view-switcher > button {
     border-radius: 7px;
-    padding: 3px 7px;
+    padding: 3px 8px;
     min-height: 28px;
     font-weight: 600;
     font-size: 12.5px;
@@ -527,152 +843,266 @@ headerbar.ddb-adw-headerbar .ddb-view-switcher > button {
     background-image: none;
     background-color: transparent;
     box-shadow: none;
-    outline-style: none;
-    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+headerbar.ddb-adw-headerbar .ddb-view-switcher > button:hover {
+    background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked {
+    background-color: color-mix(in srgb, currentColor 14%, transparent);
+    border-color: color-mix(in srgb, currentColor 10%, transparent);
+    color: var(--window-fg-color);
+}
+headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked label,
+headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked image {
+    color: var(--accent-color);
 }
 
-/* --- Navigation Sidebar --- */
+/* --- Navigation & Preferences Sidebars --- */
+.ddb-sidebar,
+.ddb-prefs-sidebar {
+    background-color: var(--sidebar-bg-color);
+    color: var(--sidebar-fg-color);
+    border-right: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+}
 .ddb-sidebar {
     padding: 8px 8px 6px 8px;
 }
+.ddb-prefs-sidebar {
+    min-width: 212px;
+    padding: 8px 6px;
+}
+.ddb-prefs-sidebar list.navigation-sidebar {
+    background-color: transparent;
+}
 button.flat.ddb-nav-item,
 button.flat.ddb-playlist-item {
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 10px;
     margin: 0;
-    min-height: 30px;
+    min-height: 32px;
     font-size: 13px;
     font-weight: 500;
     background-image: none;
     background-color: transparent;
     border: none;
     box-shadow: none;
-    outline-style: none;
     transition: background-color 140ms ease, color 140ms ease;
+}
+button.flat.ddb-nav-item:hover,
+button.flat.ddb-playlist-item:hover {
+    background-color: color-mix(in srgb, currentColor 7%, transparent);
+}
+button.flat.ddb-nav-item:active,
+button.flat.ddb-playlist-item:active {
+    background-color: color-mix(in srgb, currentColor 12%, transparent);
+}
+button.flat.ddb-nav-item.active,
+button.flat.ddb-playlist-item.active,
+button.flat.ddb-nav-item.active:hover,
+button.flat.ddb-playlist-item.active:hover {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+}
+button.flat.ddb-nav-item.active > box label,
+button.flat.ddb-nav-item.active > box image,
+button.flat.ddb-playlist-item.active > box label,
+button.flat.ddb-playlist-item.active > box image {
+    color: var(--accent-color);
+    font-weight: 600;
+}
+.ddb-playing-icon {
+    color: var(--accent-color);
 }
 .ddb-sidebar-pane > separator {
     min-height: 1px;
     margin: 4px 2px;
     border-radius: 0;
-    background-color: alpha(currentColor, 0.08);
+    background-color: color-mix(in srgb, currentColor 9%, transparent);
     transition: background-color 140ms ease;
 }
 .ddb-sidebar-pane > separator:hover {
-    background-color: alpha(#3584e4, 0.55);
+    background-color: color-mix(in srgb, var(--accent-bg-color) 55%, transparent);
 }
 .ddb-count-pill {
     border-radius: 9999px;
     font-size: 10.5px;
     font-weight: 600;
     padding: 1px 6px;
-    background-color: alpha(currentColor, 0.12);
+    background-color: color-mix(in srgb, currentColor 12%, transparent);
 }
 .ddb-sidebar-footer {
     padding-top: 6px;
     margin-top: 4px;
-    border-top: 1px solid alpha(currentColor, 0.08);
+    border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
 }
 .ddb-sidebar-footer .ddb-pill-btn {
-    padding: 4px 10px;
+    padding: 4px 12px;
+    min-height: 30px;
+    background-color: color-mix(in srgb, currentColor 5%, var(--sidebar-bg-color));
+    border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+.ddb-sidebar-footer .ddb-pill-btn:hover:not(:disabled) {
+    background-color: color-mix(in srgb, currentColor 10%, var(--sidebar-bg-color));
+    border-color: color-mix(in srgb, currentColor 18%, transparent);
+}
+.ddb-sidebar-footer .ddb-pill-btn:active:not(:disabled) {
+    background-color: color-mix(in srgb, currentColor 15%, var(--sidebar-bg-color));
 }
 .ddb-status-dot {
     min-width: 7px;
     min-height: 7px;
     border-radius: 9999px;
-    background-color: alpha(currentColor, 0.30);
+    background-color: color-mix(in srgb, currentColor 32%, transparent);
 }
 .ddb-status-dot.live {
     background-color: #33d17a;
 }
 
-/* --- Banner, Pills & Empty State --- */
+/* --- DeaDBeeF Studio Palette Framed Chrome --- */
+window.ddb-palette-deadbeef headerbar.ddb-adw-headerbar.ddb-flat-headerbar {
+    background-color: var(--headerbar-bg-color);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.34);
+    box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 7%, transparent);
+}
+window.ddb-palette-deadbeef.ddb-adw-light headerbar.ddb-adw-headerbar.ddb-flat-headerbar {
+    border-bottom: 1px solid rgba(0, 0, 0, 0.12);
+    box-shadow: none;
+}
+window.ddb-palette-deadbeef headerbar.ddb-adw-headerbar.ddb-flat-headerbar:backdrop {
+    background-color: var(--headerbar-backdrop-color);
+}
+window.ddb-palette-deadbeef .ddb-sidebar {
+    border-top: 1px solid color-mix(in srgb, currentColor 7%, transparent);
+    border-right: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+    box-shadow: inset 1px 0 0 color-mix(in srgb, currentColor 5%, transparent);
+}
+window.ddb-palette-deadbeef .ddb-inspector {
+    background-color: var(--secondary-sidebar-bg-color);
+    border-top: 1px solid color-mix(in srgb, currentColor 7%, transparent);
+    border-left: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+}
+window.ddb-palette-deadbeef .ddb-player-bar {
+    background-color: var(--secondary-sidebar-bg-color);
+    border-top: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+    box-shadow: 0 -1px 0 rgba(0, 0, 0, 0.24);
+}
+window.ddb-palette-deadbeef.ddb-adw-light .ddb-player-bar {
+    box-shadow: none;
+}
+
+/* --- Center Canvas, Banner & Artwork Frames --- */
+.ddb-center-canvas {
+    background-color: var(--view-bg-color);
+    color: var(--view-fg-color);
+}
 .ddb-playlist-banner {
     padding: 10px 14px;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
+    border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent);
 }
 .ddb-playlist-banner .ddb-pill-btn,
 .ddb-playlist-banner .ddb-pill-primary {
-    padding: 4px 10px;
+    padding: 4px 12px;
+}
+.ddb-art-frame,
+.ddb-banner-art,
+.ddb-inspector-art-frame {
+    background-image: none;
+    background-color: color-mix(in srgb, currentColor 6%, var(--card-bg-color));
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+    padding: 0;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+.ddb-art-frame {
+    border-radius: 8px;
+    min-width: 80px;
+    min-height: 80px;
 }
 .ddb-banner-art {
+    border-radius: 10px;
     min-width: 50px;
     min-height: 50px;
-    border-radius: 10px;
-    background-image: linear-gradient(135deg, alpha(#3584e4, 0.34), alpha(#1c71d8, 0.14));
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
 }
+.ddb-inspector-art-frame {
+    border-radius: 12px;
+    min-width: 168px;
+    min-height: 168px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+}
+
+/* --- Semantic Pill Buttons & Badges --- */
 .ddb-pill-btn {
     border-radius: 9999px;
-    padding: 4px 12px;
-    min-height: 28px;
+    padding: 5px 14px;
+    min-height: 30px;
     font-weight: 600;
     font-size: 12.5px;
     border: none;
     background-image: none;
+    background-color: color-mix(in srgb, currentColor 9%, transparent);
     box-shadow: none;
-    outline-style: none;
-    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    transition: background-color 140ms ease, color 140ms ease;
 }
-.ddb-pill-primary,
-button.suggested-action {
+.ddb-pill-btn:hover:not(:disabled) {
+    background-color: color-mix(in srgb, currentColor 14%, transparent);
+}
+.ddb-pill-btn:active:not(:disabled) {
+    background-color: color-mix(in srgb, currentColor 20%, transparent);
+}
+.ddb-pill-btn.active {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 20%, transparent);
+    color: var(--accent-color);
+}
+.ddb-pill-btn.active:hover:not(:disabled) {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 28%, transparent);
+}
+.ddb-pill-btn.active label,
+.ddb-pill-btn.active image {
+    color: var(--accent-color);
+}
+.ddb-pill-primary {
     border-radius: 9999px;
-    padding: 4px 14px;
-    min-height: 28px;
+    padding: 5px 14px;
+    min-height: 30px;
     font-weight: 600;
     font-size: 12.5px;
     border: none;
     background-image: none;
-    background-color: #3584e4;
-    color: #ffffff;
-    box-shadow: 0 2px 6px rgba(53, 132, 228, 0.26);
-    outline-style: none;
-    transition: background-color 140ms ease, box-shadow 140ms ease;
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    box-shadow: none;
+    transition: background-color 140ms ease, opacity 140ms ease;
 }
 .ddb-pill-primary label,
-.ddb-pill-primary image,
-button.suggested-action label,
-button.suggested-action image {
-    color: #ffffff;
+.ddb-pill-primary image {
+    color: var(--accent-fg-color);
 }
-.ddb-pill-primary:hover,
-button.suggested-action:hover {
-    background-color: #4a93ea;
+.ddb-pill-primary:hover:not(:disabled) {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 88%, white);
 }
-.ddb-pill-primary:active,
-button.suggested-action:active {
-    background-color: #1c71d8;
+.ddb-pill-primary:active:not(:disabled) {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 86%, black);
 }
-.ddb-pill-primary:disabled,
-button.suggested-action:disabled {
-    box-shadow: none;
-}
-.ddb-pill-primary:disabled label,
-.ddb-pill-primary:disabled image,
-button.suggested-action:disabled label,
-button.suggested-action:disabled image {
-    color: #ffffff;
-}
-button.destructive-action {
+button.ddb-quality-pill {
     border-radius: 9999px;
-    padding: 4px 14px;
-    min-height: 28px;
+    padding: 2px 10px;
+    min-height: 24px;
+    font-size: 11px;
     font-weight: 600;
-    font-size: 12.5px;
-    border: none;
     background-image: none;
-    background-color: #e01b24;
-    color: #ffffff;
+    background-color: color-mix(in srgb, var(--accent-bg-color) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-bg-color) 32%, transparent);
+    color: var(--accent-color);
     box-shadow: none;
     transition: background-color 140ms ease;
 }
-button.destructive-action:hover {
-    background-color: #ed333b;
+button.ddb-quality-pill:hover:not(:disabled) {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 24%, transparent);
 }
-button.destructive-action label {
-    color: #ffffff;
+button.ddb-quality-pill label {
+    color: var(--accent-color);
 }
 .ddb-empty-state {
-    padding: 28px;
+    padding: 24px;
 }
 
 /* --- Playlist Table --- */
@@ -680,27 +1110,36 @@ button.destructive-action label {
     padding: 5px 12px;
     font-size: 11.5px;
     font-weight: 600;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
+    border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+}
+.ddb-playlist-header label {
+    padding: 0 6px;
+    opacity: 0.65;
 }
 .ddb-playlist-header separator {
-    background-color: alpha(currentColor, 0.16);
+    background-color: color-mix(in srgb, currentColor 16%, transparent);
     min-width: 1px;
 }
 .ddb-playlist {
     background-color: transparent;
 }
 .ddb-playlist row {
-    border-radius: 7px;
+    border-radius: 8px;
     margin: 1px 8px;
     background-color: transparent;
     border: none;
-    outline-style: none;
     transition: background-color 120ms ease;
+}
+.ddb-playlist row:hover {
+    background-color: color-mix(in srgb, currentColor 5%, transparent);
+}
+.ddb-playlist row:selected {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 24%, transparent);
 }
 .ddb-track-cells {
     padding: 4px 8px;
     min-height: 30px;
-    border-radius: 7px;
+    border-radius: 8px;
 }
 .ddb-compact .ddb-track-cells {
     padding: 1px 8px;
@@ -711,71 +1150,69 @@ button.destructive-action label {
     min-height: 38px;
 }
 .ddb-track-cells.ddb-current-track {
-    background-color: alpha(#3584e4, 0.16);
+    background-color: color-mix(in srgb, var(--accent-bg-color) 13%, transparent);
     font-weight: 600;
+}
+.ddb-track-cells.ddb-current-track label,
+.ddb-track-cells.ddb-current-track image {
+    color: var(--accent-color);
+}
+.ddb-playlist row:selected .ddb-track-cells.ddb-current-track label,
+.ddb-playlist row:selected .ddb-track-cells.ddb-current-track image {
+    color: var(--view-fg-color);
 }
 .ddb-playlist-group {
     padding: 14px 16px 6px;
     font-weight: 700;
     font-size: 13px;
+    color: var(--accent-color);
 }
 
 /* --- Bottom Player Bar --- */
 .ddb-player-bar {
-    padding: 5px 14px 8px;
-    border-radius: 0 0 12px 12px;
-}
-window.maximized .ddb-player-bar,
-window.fullscreen .ddb-player-bar,
-window.tiled .ddb-player-bar,
-window.maximized .ddb-prefs-footer,
-window.fullscreen .ddb-prefs-footer,
-window.tiled .ddb-prefs-footer {
-    border-radius: 0;
+    background-color: var(--headerbar-bg-color);
+    border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+    padding: 6px 14px 8px;
 }
 .ddb-seek-scale trough,
-.ddb-volume-scale trough,
-scale trough {
+.ddb-eq-scale trough {
     min-height: 4px;
     min-width: 4px;
     border-radius: 9999px;
     border: none;
     background-image: none;
-    background-color: alpha(currentColor, 0.18);
+    background-color: color-mix(in srgb, currentColor 18%, transparent);
 }
 .ddb-seek-scale:hover trough {
-    background-color: alpha(currentColor, 0.25);
+    background-color: color-mix(in srgb, currentColor 26%, transparent);
 }
 .ddb-seek-scale highlight,
-.ddb-volume-scale highlight,
-scale highlight {
+.ddb-eq-scale highlight {
     border-radius: 9999px;
     border: none;
     margin: 0;
     background-image: none;
-    background-color: #3584e4;
+    background-color: var(--accent-bg-color);
 }
 .ddb-seek-scale slider,
-.ddb-volume-scale slider,
-scale slider {
+.ddb-eq-scale slider {
     min-width: 12px;
     min-height: 12px;
     margin: -4px;
     border-radius: 9999px;
     background-image: none;
     background-color: #ffffff;
-    border: none;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.40);
+    border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
     transition: min-width 120ms ease, min-height 120ms ease, margin 120ms ease;
 }
-.ddb-seek-scale:hover slider,
-.ddb-volume-scale:hover slider {
+.ddb-seek-scale:hover slider {
     min-width: 14px;
     min-height: 14px;
     margin: -5px;
 }
 .ddb-time-btn {
-    padding: 2px 6px;
+    padding: 2px 4px;
     min-height: 20px;
     min-width: 0;
     border: none;
@@ -791,21 +1228,20 @@ scale slider {
     border: none;
     border-radius: 9999px;
     background-image: none;
-    background-color: #3584e4;
-    color: #ffffff;
-    box-shadow: 0 2px 8px rgba(53, 132, 228, 0.36);
-    outline-style: none;
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--accent-bg-color) 36%, transparent);
     transition: background-color 140ms ease, box-shadow 140ms ease;
 }
 .ddb-play-btn image {
-    color: #ffffff;
+    color: var(--accent-fg-color);
     -gtk-icon-size: 22px;
 }
 .ddb-play-btn:hover {
-    background-color: #4a93ea;
+    background-color: color-mix(in srgb, var(--accent-bg-color) 88%, white);
 }
 .ddb-play-btn:active {
-    background-color: #1c71d8;
+    background-color: color-mix(in srgb, var(--accent-bg-color) 86%, black);
 }
 .ddb-icon-btn,
 menubutton.ddb-icon-btn > button {
@@ -817,7 +1253,6 @@ menubutton.ddb-icon-btn > button {
     background-image: none;
     background-color: transparent;
     box-shadow: none;
-    outline-style: none;
     transition: background-color 140ms ease, color 140ms ease;
 }
 .ddb-player-bar .ddb-icon-btn,
@@ -828,6 +1263,10 @@ menubutton.ddb-icon-btn > button {
 .ddb-player-bar .ddb-icon-btn image,
 .ddb-player-bar menubutton.ddb-icon-btn > button image {
     -gtk-icon-size: 19px;
+}
+.ddb-icon-btn:hover:not(:disabled),
+menubutton.ddb-icon-btn > button:hover:not(:disabled) {
+    background-color: color-mix(in srgb, currentColor 8%, transparent);
 }
 .ddb-icon-btn.has-badge {
     padding: 0 7px;
@@ -840,364 +1279,85 @@ menubutton.ddb-icon-btn > button {
 }
 .ddb-icon-btn.active-mode,
 menubutton.ddb-icon-btn.active-mode > button {
-    background-color: alpha(#3584e4, 0.20);
+    background-color: color-mix(in srgb, var(--accent-bg-color) 20%, transparent);
 }
-.ddb-art-frame {
-    border-radius: 8px;
-    padding: 0;
-    border: none;
-    min-width: 80px;
-    min-height: 80px;
-    background-image: none;
-    background-color: alpha(currentColor, 0.08);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+.ddb-icon-btn.active-mode image,
+.ddb-icon-btn.active-mode label,
+menubutton.ddb-icon-btn.active-mode > button image {
+    color: var(--accent-color);
 }
-.ddb-quality-pill {
-    border-radius: 9999px;
-    padding: 2px 9px;
-    min-height: 22px;
-    font-size: 11px;
-    font-weight: 600;
-    background-image: none;
-    background-color: alpha(#3584e4, 0.16);
-    border: 1px solid alpha(#3584e4, 0.30);
-    box-shadow: none;
+.ddb-volume-ramp {
+    border-radius: 6px;
+    padding: 2px 4px;
+    transition: background-color 140ms ease;
+}
+.ddb-volume-ramp:hover {
+    background-color: color-mix(in srgb, currentColor 7%, transparent);
 }
 
-/* --- Inspector --- */
+/* --- Now Playing Inspector --- */
 .ddb-inspector {
+    background-color: var(--sidebar-bg-color);
+    border-left: 1px solid color-mix(in srgb, currentColor 10%, transparent);
     padding: 10px 12px;
 }
-.ddb-inspector-art-frame {
+.ddb-inspector-card,
+.ddb-pref-card,
+.ddb-theme-card {
+    background-color: var(--card-bg-color);
+    color: var(--card-fg-color);
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
     border-radius: 12px;
-    min-width: 168px;
-    min-height: 168px;
-    background-color: alpha(currentColor, 0.08);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
 }
 .ddb-inspector-card {
-    border-radius: 10px;
-    padding: 8px 10px;
+    padding: 10px 12px;
 }
 .ddb-inspector-card .ddb-section-title {
     margin: 0 0 6px 0;
 }
 .ddb-inspector-row {
-    padding: 4px 0;
-    border-bottom: 1px solid alpha(currentColor, 0.07);
+    padding: 5px 0;
+    border-bottom: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+.ddb-inspector-row.last-row {
+    border-bottom: none;
+    padding-bottom: 2px;
 }
 .ddb-status-pill {
     border-radius: 9999px;
     padding: 2px 9px;
     font-size: 11px;
     font-weight: 700;
-    background-color: alpha(currentColor, 0.10);
+    background-color: color-mix(in srgb, currentColor 10%, transparent);
 }
 .ddb-status-pill.playing {
-    background-color: alpha(#3584e4, 0.22);
+    background-color: color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+    color: var(--accent-color);
 }
 .ddb-status-pill.paused {
-    background-color: alpha(#e5a50a, 0.22);
+    background-color: color-mix(in srgb, var(--warning-color) 22%, transparent);
+    color: var(--warning-color);
 }
 
-/* --- Global Adwaita Controls, Inputs, Popovers & Dialogs --- */
-button,
-menubutton > button {
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 3px 10px;
-    background-image: none;
-    box-shadow: none;
-    outline-style: none;
-    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, opacity 140ms ease;
-}
-button:disabled,
-entry:disabled,
-spinbutton:disabled,
-dropdown > button:disabled {
-    opacity: 0.48;
-}
-box.linked > button,
-box.linked > button.ddb-pill-btn {
-    border-radius: 0;
-}
-box.linked > button:first-child,
-box.linked > button.ddb-pill-btn:first-child {
-    border-top-left-radius: 7px;
-    border-bottom-left-radius: 7px;
-}
-box.linked > button:last-child,
-box.linked > button.ddb-pill-btn:last-child {
-    border-top-right-radius: 7px;
-    border-bottom-right-radius: 7px;
-}
-box.linked > button.ddb-pill-btn:first-child {
-    border-top-left-radius: 9999px;
-    border-bottom-left-radius: 9999px;
-}
-box.linked > button.ddb-pill-btn:last-child {
-    border-top-right-radius: 9999px;
-    border-bottom-right-radius: 9999px;
-}
-entry,
-searchentry,
-spinbutton,
-dropdown > button,
-combobox button {
-    border-radius: 7px;
-    min-height: 28px;
-    background-image: none;
-    box-shadow: none;
-    outline-style: none;
-    transition: border-color 140ms ease, background-color 140ms ease;
-}
-entry:focus-within,
-searchentry:focus-within,
-spinbutton:focus-within {
-    border-color: #3584e4;
-}
-spinbutton > button {
-    border: none;
-    border-radius: 0;
-    min-width: 24px;
-    min-height: 24px;
-    padding: 0;
-    background-color: transparent;
-}
-spinbutton > button:last-child {
-    border-radius: 0 7px 7px 0;
-}
-spinbutton > button:hover {
-    background-color: alpha(currentColor, 0.08);
-}
-checkbutton > check {
-    min-width: 17px;
-    min-height: 17px;
-    border-radius: 5px;
-    background-image: none;
-    box-shadow: none;
-    transition: background-color 140ms ease, border-color 140ms ease;
-}
-checkbutton > check:checked {
-    background-color: #3584e4;
-    border-color: #3584e4;
-    color: #ffffff;
-}
-switch {
-    min-width: 42px;
-    min-height: 22px;
-    border-radius: 9999px;
-    border: none;
-    background-image: none;
-    box-shadow: none;
-    transition: background-color 160ms ease;
-}
-switch:checked {
-    background-color: #3584e4;
-}
-switch > slider {
-    min-width: 16px;
-    min-height: 16px;
-    margin: 3px;
-    border-radius: 9999px;
-    border: none;
-    background-image: none;
-    background-color: #ffffff;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30);
-    transition: margin 160ms ease;
-}
-progressbar trough,
-levelbar trough {
-    min-height: 6px;
-    border-radius: 9999px;
-    border: none;
-    background-color: alpha(currentColor, 0.14);
-}
-progressbar progress,
-levelbar block.filled {
-    border-radius: 9999px;
-    background-color: #3584e4;
-}
-frame {
-    border-radius: 10px;
-}
-scrolledwindow.frame {
-    border-radius: 10px;
-    border: 1px solid alpha(currentColor, 0.10);
-}
-scrolledwindow.frame > list,
-scrolledwindow.frame > listview,
-scrolledwindow.frame > gridview,
-scrolledwindow.frame > textview,
-scrolledwindow.frame > viewport > list {
-    border-radius: 9px;
-}
-.ddb-action-row {
-    border-radius: 8px;
-    padding: 7px 10px;
-    min-height: 40px;
-    background-color: transparent;
-    background-image: none;
-    border: none;
-    box-shadow: none;
-    outline-style: none;
-    transition: background-color 140ms ease;
-}
-expander > title {
-    border-radius: 7px;
-    padding: 4px 6px;
-}
-notebook,
-notebook > stack {
-    background-color: transparent;
-    border: none;
-}
-notebook > header {
-    border-bottom: 1px solid alpha(currentColor, 0.08);
-    background-color: transparent;
-}
-notebook > header tab {
-    border-radius: 7px 7px 0 0;
-    padding: 5px 10px;
-    min-height: 26px;
-    border: none;
-    background-image: none;
-}
-paned > separator {
-    min-width: 1px;
-    min-height: 1px;
-    background-color: alpha(currentColor, 0.08);
-    transition: background-color 140ms ease;
-}
-paned > separator:hover {
-    background-color: alpha(#3584e4, 0.48);
-}
-tooltip {
-    border-radius: 8px;
-    padding: 4px 8px;
-}
-popover > contents {
-    border-radius: 12px;
-    padding: 5px;
-    background-image: none;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34);
-}
-popover modelbutton,
-popover button.ddb-menu-item,
-popover menubutton.ddb-menu-item > button {
-    border-radius: 7px;
-    padding: 5px 10px;
-    min-height: 28px;
-    font-size: 13px;
-    font-weight: 400;
-    border: none;
-    box-shadow: none;
-    background-image: none;
-    background-color: transparent;
-    outline-style: none;
-    transition: background-color 120ms ease, color 120ms ease;
-}
-popover.menu modelbutton check,
-popover.menu modelbutton radio {
-    min-width: 14px;
-    min-height: 14px;
-    margin: 0 8px 0 0;
-    padding: 0;
-    background-image: none;
-    border: 1px solid alpha(currentColor, 0.32);
-    background-color: transparent;
-}
-popover.menu modelbutton radio {
-    border-radius: 9999px;
-}
-popover.menu modelbutton check {
-    border-radius: 4px;
-}
-popover.menu modelbutton check:checked,
-popover.menu modelbutton radio:checked {
-    background-color: #3584e4;
-    border-color: #3584e4;
-    color: #ffffff;
-}
-popover.menu accelerator {
-    margin-left: 18px;
-    opacity: 0.56;
-    font-size: 11.5px;
-}
-.ddb-eq-curve {
-    border-radius: 10px;
-    padding: 2px;
-}
-.ddb-eq-preamp-col {
-    border-radius: 8px;
-    padding: 6px 8px;
-    background-color: alpha(currentColor, 0.04);
-}
-.ddb-eq-band-val {
-    font-size: 10.5px;
-    font-weight: 600;
-}
-.ddb-eq-freq {
-    font-size: 10.5px;
-    font-weight: 500;
-    opacity: 0.70;
-}
-.ddb-eq-axis {
-    font-size: 9.5px;
-    opacity: 0.54;
-}
-scale.ddb-eq-scale trough {
-    min-width: 4px;
-    border-radius: 9999px;
-}
-scale.ddb-eq-scale slider {
-    min-width: 13px;
-    min-height: 13px;
-    margin: -4.5px;
-}
-searchbar > revealer > box {
-    padding: 6px 12px;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
-    background-image: none;
-    background-color: transparent;
-}
-scrollbar trough {
-    background-color: transparent;
-    border: none;
-}
-scrollbar slider {
-    min-width: 5px;
-    min-height: 5px;
-    border-radius: 9999px;
-    background-color: alpha(currentColor, 0.24);
-}
-scrollbar slider:hover {
-    background-color: alpha(currentColor, 0.42);
-}
-columnview header button,
-treeview header button {
-    border-radius: 0;
-    border: none;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
-    background-color: transparent;
-    min-height: 26px;
-    padding: 3px 8px;
-}
+/* --- Views & Headers --- */
 .ddb-view-header {
     padding-bottom: 10px;
     margin-bottom: 10px;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
+    border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent);
 }
 .ddb-scan-pill {
     border-radius: 9999px;
     padding: 5px 12px;
     font-size: 12px;
     font-weight: 600;
+    background-color: color-mix(in srgb, var(--accent-bg-color) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-bg-color) 32%, transparent);
+    color: var(--accent-color);
 }
 .ddb-scan-progress trough {
     min-height: 4px;
     border-radius: 9999px;
-    background-color: alpha(currentColor, 0.20);
+    background-color: color-mix(in srgb, currentColor 20%, transparent);
 }
 .ddb-scan-progress progress {
     min-height: 4px;
@@ -1214,42 +1374,29 @@ treeview header button {
     background-color: transparent;
 }
 .ddb-scan-pill button.ddb-scan-stop:hover {
-    background-color: alpha(currentColor, 0.16);
+    background-color: color-mix(in srgb, currentColor 16%, transparent);
 }
 .ddb-scan-pill button.ddb-scan-stop:active {
-    background-color: alpha(currentColor, 0.26);
+    background-color: color-mix(in srgb, currentColor 26%, transparent);
 }
 .ddb-scan-pill button.ddb-scan-stop:disabled {
     opacity: 0.45;
 }
+
+/* --- Library Toolbar & Cover Grid --- */
 .ddb-library-toolbar {
-    min-height: 34px;
+    min-height: 32px;
 }
 .ddb-library-toolbar searchentry {
     min-height: 32px;
-    border-radius: 9999px;
-    padding-left: 10px;
-    padding-right: 10px;
 }
-.ddb-library-toolbar button.ddb-pill-btn {
+.ddb-library-toolbar button {
     min-height: 32px;
-    padding: 0 14px;
-}
-.ddb-library-toolbar button.ddb-icon-pill-btn {
-    min-width: 32px;
-    min-height: 32px;
-    padding: 0;
 }
 .ddb-library-pager > button {
     min-height: 32px;
     min-width: 32px;
     padding: 0 10px;
-}
-.ddb-library-pager > button:first-child {
-    border-radius: 9999px 0 0 9999px;
-}
-.ddb-library-pager > button:last-child {
-    border-radius: 0 9999px 9999px 0;
 }
 .ddb-cover-stepper > button.ddb-cover-readout {
     min-width: 64px;
@@ -1257,78 +1404,107 @@ treeview header button {
     font-size: 12px;
     font-weight: 600;
 }
+scrolledwindow.ddb-library-frame {
+    background-color: transparent;
+    border: none;
+}
+gridview.ddb-library-grid {
+    background-color: transparent;
+    padding: 4px 2px;
+}
+gridview.ddb-library-grid > child {
+    border-radius: 12px;
+    padding: 3px;
+    margin: 3px;
+    transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+gridview.ddb-library-grid > child:hover {
+    background-color: color-mix(in srgb, currentColor 5%, transparent);
+}
+gridview.ddb-library-grid > child:selected {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 26%, transparent);
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent-bg-color) 65%, transparent);
+}
 .ddb-cover {
     border-radius: 10px;
     padding: 6px;
+    background-color: var(--card-bg-color);
+    border: 1px solid color-mix(in srgb, currentColor 7%, transparent);
+}
+.ddb-cover.playing {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 14%, var(--card-bg-color));
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent-bg-color) 60%, transparent);
+}
+.ddb-cover.playing label {
+    color: var(--accent-color);
+    font-weight: 600;
 }
 .ddb-cover-art {
     border-radius: 8px;
 }
 .ddb-cover-placeholder {
     border-radius: 8px;
-    background-color: alpha(currentColor, 0.055);
-    border: 1px solid alpha(currentColor, 0.08);
+    background-color: color-mix(in srgb, currentColor 6%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
 }
 .ddb-cover-playing-badge {
     min-width: 24px;
     min-height: 24px;
     border-radius: 9999px;
-    background-color: #3584e4;
-    color: #ffffff;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.32);
 }
 button.ddb-cover-play-btn {
     padding: 0;
     border-radius: 9999px;
     border: none;
-    background-color: rgba(53, 132, 228, 0.92);
-    color: #ffffff;
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42);
+    background-color: color-mix(in srgb, var(--accent-bg-color) 92%, transparent);
+    color: var(--accent-fg-color);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.38);
 }
 button.ddb-cover-play-btn:hover {
-    background-color: #3584e4;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
-}
-button.ddb-cover-play-btn:active {
-    background-color: #1c71d8;
-}
-scrolledwindow.ddb-library-frame {
-    border-radius: 12px;
-}
-scrolledwindow.ddb-library-frame > gridview,
-scrolledwindow.ddb-library-frame > listview {
-    border-radius: 12px;
-}
-gridview.ddb-library-grid {
-    padding: 6px;
-}
-gridview > child {
-    border-radius: 12px;
-    padding: 3px;
-    margin: 3px;
-    transition: background-color 140ms ease, box-shadow 140ms ease;
-}
-scrolledwindow.ddb-library-frame > listview > row {
-    border-radius: 8px;
-    margin: 1px 4px;
-}
-list.boxed-list {
-    border-radius: 10px;
-}
-scrolledwindow > viewport {
-    background-color: transparent;
-}
-textview,
-textview > text {
-    background-color: transparent;
-    color: inherit;
+    background-color: var(--accent-bg-color);
 }
 
-/* --- Adwaita Preferences / Settings --- */
-.ddb-prefs-sidebar {
-    min-width: 212px;
-    padding: 8px 6px;
+/* --- Equalizer --- */
+.ddb-eq-curve {
+    background-color: var(--card-bg-color);
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+    border-radius: 10px;
+    padding: 2px;
 }
+.ddb-eq-preamp-col {
+    border-radius: 8px;
+    padding: 6px 8px;
+    background-color: color-mix(in srgb, currentColor 5%, transparent);
+}
+.ddb-eq-band-val {
+    font-size: 10.5px;
+    font-weight: 600;
+}
+.ddb-eq-band-val.boost {
+    color: var(--accent-color);
+}
+.ddb-eq-band-val.cut {
+    color: var(--warning-color);
+}
+.ddb-eq-freq {
+    font-size: 10.5px;
+    font-weight: 500;
+    opacity: 0.70;
+}
+.ddb-eq-axis {
+    font-size: 9.5px;
+    opacity: 0.54;
+}
+scale.ddb-eq-scale slider {
+    min-width: 13px;
+    min-height: 13px;
+    margin: -4.5px;
+}
+
+/* --- Preferences, Cards & Footers --- */
 .ddb-prefs-search {
     margin: 2px 2px 6px;
 }
@@ -1341,8 +1517,7 @@ textview > text {
     margin-bottom: 1px;
 }
 .ddb-pref-card {
-    border-radius: 10px;
-    padding: 11px 13px;
+    padding: 12px 14px;
 }
 .ddb-pref-row {
     padding: 4px 0;
@@ -1355,6 +1530,12 @@ textview > text {
 .ddb-pref-card separator {
     margin: 2px 0;
 }
+.ddb-pref-card list.boxed-list,
+.ddb-inspector-card list.boxed-list,
+.ddb-pref-card textview,
+.ddb-pref-card textview > text {
+    background-color: transparent;
+}
 .ddb-clean-flow,
 .ddb-clean-flow flowboxchild {
     padding: 0;
@@ -1363,80 +1544,59 @@ textview > text {
     border: none;
     box-shadow: none;
 }
-.ddb-volume-ramp {
-    border-radius: 6px;
-    padding: 2px 4px;
+.ddb-prefs-footer {
+    background-color: var(--headerbar-bg-color);
+    border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+    padding: 10px 14px;
+}
+.ddb-action-row {
+    border-radius: 8px;
+    padding: 7px 10px;
+    min-height: 40px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
     transition: background-color 140ms ease;
 }
-.ddb-volume-ramp:hover {
-    background-color: alpha(currentColor, 0.07);
+.ddb-action-row:hover {
+    background-color: color-mix(in srgb, currentColor 6%, transparent);
 }
-.ddb-prefs-footer {
-    padding: 8px 14px;
-    border-top: 1px solid alpha(currentColor, 0.08);
-    border-radius: 0 0 12px 12px;
+.ddb-action-row:active {
+    background-color: color-mix(in srgb, currentColor 11%, transparent);
 }
-dialog.about headerbar {
+
+/* --- Popover custom menu items (track context menu) --- */
+popover button.ddb-menu-item,
+popover menubutton.ddb-menu-item > button {
+    border-radius: 7px;
+    padding: 5px 10px;
+    min-height: 28px;
+    font-size: 13px;
+    font-weight: 400;
+    border: none;
+    box-shadow: none;
     background-image: none;
     background-color: transparent;
-    border: none;
-    box-shadow: none;
+    transition: background-color 120ms ease, color 120ms ease;
 }
-dialog.about headerbar windowcontrols > button,
-dialog.about button.close {
-    min-width: 24px;
-    min-height: 24px;
-    padding: 0;
-    border-radius: 9999px;
-    background-image: none;
-    border: none;
-    box-shadow: none;
+popover button.ddb-menu-item:hover,
+popover menubutton.ddb-menu-item > button:hover {
+    background-color: color-mix(in srgb, currentColor 9%, transparent);
 }
-dialog.about headerbar windowcontrols > button > image,
-dialog.about button.close > image {
-    min-width: 16px;
-    min-height: 16px;
-    padding: 0;
-    margin: 0;
+popover button.ddb-menu-item:active,
+popover menubutton.ddb-menu-item > button:active {
+    background-color: color-mix(in srgb, currentColor 15%, transparent);
 }
-window.dialog.message.csd {
-    border-radius: 14px;
+popover button.ddb-menu-item.destructive-menu label {
+    color: var(--error-color);
 }
-window.dialog.message .titlebar {
-    min-height: 0;
-    padding: 0;
-    margin: 0;
-    background-image: none;
-    background-color: transparent;
-    border: none;
-    box-shadow: none;
+popover button.ddb-menu-item.destructive-menu:hover {
+    background-color: color-mix(in srgb, var(--error-color) 16%, transparent);
 }
-window.dialog.message box.dialog-vbox.vertical {
-    padding: 20px 18px 18px;
-    border-spacing: 12px;
-}
-window.dialog.message label.title {
-    font-size: 16px;
-    font-weight: 700;
-}
-window.dialog.message .dialog-action-box {
-    margin-top: 6px;
-}
-window.dialog.message .dialog-action-area {
-    border-spacing: 10px;
-}
-window.dialog.message.csd .dialog-action-area button,
-window.dialog.message.csd .dialog-action-area button:first-child,
-window.dialog.message.csd .dialog-action-area button:last-child {
-    border-radius: 9999px;
-    min-height: 34px;
-    padding: 6px 18px;
-    font-weight: 600;
-    border-style: solid;
-    border-width: 1px;
-}
+
+/* --- Appearance Theme Picker Cards --- */
 .ddb-theme-card {
-    border-radius: 10px;
     padding: 6px;
     border: 2px solid transparent;
     background-image: none;
@@ -1444,7 +1604,7 @@ window.dialog.message.csd .dialog-action-area button:last-child {
     transition: border-color 150ms ease, background-color 140ms ease;
 }
 .ddb-theme-card.active {
-    border-color: #3584e4;
+    border: 2px solid var(--accent-bg-color);
 }
 .ddb-theme-preview-light,
 .ddb-theme-preview-dark,
@@ -1464,7 +1624,7 @@ window.dialog.message.csd .dialog-action-area button:last-child {
 }
 .ddb-theme-preview-auto {
     background-image: linear-gradient(135deg, #ffffff 50%, #202024 50%);
-    border: 1px solid alpha(currentColor, 0.18);
+    border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
 }
 .ddb-theme-preview-bar {
     min-height: 11px;
@@ -1475,860 +1635,100 @@ window.dialog.message.csd .dialog-action-area button:last-child {
     min-width: 24px;
     min-height: 8px;
     border-radius: 9999px;
-    background-color: #3584e4;
+    background-color: var(--accent-bg-color);
     margin: 10px;
 }
-";
 
-const ADWAITA_DARK_CSS: &str = "
-window, dialog {
-    background-color: #222226;
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+/* --- Hidden Probe for System/Noctalia Accent Color --- */
+.ddb-sys-accent-probe {
+    color: var(--accent-bg-color);
+    min-width: 0;
+    min-height: 0;
 }
-window.ddb-modern {
-    border: none;
-}
-button, menubutton > button, checkbutton {
-    color: #ffffff;
-}
-.accent {
-    color: #78aeed;
-}
-.error {
-    color: #ff7b63;
-}
-entry.error,
-searchentry.error,
-spinbutton.error {
-    border-color: #ff7b63;
-}
-image.warning,
-label.warning {
-    color: #f6d32d;
-    background-color: transparent;
-    border: none;
-    padding: 0;
-}
-.dim-label {
-    color: rgba(255, 255, 255, 0.62);
-    opacity: 1;
-}
-headerbar.ddb-adw-headerbar {
-    background-color: #28282c;
-    color: #ffffff;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-headerbar.ddb-adw-headerbar:backdrop {
-    background-color: #242428;
-}
-headerbar.ddb-adw-headerbar button:hover,
-headerbar.ddb-adw-headerbar menubutton > button:hover {
-    background-color: rgba(255, 255, 255, 0.09);
-}
-headerbar.ddb-adw-headerbar button:active,
-headerbar.ddb-adw-headerbar menubutton > button:active {
-    background-color: rgba(255, 255, 255, 0.16);
-}
-headerbar.ddb-adw-headerbar button.toggle:checked,
-headerbar.ddb-adw-headerbar button.toggle.flat:checked {
-    background-color: rgba(255, 255, 255, 0.14);
-}
-headerbar.ddb-adw-headerbar button.toggle:checked image {
-    color: #78aeed;
-}
-headerbar.ddb-adw-headerbar button.circular,
-button.circular {
-    border-radius: 9999px;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0;
-}
-headerbar.ddb-adw-headerbar windowcontrols > button {
-    background-color: rgba(255, 255, 255, 0.08);
-}
-headerbar.ddb-adw-headerbar windowcontrols > button:hover {
-    background-color: rgba(255, 255, 255, 0.18);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button label,
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button image {
-    color: rgba(255, 255, 255, 0.66);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:hover {
-    background-color: rgba(255, 255, 255, 0.08);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked {
-    background-color: rgba(255, 255, 255, 0.15);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked label,
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked image {
-    color: #ffffff;
-}
-.ddb-sidebar,
-.ddb-prefs-sidebar {
-    background-color: #2c2c30;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
-}
-.ddb-nav-item:hover,
-.ddb-playlist-item:hover,
-button.flat.ddb-nav-item:hover,
-button.flat.ddb-playlist-item:hover {
-    background-color: rgba(255, 255, 255, 0.07);
-}
-.ddb-nav-item:active,
-.ddb-playlist-item:active,
-button.flat.ddb-nav-item:active,
-button.flat.ddb-playlist-item:active {
-    background-color: rgba(255, 255, 255, 0.12);
-}
-.ddb-nav-item.active,
-.ddb-playlist-item.active,
-button.flat.ddb-nav-item.active,
-button.flat.ddb-playlist-item.active,
-button.flat.ddb-nav-item.active:hover,
-button.flat.ddb-playlist-item.active:hover {
-    background-color: rgba(53, 132, 228, 0.22);
-}
-.ddb-nav-item.active > box label,
-.ddb-nav-item.active > box image,
-.ddb-playlist-item.active > box label,
-.ddb-playlist-item.active > box image {
-    color: #99c1f1;
-    font-weight: 600;
-}
-.ddb-playing-icon {
-    color: #78aeed;
-}
-.ddb-center-canvas {
-    background-color: #1e1e22;
-}
-button,
-menubutton > button,
-.ddb-pill-btn {
-    background-color: #34343a;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-}
-button.flat {
-    background-color: transparent;
-    border-color: transparent;
-}
-button:hover:not(:disabled),
-button.flat:hover:not(:disabled),
-menubutton > button:hover:not(:disabled),
-.ddb-pill-btn:hover:not(:disabled) {
-    background-color: #404048;
-}
-button.flat:hover:not(:disabled) {
-    background-color: rgba(255, 255, 255, 0.08);
-}
-button:active:not(:disabled),
-menubutton > button:active:not(:disabled),
-.ddb-pill-btn:active:not(:disabled) {
-    background-color: #4a4a54;
-}
-button.flat:active:not(:disabled) {
-    background-color: rgba(255, 255, 255, 0.14);
-}
-button:focus-visible,
-button.flat:focus-visible {
-    outline: 2px solid rgba(120, 174, 237, 0.65);
-    outline-offset: -2px;
-}
-.ddb-pill-btn.active {
-    background-color: rgba(53, 132, 228, 0.22);
-    border-color: transparent;
-}
-.ddb-pill-btn.active:hover:not(:disabled) {
-    background-color: rgba(53, 132, 228, 0.30);
-}
-.ddb-pill-btn.active label,
-.ddb-pill-btn.active image {
-    color: #99c1f1;
-}
-.ddb-playlist-header label {
-    color: rgba(255, 255, 255, 0.56);
-}
-.ddb-playlist row:hover {
-    background-color: rgba(255, 255, 255, 0.05);
-}
-.ddb-playlist row:selected {
-    background-color: rgba(53, 132, 228, 0.24);
-}
-.ddb-track-cells label {
-    color: #f2f2f4;
-}
-.ddb-track-cells.ddb-current-track label,
-.ddb-track-cells.ddb-current-track image {
-    color: #78aeed;
-}
-.ddb-playlist-group {
-    color: #99c1f1;
-}
-.ddb-player-bar {
-    background-color: #26262a;
-    border-top: 1px solid rgba(255, 255, 255, 0.09);
-}
-.ddb-time-btn label,
-.ddb-time-btn:disabled label {
-    color: rgba(255, 255, 255, 0.62);
-}
-.ddb-icon-btn:hover:not(:disabled) {
-    background-color: rgba(255, 255, 255, 0.08);
-}
-.ddb-icon-btn.active-mode image,
-.ddb-icon-btn.active-mode label {
-    color: #78aeed;
-}
-.ddb-quality-pill label {
-    color: #8ab4f8;
-}
-.ddb-inspector {
-    background-color: #26262a;
-    border-left: 1px solid rgba(255, 255, 255, 0.08);
-}
-.ddb-inspector-card,
-.ddb-pref-card,
-.ddb-theme-card {
-    background-color: #303036;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-}
-.ddb-eq-curve {
-    background-color: #19191d;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-}
-.ddb-eq-band-val.boost {
-    color: #78aeed;
-}
-.ddb-eq-band-val.cut {
-    color: #f8e45c;
-}
-.ddb-theme-card.active {
-    border: 2px solid #3584e4;
-}
-.ddb-status-pill.playing {
-    color: #78aeed;
-}
-.ddb-status-pill.paused {
-    color: #f6d32d;
-}
-popover > contents {
-    background-color: #36363c;
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-}
-popover > arrow {
-    background-color: #36363c;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-}
-popover modelbutton {
-    color: #ffffff;
-}
-popover button.ddb-menu-item:not(.destructive-menu) label {
-    color: #ffffff;
-    font-weight: 400;
-}
-popover modelbutton:hover,
-popover button.ddb-menu-item:hover,
-popover menubutton.ddb-menu-item > button:hover,
-popover button.flat:hover {
-    background-color: rgba(255, 255, 255, 0.10);
-    color: #ffffff;
-}
-popover modelbutton:active,
-popover button.ddb-menu-item:active,
-popover menubutton.ddb-menu-item > button:active,
-popover button.flat:active {
-    background-color: rgba(255, 255, 255, 0.16);
-}
-popover button.ddb-menu-item:focus:not(:hover) {
-    background-color: transparent;
-}
-popover button.ddb-menu-item.destructive-menu label {
-    color: #ff7b63;
-}
-popover button.ddb-menu-item.destructive-menu:hover {
-    background-color: rgba(224, 27, 36, 0.18);
-}
-entry,
-searchentry,
-spinbutton,
-dropdown > button,
-combobox button {
-    background-color: #323238;
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-}
-checkbutton > check {
-    background-color: #323238;
-    border: 1px solid rgba(255, 255, 255, 0.25);
-}
-switch {
-    background-color: rgba(255, 255, 255, 0.22);
-}
-.ddb-cover,
-list.boxed-list {
-    background-color: #2c2c32;
-}
-.view,
-listview,
-list,
-columnview,
-treeview,
-gridview,
-textview,
-textview > text {
-    background-color: #26262c;
-    color: #f2f2f4;
-}
-list.ddb-playlist,
-.ddb-playlist,
-.ddb-playlist.view {
-    background-color: transparent;
-}
-listview > row:hover,
-list > row:hover,
-gridview > child:hover,
-.ddb-action-row:hover {
-    background-color: rgba(255, 255, 255, 0.06);
-}
-.ddb-action-row:active {
-    background-color: rgba(255, 255, 255, 0.11);
-}
-listview > row:selected,
-list > row:selected {
-    background-color: rgba(53, 132, 228, 0.26);
-    color: #ffffff;
-}
-gridview > child:selected {
-    background-color: rgba(53, 132, 228, 0.34);
-    box-shadow: inset 0 0 0 1.5px rgba(98, 160, 234, 0.72);
-    color: #ffffff;
-}
-.ddb-cover.playing {
-    background-color: rgba(53, 132, 228, 0.16);
-    box-shadow: inset 0 0 0 1.5px rgba(98, 160, 234, 0.62);
-}
-.ddb-cover.playing label {
-    color: #99c1f1;
-    font-weight: 600;
-}
-.ddb-pref-card list.boxed-list,
-.ddb-inspector-card list.boxed-list,
-.ddb-pref-card textview,
-.ddb-pref-card textview > text {
-    background-color: transparent;
-}
-.ddb-scan-pill {
-    background-color: rgba(53, 132, 228, 0.18);
-    border: 1px solid rgba(98, 160, 234, 0.34);
-    color: #99c1f1;
-}
-list > row label,
-listview > row label {
-    color: #f2f2f4;
-}
-list > row:selected label,
-listview > row:selected label {
-    color: #ffffff;
-}
-stackswitcher > button.toggle:checked,
-box.linked > button.toggle:checked {
-    background-color: rgba(53, 132, 228, 0.24);
-    border-color: rgba(53, 132, 228, 0.36);
-    color: #99c1f1;
-}
-stackswitcher > button.toggle:checked label,
-box.linked > button.toggle:checked label {
-    color: #99c1f1;
-}
-frame {
-    border: 1px solid rgba(255, 255, 255, 0.09);
-}
-notebook > header tab:checked {
-    background-color: rgba(255, 255, 255, 0.10);
-    color: #ffffff;
-}
-expander > title:hover {
-    background-color: rgba(255, 255, 255, 0.06);
-}
-tooltip {
-    background-color: #18181b;
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-}
-box.warning {
-    background-color: rgba(229, 165, 10, 0.16);
-    border: 1px solid rgba(229, 165, 10, 0.35);
-    border-radius: 8px;
-    padding: 6px 10px;
-}
-.ddb-prefs-footer {
-    background-color: #26262a;
-}
-dialog.about,
-dialog.about sheet {
-    background-color: #222226;
-    color: #ffffff;
-}
-dialog.about list.boxed-list,
-dialog.about .card {
-    background-color: #303036;
-    color: #f2f2f4;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 12px;
-}
-dialog.about list.boxed-list > row {
-    background-color: transparent;
-    color: #f2f2f4;
-}
-dialog.about list.boxed-list > row:hover {
-    background-color: rgba(255, 255, 255, 0.06);
-}
-dialog.about button.pill,
-dialog.about .version,
-dialog.about button.version {
-    background-color: rgba(53, 132, 228, 0.22);
-    color: #99c1f1;
-    border: none;
-    box-shadow: none;
-}
-dialog.about headerbar windowcontrols > button,
-dialog.about button.close {
-    background-color: rgba(255, 255, 255, 0.10);
-    color: #ffffff;
-}
-dialog.about headerbar windowcontrols > button:hover,
-dialog.about button.close:hover {
-    background-color: rgba(255, 255, 255, 0.18);
-}
-";
 
-const ADWAITA_LIGHT_CSS: &str = "
-window, dialog {
-    background-color: #f5f5f7;
-    color: #242429;
-    border: 1px solid rgba(0, 0, 0, 0.12);
+/* --- GNOME-style Accent Color Swatches --- */
+.ddb-accent-row {
+    padding: 4px 0 2px;
 }
-window.ddb-modern {
-    border: none;
-}
-button, menubutton > button, checkbutton {
-    color: #242429;
-}
-.accent {
-    color: #1c71d8;
-}
-.error {
-    color: #c01c28;
-}
-entry.error,
-searchentry.error,
-spinbutton.error {
-    border-color: #c01c28;
-}
-image.warning,
-label.warning {
-    color: #986a44;
-    background-color: transparent;
-    border: none;
-    padding: 0;
-}
-scale slider {
-    border: 1px solid rgba(0, 0, 0, 0.16);
-}
-.dim-label {
-    color: rgba(0, 0, 0, 0.58);
-    opacity: 1;
-}
-headerbar.ddb-adw-headerbar {
-    background-color: #f2f2f5;
-    color: #242429;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.09);
-}
-headerbar.ddb-adw-headerbar:backdrop {
-    background-color: #ededf1;
-}
-headerbar.ddb-adw-headerbar button:hover,
-headerbar.ddb-adw-headerbar menubutton > button:hover {
-    background-color: rgba(0, 0, 0, 0.07);
-}
-headerbar.ddb-adw-headerbar button:active,
-headerbar.ddb-adw-headerbar menubutton > button:active {
-    background-color: rgba(0, 0, 0, 0.13);
-}
-headerbar.ddb-adw-headerbar button.toggle:checked,
-headerbar.ddb-adw-headerbar button.toggle.flat:checked {
-    background-color: rgba(0, 0, 0, 0.09);
-}
-headerbar.ddb-adw-headerbar button.toggle:checked image {
-    color: #1c71d8;
-}
-headerbar.ddb-adw-headerbar button.circular,
-button.circular {
+button.ddb-accent-swatch {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 3px;
     border-radius: 9999px;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0;
-}
-headerbar.ddb-adw-headerbar windowcontrols > button {
-    background-color: rgba(0, 0, 0, 0.06);
-}
-headerbar.ddb-adw-headerbar windowcontrols > button:hover {
-    background-color: rgba(0, 0, 0, 0.14);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button label,
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button image {
-    color: rgba(0, 0, 0, 0.64);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:hover {
-    background-color: rgba(0, 0, 0, 0.06);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked {
-    background-color: #ffffff;
-    border: 1px solid rgba(0, 0, 0, 0.09);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
-}
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked label,
-headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked image {
-    color: #1c71d8;
-}
-.ddb-sidebar,
-.ddb-prefs-sidebar {
-    background-color: #ececef;
-    border-right: 1px solid rgba(0, 0, 0, 0.08);
-}
-.ddb-nav-item:hover,
-.ddb-playlist-item:hover,
-button.flat.ddb-nav-item:hover,
-button.flat.ddb-playlist-item:hover {
-    background-color: rgba(0, 0, 0, 0.06);
-}
-.ddb-nav-item:active,
-.ddb-playlist-item:active,
-button.flat.ddb-nav-item:active,
-button.flat.ddb-playlist-item:active {
-    background-color: rgba(0, 0, 0, 0.10);
-}
-.ddb-nav-item.active,
-.ddb-playlist-item.active,
-button.flat.ddb-nav-item.active,
-button.flat.ddb-playlist-item.active,
-button.flat.ddb-nav-item.active:hover,
-button.flat.ddb-playlist-item.active:hover {
-    background-color: rgba(53, 132, 228, 0.14);
-}
-.ddb-nav-item.active > box label,
-.ddb-nav-item.active > box image,
-.ddb-playlist-item.active > box label,
-.ddb-playlist-item.active > box image {
-    color: #1c71d8;
-    font-weight: 600;
-}
-.ddb-playing-icon {
-    color: #1c71d8;
-}
-.ddb-center-canvas {
-    background-color: #ffffff;
-}
-button,
-menubutton > button,
-.ddb-pill-btn {
-    background-color: #e9e9ee;
-    border: 1px solid rgba(0, 0, 0, 0.06);
-}
-button.flat {
+    border: 2.5px solid transparent;
+    background-image: none;
     background-color: transparent;
-    border-color: transparent;
-}
-button:hover:not(:disabled),
-menubutton > button:hover:not(:disabled),
-.ddb-pill-btn:hover:not(:disabled) {
-    background-color: #dcdce2;
-}
-button.flat:hover:not(:disabled) {
-    background-color: rgba(0, 0, 0, 0.06);
-}
-button:active:not(:disabled),
-menubutton > button:active:not(:disabled),
-.ddb-pill-btn:active:not(:disabled) {
-    background-color: #d0d0d8;
-}
-button.flat:active:not(:disabled) {
-    background-color: rgba(0, 0, 0, 0.11);
-}
-button:focus-visible,
-button.flat:focus-visible {
-    outline: 2px solid rgba(28, 113, 216, 0.55);
-    outline-offset: -2px;
-}
-.ddb-pill-btn.active {
-    background-color: rgba(53, 132, 228, 0.16);
-    border-color: transparent;
-}
-.ddb-pill-btn.active:hover:not(:disabled) {
-    background-color: rgba(53, 132, 228, 0.24);
-}
-.ddb-pill-btn.active label,
-.ddb-pill-btn.active image {
-    color: #1c71d8;
-}
-.ddb-playlist-header label {
-    color: rgba(0, 0, 0, 0.54);
-}
-.ddb-playlist row:hover {
-    background-color: rgba(0, 0, 0, 0.04);
-}
-.ddb-playlist row:selected {
-    background-color: rgba(53, 132, 228, 0.16);
-}
-.ddb-track-cells label {
-    color: #242429;
-}
-.ddb-track-cells.ddb-current-track label,
-.ddb-track-cells.ddb-current-track image {
-    color: #1c71d8;
-}
-.ddb-playlist-group {
-    color: #1c71d8;
-}
-.ddb-player-bar {
-    background-color: #f4f4f6;
-    border-top: 1px solid rgba(0, 0, 0, 0.09);
-}
-.ddb-time-btn label,
-.ddb-time-btn:disabled label {
-    color: rgba(0, 0, 0, 0.58);
-}
-.ddb-icon-btn:hover:not(:disabled) {
-    background-color: rgba(0, 0, 0, 0.06);
-}
-.ddb-icon-btn.active-mode image,
-.ddb-icon-btn.active-mode label {
-    color: #1c71d8;
-}
-.ddb-quality-pill label {
-    color: #1c71d8;
-}
-.ddb-inspector {
-    background-color: #f2f2f5;
-    border-left: 1px solid rgba(0, 0, 0, 0.08);
-}
-.ddb-inspector-card,
-.ddb-pref-card,
-.ddb-theme-card {
-    background-color: #ffffff;
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
-}
-.ddb-eq-curve {
-    background-color: #f6f6f9;
-    border: 1px solid rgba(0, 0, 0, 0.08);
-}
-.ddb-eq-band-val.boost {
-    color: #1c71d8;
-}
-.ddb-eq-band-val.cut {
-    color: #c64600;
-}
-.ddb-theme-card.active {
-    border: 2px solid #3584e4;
-}
-.ddb-status-pill.playing {
-    color: #1c71d8;
-}
-.ddb-status-pill.paused {
-    color: #986a44;
-}
-popover > contents {
-    background-color: #ffffff;
-    color: #242429;
-    border: 1px solid rgba(0, 0, 0, 0.10);
-}
-popover > arrow {
-    background-color: #ffffff;
-    border: 1px solid rgba(0, 0, 0, 0.10);
-}
-popover modelbutton {
-    color: #242429;
-}
-popover button.ddb-menu-item:not(.destructive-menu) label {
-    color: #242429;
-    font-weight: 400;
-}
-popover modelbutton:hover,
-popover button.ddb-menu-item:hover,
-popover menubutton.ddb-menu-item > button:hover,
-popover button.flat:hover {
-    background-color: rgba(0, 0, 0, 0.06);
-    color: #242429;
-}
-popover modelbutton:active,
-popover button.ddb-menu-item:active,
-popover menubutton.ddb-menu-item > button:active,
-popover button.flat:active {
-    background-color: rgba(0, 0, 0, 0.11);
-}
-popover button.ddb-menu-item:focus:not(:hover) {
-    background-color: transparent;
-}
-popover button.ddb-menu-item.destructive-menu label {
-    color: #c01c28;
-}
-popover button.ddb-menu-item.destructive-menu:hover {
-    background-color: rgba(192, 28, 40, 0.10);
-}
-entry,
-searchentry,
-spinbutton,
-dropdown > button,
-combobox button {
-    background-color: #ebebf0;
-    color: #242429;
-    border: 1px solid rgba(0, 0, 0, 0.10);
-}
-checkbutton > check {
-    background-color: #ffffff;
-    border: 1px solid rgba(0, 0, 0, 0.25);
-}
-switch {
-    background-color: rgba(0, 0, 0, 0.18);
-}
-.ddb-cover,
-list.boxed-list {
-    background-color: #f4f4f6;
-}
-.view,
-listview,
-list,
-columnview,
-treeview,
-gridview,
-textview,
-textview > text {
-    background-color: #ffffff;
-    color: #242429;
-}
-list.ddb-playlist,
-.ddb-playlist,
-.ddb-playlist.view {
-    background-color: transparent;
-}
-listview > row:hover,
-list > row:hover,
-gridview > child:hover,
-.ddb-action-row:hover {
-    background-color: rgba(0, 0, 0, 0.05);
-}
-.ddb-action-row:active {
-    background-color: rgba(0, 0, 0, 0.09);
-}
-listview > row:selected,
-list > row:selected {
-    background-color: rgba(53, 132, 228, 0.16);
-    color: #1c71d8;
-}
-gridview > child:selected {
-    background-color: rgba(53, 132, 228, 0.20);
-    box-shadow: inset 0 0 0 1.5px rgba(53, 132, 228, 0.65);
-    color: #1c71d8;
-}
-.ddb-cover.playing {
-    background-color: rgba(53, 132, 228, 0.12);
-    box-shadow: inset 0 0 0 1.5px rgba(53, 132, 228, 0.52);
-}
-.ddb-cover.playing label {
-    color: #1c71d8;
-    font-weight: 600;
-}
-.ddb-pref-card list.boxed-list,
-.ddb-inspector-card list.boxed-list,
-.ddb-pref-card textview,
-.ddb-pref-card textview > text {
-    background-color: transparent;
-}
-.ddb-scan-pill {
-    background-color: rgba(53, 132, 228, 0.12);
-    border: 1px solid rgba(53, 132, 228, 0.28);
-    color: #1c71d8;
-}
-list > row label,
-listview > row label {
-    color: #242429;
-}
-list > row:selected label,
-listview > row:selected label {
-    color: #1c71d8;
-}
-stackswitcher > button.toggle:checked,
-box.linked > button.toggle:checked {
-    background-color: rgba(53, 132, 228, 0.16);
-    border-color: rgba(53, 132, 228, 0.30);
-    color: #1c71d8;
-}
-stackswitcher > button.toggle:checked label,
-box.linked > button.toggle:checked label {
-    color: #1c71d8;
-}
-frame {
-    border: 1px solid rgba(0, 0, 0, 0.09);
-}
-notebook > header tab:checked {
-    background-color: rgba(0, 0, 0, 0.06);
-    color: #242429;
-}
-expander > title:hover {
-    background-color: rgba(0, 0, 0, 0.05);
-}
-tooltip {
-    background-color: #2c2c32;
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-}
-box.warning {
-    background-color: rgba(229, 165, 10, 0.15);
-    border: 1px solid rgba(152, 106, 68, 0.35);
-    border-radius: 8px;
-    padding: 6px 10px;
-}
-.ddb-prefs-footer {
-    background-color: #f2f2f5;
-}
-dialog.about,
-dialog.about sheet {
-    background-color: #f5f5f7;
-    color: #242429;
-}
-dialog.about list.boxed-list,
-dialog.about .card {
-    background-color: #ffffff;
-    color: #242429;
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    border-radius: 12px;
-}
-dialog.about list.boxed-list > row {
-    background-color: transparent;
-    color: #242429;
-}
-dialog.about list.boxed-list > row:hover {
-    background-color: rgba(0, 0, 0, 0.04);
-}
-dialog.about button.pill,
-dialog.about .version,
-dialog.about button.version {
-    background-color: rgba(53, 132, 228, 0.14);
-    color: #1c71d8;
-    border: none;
     box-shadow: none;
+    transition: border-color 140ms ease, transform 120ms ease;
 }
-dialog.about headerbar windowcontrols > button,
-dialog.about button.close {
-    background-color: rgba(0, 0, 0, 0.08);
-    color: #242429;
+button.ddb-accent-swatch:hover {
+    border-color: color-mix(in srgb, currentColor 24%, transparent);
 }
-dialog.about headerbar windowcontrols > button:hover,
-dialog.about button.close:hover {
-    background-color: rgba(0, 0, 0, 0.14);
+.ddb-accent-dot {
+    min-width: 22px;
+    min-height: 22px;
+    border-radius: 9999px;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);
+}
+button.ddb-accent-swatch.ddb-accent-system .ddb-accent-dot {
+    background-color: var(--ddb-system-accent, var(--accent-bg-color));
+}
+button.ddb-accent-swatch.ddb-accent-system.active {
+    border-color: var(--ddb-system-accent, var(--accent-bg-color));
+}
+button.ddb-accent-swatch.ddb-accent-blue .ddb-accent-dot {
+    background-color: #3584e4;
+}
+button.ddb-accent-swatch.ddb-accent-blue.active {
+    border-color: #3584e4;
+}
+button.ddb-accent-swatch.ddb-accent-teal .ddb-accent-dot {
+    background-color: #2190a4;
+}
+button.ddb-accent-swatch.ddb-accent-teal.active {
+    border-color: #2190a4;
+}
+button.ddb-accent-swatch.ddb-accent-green .ddb-accent-dot {
+    background-color: #3a944a;
+}
+button.ddb-accent-swatch.ddb-accent-green.active {
+    border-color: #3a944a;
+}
+button.ddb-accent-swatch.ddb-accent-yellow .ddb-accent-dot {
+    background-color: #c88800;
+}
+button.ddb-accent-swatch.ddb-accent-yellow.active {
+    border-color: #c88800;
+}
+button.ddb-accent-swatch.ddb-accent-orange .ddb-accent-dot {
+    background-color: #ed5b00;
+}
+button.ddb-accent-swatch.ddb-accent-orange.active {
+    border-color: #ed5b00;
+}
+button.ddb-accent-swatch.ddb-accent-red .ddb-accent-dot {
+    background-color: #e62d42;
+}
+button.ddb-accent-swatch.ddb-accent-red.active {
+    border-color: #e62d42;
+}
+button.ddb-accent-swatch.ddb-accent-pink .ddb-accent-dot {
+    background-color: #d56199;
+}
+button.ddb-accent-swatch.ddb-accent-pink.active {
+    border-color: #d56199;
+}
+button.ddb-accent-swatch.ddb-accent-purple .ddb-accent-dot {
+    background-color: #9141ac;
+}
+button.ddb-accent-swatch.ddb-accent-purple.active {
+    border-color: #9141ac;
+}
+button.ddb-accent-swatch.ddb-accent-slate .ddb-accent-dot {
+    background-color: #6f8396;
+}
+button.ddb-accent-swatch.ddb-accent-slate.active {
+    border-color: #6f8396;
 }
 ";
 
@@ -2339,19 +1739,81 @@ mod tests {
     #[test]
     fn adwaita_css_covers_dark_light_and_switch_controls() {
         for needle in [
+            ".ddb-accent-fg",
+            ".ddb-sys-accent-probe",
+            ".ddb-accent-row",
+            ".ddb-accent-swatch",
+            ".ddb-accent-dot",
             ".ddb-view-switcher",
             ".ddb-sidebar",
             ".ddb-player-bar",
             ".ddb-play-btn",
+            ".ddb-quality-pill",
             ".ddb-inspector-card",
             ".ddb-empty-state",
             ".ddb-pref-card",
             ".ddb-theme-card",
+            "var(--accent-bg-color)",
+            "var(--card-bg-color)",
+            "var(--sidebar-bg-color)",
         ] {
-            assert!(ADWAITA_BASE_CSS.contains(needle), "missing base selector: {needle}");
+            assert!(
+                ADWAITA_MODERN_CSS.contains(needle),
+                "missing modern CSS token/selector: {needle}"
+            );
         }
         assert!(CLASSIC_SWITCH_CSS.contains(".ddb-switch-modern-btn"));
-        assert!(ADWAITA_DARK_CSS.contains("#222226"));
-        assert!(ADWAITA_LIGHT_CSS.contains("#f5f5f7"));
+    }
+
+    #[test]
+    fn override_css_respects_palette_system_scheme_and_darkens_bright_accent_on_light() {
+        let gnome_auto = build_override_css(
+            UiColorScheme::Auto,
+            UiThemePalette::Gnome,
+            UiAccentColor::System,
+            true,
+            (0xe6, 0xb4, 0x50),
+        );
+        assert!(gnome_auto.contains("--ddb-system-accent: #e6b450;"));
+        assert!(!gnome_auto.contains("window_bg_color"));
+        assert!(!gnome_auto.contains("--accent-bg-color:"));
+
+        let gnome_light = build_override_css(
+            UiColorScheme::Light,
+            UiThemePalette::Gnome,
+            UiAccentColor::System,
+            false,
+            (0xe6, 0xb4, 0x50),
+        );
+        assert!(gnome_light.contains("--window-bg-color: #fafafa;"));
+        assert!(gnome_light.contains("@define-color window_bg_color #fafafa;"));
+        assert!(gnome_light.contains("--accent-color: #8f7032;"));
+        assert!(!gnome_light.contains("--accent-bg-color:"));
+
+        let ddb_dark = build_override_css(
+            UiColorScheme::Dark,
+            UiThemePalette::DeaDBeeF,
+            UiAccentColor::Blue,
+            true,
+            (0xe6, 0xb4, 0x50),
+        );
+        assert!(ddb_dark.contains("--ddb-system-accent: #e6b450;"));
+        assert!(ddb_dark.contains("--view-bg-color: #1e1e22;"));
+        assert!(ddb_dark.contains("--headerbar-bg-color: #28282c;"));
+        assert!(ddb_dark.contains("--sidebar-bg-color: #2c2c30;"));
+        assert!(ddb_dark.contains("--card-bg-color: #303036;"));
+        assert!(ddb_dark.contains("--accent-bg-color: #3584e4;"));
+        assert!(ddb_dark.contains("--accent-color: #78aeed;"));
+
+        let ddb_light = build_override_css(
+            UiColorScheme::Auto,
+            UiThemePalette::DeaDBeeF,
+            UiAccentColor::System,
+            false,
+            (0xe6, 0xb4, 0x50),
+        );
+        assert!(ddb_light.contains("--window-bg-color: #f5f5f7;"));
+        assert!(ddb_light.contains("--sidebar-bg-color: #ececef;"));
+        assert!(ddb_light.contains("--accent-color: #8f7032;"));
     }
 }

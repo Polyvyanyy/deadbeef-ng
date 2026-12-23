@@ -31,7 +31,7 @@ use std::{
 
 const SELECTION: &str = "Media Library Selection";
 const PAGE: usize = 512;
-const MAX_PREVIEW_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_PREVIEW_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RAW_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const THUMB_THRESHOLD_BYTES: u64 = 1024 * 1024;
 const THUMB_MAX_EDGE: i32 = 512;
@@ -160,6 +160,10 @@ impl MediaLibrary {
             custom_access: Mutex::default(),
             custom_query: Mutex::default(),
         }
+    }
+
+    pub(crate) fn thumb_dir(&self) -> Option<&Path> {
+        self.thumb_dir.as_deref()
     }
 
     pub fn add(&self, path: &Path) -> io::Result<()> {
@@ -581,7 +585,7 @@ fn thumb_cache_path(thumb_dir: &Path, source: &Path, meta: &std::fs::Metadata) -
     thumb_dir.join(format!("{h1:016x}{h2:016x}.jpg"))
 }
 
-fn ensure_preview_thumbnail(source: &Path, thumb_dir: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn ensure_preview_thumbnail(source: &Path, thumb_dir: Option<&Path>) -> Option<PathBuf> {
     let meta = std::fs::metadata(source).ok()?;
     let len = meta.len();
     if len <= THUMB_THRESHOLD_BYTES {
@@ -603,10 +607,6 @@ fn ensure_preview_thumbnail(source: &Path, thumb_dir: Option<&Path>) -> Option<P
         }
     }
     (len <= MAX_RAW_PREVIEW_BYTES).then(|| source.to_path_buf())
-}
-
-fn album_artwork(file: &Path, root: &Path) -> Option<LibraryArtwork> {
-    album_artwork_with_thumbs(file, root, None)
 }
 
 fn album_artwork_with_thumbs(
@@ -1071,13 +1071,13 @@ mod artwork_tests {
             },
         )?;
         assert!(
-            matches!(album_artwork(&media, &root), Some(LibraryArtwork::Embedded(found)) if found.as_ref() == PNG)
+            matches!(album_artwork_with_thumbs(&media, &root, None), Some(LibraryArtwork::Embedded(found)) if found.as_ref() == PNG)
         );
-        assert!(album_artwork(&media, &album.join("other-root")).is_none());
+        assert!(album_artwork_with_thumbs(&media, &album.join("other-root"), None).is_none());
         let local = album.join("cover.png");
         fs::write(&local, PNG)?;
         assert!(
-            matches!(album_artwork(&media, &root), Some(LibraryArtwork::LocalFile(found)) if found == local)
+            matches!(album_artwork_with_thumbs(&media, &root, None), Some(LibraryArtwork::LocalFile(found)) if found == local)
         );
         Ok(())
     }

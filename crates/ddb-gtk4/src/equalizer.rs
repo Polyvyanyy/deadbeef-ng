@@ -304,6 +304,7 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
         .content_height(98)
         .hexpand(true)
         .build();
+    area.add_css_class("ddb-accent-fg");
     let preamp_draw = preamp.clone();
     let bands_draw = bands.clone();
     area.set_draw_func(move |widget, cr, w, h| {
@@ -312,8 +313,9 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
         if w < 40.0 || h < 30.0 {
             return;
         }
-        let fg = widget.color();
+        let acc = widget.color();
         let dark = crate::adwaita_theme::is_dark(widget);
+        let (gr, gg, gb) = if dark { (1.0, 1.0, 1.0) } else { (0.0, 0.0, 0.0) };
         let left = 34.0;
         let right = 12.0;
         let top = 11.0;
@@ -327,14 +329,8 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
 
         for (db, strong) in [(12.0, false), (0.0, true), (-12.0, false)] {
             let y = db_to_y(db);
-            let alpha = if strong {
-                if dark { 0.22 } else { 0.18 }
-            } else if dark {
-                0.08
-            } else {
-                0.07
-            };
-            cr.set_source_rgba(f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue()), alpha);
+            let alpha = if strong { 0.20 } else { 0.07 };
+            cr.set_source_rgba(gr, gg, gb, alpha);
             cr.set_line_width(if strong { 1.2 } else { 1.0 });
             cr.move_to(left, y);
             cr.line_to(w - right, y);
@@ -343,7 +339,7 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
 
         let xs = band_x_positions(w, left, right);
         for &x in &xs {
-            cr.set_source_rgba(f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue()), 0.05);
+            cr.set_source_rgba(gr, gg, gb, 0.05);
             cr.set_line_width(1.0);
             cr.move_to(x, top);
             cr.line_to(x, h - bottom);
@@ -372,11 +368,7 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
         };
 
         // Gradient fill relative to 0 dB center line
-        let (r, g, b) = if dark {
-            (0.47, 0.68, 0.93)
-        } else {
-            (0.11, 0.44, 0.85)
-        };
+        let (r, g, b) = (f64::from(acc.red()), f64::from(acc.green()), f64::from(acc.blue()));
         let grad = gtk::cairo::LinearGradient::new(0.0, top, 0.0, h - bottom);
         grad.add_color_stop_rgba(0.0, r, g, b, 0.34);
         grad.add_color_stop_rgba(0.5, r, g, b, 0.07);
@@ -648,7 +640,6 @@ impl Editor {
         let zero_preamp = gtk::Button::with_label("Zero Preamp");
         let zero_bands = gtk::Button::with_label("Zero Bands");
         for btn in [&zero_all, &zero_preamp, &zero_bands] {
-            btn.add_css_class("ddb-pill-btn");
             btn.set_valign(gtk::Align::Center);
             top_card.append(btn);
         }
@@ -681,9 +672,6 @@ impl Editor {
         let import = gtk::Button::with_label("Load .ddbeq / .feq…");
         let export = gtk::Button::with_label("Save New .ddbeq…");
         let apply_preview = gtk::Button::with_label("Apply Imported Preset");
-        for btn in [&import, &export, &apply_preview] {
-            btn.add_css_class("ddb-pill-btn");
-        }
         apply_preview.set_sensitive(false);
         files.append(&import);
         files.append(&export);
@@ -723,9 +711,6 @@ impl Editor {
         let retry = gtk::Button::with_label("Retry Save");
         let discard = gtk::Button::with_label("Discard Unsaved Edits");
         let close = gtk::Button::with_label("Close");
-        retry.add_css_class("ddb-pill-btn");
-        discard.add_css_class("ddb-pill-btn");
-        close.add_css_class("ddb-pill-btn");
         retry.set_visible(false);
         discard.set_visible(false);
         actions.append(&retry);
@@ -1384,7 +1369,6 @@ pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileCon
     top_bar.append(&spacer);
 
     let reset = gtk::Button::with_label("Reset Flat");
-    reset.add_css_class("ddb-pill-btn");
     reset.set_valign(gtk::Align::Center);
     reset.set_tooltip_text(Some(
         "Reset preamp and all 18 bands to 0.0 dB (double-click any slider to zero it)",
@@ -1394,10 +1378,9 @@ pub(crate) fn panel(player: Arc<dyn ddb_core::Control>, service: Arc<dyn FileCon
     let footer_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer_row.set_valign(gtk::Align::Center);
     let save_track = gtk::Button::with_label("Save Per-Track EQ");
-    save_track.add_css_class("ddb-pill-btn");
     save_track.set_valign(gtk::Align::Center);
     let save = gtk::Button::with_label("Apply Globally");
-    save.add_css_class("ddb-pill-primary");
+    save.add_css_class("suggested-action");
     save.set_valign(gtk::Align::Center);
 
     // 18-Band Console + Preamp Card

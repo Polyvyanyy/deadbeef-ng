@@ -199,6 +199,7 @@ pub(crate) struct ModernPlayerBar {
     duration_btn: gtk::Button,
     duration_label: gtk::Label,
     show_remaining: Rc<Cell<bool>>,
+    last_clock: Rc<Cell<Option<(u64, u64)>>>,
     art: ArtView,
     title_label: gtk::Label,
     subtitle_label: gtk::Label,
@@ -241,8 +242,8 @@ impl ModernPlayerBar {
         seek_row.set_margin_end(4);
         let elapsed_label = gtk::Label::builder()
             .label("0:00")
-            .width_chars(7)
-            .xalign(1.0)
+            .width_chars(6)
+            .xalign(0.0)
             .valign(gtk::Align::Center)
             .build();
         elapsed_label.add_css_class("numeric");
@@ -257,10 +258,11 @@ impl ModernPlayerBar {
         seek.set_valign(gtk::Align::Center);
 
         let show_remaining = Rc::new(Cell::new(false));
+        let last_clock: Rc<Cell<Option<(u64, u64)>>> = Rc::new(Cell::new(None));
         let duration_label = gtk::Label::builder()
             .label("0:00")
-            .width_chars(8)
-            .xalign(0.0)
+            .width_chars(6)
+            .xalign(1.0)
             .valign(gtk::Align::Center)
             .build();
         duration_label.add_css_class("numeric");
@@ -272,10 +274,25 @@ impl ModernPlayerBar {
             .build();
         duration_btn.add_css_class("flat");
         duration_btn.add_css_class("ddb-time-btn");
-        let rem_flag = show_remaining.clone();
-        duration_btn.connect_clicked(move |_| {
-            rem_flag.set(!rem_flag.get());
-        });
+        {
+            let rem_flag = show_remaining.clone();
+            let clock = last_clock.clone();
+            let dur_lbl = duration_label.downgrade();
+            duration_btn.connect_clicked(move |_| {
+                let next = !rem_flag.get();
+                rem_flag.set(next);
+                if let (Some((elapsed_secs, total_secs)), Some(lbl)) =
+                    (clock.get(), dur_lbl.upgrade())
+                {
+                    let text = if next {
+                        format!("-{}", chrome::clock_text(total_secs.saturating_sub(elapsed_secs)))
+                    } else {
+                        chrome::clock_text(total_secs)
+                    };
+                    lbl.set_label(&text);
+                }
+            });
+        }
 
         seek_row.append(&elapsed_label);
         seek_row.append(&seek);
@@ -311,14 +328,14 @@ impl ModernPlayerBar {
         let title_label = gtk::Label::builder()
             .label("Not Playing")
             .xalign(0.0)
-            .max_width_chars(28)
+            .max_width_chars(34)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         title_label.add_css_class("heading");
         let subtitle_label = gtk::Label::builder()
             .label("Select a track to start listening")
             .xalign(0.0)
-            .max_width_chars(32)
+            .max_width_chars(38)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         subtitle_label.add_css_class("dim-label");
@@ -328,9 +345,9 @@ impl ModernPlayerBar {
         let quality_btn = gtk::Button::builder()
             .tooltip_text("Open Signal Path & audio diagnostics")
             .valign(gtk::Align::Center)
+            .margin_end(8)
             .visible(false)
             .build();
-        quality_btn.add_css_class("flat");
         quality_btn.add_css_class("ddb-quality-pill");
         quality_btn.connect_clicked(move |_| on_signal_path());
 
@@ -451,6 +468,7 @@ impl ModernPlayerBar {
             .focusable(true)
             .build();
         volume_area.add_css_class("ddb-volume-ramp");
+        volume_area.add_css_class("ddb-accent-fg");
         volume_area.add_css_class(crate::appearance::palette::VOLUME_BAR_CLASS);
         volume_area.set_cursor_from_name(Some("pointer"));
         volume_area.update_property(&[gtk::accessible::Property::Label("Volume")]);
@@ -493,14 +511,11 @@ impl ModernPlayerBar {
                 } else {
                     (0.0, 0.0, 0.0, if active_ui { 0.18 } else { 0.13 })
                 };
+                let acc = area.color();
                 let (ar, ag, ab) = if !writable {
                     if dark { (0.55, 0.55, 0.58) } else { (0.45, 0.45, 0.48) }
-                } else if dark {
-                    if active_ui { (0.53, 0.74, 0.98) } else { (0.39, 0.63, 0.92) }
-                } else if active_ui {
-                    (0.11, 0.44, 0.84)
                 } else {
-                    (0.21, 0.52, 0.89)
+                    (f64::from(acc.red()), f64::from(acc.green()), f64::from(acc.blue()))
                 };
 
                 for i in 0..bars {
@@ -518,7 +533,13 @@ impl ModernPlayerBar {
                     cr.close_path();
 
                     let fill = (exact - i as f64).clamp(0.0, 1.0);
-                    let mut alpha_scale = if writable { 1.0 } else { 0.45 };
+                    let mut alpha_scale = if !writable {
+                        0.45
+                    } else if active_ui {
+                        1.0
+                    } else {
+                        0.86
+                    };
                     if fill <= 0.001 {
                         cr.set_source_rgba(tr, tg, tb, ta * alpha_scale);
                     } else {
@@ -706,9 +727,15 @@ impl ModernPlayerBar {
             let _ = mute_player.try_command(Command::SetGain(ddb_dsp::percent_to_linear(next_pct)));
         });
 
+        let vol_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+        vol_sep.set_margin_start(4);
+        vol_sep.set_margin_end(4);
+        vol_sep.set_margin_top(6);
+        vol_sep.set_margin_bottom(6);
         right_box.append(&lyrics_btn);
         right_box.append(&queue_btn);
         right_box.append(&eq_btn);
+        right_box.append(&vol_sep);
         right_box.append(&mute_btn);
         right_box.append(&volume_area);
         controls_row.set_end_widget(Some(&right_box));
@@ -723,6 +750,7 @@ impl ModernPlayerBar {
             duration_btn,
             duration_label,
             show_remaining,
+            last_clock,
             art,
             title_label,
             subtitle_label,
@@ -861,6 +889,7 @@ impl ModernPlayerBar {
         let duration_str = match head.length_frames {
             Some(total_frames) => {
                 let total_secs = total_frames / unit;
+                self.last_clock.set(Some((elapsed_secs, total_secs)));
                 if self.show_remaining.get() {
                     let rem = total_secs.saturating_sub(elapsed_secs);
                     format!("-{}", chrome::clock_text(rem))
@@ -868,7 +897,10 @@ impl ModernPlayerBar {
                     chrome::clock_text(total_secs)
                 }
             }
-            None => "--:--".to_owned(),
+            None => {
+                self.last_clock.set(None);
+                "--:--".to_owned()
+            }
         };
         if self.duration_label.label() != duration_str {
             self.duration_label.set_label(&duration_str);
@@ -1048,6 +1080,10 @@ impl ModernPlayerBar {
                 ban.set_pixbuf(&pb);
             }
         });
+    }
+
+    pub(crate) fn queue_redraw(&self) {
+        self.volume_area.queue_draw();
     }
 }
 

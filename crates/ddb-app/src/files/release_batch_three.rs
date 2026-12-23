@@ -46,8 +46,17 @@ impl GtkFiles {
                 {
                     let prefs = self.release_profile()?.load_profile()?;
                     let settings = ddb_desktop::services::Settings::load(&prefs)?;
-                    crate::front_cover::album_artwork_preview(&self.player, &target, &settings)
-                        .map(BatchThreeReply::AlbumArtwork)
+                    #[cfg(feature = "medialib")]
+                    let thumb_dir = self.library.as_ref().and_then(|lib| lib.thumb_dir());
+                    #[cfg(not(feature = "medialib"))]
+                    let thumb_dir: Option<&std::path::Path> = None;
+                    crate::front_cover::album_artwork_preview_with_thumbs(
+                        &self.player,
+                        &target,
+                        &settings,
+                        thumb_dir,
+                    )
+                    .map(BatchThreeReply::AlbumArtwork)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
