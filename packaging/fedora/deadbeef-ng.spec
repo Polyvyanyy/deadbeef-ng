@@ -91,6 +91,11 @@ install -Dm0644 assets/deadbeef-ng-enqueue.desktop %{buildroot}%{_datadir}/appli
 install -Dm0644 assets/io.github.deadbeef_ng.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.deadbeef_ng.metainfo.xml
 install -Dm0644 assets/io.github.deadbeef_ng.mime.xml %{buildroot}%{_datadir}/mime/packages/io.github.deadbeef_ng.mime.xml
 install -Dm0644 assets/deadbeef-ng.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/deadbeef-ng.svg
+install -Dm0644 assets/deadbeef-ng-symbolic.svg %{buildroot}%{_datadir}/icons/hicolor/symbolic/apps/deadbeef-ng-symbolic.svg
+for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+    install -Dm0644 "assets/icons/hicolor/${size}/apps/deadbeef-ng.png" \
+        "%{buildroot}%{_datadir}/icons/hicolor/${size}/apps/deadbeef-ng.png"
+done
 install -Dm0644 assets/deadbeef-ng.1 %{buildroot}%{_mandir}/man1/deadbeef-ng.1
 install -Dm0644 assets/completions/deadbeef-ng.bash %{buildroot}%{_datadir}/bash-completion/completions/deadbeef-ng
 install -Dm0644 assets/completions/_deadbeef-ng %{buildroot}%{_datadir}/zsh/site-functions/_deadbeef-ng
@@ -118,6 +123,8 @@ appstream-util validate-relax --nonet assets/io.github.deadbeef_ng.metainfo.xml
 %{_datadir}/metainfo/io.github.deadbeef_ng.metainfo.xml
 %{_datadir}/mime/packages/io.github.deadbeef_ng.mime.xml
 %{_datadir}/icons/hicolor/scalable/apps/deadbeef-ng.svg
+%{_datadir}/icons/hicolor/symbolic/apps/deadbeef-ng-symbolic.svg
+%{_datadir}/icons/hicolor/*/apps/deadbeef-ng.png
 %{_mandir}/man1/deadbeef-ng.1*
 %{_datadir}/bash-completion/completions/deadbeef-ng
 %{_datadir}/zsh/site-functions/_deadbeef-ng
