@@ -30,6 +30,10 @@
 
 <p><em>Music Library album grid with collapsed sidebar, headerbar view switcher, scalable cover art thumbnails, and live DSD playback bar.</em></p>
 
+<img src="assets/screenshot-led-matrix.png" alt="DeaDBeeF-ng LED Matrix / VFD theme playing Pink Floyd — The Dark Side Of The Moon (DSD 5.6 MHz)" />
+
+<p><em>Optional tactile LED Matrix / VFD hardware theme (selectable in Preferences → Appearance) with recessed dot-matrix glass, glowing phosphor indicators, and discrete LED volume &amp; EQ displays.</em></p>
+
 </div>
 
 > [!NOTE]
@@ -40,7 +44,7 @@
 ## Features
 
 ### Interface & Visualizations
-- **Modern GNOME Adwaita UI (GTK4)** — adaptive dark, light, and system themes; collapsible navigation sidebar; playlist header banner; fixed-height Now Playing bar with cover art; and a collapsible Now Playing & Signal Path inspector.
+- **Modern GNOME Adwaita UI (GTK4)** — adaptive dark, light, and system themes; selectable **DeaDBeeF**, **GNOME**, and tactile **LED Matrix / VFD** palettes with custom accent colors; collapsible navigation sidebar; playlist header banner; fixed-height Now Playing bar with cover art; and a collapsible Now Playing & Signal Path inspector.
 - **Classic Mode** — switch to a traditional DeaDBeeF-style layout at any time via the menu, Preferences, or `Ctrl+Shift+M`.
 - **Live Visualizations** — waveform seekbar with disk-cached peaks, spectrum analyzer, spectrogram, and stereo level meters.
 
