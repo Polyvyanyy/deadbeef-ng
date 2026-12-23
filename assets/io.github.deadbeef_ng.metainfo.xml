@@ -44,6 +44,16 @@
     <mediatype>application/x-cue</mediatype>
   </provides>
   <releases>
+    <release version="1.0.3" date="2026-12-23">
+      <description>
+        <ul>
+          <li>Replaced the application icon with the new LED Matrix Retro icon pack (SVG, symbolic SVG, and 16–512 px hicolor PNGs) and updated Fedora/Arch packaging.</li>
+          <li>Added the optional tactile LED Matrix / VFD hardware theme (dark anodized slate and light brushed silver variants, dynamic VFD phosphor accent tinting, and custom Cairo discrete LED matrix volume &amp; EQ displays), selectable in Preferences → Appearance.</li>
+          <li>Fixed unclickable AdwAlertDialog prompts during session exit by freezing only AdwApplicationWindow content instead of AdwDialogHost.</li>
+          <li>Added the LED Matrix theme screenshot and third-party album artwork rights notice to README.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.2" date="2026-12-23">
       <description>
         <ul>

@@ -163,11 +163,11 @@ Offline vendored packaging recipes are included for **Fedora** (`packaging/fedor
 ```sh
 top="$PWD/target/rpm"
 mkdir -p "$top/SOURCES" "$top/vendor-stage"
-git archive --format=tar.gz --prefix=deadbeef-ng-1.0.2/ \
-  -o "$top/SOURCES/deadbeef-ng-1.0.2.tar.gz" HEAD
+git archive --format=tar.gz --prefix=deadbeef-ng-1.0.3/ \
+  -o "$top/SOURCES/deadbeef-ng-1.0.3.tar.gz" HEAD
 cargo vendor --offline --locked --versioned-dirs "$top/vendor-stage/vendor" \
   > "$top/vendor-stage/vendor-config.toml"
-tar -C "$top/vendor-stage" -cJf "$top/SOURCES/deadbeef-ng-1.0.2-vendor.tar.xz" vendor
+tar -C "$top/vendor-stage" -cJf "$top/SOURCES/deadbeef-ng-1.0.3-vendor.tar.xz" vendor
 ```
 
 #### 2. Build Fedora RPM
