@@ -802,6 +802,11 @@ window:not(.ddb-modern) headerbar.ddb-classic-headerbar windowcontrols > button 
 
 const ADWAITA_MODERN_CSS: &str = "
 /* --- Semantic Libadwaita 1.6+ Styles (no global native-widget overrides) --- */
+window.ddb-modern,
+window.ddb-modern dialog,
+window.ddb-modern popover {
+    font-family: \"Adwaita Sans\", \"Cantarell\", \"Inter\", system-ui, sans-serif;
+}
 .ddb-accent-fg {
     color: var(--accent-color);
 }
