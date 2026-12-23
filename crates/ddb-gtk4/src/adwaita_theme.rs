@@ -205,6 +205,12 @@ pub(crate) fn apply(
     MODERN_ACTIVE.store(modern, Ordering::Relaxed);
     let mgr = adw::StyleManager::default();
     let dark = if modern {
+        if let Some(settings) = gtk::Settings::default() {
+            let _ = initial_settings(&settings);
+            if settings.gtk_icon_theme_name().as_deref() != Some("Adwaita") {
+                settings.set_gtk_icon_theme_name(Some("Adwaita"));
+            }
+        }
         let adw_scheme = match scheme {
             UiColorScheme::Auto => adw::ColorScheme::Default,
             UiColorScheme::Light => adw::ColorScheme::ForceLight,
@@ -1370,6 +1376,29 @@ textview > text {
     border-top: 1px solid alpha(currentColor, 0.08);
     border-radius: 0 0 12px 12px;
 }
+dialog.about headerbar {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+dialog.about headerbar windowcontrols > button,
+dialog.about button.close {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 9999px;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+dialog.about headerbar windowcontrols > button > image,
+dialog.about button.close > image {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0;
+    margin: 0;
+}
 window.dialog.message.csd {
     border-radius: 14px;
 }
@@ -1837,6 +1866,42 @@ box.warning {
 .ddb-prefs-footer {
     background-color: #26262a;
 }
+dialog.about,
+dialog.about sheet {
+    background-color: #222226;
+    color: #ffffff;
+}
+dialog.about list.boxed-list,
+dialog.about .card {
+    background-color: #303036;
+    color: #f2f2f4;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+}
+dialog.about list.boxed-list > row {
+    background-color: transparent;
+    color: #f2f2f4;
+}
+dialog.about list.boxed-list > row:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+}
+dialog.about button.pill,
+dialog.about .version,
+dialog.about button.version {
+    background-color: rgba(53, 132, 228, 0.22);
+    color: #99c1f1;
+    border: none;
+    box-shadow: none;
+}
+dialog.about headerbar windowcontrols > button,
+dialog.about button.close {
+    background-color: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+}
+dialog.about headerbar windowcontrols > button:hover,
+dialog.about button.close:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
 ";
 
 const ADWAITA_LIGHT_CSS: &str = "
@@ -2228,6 +2293,42 @@ box.warning {
 }
 .ddb-prefs-footer {
     background-color: #f2f2f5;
+}
+dialog.about,
+dialog.about sheet {
+    background-color: #f5f5f7;
+    color: #242429;
+}
+dialog.about list.boxed-list,
+dialog.about .card {
+    background-color: #ffffff;
+    color: #242429;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    border-radius: 12px;
+}
+dialog.about list.boxed-list > row {
+    background-color: transparent;
+    color: #242429;
+}
+dialog.about list.boxed-list > row:hover {
+    background-color: rgba(0, 0, 0, 0.04);
+}
+dialog.about button.pill,
+dialog.about .version,
+dialog.about button.version {
+    background-color: rgba(53, 132, 228, 0.14);
+    color: #1c71d8;
+    border: none;
+    box-shadow: none;
+}
+dialog.about headerbar windowcontrols > button,
+dialog.about button.close {
+    background-color: rgba(0, 0, 0, 0.08);
+    color: #242429;
+}
+dialog.about headerbar windowcontrols > button:hover,
+dialog.about button.close:hover {
+    background-color: rgba(0, 0, 0, 0.14);
 }
 ";
 

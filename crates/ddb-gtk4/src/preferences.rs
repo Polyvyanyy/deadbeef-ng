@@ -1448,12 +1448,23 @@ fn install_adwaita_shell(
             .map_or_else(|| format!("Page {}", idx + 1), |s| s.to_string());
         let (icon, subtitle) = category_meta(&label_text);
 
-        // Extract the inner widget from ScrolledWindow so adw::PreferencesPage
-        // owns native scrolling and clamping without nested scrollports.
+        // Extract the real child inside ScrolledWindow -> Viewport so
+        // adw::PreferencesPage owns native scrolling and clamping without
+        // wrapping a detached Viewport (which collapses to blank content).
         let inner = if let Some(scrolled) = page_w.downcast_ref::<gtk::ScrolledWindow>() {
             let child = scrolled.child();
+            let content = if let Some(vp) = child
+                .as_ref()
+                .and_then(|c| c.downcast_ref::<gtk::Viewport>())
+            {
+                let inner = vp.child();
+                vp.set_child(None::<&gtk::Widget>);
+                inner
+            } else {
+                child
+            };
             scrolled.set_child(None::<&gtk::Widget>);
-            child.unwrap_or_else(|| gtk::Box::new(gtk::Orientation::Vertical, 0).upcast())
+            content.unwrap_or_else(|| gtk::Box::new(gtk::Orientation::Vertical, 0).upcast())
         } else {
             tabs.remove_page(Some(idx));
             let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1464,12 +1475,16 @@ fn install_adwaita_shell(
             );
             page_w
         };
+        inner.set_hexpand(true);
+        inner.set_vexpand(true);
         let mut hay = format!("{} {}", label_text.to_lowercase(), subtitle.to_lowercase());
         collect_label_text(&inner, &mut hay);
 
         let pref_page = adw::PreferencesPage::builder()
             .title(glib::markup_escape_text(&label_text))
             .icon_name(icon)
+            .hexpand(true)
+            .vexpand(true)
             .build();
         let wrapper_group = adw::PreferencesGroup::new();
         wrapper_group.add(&inner);
@@ -2439,6 +2454,122 @@ mod tests {
             assert!(!explicit_dsd_device(Alsa, id));
         }
         assert!(!explicit_dsd_device(Null, "alsa_output.synthetic.dac"));
+    }
+
+    #[test]
+    fn modern_adw_preferences_dialog_maps_sound_page_content() {
+        if std::env::var_os("DDB_TEST_ADW_PREFS_GTK").is_none() {
+            return;
+        }
+        crate::adwaita_theme::set_modern_for_test(true);
+        adw::init().expect("run modern preferences in Xvfb");
+        let app = adw::Application::builder()
+            .application_id("io.github.deadbeef_ng.AdwPrefsTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let adw_win = adw::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1100)
+            .default_height(720)
+            .build();
+        let win: gtk::ApplicationWindow = adw_win.clone().upcast();
+        let tv = adw::ToolbarView::new();
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        tv.set_content(Some(&root_box));
+        let ov = crate::overlay_dialog::OverlayHost::install(&win, &tv);
+        adw::prelude::AdwApplicationWindowExt::set_content(&adw_win, Some(&ov));
+        crate::adwaita_theme::install(&win);
+        crate::adwaita_theme::apply(&win, true, crate::files::UiColorScheme::Dark);
+        win.present();
+
+        let seed = PreferencesValues {
+            window_titles: Default::default(),
+            appearance: Default::default(),
+            backend: AudioBackend::Null,
+            device: None,
+            pcm_rate: PcmRateSetting::Original,
+            pcm_precision: Default::default(),
+            dsd: DsdSetting::Auto,
+            dsd_pcm_fir: None,
+            pipewire_dop_confirmed: false,
+            resume_previous: false,
+            resume_paused: true,
+            bookmark_autosave: false,
+            incoming_files: IncomingFilesSettings::default(),
+            dsp: crate::files::DspSettings::default(),
+            bookmark_min_duration_seconds: 600,
+            stop_after_policy: ddb_core::StopAfterPolicy::default(),
+            network_user_agent: None,
+            network_proxy_enabled: false,
+            network_proxy_endpoint: None,
+            rg_source: ReplayGainSourceSetting::PlaybackOrder,
+            rg_processing: ReplayGainProcessingSetting::None,
+            rg_preamp_db: 0.0,
+            rg_missing_preamp_db: 0.0,
+            library_enabled: true,
+            library_roots: Vec::new(),
+            scan_library_on_startup: true,
+            follow_library_links: false,
+            notifications: false,
+            notification_templates: Default::default(),
+            prevent_sleep_while_playing: false,
+        };
+        let service = Arc::new(PrefService::default());
+        let appearance_runtime = crate::appearance::decorate(&root_box, seed.appearance);
+        let snapshot = PreferencesSnapshot {
+            values: seed,
+            current_backend: AudioBackend::Null,
+            backends: vec![AudioBackend::Auto, AudioBackend::Null],
+            dsd_pcm_fir_available: false,
+            pcm_rate_warning: None,
+            pcm_precision_warning: None,
+            incoming_files_warning: None,
+            bookmarks_available: true,
+            notifications_available: true,
+            sleep_inhibition_available: true,
+            medialib_available: true,
+        };
+        let sheet = build_sheet(
+            &win,
+            service.clone(),
+            snapshot,
+            crate::hotkeys::Runtime::new(Vec::new()),
+            crate::window_title::Runtime::default(),
+            crate::equalizer::install(&win, service, appearance_runtime.bars()),
+            appearance_runtime,
+        );
+        sheet.present();
+
+        let card = sheet.card_widget();
+        let ctx = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mapped_output_label = || {
+            descendants::<gtk::Label>(&card)
+                .into_iter()
+                .find(|l| l.label() == "Output backend" && l.is_mapped() && l.width() > 0 && l.height() > 0)
+        };
+        while mapped_output_label().is_none() {
+            for _ in 0..32 {
+                if !ctx.pending() {
+                    break;
+                }
+                ctx.iteration(false);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "modern adw::PreferencesPage 'Output backend' label was never mapped with non-zero size"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lbl = mapped_output_label().unwrap();
+        assert!(lbl.width() > 0 && lbl.height() > 0);
+        let vs = descendants::<adw::ViewStack>(&card);
+        assert!(!vs.is_empty(), "expected adw::ViewStack inside modern preferences");
+        let groups = descendants::<adw::PreferencesGroup>(&card);
+        assert!(!groups.is_empty(), "expected adw::PreferencesGroup inside modern preferences");
+        sheet.close();
+        win.close();
     }
 
     #[test]
