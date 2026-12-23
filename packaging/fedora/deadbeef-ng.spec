@@ -3,8 +3,8 @@
 %bcond_with remote_api
 
 Name:           deadbeef-ng
-Version:        1.0.1
-Release:        3%{?dist}
+Version:        1.0.2
+Release:        1%{?dist}
 Summary:        Modular audio player for Linux
 
 # Compiled Cargo dependencies, AppStream metadata and Fedora Rust notices.

@@ -44,6 +44,16 @@
     <mediatype>application/x-cue</mediatype>
   </provides>
   <releases>
+    <release version="1.0.2" date="2026-12-23">
+      <description>
+        <ul>
+          <li>Native libadwaita 1.6+ migration across Modern UI, preferences, overlay dialogs, and About dialog while preserving Classic Mode.</li>
+          <li>Added GNOME-style Accent Color picker (System + 9 presets), DeaDBeeF / GNOME color palette switcher, and reliable System / Light / Dark switching over custom user gtk-4.0/gtk.css themes.</li>
+          <li>Fixed missing PlayerBar, playlist banner, and Now Playing inspector artwork for oversized (&gt;16 MiB) album scans via the 512 px preview thumbnail cache.</li>
+          <li>Enabled sleep inhibition during playback by default, fixed Escape closing adw::Dialog panic, restored Adwaita Sans typography, and updated README screenshots.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.1" date="2026-12-22">
       <description>
         <ul>

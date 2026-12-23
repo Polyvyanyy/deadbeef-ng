@@ -32,7 +32,7 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False --setopt=tsflags="" \
             git rpm-build redhat-rpm-config tar xz patch diffutils findutils \
             cargo rust gcc clang-devel pkgconf-pkg-config \
-            gtk4-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
+            gtk4-devel libadwaita-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
             desktop-file-utils libappstream-glib python3 dbus-daemon wavpack flac
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
@@ -111,7 +111,7 @@ jobs:
           sed -i '/^NoExtract/d' /etc/pacman.conf
           pacman -Syu --noconfirm --needed \
             git pacman-contrib rust clang pkgconf python \
-            gtk4 libpipewire alsa-lib opus wavpack hicolor-icon-theme shared-mime-info \
+            gtk4 libadwaita libpipewire alsa-lib opus wavpack hicolor-icon-theme shared-mime-info \
             appstream-glib desktop-file-utils dbus flac
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
