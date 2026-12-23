@@ -961,24 +961,30 @@ button.flat.ddb-playlist-item.active > box image {
 /* --- DeaDBeeF Studio Palette Framed Chrome --- */
 window.ddb-palette-deadbeef headerbar.ddb-adw-headerbar.ddb-flat-headerbar {
     background-color: var(--headerbar-bg-color);
-    border-bottom: 1px solid rgba(0, 0, 0, 0.34);
-    box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 7%, transparent);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.42);
+    box-shadow: none;
 }
 window.ddb-palette-deadbeef.ddb-adw-light headerbar.ddb-adw-headerbar.ddb-flat-headerbar {
     border-bottom: 1px solid rgba(0, 0, 0, 0.12);
-    box-shadow: none;
 }
 window.ddb-palette-deadbeef headerbar.ddb-adw-headerbar.ddb-flat-headerbar:backdrop {
     background-color: var(--headerbar-backdrop-color);
 }
+window.ddb-palette-deadbeef .ddb-sidebar,
+window.ddb-palette-deadbeef .ddb-center-canvas,
+window.ddb-palette-deadbeef .ddb-inspector {
+    border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+window.ddb-palette-deadbeef.ddb-adw-light .ddb-sidebar,
+window.ddb-palette-deadbeef.ddb-adw-light .ddb-center-canvas,
+window.ddb-palette-deadbeef.ddb-adw-light .ddb-inspector {
+    border-top: none;
+}
 window.ddb-palette-deadbeef .ddb-sidebar {
-    border-top: 1px solid color-mix(in srgb, currentColor 7%, transparent);
     border-right: 1px solid color-mix(in srgb, currentColor 11%, transparent);
-    box-shadow: inset 1px 0 0 color-mix(in srgb, currentColor 5%, transparent);
 }
 window.ddb-palette-deadbeef .ddb-inspector {
     background-color: var(--secondary-sidebar-bg-color);
-    border-top: 1px solid color-mix(in srgb, currentColor 7%, transparent);
     border-left: 1px solid color-mix(in srgb, currentColor 11%, transparent);
 }
 window.ddb-palette-deadbeef .ddb-player-bar {
@@ -988,6 +994,9 @@ window.ddb-palette-deadbeef .ddb-player-bar {
 }
 window.ddb-palette-deadbeef.ddb-adw-light .ddb-player-bar {
     box-shadow: none;
+}
+window.ddb-palette-deadbeef .ddb-playlist-banner .ddb-pill-btn {
+    border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
 }
 
 /* --- Center Canvas, Banner & Artwork Frames --- */
