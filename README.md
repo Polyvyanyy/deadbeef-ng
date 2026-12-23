@@ -26,6 +26,10 @@
 
 <p><em>Modern Adwaita interface playing Pink Floyd — The Final Cut (1-bit DSD, 5.6 MHz) with playlist sidebar and Now Playing inspector.</em></p>
 
+<img src="assets/screenshot-library.png" alt="DeaDBeeF-ng Music Library album grid playing Pink Floyd — The Dark Side Of The Moon (DSD 5.6 MHz)" />
+
+<p><em>Music Library album grid with collapsed sidebar, headerbar view switcher, scalable cover art thumbnails, and live DSD playback bar.</em></p>
+
 </div>
 
 > [!NOTE]
