@@ -499,22 +499,27 @@ impl History {
         if self.model.n_items() == 0 || self.confirming.replace(true) {
             return;
         }
-        let dialog = gtk::AlertDialog::builder()
-            .message("Clear Last Played?")
-            .detail("This clears the log and resets Previous-track navigation. Playlists and media files are unchanged.")
-            .buttons(["Cancel", "Clear History"])
-            .cancel_button(0)
-            .default_button(0)
-            .modal(true)
+        let dialog = adw::AlertDialog::builder()
+            .heading("Clear Last Played?")
+            .body("This clears the log and resets Previous-track navigation. Playlists and media files are unchanged.")
+            .close_response("cancel")
+            .default_response("cancel")
             .build();
+        adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
+        adw::prelude::AlertDialogExt::add_response(&dialog, "clear", "Clear History");
+        adw::prelude::AlertDialogExt::set_response_appearance(
+            &dialog,
+            "clear",
+            adw::ResponseAppearance::Destructive,
+        );
         let owner = window.clone();
         let weak = Rc::downgrade(self);
         let pane = Rc::downgrade(pane);
         glib::MainContext::default().spawn_local(async move {
-            let result = dialog.choose_future(Some(&owner)).await;
+            let result = adw::prelude::AlertDialogExtManual::choose_future(dialog, &owner).await;
             if let Some(hub) = weak.upgrade() {
                 hub.confirming.set(false);
-                if let (Ok(1), Some(pane)) = (result, pane.upgrade()) {
+                if let (true, Some(pane)) = (result == "clear", pane.upgrade()) {
                     hub.submit(&pane, Command::ClearHistory);
                 }
             }

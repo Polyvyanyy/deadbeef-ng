@@ -67,8 +67,9 @@ mod trash;
 mod waveform_seek;
 pub mod window_title;
 
+use adw::prelude::*;
 use ddb_core::{Command, Control, Event, PlaybackStatus};
-use gtk::{gio, glib, prelude::*};
+use gtk::{gio, glib};
 use model::PlaylistModel;
 use std::{
     cell::RefCell,
@@ -84,7 +85,7 @@ pub const APPLICATION_ID: &str = "io.github.deadbeef_ng";
 pub(crate) const DISPLAY_NAME: &str = "DeaDBeeF-ng";
 
 pub fn initialize() -> Result<(), glib::BoolError> {
-    gtk::init()
+    adw::init()
 }
 
 pub fn run(
@@ -138,7 +139,7 @@ pub enum SessionStartupNotice {
     LocationUnavailable,
 }
 
-fn session_notice_banner(notice: SessionStartupNotice) -> gtk::Box {
+fn session_notice_banner(notice: SessionStartupNotice) -> adw::Banner {
     let text = match notice {
         SessionStartupNotice::Unreadable => {
             "The saved session could not be opened. Session autosave is disabled for this run. The saved session will not be replaced."
@@ -147,23 +148,13 @@ fn session_notice_banner(notice: SessionStartupNotice) -> gtk::Box {
             "The session location is unavailable. Session autosave is disabled for this run."
         }
     };
-    let banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    banner.add_css_class("warning");
-    banner.set_margin_start(8);
-    banner.set_margin_end(8);
-    banner.set_margin_top(4);
-    banner.set_margin_bottom(4);
-    let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
-    icon.set_valign(gtk::Align::Start);
-    let label = gtk::Label::new(Some(&format!(
-        "{text} To keep a playlist, use File → Save Playlist As…"
-    )));
-    label.set_wrap(true);
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    banner.append(&icon);
-    banner.append(&label);
-    banner
+    adw::Banner::builder()
+        .title(&format!(
+            "{text} To keep a playlist, use File → Save Playlist As…"
+        ))
+        .revealed(true)
+        .use_markup(false)
+        .build()
 }
 
 /// Run the desktop with a persistent warning for a temporary startup session.
@@ -201,11 +192,11 @@ pub fn run_with_window_commands(
     session_notice: Option<SessionStartupNotice>,
     commands: Arc<AtomicU8>,
 ) -> glib::ExitCode {
-    if let Err(error) = gtk::init() {
-        eprintln!("deadbeef-ng: cannot initialize GTK: {error}");
+    if let Err(error) = adw::init() {
+        eprintln!("deadbeef-ng: cannot initialize GTK/libadwaita: {error}");
         return glib::ExitCode::FAILURE;
     }
-    let app = gtk::Application::builder()
+    let app = adw::Application::builder()
         .application_id(APPLICATION_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -218,14 +209,17 @@ pub fn run_with_window_commands(
         panel.add_css_class("ddb-window");
         let appearance_runtime = appearance::decorate(&panel, appearance);
         let model = PlaylistModel::default();
-        let window = gtk::ApplicationWindow::builder()
+        let adw_window = adw::ApplicationWindow::builder()
             .application(app)
             .title(DISPLAY_NAME)
             .default_width(1240)
             .default_height(760)
             .build();
-        let root_overlay = overlay_dialog::OverlayHost::install(&window, &panel);
-        window.set_child(Some(&root_overlay));
+        let window: gtk::ApplicationWindow = adw_window.clone().upcast();
+        let toolbar_view = adw::ToolbarView::new();
+        toolbar_view.set_content(Some(&panel));
+        let root_overlay = overlay_dialog::OverlayHost::install(&window, &toolbar_view);
+        adw_window.set_content(Some(&root_overlay));
         chrome::style(&window);
         adwaita_theme::install(&window);
         let status = gtk::Label::builder()
@@ -328,7 +322,15 @@ pub fn run_with_window_commands(
             classic_top_revealer.clone(),
             classic_footer_revealer.clone(),
         );
-        window.set_titlebar(Some(&modern_shell.titlebar));
+        toolbar_view.add_top_bar(&modern_shell.titlebar);
+        {
+            let weak_shell = Rc::downgrade(&modern_shell);
+            adw::StyleManager::default().connect_dark_notify(move |_| {
+                if let Some(shell) = weak_shell.upgrade() {
+                    shell.refresh_theme();
+                }
+            });
+        }
         classic_top.append(&classic_menu_bar);
         panel.append(&classic_top_revealer);
         if let Some(notice) = session_notice {

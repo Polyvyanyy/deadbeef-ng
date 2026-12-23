@@ -713,106 +713,25 @@ pub(crate) fn menu_with_model(
 }
 
 fn show_about_dialog(parent: &gtk::ApplicationWindow) {
-    let sheet = crate::overlay_dialog::Sheet::new(
-        parent,
-        &format!("About {DISPLAY_NAME}"),
-        356,
-        396,
-        false,
+    let about = adw::AboutDialog::builder()
+        .application_name(DISPLAY_NAME)
+        .application_icon("deadbeef-ng")
+        .developer_name("DeaDBeeF-ng contributors")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("A fast, modular Linux audio player written in Rust with native libadwaita interface.")
+        .license_type(gtk::License::MitX11)
+        .build();
+    about.add_legal_section(
+        "Dual License",
+        None,
+        gtk::License::Apache20,
+        None,
     );
-    sheet.set_header_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    root.set_margin_top(6);
-    root.set_margin_bottom(16);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
-    root.set_halign(gtk::Align::Fill);
-
-    let icon_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    icon_wrap.add_css_class("ddb-about-icon");
-    icon_wrap.set_halign(gtk::Align::Center);
-    let icon = gtk::Image::from_icon_name("audio-x-generic-symbolic");
-    icon.set_pixel_size(34);
-    icon.set_halign(gtk::Align::Center);
-    icon.set_valign(gtk::Align::Center);
-    icon.set_vexpand(true);
-    icon_wrap.append(&icon);
-
-    let title = gtk::Label::new(Some(DISPLAY_NAME));
-    title.add_css_class("ddb-title-1");
-    title.set_halign(gtk::Align::Center);
-
-    let subtitle = gtk::Label::new(Some("A modular music player for Linux"));
-    subtitle.add_css_class("dim-label");
-    subtitle.set_halign(gtk::Align::Center);
-
-    let version = gtk::Label::new(Some(env!("CARGO_PKG_VERSION")));
-    version.add_css_class("ddb-about-version");
-    version.set_halign(gtk::Align::Center);
-
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    card.add_css_class("ddb-pref-card");
-    card.set_margin_top(6);
-    for (key, value) in [
-        ("Interface", "GTK4 (Adwaita styling)"),
-        ("Audio Engine", "Rust modular PCM & DSD"),
-        ("License", "GPL-2.0 / LGPL-2.1"),
-    ] {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let k = gtk::Label::builder().label(key).xalign(0.0).hexpand(true).build();
-        k.add_css_class("dim-label");
-        let v = gtk::Label::builder().label(value).xalign(1.0).build();
-        row.append(&k);
-        row.append(&v);
-        card.append(&row);
-    }
-
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.set_halign(gtk::Align::End);
-    footer.set_margin_top(4);
-    if parent.lookup_action("shortcuts").is_some() {
-        let shortcuts_btn = gtk::Button::with_label("Keyboard Shortcuts");
-        shortcuts_btn.add_css_class("ddb-pill-btn");
-        let weak_parent = parent.downgrade();
-        let weak_dlg = sheet.downgrade();
-        shortcuts_btn.connect_clicked(move |_| {
-            if let Some(d) = weak_dlg.upgrade() {
-                d.close();
-            }
-            if let Some(p) = weak_parent.upgrade() {
-                let _ = gtk::prelude::WidgetExt::activate_action(&p, "win.shortcuts", None);
-            }
-        });
-        footer.append(&shortcuts_btn);
-    }
-    let close_btn = gtk::Button::with_label("Close");
-    close_btn.add_css_class("ddb-pill-primary");
-    let weak_dlg = sheet.downgrade();
-    close_btn.connect_clicked(move |_| {
-        if let Some(d) = weak_dlg.upgrade() {
-            d.close();
-        }
-    });
-    footer.append(&close_btn);
-
-    let weak_dlg = sheet.downgrade();
-    sheet.on_escape(move || {
-        if let Some(d) = weak_dlg.upgrade() {
-            d.close();
-        }
-    });
-
-    root.append(&icon_wrap);
-    root.append(&title);
-    root.append(&subtitle);
-    root.append(&version);
-    root.append(&card);
-    root.append(&footer);
-
-    sheet.set_child(Some(&root));
-    sheet.present();
-    sheet.focus_widget(&close_btn);
+    about.add_credit_section(
+        Some("Audio Engine"),
+        &["Rust modular PCM & DSD with PipeWire and ALSA output"],
+    );
+    adw::prelude::AdwDialogExt::present(&about, Some(parent));
 }
 
 fn icon_button(icon: &str, label: &str) -> gtk::Button {

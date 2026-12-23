@@ -162,17 +162,25 @@ impl Manager {
         };
         let (message, explanation, affirmative) = action.confirmation();
         let detail = format!("“{}”\n\n{explanation}", preset.name);
-        let confirm = gtk::AlertDialog::builder()
-            .message(message)
-            .detail(detail)
-            .buttons(["Cancel", affirmative])
-            .cancel_button(0)
-            .default_button(0)
-            .modal(true)
+        let confirm = adw::AlertDialog::builder()
+            .heading(message)
+            .body(detail)
+            .close_response("cancel")
+            .default_response("cancel")
             .build();
+        adw::prelude::AlertDialogExt::add_response(&confirm, "cancel", "Cancel");
+        adw::prelude::AlertDialogExt::add_response(&confirm, "confirm", affirmative);
+        if matches!(action, SelectionAction::Remove) {
+            adw::prelude::AlertDialogExt::set_response_appearance(
+                &confirm,
+                "confirm",
+                adw::ResponseAppearance::Destructive,
+            );
+        }
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            if confirm.choose_future(Some(&owner)).await == Ok(1) {
+            if adw::prelude::AlertDialogExtManual::choose_future(confirm, &owner).await == "confirm"
+            {
                 if let Some(manager) = weak.upgrade() {
                     // Apply/Replace/Delete are bound to the actual row shown
                     // by this confirmation, not a later picker selection.

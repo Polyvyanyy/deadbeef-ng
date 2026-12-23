@@ -485,7 +485,10 @@ impl ModernShell {
             .build();
 
         // Modern GNOME Adwaita HeaderBar
-        let modern_hb = gtk::HeaderBar::builder().show_title_buttons(true).build();
+        let modern_hb = adw::HeaderBar::builder()
+            .show_start_title_buttons(true)
+            .show_end_title_buttons(true)
+            .build();
         modern_hb.add_css_class("ddb-adw-headerbar");
 
         let sidebar_toggle = gtk::ToggleButton::builder()
@@ -587,7 +590,10 @@ impl ModernShell {
         titlebar.add_named(&modern_hb, Some("modern"));
 
         // Classic Mode Slim HeaderBar with one-click Adwaita switch pill
-        let classic_hb = gtk::HeaderBar::builder().show_title_buttons(true).build();
+        let classic_hb = adw::HeaderBar::builder()
+            .show_start_title_buttons(true)
+            .show_end_title_buttons(true)
+            .build();
         classic_hb.add_css_class("ddb-classic-headerbar");
         classic_hb.pack_end(&mode_pill_button("Adwaita UI"));
         titlebar.add_named(&classic_hb, Some("classic"));
@@ -1483,6 +1489,10 @@ impl ModernShell {
             self.state.inspector_toggle.set_active(s.inspector_visible);
         }
         self.state.syncing_chrome.set(false);
+    }
+
+    pub fn refresh_theme(&self) {
+        self.apply_state();
     }
 
     pub fn refresh_totals(&self, totals_text: &str) {

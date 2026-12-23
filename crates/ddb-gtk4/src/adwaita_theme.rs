@@ -1,6 +1,7 @@
-//! Authentic GNOME HIG / Libadwaita 1.7 display-wide CSS & window decorator for pure GTK4.
+//! Authentic GNOME HIG / Libadwaita styling & `adw::StyleManager` integration.
 use crate::files::UiColorScheme;
-use gtk::{glib, prelude::*};
+use adw::prelude::*;
+use gtk::glib;
 use std::{
     cell::RefCell,
     sync::{
@@ -80,6 +81,9 @@ pub(crate) fn is_dark(widget: &impl IsA<gtk::Widget>) -> bool {
             return false;
         }
     }
+    if is_modern() {
+        return adw::StyleManager::default().is_dark();
+    }
     let c = widget.as_ref().color();
     (0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()) > 0.5
 }
@@ -120,7 +124,13 @@ pub(crate) fn is_modern() -> bool {
     MODERN_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn set_modern_for_test(modern: bool) {
+    MODERN_ACTIVE.store(modern, Ordering::Relaxed);
+}
+
 pub(crate) fn install(window: &gtk::ApplicationWindow) {
+    let _ = adw::init();
     if let Some(settings) = gtk::Settings::default() {
         let _ = initial_settings(&settings);
     }
@@ -169,14 +179,20 @@ pub(crate) fn resolve_dark(scheme: UiColorScheme) -> bool {
     match scheme {
         UiColorScheme::Dark => true,
         UiColorScheme::Light => false,
-        UiColorScheme::Auto => gtk::Settings::default().is_some_and(|s| {
-            let (_, _, orig_dark, ref orig_nick) = initial_settings(&s);
-            match orig_nick.as_deref() {
-                Some("dark") => true,
-                Some("light") => false,
-                _ => *orig_dark,
+        UiColorScheme::Auto => {
+            let mgr = adw::StyleManager::default();
+            if mgr.color_scheme() == adw::ColorScheme::Default {
+                return mgr.is_dark();
             }
-        }),
+            gtk::Settings::default().is_some_and(|s| {
+                let (_, _, orig_dark, ref orig_nick) = initial_settings(&s);
+                match orig_nick.as_deref() {
+                    Some("dark") => true,
+                    Some("light") => false,
+                    _ => *orig_dark,
+                }
+            })
+        }
     }
 }
 
@@ -185,24 +201,26 @@ pub(crate) fn apply(
     modern: bool,
     scheme: UiColorScheme,
 ) -> bool {
-    let dark = resolve_dark(scheme);
+    let _ = adw::init();
     MODERN_ACTIVE.store(modern, Ordering::Relaxed);
-    if let Some(settings) = gtk::Settings::default() {
-        let (orig_theme, orig_icons, orig_dark, orig_scheme) = initial_settings(&settings).clone();
-        if modern {
-            if settings.gtk_theme_name().as_deref() != Some("Default") {
-                settings.set_gtk_theme_name(Some("Default"));
-            }
-            if settings.gtk_icon_theme_name().as_deref() != Some("Adwaita") {
-                settings.set_gtk_icon_theme_name(Some("Adwaita"));
-            }
-            let target_nick = if dark { "dark" } else { "light" };
-            if !set_color_scheme_nick(&settings, target_nick)
-                && settings.is_gtk_application_prefer_dark_theme() != dark
-            {
-                settings.set_gtk_application_prefer_dark_theme(dark);
-            }
-        } else {
+    let mgr = adw::StyleManager::default();
+    let dark = if modern {
+        let adw_scheme = match scheme {
+            UiColorScheme::Auto => adw::ColorScheme::Default,
+            UiColorScheme::Light => adw::ColorScheme::ForceLight,
+            UiColorScheme::Dark => adw::ColorScheme::ForceDark,
+        };
+        if mgr.color_scheme() != adw_scheme {
+            mgr.set_color_scheme(adw_scheme);
+        }
+        mgr.is_dark()
+    } else {
+        if mgr.color_scheme() != adw::ColorScheme::Default {
+            mgr.set_color_scheme(adw::ColorScheme::Default);
+        }
+        if let Some(settings) = gtk::Settings::default() {
+            let (orig_theme, orig_icons, orig_dark, orig_scheme) =
+                initial_settings(&settings).clone();
             if settings.gtk_theme_name().as_deref() != orig_theme.as_deref() {
                 settings.set_gtk_theme_name(orig_theme.as_deref());
             }
@@ -216,7 +234,8 @@ pub(crate) fn apply(
                 settings.set_gtk_application_prefer_dark_theme(orig_dark);
             }
         }
-    }
+        mgr.is_dark()
+    };
 
     let changed = LAST_APPLIED.with(|slot| {
         let next = (modern, dark);
@@ -341,8 +360,15 @@ pub(crate) fn decorate_window(window: &gtk::Window, title: &str) {
     if !window.has_css_class("ddb-adw-dialog") {
         window.add_css_class("ddb-adw-dialog");
     }
+    // `adw::ApplicationWindow` manages its own chrome via `adw::ToolbarView`.
+    if window.is::<adw::ApplicationWindow>() {
+        return;
+    }
     if !window.has_css_class("message") && window.titlebar().is_none() && !window.is_realized() {
-        let hb = gtk::HeaderBar::builder().show_title_buttons(true).build();
+        let hb = adw::HeaderBar::builder()
+            .show_start_title_buttons(true)
+            .show_end_title_buttons(true)
+            .build();
         hb.add_css_class("ddb-adw-headerbar");
         window.set_titlebar(Some(&hb));
     }
@@ -1092,24 +1118,6 @@ popover.menu accelerator {
     opacity: 0.56;
     font-size: 11.5px;
 }
-.ddb-about-icon {
-    min-width: 64px;
-    min-height: 64px;
-    border-radius: 16px;
-    background-image: linear-gradient(145deg, #3584e4, #1c71d8);
-    color: #ffffff;
-    box-shadow: 0 4px 12px rgba(53, 132, 228, 0.30);
-}
-.ddb-about-icon image {
-    color: #ffffff;
-}
-.ddb-about-version {
-    border-radius: 9999px;
-    padding: 2px 10px;
-    font-size: 11.5px;
-    font-weight: 700;
-    background-color: alpha(#3584e4, 0.16);
-}
 .ddb-eq-curve {
     border-radius: 10px;
     padding: 2px;
@@ -1318,18 +1326,6 @@ textview > text {
 .ddb-prefs-search {
     margin: 2px 2px 6px;
 }
-.ddb-prefs-nav-btn {
-    border-radius: 7px;
-    padding: 5px 9px;
-    min-height: 30px;
-    font-size: 13px;
-    background-image: none;
-    background-color: transparent;
-    border: none;
-    box-shadow: none;
-    outline-style: none;
-    transition: background-color 140ms ease, color 140ms ease;
-}
 .ddb-pref-page {
     padding: 2px 4px 16px;
 }
@@ -1368,33 +1364,6 @@ textview > text {
 }
 .ddb-volume-ramp:hover {
     background-color: alpha(currentColor, 0.07);
-}
-window.ddb-has-overlay > headerbar {
-    opacity: 0.42;
-    transition: opacity 150ms ease;
-}
-.ddb-overlay-scrim {
-    background-color: rgba(0, 0, 0, 0.36);
-}
-.ddb-overlay-card {
-    border-radius: 14px;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.34), 0 0 0 1px alpha(currentColor, 0.10);
-}
-.ddb-overlay-card > headerbar.ddb-adw-headerbar {
-    border-radius: 13px 13px 0 0;
-}
-.ddb-runtime-banner {
-    border-top: 1px solid alpha(currentColor, 0.08);
-}
-window.ddb-adw-light .ddb-overlay-card {
-    background-color: #f5f5f7;
-    color: #242429;
-    box-shadow: 0 14px 38px rgba(0, 0, 0, 0.24), 0 0 0 1px rgba(0, 0, 0, 0.12);
-}
-window.ddb-adw-dark .ddb-overlay-card {
-    background-color: #222226;
-    color: #ffffff;
-    box-shadow: 0 16px 42px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.11);
 }
 .ddb-prefs-footer {
     padding: 8px 14px;
@@ -1512,9 +1481,6 @@ label.warning {
     border: none;
     padding: 0;
 }
-.ddb-about-version {
-    color: #99c1f1;
-}
 .dim-label {
     color: rgba(255, 255, 255, 0.62);
     opacity: 1;
@@ -1577,37 +1543,28 @@ headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked image {
 }
 .ddb-nav-item:hover,
 .ddb-playlist-item:hover,
-.ddb-prefs-nav-btn:hover,
 button.flat.ddb-nav-item:hover,
-button.flat.ddb-playlist-item:hover,
-button.flat.ddb-prefs-nav-btn:hover {
+button.flat.ddb-playlist-item:hover {
     background-color: rgba(255, 255, 255, 0.07);
 }
 .ddb-nav-item:active,
 .ddb-playlist-item:active,
-.ddb-prefs-nav-btn:active,
 button.flat.ddb-nav-item:active,
-button.flat.ddb-playlist-item:active,
-button.flat.ddb-prefs-nav-btn:active {
+button.flat.ddb-playlist-item:active {
     background-color: rgba(255, 255, 255, 0.12);
 }
 .ddb-nav-item.active,
 .ddb-playlist-item.active,
-.ddb-prefs-nav-btn.active,
 button.flat.ddb-nav-item.active,
 button.flat.ddb-playlist-item.active,
-button.flat.ddb-prefs-nav-btn.active,
 button.flat.ddb-nav-item.active:hover,
-button.flat.ddb-playlist-item.active:hover,
-button.flat.ddb-prefs-nav-btn.active:hover {
+button.flat.ddb-playlist-item.active:hover {
     background-color: rgba(53, 132, 228, 0.22);
 }
 .ddb-nav-item.active > box label,
 .ddb-nav-item.active > box image,
 .ddb-playlist-item.active > box label,
-.ddb-playlist-item.active > box image,
-.ddb-prefs-nav-btn.active label,
-.ddb-prefs-nav-btn.active image {
+.ddb-playlist-item.active > box image {
     color: #99c1f1;
     font-weight: 600;
 }
@@ -1871,26 +1828,14 @@ tooltip {
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.14);
 }
-box.warning,
-.ddb-runtime-banner {
+box.warning {
     background-color: rgba(229, 165, 10, 0.16);
     border: 1px solid rgba(229, 165, 10, 0.35);
     border-radius: 8px;
     padding: 6px 10px;
 }
-.ddb-runtime-banner {
-    border-radius: 0;
-    border-left: none;
-    border-right: none;
-    border-bottom: none;
-    padding: 2px 6px;
-}
 .ddb-prefs-footer {
     background-color: #26262a;
-}
-.ddb-overlay-card > headerbar.ddb-adw-headerbar {
-    background-color: #2a2a2f;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
 }
 ";
 
@@ -1923,9 +1868,6 @@ label.warning {
     background-color: transparent;
     border: none;
     padding: 0;
-}
-.ddb-about-version {
-    color: #1c71d8;
 }
 scale slider {
     border: 1px solid rgba(0, 0, 0, 0.16);
@@ -1993,37 +1935,28 @@ headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked image {
 }
 .ddb-nav-item:hover,
 .ddb-playlist-item:hover,
-.ddb-prefs-nav-btn:hover,
 button.flat.ddb-nav-item:hover,
-button.flat.ddb-playlist-item:hover,
-button.flat.ddb-prefs-nav-btn:hover {
+button.flat.ddb-playlist-item:hover {
     background-color: rgba(0, 0, 0, 0.06);
 }
 .ddb-nav-item:active,
 .ddb-playlist-item:active,
-.ddb-prefs-nav-btn:active,
 button.flat.ddb-nav-item:active,
-button.flat.ddb-playlist-item:active,
-button.flat.ddb-prefs-nav-btn:active {
+button.flat.ddb-playlist-item:active {
     background-color: rgba(0, 0, 0, 0.10);
 }
 .ddb-nav-item.active,
 .ddb-playlist-item.active,
-.ddb-prefs-nav-btn.active,
 button.flat.ddb-nav-item.active,
 button.flat.ddb-playlist-item.active,
-button.flat.ddb-prefs-nav-btn.active,
 button.flat.ddb-nav-item.active:hover,
-button.flat.ddb-playlist-item.active:hover,
-button.flat.ddb-prefs-nav-btn.active:hover {
+button.flat.ddb-playlist-item.active:hover {
     background-color: rgba(53, 132, 228, 0.14);
 }
 .ddb-nav-item.active > box label,
 .ddb-nav-item.active > box image,
 .ddb-playlist-item.active > box label,
-.ddb-playlist-item.active > box image,
-.ddb-prefs-nav-btn.active label,
-.ddb-prefs-nav-btn.active image {
+.ddb-playlist-item.active > box image {
     color: #1c71d8;
     font-weight: 600;
 }
@@ -2287,26 +2220,14 @@ tooltip {
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.12);
 }
-box.warning,
-.ddb-runtime-banner {
+box.warning {
     background-color: rgba(229, 165, 10, 0.15);
     border: 1px solid rgba(152, 106, 68, 0.35);
     border-radius: 8px;
     padding: 6px 10px;
 }
-.ddb-runtime-banner {
-    border-radius: 0;
-    border-left: none;
-    border-right: none;
-    border-bottom: none;
-    padding: 2px 6px;
-}
 .ddb-prefs-footer {
     background-color: #f2f2f5;
-}
-.ddb-overlay-card > headerbar.ddb-adw-headerbar {
-    background-color: #f2f2f5;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.09);
 }
 ";
 

@@ -76,7 +76,7 @@
 ### Requirements
 
 - **Rust** `1.82+` (edition 2021)
-- **System libraries:** `gtk4`, `libpipewire-0.3`, `alsa`, `opus`, `wavpack`, `gcc`, `clang-devel`
+- **System libraries:** `gtk4`, `libadwaita` (`>= 1.6`), `libpipewire-0.3`, `alsa`, `opus`, `wavpack`, `gcc`, `clang-devel`
 - **Optional runtime tools:** `ffmpeg` / `ffprobe` (extra formats & converter presets), `flac`, `lame`, `opus-tools`, `vorbis-tools`, `wavpack`
 
 #### Install Dependencies
@@ -84,14 +84,14 @@
 **Fedora**
 
 ```sh
-sudo dnf install cargo rust gcc clang-devel gtk4-devel pipewire-devel \
+sudo dnf install cargo rust gcc clang-devel gtk4-devel libadwaita-devel pipewire-devel \
   alsa-lib-devel opus-devel wavpack-devel
 ```
 
 **Arch Linux**
 
 ```sh
-sudo pacman -S rust gcc clang gtk4 pipewire alsa-lib opus wavpack
+sudo pacman -S rust gcc clang gtk4 libadwaita pipewire alsa-lib opus wavpack
 ```
 
 ### Build & Run

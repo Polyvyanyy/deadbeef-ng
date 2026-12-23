@@ -131,18 +131,20 @@ async fn choose(
     detail: &str,
     buttons: &[&str],
 ) -> Option<usize> {
-    gtk::AlertDialog::builder()
-        .modal(true)
-        .message(message)
-        .detail(detail)
-        .buttons(buttons)
-        .cancel_button(0)
-        .default_button(0)
-        .build()
-        .choose_future(Some(window))
-        .await
-        .ok()
-        .and_then(|button| usize::try_from(button).ok())
+    let dialog = adw::AlertDialog::builder()
+        .heading(message)
+        .body(detail)
+        .close_response("btn-0")
+        .default_response("btn-0")
+        .build();
+    for (idx, label) in buttons.iter().enumerate() {
+        let id = format!("btn-{idx}");
+        adw::prelude::AlertDialogExt::add_response(&dialog, &id, label);
+    }
+    let chosen = adw::prelude::AlertDialogExtManual::choose_future(dialog, window).await;
+    chosen
+        .strip_prefix("btn-")
+        .and_then(|s| s.parse::<usize>().ok())
 }
 
 async fn checkpoint_failure(

@@ -240,18 +240,24 @@ impl Editor {
         if self.busy.get() || !self.exists.get() {
             return;
         }
-        let confirm = gtk::AlertDialog::builder()
-            .message("Remove this device profile?")
-            .detail("Only this endpoint’s profile and DoP confirmation are removed. Global preferences and other devices are unchanged.")
-            .buttons(["Keep profile", "Remove profile"])
-            .cancel_button(0)
-            .default_button(0)
-            .modal(true)
+        let confirm = adw::AlertDialog::builder()
+            .heading("Remove this device profile?")
+            .body("Only this endpoint’s profile and DoP confirmation are removed. Global preferences and other devices are unchanged.")
+            .close_response("keep")
+            .default_response("keep")
             .build();
+        adw::prelude::AlertDialogExt::add_response(&confirm, "keep", "Keep profile");
+        adw::prelude::AlertDialogExt::add_response(&confirm, "remove", "Remove profile");
+        adw::prelude::AlertDialogExt::set_response_appearance(
+            &confirm,
+            "remove",
+            adw::ResponseAppearance::Destructive,
+        );
         let editor = Rc::downgrade(self);
         let owner = owner.clone();
         glib::MainContext::default().spawn_local(async move {
-            if let Ok(1) = confirm.choose_future(Some(&owner)).await {
+            if adw::prelude::AlertDialogExtManual::choose_future(confirm, &owner).await == "remove"
+            {
                 if let Some(editor) = editor.upgrade().filter(|editor| !editor.busy.get()) {
                     editor.submit(
                         FileRequest::DeviceProfileRemove {

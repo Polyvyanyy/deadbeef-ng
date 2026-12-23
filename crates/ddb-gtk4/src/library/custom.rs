@@ -464,17 +464,22 @@ impl Manager {
             } => "Reset",
             _ => "Remove",
         };
-        let dialog = gtk::AlertDialog::builder()
-            .modal(true)
-            .message(message)
-            .detail(detail)
-            .buttons(["Cancel", action])
-            .cancel_button(0)
-            .default_button(0)
+        let dialog = adw::AlertDialog::builder()
+            .heading(message)
+            .body(detail)
+            .close_response("cancel")
+            .default_response("cancel")
             .build();
+        adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
+        adw::prelude::AlertDialogExt::add_response(&dialog, "confirm", action);
+        adw::prelude::AlertDialogExt::set_response_appearance(
+            &dialog,
+            "confirm",
+            adw::ResponseAppearance::Destructive,
+        );
         let manager = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            if dialog.choose_future(Some(&owner)).await == Ok(1) {
+            if adw::prelude::AlertDialogExtManual::choose_future(dialog, &owner).await == "confirm" {
                 if let Some(manager) = manager.upgrade() {
                     manager.request(request, Preferred::Current, None);
                 }

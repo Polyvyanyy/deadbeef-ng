@@ -125,13 +125,14 @@ impl Actions {
     fn fail(&self, detail: &str) {
         self.notify(detail);
         if let Some(owner) = self.owner.upgrade() {
-            gtk::AlertDialog::builder()
-                .message("Bookmark action could not be completed")
-                .detail(detail)
-                .buttons(["Close"])
-                .modal(true)
-                .build()
-                .show(Some(&owner));
+            let dialog = adw::AlertDialog::builder()
+                .heading("Bookmark action could not be completed")
+                .body(detail)
+                .close_response("close")
+                .default_response("close")
+                .build();
+            adw::prelude::AlertDialogExt::add_response(&dialog, "close", "Close");
+            adw::prelude::AdwDialogExt::present(&dialog, Some(&owner));
         }
     }
 
@@ -157,17 +158,22 @@ impl Actions {
                 let Some(owner) = owner.upgrade() else {
                     return;
                 };
-                let confirm = gtk::AlertDialog::builder()
-                    .message("Clear the bookmark for this track?")
-                    .detail(
-                        "This removes the saved position. The track and playlist are unchanged.",
-                    )
-                    .buttons(["Cancel", "Clear Bookmark"])
-                    .cancel_button(0)
-                    .default_button(0)
-                    .modal(true)
+                let confirm = adw::AlertDialog::builder()
+                    .heading("Clear the bookmark for this track?")
+                    .body("This removes the saved position. The track and playlist are unchanged.")
+                    .close_response("cancel")
+                    .default_response("cancel")
                     .build();
-                if !matches!(confirm.choose_future(Some(&owner)).await, Ok(1)) {
+                adw::prelude::AlertDialogExt::add_response(&confirm, "cancel", "Cancel");
+                adw::prelude::AlertDialogExt::add_response(&confirm, "clear", "Clear Bookmark");
+                adw::prelude::AlertDialogExt::set_response_appearance(
+                    &confirm,
+                    "clear",
+                    adw::ResponseAppearance::Destructive,
+                );
+                if adw::prelude::AlertDialogExtManual::choose_future(confirm, &owner).await
+                    != "clear"
+                {
                     if let Some(actions) = weak.upgrade() {
                         actions.busy.set(false);
                         actions.refresh_menu();

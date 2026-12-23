@@ -1,6 +1,7 @@
-//! In-window Adwaita overlay dialog host with dimmed backdrop scrims (AdwDialog-style).
+//! Native `adw::Dialog` & `adw::ToastOverlay` host with `gtk::Window` fallback for Classic Mode.
 use crate::adwaita_theme;
-use gtk::{gdk, glib, prelude::*};
+use adw::prelude::*;
+use gtk::{gdk, glib};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -11,80 +12,27 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-struct LayerEntry {
-    scrim: gtk::Box,
-    card: gtk::Box,
-    headerbar: gtk::HeaderBar,
-    close_btn: gtk::Button,
-    default_w: i32,
-    default_h: i32,
-    scalable: bool,
-    on_close: RefCell<Vec<Rc<dyn Fn() -> glib::Propagation>>>,
-    on_escape: RefCell<Option<Rc<dyn Fn()>>>,
-    prev_focus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
-    default_widget: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
-    alive: RefCell<Option<Rc<SheetKind>>>,
-}
-
 pub(crate) struct OverlayHost {
     window: glib::WeakRef<gtk::Window>,
-    overlay: gtk::Overlay,
-    layers: RefCell<Vec<Rc<LayerEntry>>>,
-    syncing_size: Cell<bool>,
+    toast_overlay: adw::ToastOverlay,
+    layers: RefCell<Vec<(glib::WeakRef<adw::Dialog>, Rc<SheetKind>)>>,
 }
 
 impl OverlayHost {
-    pub(crate) fn install(window: &impl IsA<gtk::Window>, content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
+    pub(crate) fn install(
+        window: &impl IsA<gtk::Window>,
+        content: &impl IsA<gtk::Widget>,
+    ) -> adw::ToastOverlay {
         let win: &gtk::Window = window.as_ref();
-        let overlay = gtk::Overlay::new();
-        overlay.set_hexpand(true);
-        overlay.set_vexpand(true);
-        overlay.set_child(Some(content));
+        let toast_overlay = adw::ToastOverlay::new();
+        toast_overlay.set_hexpand(true);
+        toast_overlay.set_vexpand(true);
+        toast_overlay.set_child(Some(content));
 
         let host = Rc::new(Self {
             window: win.downgrade(),
-            overlay: overlay.clone(),
+            toast_overlay: toast_overlay.clone(),
             layers: RefCell::new(Vec::new()),
-            syncing_size: Cell::new(false),
-        });
-
-        let weak_host = Rc::downgrade(&host);
-        let keys = gtk::EventControllerKey::new();
-        keys.set_name(Some("ddb-overlay-escape"));
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Escape {
-                if let Some(host) = weak_host.upgrade() {
-                    let rec = host
-                        .window
-                        .upgrade()
-                        .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w))
-                        .is_some_and(|w| w.widget_name() == "ddb-hotkey-capture");
-                    if rec {
-                        return glib::Propagation::Proceed;
-                    }
-                    let top = host.layers.borrow().last().cloned();
-                    if let Some(top) = top {
-                        let esc = top.on_escape.borrow().as_ref().cloned();
-                        if let Some(esc) = esc {
-                            esc();
-                        } else {
-                            host.request_close(&top);
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        win.add_controller(keys);
-
-        let weak_host = Rc::downgrade(&host);
-        overlay.add_tick_callback(move |ov, _| {
-            if let Some(host) = weak_host.upgrade() {
-                host.update_sizes(ov.width(), ov.height());
-            }
-            glib::ControlFlow::Continue
         });
 
         HOSTS.with(|list| {
@@ -92,116 +40,46 @@ impl OverlayHost {
             list.retain(|(w, _)| w.upgrade().is_some());
             list.push((win.downgrade(), host));
         });
-        overlay
+        toast_overlay
     }
 
-    fn update_sizes(&self, host_w: i32, host_h: i32) {
-        if host_w <= 60 || host_h <= 60 || self.syncing_size.get() {
-            return;
-        }
-        let layers = self.layers.borrow();
-        if layers.is_empty() {
-            return;
-        }
-        self.syncing_size.set(true);
-        let max_w = (host_w - 36).max(260);
-        let max_h = (host_h - 32).max(200);
-        for layer in layers.iter() {
-            let (tw, th) = if layer.scalable {
-                (
-                    (host_w - 56).clamp(layer.default_w.min(max_w), 1460).min(max_w),
-                    (host_h - 48).clamp(layer.default_h.min(max_h), 860).min(max_h),
-                )
-            } else {
-                (
-                    if layer.default_w > 0 {
-                        layer.default_w.min(max_w)
-                    } else {
-                        -1
-                    },
-                    if layer.default_h > 0 {
-                        layer.default_h.min(max_h)
-                    } else {
-                        -1
-                    },
-                )
-            };
-            if layer.card.width_request() != tw || layer.card.height_request() != th {
-                layer.card.set_size_request(tw, th);
-            }
-        }
-        self.syncing_size.set(false);
+    pub(crate) fn add_toast(&self, toast: adw::Toast) {
+        self.toast_overlay.add_toast(toast);
     }
 
-    fn sync_chrome(&self) {
-        let layers = self.layers.borrow().clone();
-        let active = !layers.is_empty();
-        for (idx, layer) in layers.iter().enumerate() {
-            let is_top = idx + 1 == layers.len();
-            layer.scrim.set_sensitive(is_top);
-        }
-        if let Some(win) = self.window.upgrade() {
-            if let Some(tb) = win.titlebar() {
-                tb.set_sensitive(!active);
-            }
-            let top_default = layers.last().and_then(|l| {
-                l.default_widget
-                    .borrow()
-                    .as_ref()
-                    .and_then(glib::WeakRef::upgrade)
-            });
-            gtk::prelude::GtkWindowExt::set_default_widget(&win, top_default.as_ref());
-            if win.has_css_class("ddb-has-overlay") != active {
-                if active {
-                    win.add_css_class("ddb-has-overlay");
-                } else {
-                    win.remove_css_class("ddb-has-overlay");
-                }
-            }
+    fn register_dialog(&self, dialog: &adw::Dialog, owner: Rc<SheetKind>) {
+        let mut layers = self.layers.borrow_mut();
+        layers.retain(|(d, _)| d.upgrade().is_some());
+        if !layers.iter().any(|(d, _)| d.upgrade().as_ref() == Some(dialog)) {
+            layers.push((dialog.downgrade(), owner));
         }
     }
 
-    fn request_close(&self, entry: &Rc<LayerEntry>) {
-        let guards = entry.on_close.borrow().clone();
-        for cb in guards {
-            if cb() == glib::Propagation::Stop {
-                return;
-            }
-        }
-        self.remove_entry(entry);
+    fn unregister_dialog(&self, dialog: &adw::Dialog) {
+        let mut layers = self.layers.borrow_mut();
+        layers.retain(|(d, _)| {
+            d.upgrade()
+                .is_some_and(|existing| existing.as_ptr() != dialog.as_ptr())
+        });
     }
 
-    fn remove_entry(&self, entry: &Rc<LayerEntry>) {
-        let removed = {
-            let mut layers = self.layers.borrow_mut();
-            if let Some(pos) = layers.iter().position(|x| Rc::ptr_eq(x, entry)) {
-                layers.remove(pos);
-                true
-            } else {
-                false
-            }
-        };
-        if !removed {
-            return;
-        }
-        if let Some(win) = self.window.upgrade() {
-            gtk::prelude::GtkWindowExt::set_default_widget(&win, gtk::Widget::NONE);
-        }
-        self.overlay.remove_overlay(&entry.scrim);
-        entry.alive.borrow_mut().take();
-        entry.on_close.borrow_mut().clear();
-        entry.on_escape.borrow_mut().take();
-        self.sync_chrome();
-        let prev = entry
-            .prev_focus
+    #[cfg(test)]
+    pub(crate) fn active_layers(&self) -> usize {
+        self.layers
             .borrow()
-            .as_ref()
-            .and_then(glib::WeakRef::upgrade);
-        if let Some(prev) = prev {
-            if prev.is_visible() && prev.is_sensitive() {
-                prev.grab_focus();
-            }
-        }
+            .iter()
+            .filter(|(d, _)| d.upgrade().is_some())
+            .count()
+    }
+}
+
+pub(crate) fn show_toast(widget: &impl IsA<gtk::Widget>, message: &str) {
+    if message.trim().is_empty() {
+        return;
+    }
+    if let Some(host) = host_for_widget(widget) {
+        let toast = adw::Toast::new(message);
+        host.add_toast(toast);
     }
 }
 
@@ -236,13 +114,20 @@ pub(crate) struct Sheet {
     inner: Rc<SheetKind>,
 }
 
+struct AdwDialogEntry {
+    dialog: adw::Dialog,
+    headerbar: adw::HeaderBar,
+    body_slot: gtk::Box,
+    visible: Cell<bool>,
+    closing_forced: Cell<bool>,
+    on_close: RefCell<Vec<Rc<dyn Fn() -> glib::Propagation>>>,
+    on_escape: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
 enum SheetKind {
     Overlay {
         host: Rc<OverlayHost>,
-        entry: Rc<LayerEntry>,
-        #[allow(dead_code)]
-        title_label: gtk::Label,
-        body_slot: gtk::Box,
+        entry: Rc<AdwDialogEntry>,
     },
     Window(gtk::Window),
 }
@@ -256,85 +141,111 @@ impl Sheet {
         scalable: bool,
     ) -> Self {
         if let Some(host) = host_for_widget(parent) {
-            let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            scrim.add_css_class("ddb-overlay-scrim");
-            scrim.set_hexpand(true);
-            scrim.set_vexpand(true);
-            scrim.set_can_target(true);
+            let follows = width <= 0 || height <= 0;
+            let mut builder = adw::Dialog::builder()
+                .title(title)
+                .follows_content_size(follows)
+                .can_close(true);
+            if width > 0 {
+                builder = builder.content_width(width);
+            }
+            if height > 0 {
+                builder = builder.content_height(height);
+            }
+            let dialog = builder.build();
+            if scalable {
+                dialog.add_css_class("ddb-scalable-dialog");
+            }
+            dialog.add_css_class("ddb-adw-dialog");
 
-            let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            card.add_css_class("ddb-adw-dialog");
-            card.add_css_class("ddb-overlay-card");
-            card.set_halign(gtk::Align::Center);
-            card.set_valign(gtk::Align::Center);
-            card.set_hexpand(false);
-            card.set_vexpand(false);
-            card.set_overflow(gtk::Overflow::Hidden);
-            card.set_size_request(width, height);
-
-            let headerbar = gtk::HeaderBar::builder().show_title_buttons(false).build();
-            headerbar.add_css_class("ddb-adw-headerbar");
-            let title_label = gtk::Label::new(Some(title));
-            title_label.add_css_class("title");
-            title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            headerbar.set_title_widget(Some(&title_label));
-
-            let close_btn = gtk::Button::builder()
-                .icon_name("window-close-symbolic")
-                .focus_on_click(false)
-                .valign(gtk::Align::Center)
-                .tooltip_text("Close")
+            let toolbar = adw::ToolbarView::new();
+            let headerbar = adw::HeaderBar::builder()
+                .show_start_title_buttons(false)
+                .show_end_title_buttons(true)
                 .build();
-            close_btn.add_css_class("flat");
-            close_btn.add_css_class("circular");
-            close_btn.add_css_class("close");
-            headerbar.pack_end(&close_btn);
+            headerbar.add_css_class("ddb-adw-headerbar");
+            toolbar.add_top_bar(&headerbar);
 
             let body_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
             body_slot.set_vexpand(true);
             body_slot.set_hexpand(true);
+            toolbar.set_content(Some(&body_slot));
+            dialog.set_child(Some(&toolbar));
 
-            card.append(&headerbar);
-            card.append(&body_slot);
-
-            let center_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            center_wrap.set_vexpand(true);
-            center_wrap.set_hexpand(true);
-            center_wrap.set_halign(gtk::Align::Center);
-            center_wrap.set_valign(gtk::Align::Center);
-            center_wrap.append(&card);
-            scrim.append(&center_wrap);
-
-            let entry = Rc::new(LayerEntry {
-                scrim,
-                card,
+            let entry = Rc::new(AdwDialogEntry {
+                dialog: dialog.clone(),
                 headerbar,
-                close_btn: close_btn.clone(),
-                default_w: width,
-                default_h: height,
-                scalable,
+                body_slot,
+                visible: Cell::new(false),
+                closing_forced: Cell::new(false),
                 on_close: RefCell::new(Vec::new()),
                 on_escape: RefCell::new(None),
-                prev_focus: RefCell::new(None),
-                default_widget: RefCell::new(None),
-                alive: RefCell::new(None),
             });
 
             let host_w = Rc::downgrade(&host);
             let entry_w = Rc::downgrade(&entry);
-            close_btn.connect_clicked(move |_| {
-                if let (Some(h), Some(e)) = (host_w.upgrade(), entry_w.upgrade()) {
-                    h.request_close(&e);
+            dialog.connect_close_attempt(move |dlg| {
+                let Some(entry) = entry_w.upgrade() else {
+                    dlg.force_close();
+                    return;
+                };
+                if entry.closing_forced.get() {
+                    dlg.force_close();
+                    return;
+                }
+                let guards = entry.on_close.borrow().clone();
+                for cb in guards {
+                    if cb() == glib::Propagation::Stop {
+                        return;
+                    }
+                }
+                entry.closing_forced.set(true);
+                if let Some(h) = host_w.upgrade() {
+                    h.unregister_dialog(dlg);
+                }
+                dlg.force_close();
+            });
+
+            let host_w = Rc::downgrade(&host);
+            let entry_w = Rc::downgrade(&entry);
+            dialog.connect_closed(move |dlg| {
+                if let Some(entry) = entry_w.upgrade() {
+                    entry.visible.set(false);
+                    entry.closing_forced.set(false);
+                    entry.on_close.borrow_mut().clear();
+                    entry.on_escape.borrow_mut().take();
+                }
+                if let Some(h) = host_w.upgrade() {
+                    h.unregister_dialog(dlg);
                 }
             });
 
+            let entry_w = Rc::downgrade(&entry);
+            let keys = gtk::EventControllerKey::new();
+            keys.set_name(Some("ddb-overlay-escape"));
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    if let Some(entry) = entry_w.upgrade() {
+                        let rec = entry
+                            .dialog
+                            .focus()
+                            .is_some_and(|w| w.widget_name() == "ddb-hotkey-capture");
+                        if rec {
+                            return glib::Propagation::Proceed;
+                        }
+                        if let Some(esc) = entry.on_escape.borrow().as_ref().cloned() {
+                            esc();
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            dialog.add_controller(keys);
+
             Self {
-                inner: Rc::new(SheetKind::Overlay {
-                    host,
-                    entry,
-                    title_label,
-                    body_slot,
-                }),
+                inner: Rc::new(SheetKind::Overlay { host, entry }),
             }
         } else {
             let parent_win = parent
@@ -378,12 +289,12 @@ impl Sheet {
 
     pub(crate) fn set_child(&self, child: Option<&impl IsA<gtk::Widget>>) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { body_slot, .. } => {
-                while let Some(old) = body_slot.first_child() {
-                    body_slot.remove(&old);
+            SheetKind::Overlay { entry, .. } => {
+                while let Some(old) = entry.body_slot.first_child() {
+                    entry.body_slot.remove(&old);
                 }
                 if let Some(c) = child {
-                    body_slot.append(c);
+                    entry.body_slot.append(c);
                 }
             }
             SheetKind::Window(win) => win.set_child(child),
@@ -396,6 +307,8 @@ impl Sheet {
             SheetKind::Window(win) => {
                 if let Some(hb) = win.titlebar().and_downcast::<gtk::HeaderBar>() {
                     hb.set_title_widget(w);
+                } else if let Some(hb) = win.titlebar().and_downcast::<adw::HeaderBar>() {
+                    hb.set_title_widget(w);
                 }
             }
         }
@@ -404,7 +317,7 @@ impl Sheet {
     #[allow(dead_code)]
     pub(crate) fn set_title(&self, title: &str) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { title_label, .. } => title_label.set_label(title),
+            SheetKind::Overlay { entry, .. } => entry.dialog.set_title(title),
             SheetKind::Window(win) => win.set_title(Some(title)),
         }
     }
@@ -417,24 +330,20 @@ impl Sheet {
 
     pub(crate) fn set_deletable(&self, deletable: bool) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { entry, .. } => entry.close_btn.set_sensitive(deletable),
+            SheetKind::Overlay { entry, .. } => {
+                entry.headerbar.set_show_end_title_buttons(deletable);
+                entry.dialog.set_can_close(
+                    deletable && entry.on_close.borrow().is_empty(),
+                );
+            }
             SheetKind::Window(win) => win.set_deletable(deletable),
         }
     }
 
     pub(crate) fn set_default_widget(&self, widget: Option<&impl IsA<gtk::Widget>>) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { host, entry, .. } => {
-                *entry.default_widget.borrow_mut() =
-                    widget.map(|w| w.as_ref().downgrade());
-                let is_top = host
-                    .layers
-                    .borrow()
-                    .last()
-                    .is_some_and(|top| Rc::ptr_eq(top, entry));
-                if is_top {
-                    host.sync_chrome();
-                }
+            SheetKind::Overlay { entry, .. } => {
+                entry.dialog.set_default_widget(widget);
             }
             SheetKind::Window(win) => win.set_default_widget(widget),
         }
@@ -442,44 +351,21 @@ impl Sheet {
 
     pub(crate) fn add_controller(&self, controller: impl IsA<gtk::EventController>) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { entry, .. } => entry.card.add_controller(controller),
+            SheetKind::Overlay { entry, .. } => entry.dialog.add_controller(controller),
             SheetKind::Window(win) => win.add_controller(controller),
         }
     }
 
     pub(crate) fn present(&self) {
         match self.inner.as_ref() {
-            SheetKind::Overlay {
-                host,
-                entry,
-                body_slot,
-                ..
-            } => {
-                let already = host
-                    .layers
-                    .borrow()
-                    .iter()
-                    .any(|x| Rc::ptr_eq(x, entry));
-                if already {
-                    host.sync_chrome();
-                    return;
-                }
-                let prev = host
-                    .window
-                    .upgrade()
-                    .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w))
-                    .map(|f| f.downgrade());
-                *entry.prev_focus.borrow_mut() = prev;
-                *entry.alive.borrow_mut() = Some(self.inner.clone());
-                host.layers.borrow_mut().push(entry.clone());
-                host.overlay.add_overlay(&entry.scrim);
-                host.update_sizes(host.overlay.width(), host.overlay.height());
-                host.sync_chrome();
-                adwaita_theme::clear_label_focus(entry.card.upcast_ref());
-                focus_inside_card(&entry.card, &body_slot);
-                adwaita_theme::animate_fade_in(entry.card.upcast_ref(), 150);
-                if let Some(win) = host.window.upgrade() {
-                    gtk::prelude::GtkWindowExt::set_focus_visible(&win, false);
+            SheetKind::Overlay { host, entry } => {
+                if !entry.visible.get() {
+                    entry.visible.set(true);
+                    entry.closing_forced.set(false);
+                    host.register_dialog(&entry.dialog, self.inner.clone());
+                    adwaita_theme::clear_label_focus(entry.body_slot.upcast_ref());
+                    let parent = host.window.upgrade();
+                    entry.dialog.present(parent.as_ref());
                 }
             }
             SheetKind::Window(win) => win.present(),
@@ -488,25 +374,38 @@ impl Sheet {
 
     pub(crate) fn close(&self) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { host, entry, .. } => host.request_close(entry),
+            SheetKind::Overlay { entry, .. } => {
+                let guards = entry.on_close.borrow().clone();
+                if guards.is_empty() {
+                    entry.dialog.close();
+                } else {
+                    for cb in guards {
+                        if cb() == glib::Propagation::Stop {
+                            return;
+                        }
+                    }
+                    entry.closing_forced.set(true);
+                    entry.dialog.force_close();
+                }
+            }
             SheetKind::Window(win) => win.close(),
         }
     }
 
     pub(crate) fn destroy(&self) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { host, entry, .. } => host.remove_entry(entry),
+            SheetKind::Overlay { host, entry } => {
+                entry.closing_forced.set(true);
+                host.unregister_dialog(&entry.dialog);
+                entry.dialog.force_close();
+            }
             SheetKind::Window(win) => win.destroy(),
         }
     }
 
     pub(crate) fn is_visible(&self) -> bool {
         match self.inner.as_ref() {
-            SheetKind::Overlay { host, entry, .. } => host
-                .layers
-                .borrow()
-                .iter()
-                .any(|x| Rc::ptr_eq(x, entry)),
+            SheetKind::Overlay { entry, .. } => entry.visible.get(),
             SheetKind::Window(win) => win.is_visible(),
         }
     }
@@ -529,15 +428,15 @@ impl Sheet {
     #[allow(dead_code)]
     pub(crate) fn card_widget(&self) -> gtk::Widget {
         match self.inner.as_ref() {
-            SheetKind::Overlay { entry, .. } => entry.card.clone().upcast(),
+            SheetKind::Overlay { entry, .. } => entry.dialog.clone().upcast(),
             SheetKind::Window(win) => win.clone().upcast(),
         }
     }
 
     pub(crate) fn focus_widget(&self, w: &impl IsA<gtk::Widget>) {
         match self.inner.as_ref() {
-            SheetKind::Overlay { .. } => {
-                w.as_ref().grab_focus();
+            SheetKind::Overlay { entry, .. } => {
+                entry.dialog.set_focus(Some(w));
             }
             SheetKind::Window(win) => gtk::prelude::GtkWindowExt::set_focus(win, Some(w)),
         }
@@ -547,6 +446,7 @@ impl Sheet {
         match self.inner.as_ref() {
             SheetKind::Overlay { entry, .. } => {
                 entry.on_close.borrow_mut().push(Rc::new(f));
+                entry.dialog.set_can_close(false);
             }
             SheetKind::Window(win) => {
                 win.connect_close_request(move |_| f());
@@ -588,54 +488,27 @@ impl WeakSheet {
     }
 }
 
-fn first_focusable(root: &gtk::Widget) -> Option<gtk::Widget> {
-    if root.can_focus()
-        && root.is_visible()
-        && root.is_sensitive()
-        && !root.is::<gtk::Label>()
-    {
-        return Some(root.clone());
-    }
-    let mut child = root.first_child();
-    while let Some(w) = child {
-        if let Some(found) = first_focusable(&w) {
-            return Some(found);
-        }
-        child = w.next_sibling();
-    }
-    None
-}
-
-fn focus_inside_card(card: &gtk::Box, body_slot: &gtk::Box) {
-    if let Some(target) = first_focusable(body_slot.upcast_ref()) {
-        target.grab_focus();
-    } else {
-        card.set_focusable(true);
-        card.grab_focus();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn escape_closes_top_overlay_layer_one_at_a_time() {
+    fn adw_dialogs_stack_and_close_via_overlay_host() {
         if std::env::var("DDB_TEST_OVERLAY_GTK").as_deref() != Ok("1") {
             return;
         }
-        gtk::init().unwrap();
-        let win = gtk::Window::builder()
+        adw::init().unwrap();
+        let win = adw::ApplicationWindow::builder()
             .default_width(900)
             .default_height(640)
             .build();
-        let hb = gtk::HeaderBar::new();
-        let hb_btn = gtk::Button::with_label("Menu");
-        hb.pack_end(&hb_btn);
-        win.set_titlebar(Some(&hb));
+        let tv = adw::ToolbarView::new();
+        let hb = adw::HeaderBar::new();
+        tv.add_top_bar(&hb);
         let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let ov = OverlayHost::install(&win, &root_box);
-        win.set_child(Some(&ov));
+        tv.set_content(Some(&root_box));
+        let ov = OverlayHost::install(&win, &tv);
+        win.set_content(Some(&ov));
         win.present();
 
         let s1 = Sheet::new(&win, "First", 600, 400, false);
@@ -648,37 +521,33 @@ mod tests {
             let s2 = Sheet::new(&win, "Second", 360, 200, false);
             let b2 = gtk::Button::with_label("Close");
             s2.set_child(Some(&b2));
-            let weak = s2.downgrade();
-            s2.on_escape(move || {
-                if let Some(s) = weak.upgrade() {
-                    s.close();
-                }
-            });
             s2.present();
             s2.downgrade()
         };
         assert!(s1.is_visible() && w2.upgrade().is_some_and(|s| s.is_visible()));
-
         let host = host_for_widget(&win).unwrap();
-        let ctrls = win.observe_controllers();
-        let key_ctrl = (0..ctrls.n_items())
-            .filter_map(|i| ctrls.item(i).and_downcast::<gtk::EventControllerKey>())
-            .find(|c| c.name().as_deref() == Some("ddb-overlay-escape"))
-            .unwrap();
-        let handled = key_ctrl.emit_by_name::<bool>(
-            "key-pressed",
-            &[&gdk::Key::Escape, &0_u32, &gdk::ModifierType::empty()],
-        );
-        assert!(handled);
-        assert!(s1.is_visible() && w2.upgrade().is_none());
+        assert_eq!(host.active_layers(), 2);
 
-        let handled2 = key_ctrl.emit_by_name::<bool>(
-            "key-pressed",
-            &[&gdk::Key::Escape, &0_u32, &gdk::ModifierType::empty()],
-        );
-        assert!(handled2);
+        w2.upgrade().unwrap().close();
+        let ctx = glib::MainContext::default();
+        for _ in 0..32 {
+            if w2.upgrade().is_none() {
+                break;
+            }
+            ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s1.is_visible() && w2.upgrade().is_none());
+        s1.close();
+        for _ in 0..32 {
+            if !s1.is_visible() {
+                break;
+            }
+            ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!s1.is_visible());
-        assert!(host.layers.borrow().is_empty());
+        assert_eq!(host.active_layers(), 0);
         win.close();
     }
 }

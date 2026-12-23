@@ -1901,19 +1901,24 @@ async fn save_conflicted_playlist_copy(
     service: Arc<dyn FileControl>,
     conflict: ddb_core::PlaylistSaveConflict,
 ) -> bool {
-    let review = gtk::AlertDialog::builder()
-        .modal(true)
-        .message("The playlist file was not overwritten")
-        .detail(format!(
+    let review = adw::AlertDialog::builder()
+        .heading("The playlist file was not overwritten")
+        .body(format!(
             "{}\n{}\n\nYour edits are still open. Save them to a new JSON file, or Cancel to keep this tab as it is.",
             conflict.path().display(),
             conflict.reason()
         ))
-        .buttons(["Cancel", "Save a copy…"])
-        .cancel_button(0)
-        .default_button(0)
+        .close_response("cancel")
+        .default_response("cancel")
         .build();
-    if review.choose_future(Some(window)).await != Ok(1) {
+    adw::prelude::AlertDialogExt::add_response(&review, "cancel", "Cancel");
+    adw::prelude::AlertDialogExt::add_response(&review, "copy", "Save a copy…");
+    adw::prelude::AlertDialogExt::set_response_appearance(
+        &review,
+        "copy",
+        adw::ResponseAppearance::Suggested,
+    );
+    if adw::prelude::AlertDialogExtManual::choose_future(review, window).await != "copy" {
         return false;
     }
 
@@ -1963,12 +1968,14 @@ async fn save_conflicted_playlist_copy(
 }
 
 fn show_copy_problem(window: &gtk::ApplicationWindow, reason: &str) {
-    gtk::AlertDialog::builder()
-        .modal(true)
-        .message("Playlist copy not confirmed")
-        .detail(reason)
-        .build()
-        .show(Some(window));
+    let dialog = adw::AlertDialog::builder()
+        .heading("Playlist copy not confirmed")
+        .body(reason)
+        .close_response("ok")
+        .default_response("ok")
+        .build();
+    adw::prelude::AlertDialogExt::add_response(&dialog, "ok", "OK");
+    adw::prelude::AdwDialogExt::present(&dialog, Some(window));
 }
 
 fn open_chooser_result<T>(result: Result<T, glib::Error>) -> Result<Option<T>, String> {
@@ -2107,18 +2114,36 @@ async fn operate(
                     .await?;
                     return Ok(true);
                 }
-                let warning = gtk::AlertDialog::builder()
-                    .modal(true)
-                    .message(format!("Save changes to {}?", tab.title))
-                    .detail(
+                let warning = adw::AlertDialog::builder()
+                    .heading(format!("Save changes to {}?", tab.title))
+                    .body(
                         "Closing without saving will discard the current version of this playlist.",
                     )
-                    .buttons(["Cancel", "Close without saving", "Save"])
-                    .cancel_button(0)
-                    .default_button(2)
+                    .close_response("cancel")
+                    .default_response("save")
                     .build();
-                match warning.choose_future(Some(&window)).await {
-                    Ok(1) => {
+                adw::prelude::AlertDialogExt::add_response(&warning, "cancel", "Cancel");
+                adw::prelude::AlertDialogExt::add_response(
+                    &warning,
+                    "discard",
+                    "Close without saving",
+                );
+                adw::prelude::AlertDialogExt::add_response(&warning, "save", "Save");
+                adw::prelude::AlertDialogExt::set_response_appearance(
+                    &warning,
+                    "discard",
+                    adw::ResponseAppearance::Destructive,
+                );
+                adw::prelude::AlertDialogExt::set_response_appearance(
+                    &warning,
+                    "save",
+                    adw::ResponseAppearance::Suggested,
+                );
+                match adw::prelude::AlertDialogExtManual::choose_future(warning, &window)
+                    .await
+                    .as_str()
+                {
+                    "discard" => {
                         ask(
                             service,
                             FileRequest::Close {
@@ -2130,7 +2155,7 @@ async fn operate(
                         .await?;
                         return Ok(true);
                     }
-                    Ok(2) => {}
+                    "save" => {}
                     _ => return Ok(false),
                 }
             }
@@ -2205,15 +2230,26 @@ async fn operate(
             let mut reply = ask(service.clone(), FileRequest::Save(request.clone())).await?;
             let mut lossy = false;
             if let FileReply::Loss(count) = reply {
-                let warning = gtk::AlertDialog::builder()
-                    .modal(true)
-                    .message(format!("{count} track(s) cannot be stored in this format"))
-                    .detail("Use JSON to keep CUE and other subtracks. Exporting without them does not mark this tab as saved.")
-                    .buttons(["Cancel", "Export without them"])
-                    .cancel_button(0)
-                    .default_button(0)
+                let warning = adw::AlertDialog::builder()
+                    .heading(format!("{count} track(s) cannot be stored in this format"))
+                    .body("Use JSON to keep CUE and other subtracks. Exporting without them does not mark this tab as saved.")
+                    .close_response("cancel")
+                    .default_response("cancel")
                     .build();
-                if warning.choose_future(Some(&window)).await != Ok(1) {
+                adw::prelude::AlertDialogExt::add_response(&warning, "cancel", "Cancel");
+                adw::prelude::AlertDialogExt::add_response(
+                    &warning,
+                    "export",
+                    "Export without them",
+                );
+                adw::prelude::AlertDialogExt::set_response_appearance(
+                    &warning,
+                    "export",
+                    adw::ResponseAppearance::Destructive,
+                );
+                if adw::prelude::AlertDialogExtManual::choose_future(warning, &window).await
+                    != "export"
+                {
                     return Ok(false);
                 }
                 request.allow_loss = true;

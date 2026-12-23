@@ -14,8 +14,9 @@ use crate::{
     pcm_rate_preferences::RateEditor,
     plugins,
 };
+use adw::prelude::*;
 use ddb_core::StopAfterPolicy;
-use gtk::{glib, prelude::*};
+use gtk::glib;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -82,20 +83,36 @@ pub(crate) fn page() -> gtk::Box {
 }
 
 pub(crate) fn pref_card(title: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Box) {
-    let group = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    if crate::adwaita_theme::is_modern() {
+        let _ = adw::init();
+        let adw_group = adw::PreferencesGroup::new();
+        if !title.is_empty() {
+            adw_group.set_title(&glib::markup_escape_text(title));
+        }
+        if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+            adw_group.set_description(Some(&glib::markup_escape_text(sub)));
+        }
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        card.add_css_class("ddb-pref-card");
+        adw_group.add(&card);
+        outer.append(&adw_group);
+        return (outer, card);
+    }
+    outer.set_spacing(5);
     if !title.is_empty() {
         let head = gtk::Label::builder().label(title).xalign(0.0).build();
         head.add_css_class("ddb-pref-group-title");
-        group.append(&head);
+        outer.append(&head);
     }
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         let sub_lbl = note(sub);
-        group.append(&sub_lbl);
+        outer.append(&sub_lbl);
     }
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
     card.add_css_class("ddb-pref-card");
-    group.append(&card);
-    (group, card)
+    outer.append(&card);
+    (outer, card)
 }
 
 pub(crate) fn scroll_page(content: &gtk::Box) -> gtk::ScrolledWindow {
@@ -1363,42 +1380,40 @@ fn install_adwaita_shell(
     footer: &gtk::Box,
     close: &gtk::Button,
     save: &gtk::Button,
-) {
+    hotkeys_index: Option<u32>,
+    status: &gtk::Label,
+    hotkeys_footer: &gtk::Box,
+) -> adw::ViewStack {
     tabs.set_show_tabs(false);
     tabs.set_show_border(false);
-    tabs.set_hexpand(true);
-    tabs.set_margin_bottom(0);
+    tabs.set_visible(false);
     root.remove(tabs);
+    // Keep the hidden notebook rooted before footer so plugin links keep a live WeakRef
+    // and footer stays the last child of root.
+    root.prepend(tabs);
 
-    let title_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    title_box.set_valign(gtk::Align::Center);
-    title_box.set_margin_top(4);
-    title_box.set_margin_bottom(4);
-    let pref_title = gtk::Label::new(Some("Preferences"));
-    pref_title.add_css_class("title");
-    let pref_sub = gtk::Label::new(Some("Sound"));
-    pref_sub.add_css_class("dim-label");
-    pref_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    pref_sub.set_max_width_chars(56);
-    title_box.append(&pref_title);
-    title_box.append(&pref_sub);
-    sheet.set_header_title_widget(Some(&title_box));
+    let window_title = adw::WindowTitle::new("Preferences", "Sound");
+    sheet.set_header_title_widget(Some(&window_title));
 
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
     sidebar.add_css_class("ddb-prefs-sidebar");
-    sidebar.set_width_request(212);
+    sidebar.set_width_request(228);
     sidebar.set_hexpand(false);
-    sidebar.set_halign(gtk::Align::Start);
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search preferences…")
-        .hexpand(false)
-        .width_chars(18)
-        .max_width_chars(18)
+        .hexpand(true)
+        .margin_start(6)
+        .margin_end(6)
+        .margin_top(6)
+        .margin_bottom(4)
         .build();
     search.add_css_class("ddb-prefs-search");
     sidebar.append(&search);
 
-    let nav_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let nav_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    nav_list.add_css_class("navigation-sidebar");
     let nav_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -1407,7 +1422,22 @@ fn install_adwaita_shell(
         .build();
     sidebar.append(&nav_scroll);
 
-    let mut entries: Vec<(u32, String, String, gtk::Button, String)> = Vec::new();
+    let nav_empty = adw::StatusPage::builder()
+        .icon_name("system-search-symbolic")
+        .title("No Results")
+        .description("Try a different search.")
+        .vexpand(true)
+        .visible(false)
+        .build();
+    nav_empty.add_css_class("compact");
+    sidebar.append(&nav_empty);
+
+    let view_stack = adw::ViewStack::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+
+    let mut entries: Vec<(u32, String, String, gtk::ListBoxRow, String)> = Vec::new();
     let count = tabs.n_pages();
     for idx in 0..count {
         let Some(page_w) = tabs.nth_page(Some(idx)) else {
@@ -1417,87 +1447,129 @@ fn install_adwaita_shell(
             .tab_label_text(&page_w)
             .map_or_else(|| format!("Page {}", idx + 1), |s| s.to_string());
         let (icon, subtitle) = category_meta(&label_text);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
-        row.set_valign(gtk::Align::Center);
+
+        // Extract the inner widget from ScrolledWindow so adw::PreferencesPage
+        // owns native scrolling and clamping without nested scrollports.
+        let inner = if let Some(scrolled) = page_w.downcast_ref::<gtk::ScrolledWindow>() {
+            let child = scrolled.child();
+            scrolled.set_child(None::<&gtk::Widget>);
+            child.unwrap_or_else(|| gtk::Box::new(gtk::Orientation::Vertical, 0).upcast())
+        } else {
+            tabs.remove_page(Some(idx));
+            let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            tabs.insert_page(
+                &placeholder,
+                Some(&gtk::Label::new(Some(&label_text))),
+                Some(idx),
+            );
+            page_w
+        };
+        let mut hay = format!("{} {}", label_text.to_lowercase(), subtitle.to_lowercase());
+        collect_label_text(&inner, &mut hay);
+
+        let pref_page = adw::PreferencesPage::builder()
+            .title(glib::markup_escape_text(&label_text))
+            .icon_name(icon)
+            .build();
+        let wrapper_group = adw::PreferencesGroup::new();
+        wrapper_group.add(&inner);
+        pref_page.add(&wrapper_group);
+        let page_name = format!("pref-page-{idx}");
+        view_stack.add_titled_with_icon(&pref_page, Some(&page_name), &label_text, icon);
+
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row_box.set_margin_top(6);
+        row_box.set_margin_bottom(6);
+        row_box.set_margin_start(6);
+        row_box.set_margin_end(6);
         let img = gtk::Image::from_icon_name(icon);
         img.set_pixel_size(16);
-        img.set_width_request(16);
-        img.set_valign(gtk::Align::Center);
         let lbl = gtk::Label::builder()
             .label(&label_text)
             .xalign(0.0)
-            .valign(gtk::Align::Center)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .hexpand(true)
             .build();
-        row.append(&img);
-        row.append(&lbl);
-        let btn = gtk::Button::builder()
-            .child(&row)
-            .focus_on_click(false)
-            .build();
-        btn.add_css_class("flat");
-        btn.add_css_class("ddb-prefs-nav-btn");
+        row_box.append(&img);
+        row_box.append(&lbl);
+        let row = gtk::ListBoxRow::builder().child(&row_box).build();
+        nav_list.append(&row);
+
         if idx == 0 {
-            btn.add_css_class("active");
-            pref_title.set_label(&label_text);
-            pref_sub.set_label(subtitle);
+            nav_list.select_row(Some(&row));
+            window_title.set_title(&label_text);
+            window_title.set_subtitle(subtitle);
+            view_stack.set_visible_child_name(&page_name);
         }
-        let tabs_weak = tabs.downgrade();
-        btn.connect_clicked(move |_| {
-            if let Some(tabs) = tabs_weak.upgrade() {
-                tabs.set_current_page(Some(idx));
-            }
-        });
-        nav_list.append(&btn);
-        let mut hay = format!("{} {}", label_text.to_lowercase(), subtitle.to_lowercase());
-        collect_label_text(&page_w, &mut hay);
-        entries.push((idx, label_text, subtitle.to_owned(), btn, hay));
+        entries.push((idx, label_text, subtitle.to_owned(), row, hay));
     }
 
-    let nav_empty = gtk::Label::builder()
-        .label("No matching preferences")
-        .wrap(true)
-        .justify(gtk::Justification::Center)
-        .margin_top(16)
-        .margin_start(8)
-        .margin_end(8)
-        .visible(false)
-        .build();
-    nav_empty.add_css_class("dim-label");
-    nav_list.append(&nav_empty);
-
     let nav_entries = entries.clone();
+    let nav_scroll_w = nav_scroll.downgrade();
+    let nav_empty_w = nav_empty.downgrade();
     search.connect_search_changed(move |entry| {
         let q = entry.text().trim().to_lowercase();
         let mut any = false;
-        for (_, _, _, btn, hay) in &nav_entries {
+        for (_, _, _, row, hay) in &nav_entries {
             let show = q.is_empty() || hay.contains(&q);
-            btn.set_visible(show);
+            row.set_visible(show);
             any |= show;
         }
-        nav_empty.set_visible(!any);
+        if let Some(sc) = nav_scroll_w.upgrade() {
+            sc.set_visible(any);
+        }
+        if let Some(em) = nav_empty_w.upgrade() {
+            em.set_visible(!any);
+        }
     });
 
-    let pt = pref_title.downgrade();
-    let ps = pref_sub.downgrade();
-    tabs.connect_switch_page(move |_, page, page_num| {
-        crate::adwaita_theme::animate_fade_in(page, 150);
-        for &(idx, ref title, ref sub, ref btn, _) in &entries {
-            let active = idx == page_num;
-            if btn.has_css_class("active") != active {
-                if active {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
+    let syncing = Rc::new(Cell::new(false));
+    {
+        let tabs_weak = tabs.downgrade();
+        let syncing = syncing.clone();
+        nav_list.connect_row_selected(move |_, row| {
+            if syncing.get() {
+                return;
+            }
+            if let (Some(row), Some(tabs)) = (row, tabs_weak.upgrade()) {
+                let idx = row.index();
+                if idx >= 0 {
+                    tabs.set_current_page(Some(idx as u32));
                 }
             }
-            if active {
-                if let Some(t) = pt.upgrade() {
-                    t.set_label(title);
+        });
+    }
+
+    let wt = window_title.downgrade();
+    let vs = view_stack.downgrade();
+    let nl = nav_list.downgrade();
+    let weak_save = save.downgrade();
+    let weak_status = status.downgrade();
+    let weak_controls = hotkeys_footer.downgrade();
+    tabs.connect_switch_page(move |_, _, page_num| {
+        if let Some(stack) = vs.upgrade() {
+            stack.set_visible_child_name(&format!("pref-page-{page_num}"));
+        }
+        let local = hotkeys_index == Some(page_num);
+        if let Some(save) = weak_save.upgrade() {
+            save.set_visible(!local);
+        }
+        if let Some(status) = weak_status.upgrade() {
+            status.set_visible(!local);
+        }
+        if let Some(controls) = weak_controls.upgrade() {
+            controls.set_visible(local);
+        }
+        for &(idx, ref title, ref sub, ref row, _) in &entries {
+            if idx == page_num {
+                if let Some(wt) = wt.upgrade() {
+                    wt.set_title(title);
+                    wt.set_subtitle(sub);
                 }
-                if let Some(s) = ps.upgrade() {
-                    s.set_label(sub);
+                if let Some(list) = nl.upgrade() {
+                    syncing.set(true);
+                    list.select_row(Some(row));
+                    syncing.set(false);
                 }
             }
         }
@@ -1506,12 +1578,14 @@ fn install_adwaita_shell(
     let split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     split.set_vexpand(true);
     split.append(&sidebar);
-    split.append(tabs);
+    split.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    split.append(&view_stack);
     root.prepend(&split);
 
     footer.add_css_class("ddb-prefs-footer");
     close.add_css_class("ddb-pill-btn");
     save.add_css_class("ddb-pill-primary");
+    view_stack
 }
 
 #[cfg(test)]
@@ -1811,17 +1885,13 @@ fn build_sheet(
             glib::Propagation::Proceed
         }
     });
+    let hotkeys_index = tabs.page_num(&local_keys.widget);
     let weak_save = save.downgrade();
     let weak_status = status.downgrade();
     let weak_controls = local_keys.footer.downgrade();
-    let weak_hotkeys = local_keys.widget.downgrade();
     local_keys.footer.set_visible(false);
-    tabs.connect_switch_page(move |_, page, _| {
-        let local = weak_hotkeys
-            .upgrade()
-            .as_ref()
-            .map(gtk::ScrolledWindow::upcast_ref)
-            == Some(page);
+    tabs.connect_switch_page(move |_, _, page_num| {
+        let local = hotkeys_index == Some(page_num);
         if let Some(save) = weak_save.upgrade() {
             save.set_visible(!local);
         }
@@ -1838,9 +1908,19 @@ fn build_sheet(
     footer.append(&save);
     sheet.set_default_widget(Some(&save));
     root.append(&footer);
-    if crate::adwaita_theme::is_modern() {
-        install_adwaita_shell(&sheet, &root, &tabs, &footer, &close, &save);
-    }
+    let adw_stack = crate::adwaita_theme::is_modern().then(|| {
+        install_adwaita_shell(
+            &sheet,
+            &root,
+            &tabs,
+            &footer,
+            &close,
+            &save,
+            hotkeys_index,
+            &status,
+            &local_keys.footer,
+        )
+    });
     sheet.set_child(Some(&root));
 
     let form = Rc::new(Form {
@@ -2039,13 +2119,18 @@ fn build_sheet(
         let form = form.clone();
         let button = button.clone();
         let tabs = tabs.clone();
+        let adw_stack = adw_stack.clone();
         let title_runtime = title_runtime.clone();
         let saved_output = saved_output.clone();
         let titles = values.window_titles.clone();
         let saved_appearance = values.appearance;
         let appearance_runtime = appearance_runtime.clone();
+        let toast_owner = window.downgrade();
         button.set_sensitive(false);
         tabs.set_sensitive(false);
+        if let Some(stack) = &adw_stack {
+            stack.set_sensitive(false);
+        }
         glib::MainContext::default().spawn_local(async move {
             let reply = ask(form.service.clone(), FileRequest::PreferencesSave(Box::new(values))).await;
             let saved = matches!(&reply, Ok(FileReply::Done | FileReply::PreferencesSaved(_)));
@@ -2059,10 +2144,14 @@ fn build_sheet(
                         form.playback.incoming.clear_warning();
                     }
                     title_runtime.saved(&titles);
-                    if let FileReply::PreferencesSaved(summary) = reply {
-                        form.status.set_label(&summary);
+                    let message = if let FileReply::PreferencesSaved(summary) = reply {
+                        summary
                     } else {
-                        form.status.set_label("Saved.");
+                        "Saved.".to_owned()
+                    };
+                    form.status.set_label(&message);
+                    if let Some(win) = toast_owner.upgrade() {
+                        crate::overlay_dialog::show_toast(&win, &message);
                     }
                 }
                 Ok(_) => form
@@ -2073,6 +2162,9 @@ fn build_sheet(
             saved_output.save_finished(saved);
             button.set_sensitive(true);
             tabs.set_sensitive(true);
+            if let Some(stack) = &adw_stack {
+                stack.set_sensitive(true);
+            }
         });
     });
     sheet
@@ -2354,7 +2446,9 @@ mod tests {
         if std::env::var_os("DDB_TEST_GTK").is_none() {
             return;
         }
-        gtk::init().expect("run preferences in a private Xvfb session");
+        // This test exercises the Classic Mode gtk::Notebook fallback layout explicitly.
+        crate::adwaita_theme::set_modern_for_test(false);
+        adw::init().expect("run preferences in a private Xvfb session");
         let app = gtk::Application::builder()
             .application_id("io.github.deadbeef_ng.PreferencesTest")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -2485,6 +2579,7 @@ mod tests {
                 "Sound",
                 "Playback",
                 "DSP",
+                "Desktop & Files",
                 "GUI/Misc",
                 "Appearance",
                 "Media Library",
@@ -2806,7 +2901,7 @@ mod tests {
             .unwrap();
         rack.select_row(rack.row_at_index(2).as_ref());
         button(&dsp, "Move Up").emit_clicked();
-        let gui = notebook.nth_page(Some(3)).unwrap();
+        let gui = notebook.nth_page(Some(4)).unwrap();
         let enable = check_button(&gui, "Show a desktop notification when the track changes");
         let section = descendants::<gtk::Expander>(&gui)
             .into_iter()
@@ -2828,7 +2923,7 @@ mod tests {
         );
         assert!(!enable.is_active());
         enable.set_active(true);
-        let appearance = notebook.nth_page(Some(4)).unwrap();
+        let appearance = notebook.nth_page(Some(5)).unwrap();
         let appearance_spacing = descendants::<gtk::DropDown>(&appearance).pop().unwrap();
         assert_eq!(appearance_spacing.selected(), 1);
         appearance_spacing.set_selected(2);
@@ -2871,7 +2966,7 @@ mod tests {
         assert!(!player_root.has_css_class("ddb-relaxed"));
         assert!(!player_root.has_css_class("ddb-alternating"));
 
-        let library = notebook.nth_page(Some(5)).unwrap();
+        let library = notebook.nth_page(Some(6)).unwrap();
         let enable = check_button(&library, "Enable Media Library");
         let add = button(&library, "Add Folder…");
         enable.set_active(false);
@@ -2903,7 +2998,7 @@ mod tests {
         assert!(!sleep.is_active());
         sleep.set_active(true);
 
-        let network = notebook.nth_page(Some(6)).unwrap();
+        let network = notebook.nth_page(Some(7)).unwrap();
         let proxy = check_button(&network, "Use an HTTP proxy for plain HTTP streams");
         let grids = descendants::<gtk::Grid>(&network);
         let agent = grids[0]
@@ -3133,6 +3228,7 @@ mod tests {
         assert!(bars_palette_mounted());
         assert!(tab_palette_mounted());
         assert!(service.saved.lock().unwrap().is_none());
+        crate::adwaita_theme::set_modern_for_test(true);
 
         let reloaded = RateEditor::new(saved.pcm_rate, None);
         assert_eq!(reloaded.value().ok(), Some(expected.pcm_rate));

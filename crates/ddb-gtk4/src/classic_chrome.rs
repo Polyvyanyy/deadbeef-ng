@@ -27,12 +27,14 @@ impl StatusBar {
                 notice.set_label(text);
             }
         } else if let Some(window) = self.window.upgrade() {
-            gtk::AlertDialog::builder()
-                .message("Status bar setting")
-                .detail(text)
-                .modal(true)
-                .build()
-                .show(Some(&window));
+            let dialog = adw::AlertDialog::builder()
+                .heading("Status bar setting")
+                .body(text)
+                .close_response("ok")
+                .default_response("ok")
+                .build();
+            adw::prelude::AlertDialogExt::add_response(&dialog, "ok", "OK");
+            adw::prelude::AdwDialogExt::present(&dialog, Some(&window));
         }
     }
 
@@ -388,16 +390,7 @@ mod tests {
         assert!(!row.is_visible());
         assert!(focus_anchor.grab_focus());
         let focus = gtk::prelude::GtkWindowExt::focus(&parent);
-        let message = find(errors.widget().upcast_ref(), &|widget| {
-            widget.widget_name() == "runtime-error-message"
-        })
-        .and_downcast::<gtk::Label>()
-        .unwrap();
-        let dismiss = find(errors.widget().upcast_ref(), &|widget| {
-            widget.widget_name() == "runtime-error-dismiss"
-        })
-        .and_downcast::<gtk::Button>()
-        .unwrap();
+        let banner = errors.widget();
         let toplevels = gtk::Window::list_toplevels().len();
         let open_error = "Fixture FLAC failed validation";
         let decode_error = "Fixture decoder refused the accepted track";
@@ -405,21 +398,21 @@ mod tests {
         let visible_error = "Footer already shows this error";
 
         errors.open_finished(Ok(false));
-        assert!(!message.is_mapped());
+        assert!(!banner.is_revealed());
         assert!(notice.label().is_empty());
         errors.open_finished(Err(open_error.into()));
-        drive(|| message.is_mapped());
-        assert_eq!(message.label(), open_error);
+        drive(|| banner.is_revealed());
+        assert_eq!(banner.title(), open_error);
         assert_eq!(notice.label(), open_error);
         assert_eq!(gtk::prelude::GtkWindowExt::focus(&parent), focus);
         assert_eq!(gtk::Window::list_toplevels().len(), toplevels);
         errors.open_finished(Ok(false));
-        assert_eq!(message.label(), open_error);
+        assert_eq!(banner.title(), open_error);
         errors.report(decode_error);
-        assert_eq!(message.label(), decode_error);
+        assert_eq!(banner.title(), decode_error);
         assert_eq!(notice.label(), decode_error);
-        dismiss.emit_clicked();
-        drive(|| !message.is_mapped());
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        drive(|| !banner.is_revealed());
         assert_eq!(
             notice.label(),
             decode_error,
@@ -427,15 +420,15 @@ mod tests {
         );
 
         errors.open_finished(Err(playlist_error.into()));
-        drive(|| message.is_mapped());
-        assert_eq!(message.label(), playlist_error);
+        drive(|| banner.is_revealed());
+        assert_eq!(banner.title(), playlist_error);
         toggle.activate(None);
         drive(|| toggle.is_enabled());
         assert!(row.is_visible());
         assert_eq!(toggle.state().and_then(|s| s.get::<bool>()), Some(true));
-        drive(|| !message.is_mapped());
+        drive(|| !banner.is_revealed());
         errors.report(visible_error);
-        assert!(!message.is_mapped());
+        assert!(!banner.is_revealed());
         assert_eq!(notice.label(), visible_error);
         toggle.activate(None);
         drive(|| toggle.is_enabled());
@@ -447,7 +440,7 @@ mod tests {
         assert_eq!(*settings.0.lock().unwrap(), [true, false]);
         row.set_visible(false);
         assert!(
-            !message.is_mapped(),
+            !banner.is_revealed(),
             "hiding the footer must not replay a prior error"
         );
         row.set_visible(true);

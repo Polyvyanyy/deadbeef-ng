@@ -4,7 +4,7 @@ pkgrel=1
 pkgdesc='Modular audio player for Linux'
 arch=('x86_64')
 license=('Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND CDLA-Permissive-2.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0 AND Unlicense')
-depends=('gtk4' 'libpipewire' 'alsa-lib' 'opus' 'wavpack' 'hicolor-icon-theme' 'shared-mime-info')
+depends=('gtk4' 'libadwaita>=1.6' 'libpipewire' 'alsa-lib' 'opus' 'wavpack' 'hicolor-icon-theme' 'shared-mime-info')
 optdepends=('ffmpeg: additional decoders and AAC/ALAC conversion' 'flac: FLAC conversion' 'lame: MP3 conversion' 'opus-tools: Opus conversion' 'vorbis-tools: Vorbis conversion')
 makedepends=('rust' 'clang' 'pkgconf' 'python')
 checkdepends=('appstream-glib' 'desktop-file-utils' 'dbus')

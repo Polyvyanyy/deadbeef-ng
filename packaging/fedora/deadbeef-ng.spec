@@ -17,6 +17,7 @@ BuildRequires:  rust >= 1.82
 BuildRequires:  gcc
 BuildRequires:  clang-devel
 BuildRequires:  pkgconfig(gtk4)
+BuildRequires:  pkgconfig(libadwaita-1) >= 1.6
 BuildRequires:  pkgconfig(libpipewire-0.3)
 BuildRequires:  pkgconfig(alsa)
 BuildRequires:  pkgconfig(opus)

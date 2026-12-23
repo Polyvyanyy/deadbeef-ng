@@ -22,7 +22,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False --setopt=tsflags="" \
             git cargo rust gcc clang-devel pkgconf-pkg-config \
-            gtk4-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
+            gtk4-devel libadwaita-devel pipewire-devel alsa-lib-devel opus-devel wavpack-devel \
             desktop-file-utils libappstream-glib python3 dbus-daemon wavpack flac
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 

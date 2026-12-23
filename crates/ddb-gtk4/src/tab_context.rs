@@ -378,15 +378,20 @@ impl TabContext {
                     "Remove Playlist",
                 )
             };
-            let prompt = gtk::AlertDialog::builder()
-                .modal(true)
-                .message(format!("Remove “{}”?", target.title))
-                .detail(detail)
-                .buttons(["Cancel", action])
-                .cancel_button(0)
-                .default_button(0)
+            let prompt = adw::AlertDialog::builder()
+                .heading(format!("Remove “{}”?", target.title))
+                .body(detail)
+                .close_response("cancel")
+                .default_response("cancel")
                 .build();
-            if prompt.choose_future(Some(&parent)).await != Ok(1) {
+            adw::prelude::AlertDialogExt::add_response(&prompt, "cancel", "Cancel");
+            adw::prelude::AlertDialogExt::add_response(&prompt, "remove", action);
+            adw::prelude::AlertDialogExt::set_response_appearance(
+                &prompt,
+                "remove",
+                adw::ResponseAppearance::Destructive,
+            );
+            if adw::prelude::AlertDialogExtManual::choose_future(prompt, &parent).await != "remove" {
                 return;
             }
             if view.owns_current_track(&target) {
@@ -413,12 +418,14 @@ fn menu_button(menu: &gtk::Box, label: &str) -> gtk::Button {
 }
 
 fn alert(parent: &gtk::ApplicationWindow, title: &str, detail: &str) {
-    gtk::AlertDialog::builder()
-        .modal(true)
-        .message(title)
-        .detail(detail)
-        .build()
-        .show(Some(parent));
+    let dialog = adw::AlertDialog::builder()
+        .heading(title)
+        .body(detail)
+        .close_response("ok")
+        .default_response("ok")
+        .build();
+    adw::prelude::AlertDialogExt::add_response(&dialog, "ok", "OK");
+    adw::prelude::AdwDialogExt::present(&dialog, Some(parent));
 }
 
 #[cfg(test)]
