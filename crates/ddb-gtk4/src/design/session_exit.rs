@@ -345,6 +345,14 @@ async fn exit(
     }
 }
 
+fn main_content(window: &gtk::ApplicationWindow) -> Option<gtk::Widget> {
+    if let Some(adw_win) = window.downcast_ref::<adw::ApplicationWindow>() {
+        adw::prelude::AdwApplicationWindowExt::content(adw_win)
+    } else {
+        window.child()
+    }
+}
+
 pub(super) fn install(window: &gtk::ApplicationWindow, view: &Rc<View>) {
     let weak = Rc::downgrade(view);
     let service = view
@@ -410,9 +418,9 @@ pub(super) fn install(window: &gtk::ApplicationWindow, view: &Rc<View>) {
             _ => return glib::Propagation::Stop,
         };
         gate.set(Gate::Working);
-        // Keep the shell and its WM close button available; only freeze the
-        // main content while the checkpoint owner has not released the UI.
-        if let Some(content) = window.child() {
+        // Keep the shell, WM close button, and AdwDialogHost available; only freeze
+        // the app content while the checkpoint owner has not released the UI.
+        if let Some(content) = main_content(window) {
             content.set_sensitive(false);
         }
         let window = window.clone();
@@ -429,7 +437,7 @@ pub(super) fn install(window: &gtk::ApplicationWindow, view: &Rc<View>) {
                 Decision::Stay => {
                     view.file_work.stay();
                     gate.set(Gate::Idle);
-                    if let Some(content) = window.child() {
+                    if let Some(content) = main_content(&window) {
                         content.set_sensitive(true);
                     }
                 }
@@ -736,5 +744,45 @@ mod tests {
                 "ack:19"
             ]
         );
+    }
+
+    #[test]
+    fn adw_alert_dialog_remains_sensitive_while_main_content_is_frozen() {
+        use adw::prelude::*;
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let _ = adw::init();
+        let adw_win = adw::ApplicationWindow::builder()
+            .default_width(640)
+            .default_height(480)
+            .build();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        adw_win.set_content(Some(&body));
+        let win: gtk::ApplicationWindow = adw_win.clone().upcast();
+        win.present();
+
+        let content = main_content(&win).expect("adw window content");
+        content.set_sensitive(false);
+
+        let dialog = adw::AlertDialog::builder()
+            .heading("Could not save the session")
+            .body("test")
+            .close_response("stay")
+            .default_response("stay")
+            .build();
+        dialog.add_response("stay", "Stay");
+        dialog.add_response("quit", "Quit Without Saving…");
+        dialog.present(Some(&win));
+
+        let ctx = glib::MainContext::default();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+        }
+
+        assert!(!content.is_sensitive());
+        assert!(dialog.is_sensitive());
+        dialog.force_close();
+        win.destroy();
     }
 }
