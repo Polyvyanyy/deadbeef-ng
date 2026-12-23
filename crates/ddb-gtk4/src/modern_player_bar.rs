@@ -487,6 +487,115 @@ impl ModernPlayerBar {
                 let dark = crate::adwaita_theme::is_dark(area);
                 let writable = wr_draw.get();
                 let active_ui = hov_draw.get() || drg_draw.get();
+
+                if crate::adwaita_theme::is_matrix(area) {
+                    let round_rect = |cr: &gtk::cairo::Context, x: f64, y: f64, rw: f64, rh: f64, rad: f64| {
+                        let r = rad.min(rw * 0.5).min(rh * 0.5);
+                        cr.new_sub_path();
+                        cr.arc(x + r, y + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+                        cr.arc(x + rw - r, y + r, r, 1.5 * std::f64::consts::PI, 0.0);
+                        cr.arc(x + rw - r, y + rh - r, r, 0.0, 0.5 * std::f64::consts::PI);
+                        cr.arc(x + r, y + rh - r, r, 0.5 * std::f64::consts::PI, std::f64::consts::PI);
+                        cr.close_path();
+                    };
+
+                    // Dark recessed VFD glass bezel (stays dark in both Dark and Light modes)
+                    round_rect(cr, 0.5, 1.0, w - 1.0, h - 2.0, 5.0);
+                    let bg = gtk::cairo::LinearGradient::new(0.0, 1.0, 0.0, h - 1.0);
+                    bg.add_color_stop_rgba(0.0, 0.043, 0.067, 0.106, 1.0);
+                    bg.add_color_stop_rgba(1.0, 0.063, 0.098, 0.153, 1.0);
+                    let _ = cr.set_source(&bg);
+                    let _ = cr.fill_preserve();
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.72);
+                    cr.set_line_width(1.0);
+                    let _ = cr.stroke();
+
+                    // Bottom metallic catchlight
+                    cr.move_to(5.0, h - 1.2);
+                    cr.line_to(w - 5.0, h - 1.2);
+                    cr.set_source_rgba(0.424, 0.486, 0.549, if active_ui { 0.36 } else { 0.24 });
+                    cr.set_line_width(1.0);
+                    let _ = cr.stroke();
+
+                    let cols: usize = 14;
+                    let rows: usize = 5;
+                    let pad_x = 7.0;
+                    let pad_y = 5.0;
+                    let gap_x = 2.0;
+                    let gap_y = 1.6;
+                    let cell_w = ((w - pad_x * 2.0 - gap_x * (cols - 1) as f64) / cols as f64).clamp(2.4, 5.0);
+                    let cell_h = ((h - pad_y * 2.0 - gap_y * (rows - 1) as f64) / rows as f64).clamp(2.0, 3.6);
+                    let grid_w = cols as f64 * cell_w + (cols - 1) as f64 * gap_x;
+                    let grid_h = rows as f64 * cell_h + (rows - 1) as f64 * gap_y;
+                    let x0 = (w - grid_w) * 0.5;
+                    let y0 = (h - grid_h) * 0.5;
+
+                    let pct = pct_draw.get().clamp(0.0, 100.0);
+                    let lit_cols = if pct <= 0.5 {
+                        0.0
+                    } else {
+                        (pct / 100.0) * cols as f64
+                    };
+
+                    let acc = area.color();
+                    let (mut ar, mut ag, mut ab) = if !writable {
+                        (0.48, 0.56, 0.62)
+                    } else {
+                        (f64::from(acc.red()), f64::from(acc.green()), f64::from(acc.blue()))
+                    };
+                    let peak = ar.max(ag).max(ab).max(0.001);
+                    if writable && peak < 0.94 {
+                        let scale = 0.94 / peak;
+                        ar = (ar * scale).clamp(0.0, 1.0);
+                        ag = (ag * scale).clamp(0.0, 1.0);
+                        ab = (ab * scale).clamp(0.0, 1.0);
+                    }
+                    if writable {
+                        ar = ar * 0.82 + 0.18;
+                        ag = ag * 0.82 + 0.18;
+                        ab = ab * 0.82 + 0.18;
+                    }
+
+                    for c in 0..cols {
+                        let cx = x0 + c as f64 * (cell_w + gap_x);
+                        let t = c as f64 / (cols - 1) as f64;
+                        let ramp_rows = (1.0 + t * (rows - 1) as f64).round() as usize;
+                        let col_fill = (lit_cols - c as f64).clamp(0.0, 1.0);
+                        for r in 0..rows {
+                            let row_from_bottom = rows - 1 - r;
+                            let cy = y0 + r as f64 * (cell_h + gap_y);
+                            let in_ramp = row_from_bottom < ramp_rows;
+                            if in_ramp && col_fill > 0.001 {
+                                let intensity = if !writable {
+                                    0.45
+                                } else {
+                                    (if active_ui { 1.0 } else { 0.92 }) * (0.38 + 0.62 * col_fill)
+                                };
+                                // 1. Soft outer LED bloom halo
+                                round_rect(cr, cx - 1.5, cy - 1.5, cell_w + 3.0, cell_h + 3.0, 1.6);
+                                cr.set_source_rgba(ar, ag, ab, 0.22 * intensity);
+                                let _ = cr.fill();
+                                // 2. Crisp discrete square LED core
+                                round_rect(cr, cx, cy, cell_w, cell_h, 0.75);
+                                cr.set_source_rgba(ar, ag, ab, 0.96 * intensity);
+                                let _ = cr.fill();
+                                // 3. Hot-white inner specular dot
+                                let sw = (cell_w * 0.42).max(1.0);
+                                let sh = (cell_h * 0.40).max(0.8);
+                                cr.rectangle(cx + (cell_w - sw) * 0.5, cy + (cell_h - sh) * 0.5, sw, sh);
+                                cr.set_source_rgba(1.0, 1.0, 1.0, 0.46 * intensity);
+                                let _ = cr.fill();
+                            } else {
+                                // Dim off-pixel cell
+                                round_rect(cr, cx, cy, cell_w, cell_h, 0.75);
+                                cr.set_source_rgba(0.098, 0.145, 0.212, if in_ramp { 0.95 } else { 0.58 });
+                                let _ = cr.fill();
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 let bars: usize = 15;
                 let pad_x = 5.0;
                 let gap = 2.6;

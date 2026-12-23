@@ -224,7 +224,7 @@ fn adwaita_appearance_section(widget: &gtk::Box, win: &gtk::ApplicationWindow) {
         .label("Color Palette")
         .xalign(0.0)
         .build();
-    let palette_sub = note("Use DeaDBeeF-ng studio colors or native GNOME Adwaita");
+    let palette_sub = note("DeaDBeeF studio, native GNOME Adwaita, or tactile LED Matrix");
     palette_text.append(&palette_title);
     palette_text.append(&palette_sub);
 
@@ -233,15 +233,18 @@ fn adwaita_appearance_section(widget: &gtk::Box, win: &gtk::ApplicationWindow) {
     palette_toggle.set_valign(gtk::Align::Center);
     let ddb_btn = gtk::ToggleButton::with_label(UiThemePalette::DeaDBeeF.label());
     let gnome_btn = gtk::ToggleButton::with_label(UiThemePalette::Gnome.label());
+    let matrix_btn = gtk::ToggleButton::with_label(UiThemePalette::LedMatrix.label());
     gnome_btn.set_group(Some(&ddb_btn));
-    if UiThemePalette::from_key(&active_palette) == UiThemePalette::Gnome {
-        gnome_btn.set_active(true);
-    } else {
-        ddb_btn.set_active(true);
+    matrix_btn.set_group(Some(&ddb_btn));
+    match UiThemePalette::from_key(&active_palette) {
+        UiThemePalette::Gnome => gnome_btn.set_active(true),
+        UiThemePalette::LedMatrix => matrix_btn.set_active(true),
+        UiThemePalette::DeaDBeeF => ddb_btn.set_active(true),
     }
     for (palette, btn) in [
         (UiThemePalette::DeaDBeeF, &ddb_btn),
         (UiThemePalette::Gnome, &gnome_btn),
+        (UiThemePalette::LedMatrix, &matrix_btn),
     ] {
         let weak = win.downgrade();
         btn.connect_toggled(move |b| {
@@ -259,6 +262,7 @@ fn adwaita_appearance_section(widget: &gtk::Box, win: &gtk::ApplicationWindow) {
     }
     palette_toggle.append(&ddb_btn);
     palette_toggle.append(&gnome_btn);
+    palette_toggle.append(&matrix_btn);
     palette_row.append(&palette_text);
     palette_row.append(&palette_toggle);
     card.append(&palette_row);

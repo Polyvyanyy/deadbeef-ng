@@ -3982,6 +3982,13 @@ mod gtk_settings {
             service.save_ui_chrome_settings(saved)?;
             let reloaded = Settings::new(path.clone(), Output::Null);
             assert_eq!(reloaded.ui_chrome_settings()?, saved);
+            let matrix = UiChromeSettings {
+                theme_palette: UiThemePalette::LedMatrix,
+                accent_color: UiAccentColor::System,
+                ..saved
+            };
+            reloaded.save_ui_chrome_settings(matrix)?;
+            assert_eq!(reloaded.ui_chrome_settings()?, matrix);
             assert_eq!(
                 Preferences::load(&path)?.components["unrelated"]["keep"],
                 "sentinel"

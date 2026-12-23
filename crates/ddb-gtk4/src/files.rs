@@ -942,6 +942,7 @@ pub enum UiThemePalette {
     #[default]
     DeaDBeeF,
     Gnome,
+    LedMatrix,
 }
 
 impl UiThemePalette {
@@ -949,12 +950,14 @@ impl UiThemePalette {
         match self {
             Self::DeaDBeeF => "deadbeef",
             Self::Gnome => "gnome",
+            Self::LedMatrix => "led_matrix",
         }
     }
 
     pub fn from_key(key: &str) -> Self {
         match key {
             "gnome" => Self::Gnome,
+            "led_matrix" | "matrix" | "vfd_matrix" => Self::LedMatrix,
             _ => Self::DeaDBeeF,
         }
     }
@@ -963,6 +966,7 @@ impl UiThemePalette {
         match self {
             Self::DeaDBeeF => "DeaDBeeF",
             Self::Gnome => "GNOME",
+            Self::LedMatrix => "LED Matrix",
         }
     }
 }

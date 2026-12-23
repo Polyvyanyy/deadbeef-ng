@@ -315,7 +315,7 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
         }
         let acc = widget.color();
         let dark = crate::adwaita_theme::is_dark(widget);
-        let (gr, gg, gb) = if dark { (1.0, 1.0, 1.0) } else { (0.0, 0.0, 0.0) };
+        let matrix = crate::adwaita_theme::is_matrix(widget);
         let left = 34.0;
         let right = 12.0;
         let top = 11.0;
@@ -326,26 +326,7 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
             top + norm.clamp(0.0, 1.0) * plot_h
         };
         let zero_y = db_to_y(0.0);
-
-        for (db, strong) in [(12.0, false), (0.0, true), (-12.0, false)] {
-            let y = db_to_y(db);
-            let alpha = if strong { 0.20 } else { 0.07 };
-            cr.set_source_rgba(gr, gg, gb, alpha);
-            cr.set_line_width(if strong { 1.2 } else { 1.0 });
-            cr.move_to(left, y);
-            cr.line_to(w - right, y);
-            let _ = cr.stroke();
-        }
-
         let xs = band_x_positions(w, left, right);
-        for &x in &xs {
-            cr.set_source_rgba(gr, gg, gb, 0.05);
-            cr.set_line_width(1.0);
-            cr.move_to(x, top);
-            cr.line_to(x, h - bottom);
-            let _ = cr.stroke();
-        }
-
         let pts: Vec<(f64, f64)> = bands_draw
             .iter()
             .enumerate()
@@ -366,6 +347,140 @@ fn build_eq_curve(preamp: &gtk::Scale, bands: &[gtk::Scale; SUPER_EQ_BANDS]) -> 
                 cr.curve_to(c1x, c1y, c2x, c2y, p2.0, p2.1);
             }
         };
+
+        if matrix {
+            let round_rect = |cr: &gtk::cairo::Context, x: f64, y: f64, rw: f64, rh: f64, rad: f64| {
+                let r = rad.min(rw * 0.5).min(rh * 0.5);
+                cr.new_sub_path();
+                cr.arc(x + r, y + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+                cr.arc(x + rw - r, y + r, r, 1.5 * std::f64::consts::PI, 0.0);
+                cr.arc(x + rw - r, y + rh - r, r, 0.0, 0.5 * std::f64::consts::PI);
+                cr.arc(x + r, y + rh - r, r, 0.5 * std::f64::consts::PI, std::f64::consts::PI);
+                cr.close_path();
+            };
+
+            // Deep dark VFD glass backdrop (always dark even in Light mode)
+            let bg = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+            bg.add_color_stop_rgba(0.0, 0.043, 0.067, 0.106, 1.0);
+            bg.add_color_stop_rgba(1.0, 0.075, 0.118, 0.184, 1.0);
+            let _ = cr.set_source(&bg);
+            cr.rectangle(0.0, 0.0, w, h);
+            let _ = cr.fill();
+
+            // Luminous phosphor RGB derived from active accent color
+            let (mut r, mut g, mut b) = (f64::from(acc.red()), f64::from(acc.green()), f64::from(acc.blue()));
+            let peak = r.max(g).max(b).max(0.001);
+            if peak < 0.94 {
+                let scale = 0.94 / peak;
+                r = (r * scale).clamp(0.0, 1.0);
+                g = (g * scale).clamp(0.0, 1.0);
+                b = (b * scale).clamp(0.0, 1.0);
+            }
+            r = r * 0.84 + 0.16;
+            g = g * 0.84 + 0.16;
+            b = b * 0.84 + 0.16;
+
+            // Uniform off-LED dot-matrix grid
+            let step = 6.0;
+            let dot = 3.2;
+            let mut gx = left;
+            while gx < w - right + 1.0 {
+                let mut gy = top - 2.0;
+                while gy < h - bottom + 1.0 {
+                    let is_zero = (gy + dot * 0.5 - zero_y).abs() < step * 0.5;
+                    round_rect(cr, gx, gy, dot, dot, 0.7);
+                    if is_zero {
+                        cr.set_source_rgba(r, g, b, 0.24);
+                    } else {
+                        cr.set_source_rgba(0.094, 0.137, 0.204, 0.95);
+                    }
+                    let _ = cr.fill();
+                    gy += step;
+                }
+                gx += step;
+            }
+
+            // Discrete vertical LED matrix analyzer bars from 0 dB toward each band
+            for &(bx, by) in &pts {
+                let y_lo = by.min(zero_y);
+                let y_hi = by.max(zero_y);
+                if (y_hi - y_lo) < 2.0 {
+                    continue;
+                }
+                let mut gy = ((y_lo / step).floor() * step).max(top - 2.0);
+                while gy <= y_hi.min(h - bottom) {
+                    let dist = (gy - zero_y).abs() / (plot_h * 0.5).max(1.0);
+                    let intensity = (0.42 + 0.58 * dist).clamp(0.35, 1.0);
+                    let cx = bx - dot * 0.5;
+                    round_rect(cr, cx - 1.2, gy - 1.2, dot + 2.4, dot + 2.4, 1.4);
+                    cr.set_source_rgba(r, g, b, 0.18 * intensity);
+                    let _ = cr.fill();
+                    round_rect(cr, cx, gy, dot, dot, 0.7);
+                    cr.set_source_rgba(r, g, b, 0.72 * intensity);
+                    let _ = cr.fill();
+                    gy += step;
+                }
+            }
+
+            // Preamp dashed reference line
+            let pa = preamp_draw.value();
+            if pa.abs() > 0.05 {
+                let py = db_to_y(pa);
+                cr.set_dash(&[4.0, 4.0], 0.0);
+                cr.set_source_rgba(r, g, b, 0.58);
+                cr.set_line_width(1.2);
+                cr.move_to(left, py);
+                cr.line_to(w - right, py);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+
+            // Soft phosphor bloom stroke + crisp bright spline
+            trace_spline(cr);
+            cr.set_source_rgba(r, g, b, 0.22);
+            cr.set_line_width(5.5);
+            let _ = cr.stroke();
+
+            trace_spline(cr);
+            cr.set_source_rgba(r, g, b, 0.96);
+            cr.set_line_width(1.8);
+            let _ = cr.stroke();
+
+            // Glowing square LED band nodes
+            for &(x, y) in &pts {
+                let s = 4.6;
+                round_rect(cr, x - s * 0.5 - 1.5, y - s * 0.5 - 1.5, s + 3.0, s + 3.0, 1.8);
+                cr.set_source_rgba(r, g, b, 0.26);
+                let _ = cr.fill();
+                round_rect(cr, x - s * 0.5, y - s * 0.5, s, s, 0.9);
+                cr.set_source_rgba(r, g, b, 1.0);
+                let _ = cr.fill();
+                cr.rectangle(x - 1.0, y - 1.0, 2.0, 2.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.55);
+                let _ = cr.fill();
+            }
+            return;
+        }
+
+        let (gr, gg, gb) = if dark { (1.0, 1.0, 1.0) } else { (0.0, 0.0, 0.0) };
+
+        for (db, strong) in [(12.0, false), (0.0, true), (-12.0, false)] {
+            let y = db_to_y(db);
+            let alpha = if strong { 0.20 } else { 0.07 };
+            cr.set_source_rgba(gr, gg, gb, alpha);
+            cr.set_line_width(if strong { 1.2 } else { 1.0 });
+            cr.move_to(left, y);
+            cr.line_to(w - right, y);
+            let _ = cr.stroke();
+        }
+
+        for &x in &xs {
+            cr.set_source_rgba(gr, gg, gb, 0.05);
+            cr.set_line_width(1.0);
+            cr.move_to(x, top);
+            cr.line_to(x, h - bottom);
+            let _ = cr.stroke();
+        }
 
         // Gradient fill relative to 0 dB center line
         let (r, g, b) = (f64::from(acc.red()), f64::from(acc.green()), f64::from(acc.blue()));

@@ -274,6 +274,100 @@ const DEADBEEF_LIGHT_TOKENS: &[(&str, &str)] = &[
     ("theme_unfocused_base_color", "#ffffff"),
 ];
 
+const MATRIX_DARK_TOKENS: &[(&str, &str)] = &[
+    ("window_bg_color", "#18212f"),
+    ("window_fg_color", "#e6f1ee"),
+    ("view_bg_color", "#0e141f"),
+    ("view_fg_color", "#eaf7f2"),
+    ("headerbar_bg_color", "#242f40"),
+    ("headerbar_fg_color", "#eef6f4"),
+    ("headerbar_backdrop_color", "#1d2636"),
+    ("headerbar_border_color", "#768799"),
+    ("headerbar_shade_color", "rgba(4, 8, 14, 0.52)"),
+    ("card_bg_color", "#141d2b"),
+    ("card_fg_color", "#e6f2ee"),
+    ("card_shade_color", "rgba(4, 8, 14, 0.48)"),
+    ("dialog_bg_color", "#1c2636"),
+    ("dialog_fg_color", "#eaf5f2"),
+    ("popover_bg_color", "#1d2738"),
+    ("popover_fg_color", "#eaf5f2"),
+    ("popover_shade_color", "rgba(4, 8, 14, 0.45)"),
+    ("sidebar_bg_color", "#212b3b"),
+    ("sidebar_fg_color", "#dce8e6"),
+    ("sidebar_backdrop_color", "#1b2433"),
+    ("sidebar_border_color", "rgba(6, 10, 18, 0.55)"),
+    ("sidebar_shade_color", "rgba(4, 8, 14, 0.36)"),
+    ("secondary_sidebar_bg_color", "#1e2838"),
+    ("secondary_sidebar_fg_color", "#dce8e6"),
+    ("secondary_sidebar_backdrop_color", "#192231"),
+    ("overview_bg_color", "#1b2433"),
+    ("overview_fg_color", "#e6f1ee"),
+    ("shade_color", "rgba(4, 8, 14, 0.42)"),
+    ("scrollbar_outline_color", "rgba(6, 10, 18, 0.65)"),
+    ("destructive_bg_color", "#d93848"),
+    ("destructive_fg_color", "#ffffff"),
+    ("error_bg_color", "#d93848"),
+    ("error_fg_color", "#ffffff"),
+    ("error_color", "#ff6b7a"),
+    ("warning_bg_color", "#d49a1a"),
+    ("warning_fg_color", "#101722"),
+    ("warning_color", "#ffd166"),
+    ("success_bg_color", "#24cc7e"),
+    ("success_fg_color", "#061c12"),
+    ("success_color", "#4cf2a1"),
+    ("theme_unfocused_fg_color", "#e6f1ee"),
+    ("theme_unfocused_text_color", "#eaf7f2"),
+    ("theme_unfocused_bg_color", "#18212f"),
+    ("theme_unfocused_base_color", "#0e141f"),
+];
+
+const MATRIX_LIGHT_TOKENS: &[(&str, &str)] = &[
+    ("window_bg_color", "#dce2ea"),
+    ("window_fg_color", "#16202e"),
+    ("view_bg_color", "#eef2f7"),
+    ("view_fg_color", "#141e2b"),
+    ("headerbar_bg_color", "#d4dce7"),
+    ("headerbar_fg_color", "#16202e"),
+    ("headerbar_backdrop_color", "#dde3ec"),
+    ("headerbar_border_color", "rgba(20, 30, 44, 0.25)"),
+    ("headerbar_shade_color", "rgba(18, 28, 42, 0.16)"),
+    ("card_bg_color", "#f6f8fb"),
+    ("card_fg_color", "#16202e"),
+    ("card_shade_color", "rgba(18, 28, 42, 0.10)"),
+    ("dialog_bg_color", "#dfe5ee"),
+    ("dialog_fg_color", "#16202e"),
+    ("popover_bg_color", "#f2f5f9"),
+    ("popover_fg_color", "#16202e"),
+    ("popover_shade_color", "rgba(18, 28, 42, 0.12)"),
+    ("sidebar_bg_color", "#cfd8e4"),
+    ("sidebar_fg_color", "#16202e"),
+    ("sidebar_backdrop_color", "#d7dfe9"),
+    ("sidebar_border_color", "rgba(18, 28, 42, 0.16)"),
+    ("sidebar_shade_color", "rgba(18, 28, 42, 0.10)"),
+    ("secondary_sidebar_bg_color", "#d6dee9"),
+    ("secondary_sidebar_fg_color", "#16202e"),
+    ("secondary_sidebar_backdrop_color", "#dde4ee"),
+    ("overview_bg_color", "#d4dce7"),
+    ("overview_fg_color", "#16202e"),
+    ("shade_color", "rgba(18, 28, 42, 0.10)"),
+    ("scrollbar_outline_color", "#eef2f7"),
+    ("destructive_bg_color", "#d9303e"),
+    ("destructive_fg_color", "#ffffff"),
+    ("error_bg_color", "#d9303e"),
+    ("error_fg_color", "#ffffff"),
+    ("error_color", "#b81d2c"),
+    ("warning_bg_color", "#cf9108"),
+    ("warning_fg_color", "#141e2b"),
+    ("warning_color", "#8f6200"),
+    ("success_bg_color", "#1db870"),
+    ("success_fg_color", "#ffffff"),
+    ("success_color", "#0e804b"),
+    ("theme_unfocused_fg_color", "#16202e"),
+    ("theme_unfocused_text_color", "#141e2b"),
+    ("theme_unfocused_bg_color", "#dce2ea"),
+    ("theme_unfocused_base_color", "#eef2f7"),
+];
+
 fn build_override_css(
     scheme: UiColorScheme,
     palette: UiThemePalette,
@@ -283,8 +377,12 @@ fn build_override_css(
 ) -> String {
     let mut defs = String::new();
     let mut root = String::new();
-    let sys_hex = format_hex(sys_rgb);
-    root.push_str(&format!("    --ddb-system-accent: {sys_hex};\n"));
+    if palette == UiThemePalette::LedMatrix {
+        root.push_str("    --ddb-system-accent: #34e392;\n");
+    } else {
+        let sys_hex = format_hex(sys_rgb);
+        root.push_str(&format!("    --ddb-system-accent: {sys_hex};\n"));
+    }
 
     match palette {
         UiThemePalette::DeaDBeeF => {
@@ -299,9 +397,35 @@ fn build_override_css(
             UiColorScheme::Light => push_tokens(&mut defs, &mut root, ADWAITA_LIGHT_TOKENS),
             UiColorScheme::Dark => push_tokens(&mut defs, &mut root, ADWAITA_DARK_TOKENS),
         },
+        UiThemePalette::LedMatrix => {
+            if dark {
+                push_tokens(&mut defs, &mut root, MATRIX_DARK_TOKENS);
+            } else {
+                push_tokens(&mut defs, &mut root, MATRIX_LIGHT_TOKENS);
+            }
+        }
     }
 
     match accent_preset(accent) {
+        None if palette == UiThemePalette::LedMatrix => {
+            let (bg, fg, text) = if dark {
+                ("#34e392", "#061c12", "#52f7aa")
+            } else {
+                ("#1bc478", "#051c12", "#0d824d")
+            };
+            for (k, v) in [
+                ("accent_bg_color", bg),
+                ("accent_fg_color", fg),
+                ("accent_color", text),
+                ("theme_selected_bg_color", bg),
+                ("theme_selected_fg_color", fg),
+                ("theme_unfocused_selected_bg_color", bg),
+                ("theme_unfocused_selected_fg_color", fg),
+            ] {
+                push_token_pair(&mut defs, &mut root, k, v);
+            }
+            root.push_str("    --ddb-matrix-led: #4cf2a1;\n");
+        }
         None => {
             if !dark {
                 let lum = 0.2126 * (f64::from(sys_rgb.0) / 255.0)
@@ -330,6 +454,9 @@ fn build_override_css(
                 ("theme_unfocused_selected_fg_color", fg),
             ] {
                 push_token_pair(&mut defs, &mut root, k, v);
+            }
+            if palette == UiThemePalette::LedMatrix {
+                root.push_str(&format!("    --ddb-matrix-led: {text_dark};\n"));
             }
         }
     }
@@ -383,6 +510,26 @@ pub(crate) fn format_sample_rate(hz: u32) -> String {
         }
     } else {
         format!("{hz} Hz")
+    }
+}
+
+/// Determine whether a widget sits inside the tactile LED Matrix / VFD theme.
+pub(crate) fn is_matrix(widget: &impl IsA<gtk::Widget>) -> bool {
+    widget
+        .as_ref()
+        .root()
+        .and_downcast::<gtk::Window>()
+        .is_some_and(|w| w.has_css_class("ddb-palette-matrix"))
+}
+
+fn queue_draw_drawing_areas(widget: &gtk::Widget) {
+    if widget.is::<gtk::DrawingArea>() {
+        widget.queue_draw();
+    }
+    let mut child = widget.first_child();
+    while let Some(item) = child.take() {
+        queue_draw_drawing_areas(&item);
+        child = item.next_sibling();
     }
 }
 
@@ -652,6 +799,7 @@ pub(crate) fn apply(
             ("ddb-adw-dark", modern && dark),
             ("ddb-adw-light", modern && !dark),
             ("ddb-palette-deadbeef", modern && palette == UiThemePalette::DeaDBeeF),
+            ("ddb-palette-matrix", modern && palette == UiThemePalette::LedMatrix),
         ] {
             if win.has_css_class(class) != active {
                 if active {
@@ -674,6 +822,7 @@ pub(crate) fn apply(
                     sync_window_classes(&win);
                 }
                 win.queue_draw();
+                queue_draw_drawing_areas(win.upcast_ref());
             }
         }
     }
@@ -1002,6 +1151,575 @@ window.ddb-palette-deadbeef.ddb-adw-light .ddb-player-bar {
 }
 window.ddb-palette-deadbeef .ddb-playlist-banner .ddb-pill-btn {
     border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+
+/* --- LED Matrix / VFD Tactile Hardware Palette --- */
+window.ddb-palette-matrix headerbar.ddb-adw-headerbar.ddb-flat-headerbar {
+    background-image: linear-gradient(to bottom, #364559, #242f40 58%, #1c2636);
+    background-color: #242f40;
+    border-bottom: 1px solid #0b1018;
+    box-shadow: inset 0 1px 0 rgba(172, 198, 222, 0.28), inset 0 -1px 0 rgba(118, 135, 153, 0.14);
+}
+window.ddb-palette-matrix headerbar.ddb-adw-headerbar.ddb-flat-headerbar:backdrop {
+    background-image: linear-gradient(to bottom, #2b3749, #1f2938 60%, #19212f);
+}
+window.ddb-palette-matrix.ddb-adw-light headerbar.ddb-adw-headerbar.ddb-flat-headerbar {
+    background-image: linear-gradient(to bottom, #e8edf5, #d4dce7 58%, #c7d1df);
+    background-color: #d4dce7;
+    border-bottom: 1px solid rgba(20, 30, 46, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(20, 30, 46, 0.08);
+}
+window.ddb-palette-matrix.ddb-adw-light headerbar.ddb-adw-headerbar.ddb-flat-headerbar:backdrop {
+    background-image: linear-gradient(to bottom, #e4e9f2, #d4dce7);
+}
+
+window.ddb-palette-matrix .ddb-sidebar,
+window.ddb-palette-matrix .ddb-prefs-sidebar {
+    background-image: linear-gradient(to bottom, #253042, #1e2838 55%, #192231);
+    background-color: #20293a;
+    border-right: 1px solid #0b1018;
+    box-shadow: inset 0 1px 0 rgba(160, 188, 214, 0.14), inset -1px 0 0 rgba(118, 135, 153, 0.12);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-sidebar,
+window.ddb-palette-matrix.ddb-adw-light .ddb-prefs-sidebar {
+    background-image: linear-gradient(to bottom, #dbe3ee, #cdd6e3 55%, #c5d0df);
+    background-color: #cfd8e4;
+    border-right: 1px solid rgba(20, 30, 46, 0.20);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), inset -1px 0 0 rgba(255, 255, 255, 0.35);
+}
+
+window.ddb-palette-matrix .ddb-inspector {
+    background-image: linear-gradient(to bottom, #232d3f, #1b2434 55%, #161f2e);
+    background-color: #1c2535;
+    border-left: 1px solid #0b1018;
+    box-shadow: inset 0 1px 0 rgba(160, 188, 214, 0.14), inset 1px 0 0 rgba(118, 135, 153, 0.12);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector {
+    background-image: linear-gradient(to bottom, #dfe6f0, #d1dae6 55%, #c9d3e1);
+    background-color: #d6dee9;
+    border-left: 1px solid rgba(20, 30, 46, 0.20);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), inset 1px 0 0 rgba(255, 255, 255, 0.45);
+}
+
+window.ddb-palette-matrix .ddb-player-bar {
+    background-image: linear-gradient(to bottom, #2c384b, #1d2636 45%, #161f2d);
+    background-color: #1d2636;
+    border-top: 1px solid #0b1018;
+    box-shadow: inset 0 1px 0 rgba(172, 198, 222, 0.24), 0 -2px 8px rgba(4, 8, 14, 0.45);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-player-bar {
+    background-image: linear-gradient(to bottom, #e8edf5, #d5dde8 45%, #c8d2e0);
+    background-color: #d4dce7;
+    border-top: 1px solid rgba(20, 30, 46, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 -2px 8px rgba(20, 30, 46, 0.10);
+}
+
+/* Recessed Dot-Matrix VFD Display Bay */
+window.ddb-palette-matrix .ddb-center-canvas {
+    background-color: #0e141f;
+    background-image:
+        repeating-linear-gradient(to right, rgba(6, 10, 16, 0.36) 0px, rgba(6, 10, 16, 0.36) 1px, transparent 1px, transparent 7px),
+        repeating-linear-gradient(to bottom, rgba(6, 10, 16, 0.36) 0px, rgba(6, 10, 16, 0.36) 1px, transparent 1px, transparent 7px),
+        radial-gradient(ellipse at 50% 0%, #192436, #0f1623 68%, #0b1019);
+    box-shadow: inset 0 2px 8px rgba(4, 8, 14, 0.65);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-center-canvas {
+    background-color: #eef2f7;
+    background-image:
+        repeating-linear-gradient(to right, rgba(22, 34, 52, 0.045) 0px, rgba(22, 34, 52, 0.045) 1px, transparent 1px, transparent 8px),
+        repeating-linear-gradient(to bottom, rgba(22, 34, 52, 0.045) 0px, rgba(22, 34, 52, 0.045) 1px, transparent 1px, transparent 8px);
+    box-shadow: inset 0 2px 6px rgba(20, 30, 46, 0.08);
+}
+
+window.ddb-palette-matrix .ddb-playlist-banner {
+    background-color: #121b29;
+    background-image:
+        repeating-linear-gradient(to right, rgba(5, 9, 15, 0.58) 0px, rgba(5, 9, 15, 0.58) 2px, transparent 2px, transparent 7px),
+        repeating-linear-gradient(to bottom, rgba(5, 9, 15, 0.58) 0px, rgba(5, 9, 15, 0.58) 2px, transparent 2px, transparent 7px),
+        linear-gradient(to bottom, #162133, #0f1724);
+    border-bottom: 1px solid #090d14;
+    box-shadow: inset 0 2px 6px rgba(2, 5, 10, 0.62), inset 0 -1px 0 rgba(118, 135, 153, 0.24);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-playlist-banner {
+    background-color: #e4eaf2;
+    background-image: linear-gradient(to bottom, #e9eef5, #dbe2ec);
+    border-bottom: 1px solid rgba(20, 30, 46, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78), inset 0 -1px 0 rgba(20, 30, 46, 0.08);
+}
+
+window.ddb-palette-matrix .ddb-playlist-header {
+    background-image: linear-gradient(to bottom, #1a2434, #141c29);
+    border-bottom: 1px solid #0b1018;
+    box-shadow: inset 0 1px 0 rgba(118, 135, 153, 0.14);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-playlist-header {
+    background-image: linear-gradient(to bottom, #e5ebf3, #d8e0eb);
+    border-bottom: 1px solid rgba(20, 30, 46, 0.14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+/* Recessed Instrument Cards */
+window.ddb-palette-matrix .ddb-inspector-card {
+    background-color: #111927;
+    background-image:
+        repeating-linear-gradient(to right, rgba(5, 9, 15, 0.50) 0px, rgba(5, 9, 15, 0.50) 2px, transparent 2px, transparent 7px),
+        repeating-linear-gradient(to bottom, rgba(5, 9, 15, 0.50) 0px, rgba(5, 9, 15, 0.50) 2px, transparent 2px, transparent 7px),
+        linear-gradient(to bottom, #141e2e, #0e1522);
+    border: 1px solid #0b1018;
+    box-shadow: inset 0 2px 5px rgba(2, 5, 10, 0.65), inset 0 -1px 0 rgba(118, 135, 153, 0.22), 0 1px 0 rgba(160, 188, 214, 0.08);
+}
+window.ddb-palette-matrix .ddb-pref-card {
+    background-color: #141d2b;
+    background-image: linear-gradient(to bottom, #1a2434, #131c29);
+    border: 1px solid #0b1018;
+    box-shadow: inset 0 1px 0 rgba(140, 168, 194, 0.14), inset 0 -1px 0 rgba(118, 135, 153, 0.10), 0 2px 6px rgba(2, 6, 12, 0.35);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector-card,
+window.ddb-palette-matrix.ddb-adw-light .ddb-pref-card {
+    background-image: linear-gradient(to bottom, #f9fbfd, #edf2f7);
+    border: 1px solid rgba(20, 30, 46, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 1px 3px rgba(20, 30, 46, 0.08);
+}
+window.ddb-palette-matrix .ddb-theme-card {
+    background-image: linear-gradient(to bottom, #273244, #1d2636);
+    border: 2px solid #0c121c;
+    box-shadow: inset 0 1px 0 rgba(160, 188, 214, 0.16);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-theme-card {
+    background-image: linear-gradient(to bottom, #f8fafd, #e4eaf2);
+    border: 2px solid rgba(20, 30, 46, 0.14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+window.ddb-palette-matrix .ddb-theme-card.active {
+    border-color: var(--accent-bg-color);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--accent-bg-color) 42%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+window.ddb-palette-matrix .ddb-pref-card .linked > button:checked {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color) 22%, #2b384c), color-mix(in srgb, var(--accent-bg-color) 12%, #1a2433));
+    border-color: color-mix(in srgb, var(--accent-bg-color) 58%, #0c121b);
+    color: var(--ddb-matrix-led);
+    box-shadow: inset 0 1px 0 rgba(172, 198, 222, 0.22), 0 0 6px color-mix(in srgb, var(--accent-bg-color) 24%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-pref-card .linked > button:checked {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color) 20%, #f5f9f7), color-mix(in srgb, var(--accent-bg-color) 12%, #dfe8e4));
+    border-color: color-mix(in srgb, var(--accent-bg-color) 55%, rgba(20, 30, 46, 0.22));
+    color: var(--accent-color);
+}
+
+/* Tactile Machined Hardware Push-Buttons */
+window.ddb-palette-matrix .ddb-pill-btn,
+window.ddb-palette-matrix .ddb-library-toolbar button,
+window.ddb-palette-matrix .ddb-inspector-card button,
+window.ddb-palette-matrix headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked {
+    background-image: linear-gradient(to bottom, #37465b, #232e3f);
+    background-color: #2b3749;
+    border: 1px solid #0c121b;
+    box-shadow: inset 0 1px 0 rgba(172, 198, 222, 0.22), 0 1px 2px rgba(0, 0, 0, 0.45);
+    color: #e6f2ee;
+}
+window.ddb-palette-matrix .ddb-pill-btn:hover:not(:disabled),
+window.ddb-palette-matrix .ddb-library-toolbar button:hover:not(:disabled),
+window.ddb-palette-matrix .ddb-inspector-card button:hover:not(:disabled) {
+    background-image: linear-gradient(to bottom, #415269, #2b374b);
+    border-color: color-mix(in srgb, var(--accent-bg-color) 42%, #0c121b);
+}
+window.ddb-palette-matrix .ddb-pill-btn:active:not(:disabled),
+window.ddb-palette-matrix .ddb-library-toolbar button:active:not(:disabled),
+window.ddb-palette-matrix .ddb-inspector-card button:active:not(:disabled) {
+    background-image: linear-gradient(to bottom, #1e2836, #273345);
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.58);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-pill-btn,
+window.ddb-palette-matrix.ddb-adw-light .ddb-library-toolbar button,
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector-card button,
+window.ddb-palette-matrix.ddb-adw-light headerbar.ddb-adw-headerbar .ddb-view-switcher > button:checked {
+    background-image: linear-gradient(to bottom, #f5f8fc, #d8e1ec);
+    background-color: #e2e8f0;
+    border: 1px solid rgba(20, 30, 46, 0.22);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 1px 2px rgba(20, 30, 46, 0.14);
+    color: #16202e;
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-pill-btn:hover:not(:disabled),
+window.ddb-palette-matrix.ddb-adw-light .ddb-library-toolbar button:hover:not(:disabled),
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector-card button:hover:not(:disabled) {
+    background-image: linear-gradient(to bottom, #ffffff, #dfe7f1);
+    border-color: color-mix(in srgb, var(--accent-bg-color) 55%, rgba(20, 30, 46, 0.22));
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-pill-btn:active:not(:disabled),
+window.ddb-palette-matrix.ddb-adw-light .ddb-library-toolbar button:active:not(:disabled),
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector-card button:active:not(:disabled) {
+    background-image: linear-gradient(to bottom, #cdd6e2, #dbe3ed);
+    box-shadow: inset 0 2px 3px rgba(20, 30, 46, 0.20);
+}
+
+/* Illuminated Phosphor LED Keycaps (Play / Primary) */
+window.ddb-palette-matrix .ddb-pill-primary,
+window.ddb-palette-matrix .ddb-play-btn {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color) 88%, white), var(--accent-bg-color) 62%, color-mix(in srgb, var(--accent-bg-color) 84%, black));
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    border: 1px solid color-mix(in srgb, var(--accent-bg-color) 42%, #06120c);
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.42),
+        0 0 14px color-mix(in srgb, var(--accent-bg-color) 50%, transparent),
+        0 2px 6px rgba(0, 0, 0, 0.55);
+}
+window.ddb-palette-matrix .ddb-pill-primary:hover:not(:disabled),
+window.ddb-palette-matrix .ddb-play-btn:hover {
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.55),
+        0 0 18px color-mix(in srgb, var(--accent-bg-color) 68%, transparent),
+        0 2px 8px rgba(0, 0, 0, 0.58);
+}
+window.ddb-palette-matrix .ddb-pill-primary:active:not(:disabled),
+window.ddb-palette-matrix .ddb-play-btn:active {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color) 82%, black), var(--accent-bg-color));
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.36), 0 0 10px color-mix(in srgb, var(--accent-bg-color) 44%, transparent);
+}
+
+window.ddb-palette-matrix .ddb-player-bar .ddb-icon-btn,
+window.ddb-palette-matrix .ddb-player-bar menubutton.ddb-icon-btn > button {
+    border: 1px solid transparent;
+    box-shadow: none;
+}
+window.ddb-palette-matrix .ddb-player-bar .ddb-icon-btn:hover:not(:disabled),
+window.ddb-palette-matrix .ddb-player-bar menubutton.ddb-icon-btn > button:hover:not(:disabled) {
+    background-image: linear-gradient(to bottom, #344358, #232e3f);
+    border-color: rgba(118, 135, 153, 0.28);
+    box-shadow: inset 0 1px 0 rgba(172, 198, 222, 0.18);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-player-bar .ddb-icon-btn:hover:not(:disabled),
+window.ddb-palette-matrix.ddb-adw-light .ddb-player-bar menubutton.ddb-icon-btn > button:hover:not(:disabled) {
+    background-image: linear-gradient(to bottom, #f4f7fb, #d6dfe9);
+    border-color: rgba(20, 30, 46, 0.18);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+window.ddb-palette-matrix .ddb-icon-btn.active-mode,
+window.ddb-palette-matrix menubutton.ddb-icon-btn.active-mode > button {
+    background-color: #0e1622;
+    background-image: none;
+    border: 1px solid color-mix(in srgb, var(--ddb-matrix-led) 52%, #0c121b);
+    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.65), 0 0 8px color-mix(in srgb, var(--ddb-matrix-led) 30%, transparent);
+}
+window.ddb-palette-matrix .ddb-icon-btn.active-mode image,
+window.ddb-palette-matrix .ddb-icon-btn.active-mode label,
+window.ddb-palette-matrix menubutton.ddb-icon-btn.active-mode > button image {
+    color: var(--ddb-matrix-led);
+}
+
+/* Crisp Technical VFD Monospace Typography */
+window.ddb-palette-matrix .ddb-section-title,
+window.ddb-palette-matrix .ddb-player-bar .numeric,
+window.ddb-palette-matrix .ddb-time-btn label,
+window.ddb-palette-matrix button.ddb-quality-pill,
+window.ddb-palette-matrix .ddb-sidebar-footer .ddb-pill-btn label,
+window.ddb-palette-matrix .ddb-inspector-row label.numeric,
+window.ddb-palette-matrix .ddb-status-pill,
+window.ddb-palette-matrix .ddb-count-pill,
+window.ddb-palette-matrix .ddb-eq-band-val,
+window.ddb-palette-matrix .ddb-eq-freq,
+window.ddb-palette-matrix .ddb-eq-axis {
+    font-family: \"Adwaita Mono\", \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;
+}
+
+/* Inlaid Dark VFD Glass Quality Readout (stays dark glass in both Dark & Light!) */
+window.ddb-palette-matrix button.ddb-quality-pill {
+    border-radius: 6px;
+    padding: 3px 10px;
+    background-color: #0b111b;
+    background-image: linear-gradient(to bottom, #0f1725, #090e17);
+    border: 1px solid color-mix(in srgb, var(--ddb-matrix-led) 38%, #070b12);
+    color: var(--ddb-matrix-led);
+    box-shadow:
+        inset 0 2px 4px rgba(0, 0, 0, 0.72),
+        inset 0 -1px 0 rgba(118, 135, 153, 0.24),
+        0 0 8px color-mix(in srgb, var(--ddb-matrix-led) 18%, transparent);
+}
+window.ddb-palette-matrix button.ddb-quality-pill label {
+    color: var(--ddb-matrix-led);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-shadow: 0 0 6px color-mix(in srgb, var(--ddb-matrix-led) 55%, transparent);
+}
+window.ddb-palette-matrix button.ddb-quality-pill:hover:not(:disabled) {
+    background-image: linear-gradient(to bottom, #142032, #0d1420);
+    border-color: color-mix(in srgb, var(--ddb-matrix-led) 68%, #070b12);
+}
+
+/* Recessed Signal Path VFD Bay & Square LED Diode */
+window.ddb-palette-matrix .ddb-sidebar-footer .ddb-pill-btn {
+    border-radius: 7px;
+    background-color: #0b111b;
+    background-image: linear-gradient(to bottom, #101826, #0a1019);
+    border: 1px solid #080c13;
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.70), inset 0 -1px 0 rgba(118, 135, 153, 0.26);
+    color: #d4ebe3;
+}
+window.ddb-palette-matrix .ddb-sidebar-footer .ddb-pill-btn label,
+window.ddb-palette-matrix .ddb-sidebar-footer .ddb-pill-btn image {
+    color: #cfe8df;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+window.ddb-palette-matrix .ddb-sidebar-footer .ddb-pill-btn:hover:not(:disabled) {
+    background-image: linear-gradient(to bottom, #152032, #0e1622);
+    border-color: color-mix(in srgb, var(--ddb-matrix-led) 42%, #080c13);
+}
+window.ddb-palette-matrix .ddb-status-dot {
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 2px;
+    background-color: #253347;
+    box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.65);
+}
+window.ddb-palette-matrix .ddb-status-dot.live {
+    background-color: var(--ddb-matrix-led);
+    box-shadow: 0 0 8px var(--ddb-matrix-led), 0 0 3px var(--ddb-matrix-led);
+}
+
+/* Inspector VFD Readout Values & Status Pill */
+window.ddb-palette-matrix .ddb-inspector-row label.numeric {
+    color: var(--ddb-matrix-led);
+    font-weight: 600;
+    text-shadow: 0 0 5px color-mix(in srgb, var(--ddb-matrix-led) 35%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector-row label.numeric {
+    color: var(--accent-color);
+    text-shadow: none;
+}
+window.ddb-palette-matrix .ddb-status-pill {
+    border-radius: 5px;
+    background-color: #0b111b;
+    border: 1px solid #090e16;
+    color: #9cb2c9;
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.60);
+}
+window.ddb-palette-matrix .ddb-status-pill.playing {
+    background-color: #0b111b;
+    border-color: color-mix(in srgb, var(--ddb-matrix-led) 52%, #090e16);
+    color: var(--ddb-matrix-led);
+    text-shadow: 0 0 6px color-mix(in srgb, var(--ddb-matrix-led) 52%, transparent);
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.65), 0 0 8px color-mix(in srgb, var(--ddb-matrix-led) 22%, transparent);
+}
+window.ddb-palette-matrix .ddb-status-pill.paused {
+    background-color: #0b111b;
+    border-color: rgba(255, 209, 102, 0.45);
+    color: #ffd166;
+    text-shadow: 0 0 5px rgba(255, 209, 102, 0.40);
+}
+
+/* Sidebar Active Slot with Left Phosphor LED Bar */
+window.ddb-palette-matrix button.flat.ddb-nav-item.active,
+window.ddb-palette-matrix button.flat.ddb-playlist-item.active,
+window.ddb-palette-matrix button.flat.ddb-nav-item.active:hover,
+window.ddb-palette-matrix button.flat.ddb-playlist-item.active:hover {
+    border-radius: 7px;
+    background-color: #0f1724;
+    background-image: linear-gradient(to right, color-mix(in srgb, var(--ddb-matrix-led) 18%, #0f1724), #0e1622 65%);
+    box-shadow: inset 3px 0 0 var(--ddb-matrix-led), inset 0 1px 3px rgba(0, 0, 0, 0.55), inset 0 -1px 0 rgba(118, 135, 153, 0.16);
+}
+window.ddb-palette-matrix button.flat.ddb-nav-item.active > box label,
+window.ddb-palette-matrix button.flat.ddb-nav-item.active > box image,
+window.ddb-palette-matrix button.flat.ddb-playlist-item.active > box label,
+window.ddb-palette-matrix button.flat.ddb-playlist-item.active > box image {
+    color: var(--ddb-matrix-led);
+    text-shadow: 0 0 6px color-mix(in srgb, var(--ddb-matrix-led) 40%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light button.flat.ddb-nav-item.active,
+window.ddb-palette-matrix.ddb-adw-light button.flat.ddb-playlist-item.active {
+    background-image: linear-gradient(to right, color-mix(in srgb, var(--accent-bg-color) 18%, #e8eef5), #dde5ef 65%);
+    box-shadow: inset 3px 0 0 var(--accent-bg-color), inset 0 1px 2px rgba(20, 30, 46, 0.10);
+}
+window.ddb-palette-matrix.ddb-adw-light button.flat.ddb-nav-item.active > box label,
+window.ddb-palette-matrix.ddb-adw-light button.flat.ddb-nav-item.active > box image,
+window.ddb-palette-matrix.ddb-adw-light button.flat.ddb-playlist-item.active > box label,
+window.ddb-palette-matrix.ddb-adw-light button.flat.ddb-playlist-item.active > box image {
+    color: var(--accent-color);
+    text-shadow: none;
+}
+
+/* Playlist Rows & Active LED Track Strip */
+window.ddb-palette-matrix .ddb-track-cells.ddb-current-track {
+    background-image: linear-gradient(to right, color-mix(in srgb, var(--accent-bg-color) 20%, transparent), color-mix(in srgb, var(--accent-bg-color) 8%, transparent) 60%, transparent);
+    box-shadow: inset 3px 0 0 var(--accent-bg-color);
+}
+window.ddb-palette-matrix.ddb-adw-dark .ddb-track-cells.ddb-current-track label,
+window.ddb-palette-matrix.ddb-adw-dark .ddb-track-cells.ddb-current-track image {
+    color: var(--ddb-matrix-led);
+    text-shadow: 0 0 6px color-mix(in srgb, var(--ddb-matrix-led) 42%, transparent);
+}
+window.ddb-palette-matrix .ddb-playlist row:selected {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 18%, #0c1420);
+    box-shadow: inset 3px 0 0 var(--accent-bg-color), inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 48%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-playlist row:selected {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 18%, #eef4f2);
+    box-shadow: inset 3px 0 0 var(--accent-bg-color), inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 42%, transparent);
+}
+
+/* Artwork Bezel Frames */
+window.ddb-palette-matrix .ddb-art-frame,
+window.ddb-palette-matrix .ddb-banner-art,
+window.ddb-palette-matrix .ddb-inspector-art-frame {
+    background-color: #101824;
+    border: 1.5px solid #3c4d61;
+    box-shadow: inset 0 1px 0 rgba(172, 198, 222, 0.25), 0 3px 10px rgba(0, 0, 0, 0.55);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-art-frame,
+window.ddb-palette-matrix.ddb-adw-light .ddb-banner-art,
+window.ddb-palette-matrix.ddb-adw-light .ddb-inspector-art-frame {
+    border-color: rgba(20, 30, 46, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.80), 0 3px 10px rgba(20, 30, 46, 0.16);
+}
+
+/* Recessed Seekbar Glass Groove & Glowing Phosphor Track */
+window.ddb-palette-matrix .ddb-seek-scale trough {
+    min-height: 6px;
+    border-radius: 3px;
+    background-color: #0b111b;
+    border: 1px solid rgba(0, 0, 0, 0.65);
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.80), inset 0 -1px 0 rgba(118, 135, 153, 0.22);
+}
+window.ddb-palette-matrix .ddb-seek-scale highlight {
+    border-radius: 2px;
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--ddb-matrix-led) 88%, white), var(--ddb-matrix-led));
+    box-shadow: 0 0 8px color-mix(in srgb, var(--ddb-matrix-led) 68%, transparent);
+}
+window.ddb-palette-matrix .ddb-seek-scale slider {
+    min-width: 13px;
+    min-height: 13px;
+    margin: -4.5px;
+    border-radius: 3px;
+    background-image: linear-gradient(to bottom, #dbe6f0, #8a9cb0);
+    border: 1px solid color-mix(in srgb, var(--accent-bg-color) 70%, #0b111b);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 0 7px color-mix(in srgb, var(--ddb-matrix-led) 52%, transparent), 0 1px 3px rgba(0, 0, 0, 0.65);
+}
+window.ddb-palette-matrix .ddb-player-bar .numeric {
+    color: var(--ddb-matrix-led);
+    font-weight: 600;
+    text-shadow: 0 0 5px color-mix(in srgb, var(--ddb-matrix-led) 42%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-player-bar .numeric {
+    color: var(--accent-color);
+    font-weight: 600;
+    text-shadow: none;
+}
+
+/* Equalizer Dark Recessed VFD Oscilloscope Frame & Hardware Faders */
+window.ddb-palette-matrix .ddb-eq-curve {
+    background-color: #0b111b;
+    border: 2px solid #2b3749;
+    border-radius: 10px;
+    box-shadow:
+        inset 0 2px 8px rgba(0, 0, 0, 0.82),
+        inset 0 -1px 0 rgba(118, 135, 153, 0.28),
+        0 1px 0 rgba(160, 188, 214, 0.14);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-eq-curve {
+    border-color: #7c8b9e;
+}
+window.ddb-palette-matrix .ddb-eq-curve .ddb-eq-axis {
+    color: rgba(196, 236, 220, 0.78);
+    opacity: 1.0;
+    font-size: 8px;
+    letter-spacing: -0.04em;
+}
+window.ddb-palette-matrix .ddb-eq-scale trough {
+    min-width: 6px;
+    border-radius: 3px;
+    background-color: #0a1019;
+    border: 1px solid rgba(0, 0, 0, 0.65);
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.78);
+}
+window.ddb-palette-matrix .ddb-eq-scale slider {
+    min-width: 16px;
+    min-height: 11px;
+    margin: -5px;
+    border-radius: 4px;
+    background-image: linear-gradient(to bottom, #7a8ca0, #3d4d61 55%, #273344);
+    border: 1px solid #0c121b;
+    box-shadow: inset 0 1px 0 rgba(210, 228, 244, 0.50), 0 2px 4px rgba(0, 0, 0, 0.60);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-eq-scale slider {
+    background-image: linear-gradient(to bottom, #f7fafd, #c6d1df 58%, #aab8ca);
+    border-color: rgba(20, 30, 46, 0.36);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 4px rgba(20, 30, 46, 0.24);
+}
+window.ddb-palette-matrix .ddb-eq-band-val.boost {
+    color: var(--ddb-matrix-led);
+    text-shadow: 0 0 4px color-mix(in srgb, var(--ddb-matrix-led) 40%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-eq-band-val.boost {
+    color: var(--accent-color);
+    text-shadow: none;
+}
+
+/* Beveled Metallic Library Album Cards */
+window.ddb-palette-matrix .ddb-cover {
+    background-image: linear-gradient(to bottom, #242f40, #192231);
+    background-color: #1c2636;
+    border: 1px solid #0c121b;
+    box-shadow: inset 0 1px 0 rgba(160, 188, 214, 0.16), 0 2px 6px rgba(0, 0, 0, 0.42);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-cover {
+    background-image: linear-gradient(to bottom, #f7f9fc, #e3e9f2);
+    background-color: #edf2f7;
+    border: 1px solid rgba(20, 30, 46, 0.14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(20, 30, 46, 0.10);
+}
+window.ddb-palette-matrix .ddb-cover.playing {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color) 18%, #222e40), #141d2b);
+    border-color: var(--accent-bg-color);
+    box-shadow:
+        inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 62%, transparent),
+        0 0 14px color-mix(in srgb, var(--accent-bg-color) 36%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-cover.playing {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color) 14%, #f7f9fc), #e5edf4);
+    box-shadow:
+        inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 68%, transparent),
+        0 0 12px color-mix(in srgb, var(--accent-bg-color) 30%, transparent);
+}
+window.ddb-palette-matrix .ddb-cover.playing label {
+    color: var(--ddb-matrix-led);
+    text-shadow: 0 0 5px color-mix(in srgb, var(--ddb-matrix-led) 38%, transparent);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-cover.playing label {
+    color: var(--accent-color);
+    text-shadow: none;
+}
+window.ddb-palette-matrix .ddb-cover-placeholder {
+    background-color: #101723;
+    background-image:
+        repeating-linear-gradient(to right, rgba(4, 8, 14, 0.55) 0px, rgba(4, 8, 14, 0.55) 2px, transparent 2px, transparent 7px),
+        repeating-linear-gradient(to bottom, rgba(4, 8, 14, 0.55) 0px, rgba(4, 8, 14, 0.55) 2px, transparent 2px, transparent 7px);
+    border-color: rgba(118, 135, 153, 0.22);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-cover-placeholder {
+    background-color: #dce3ed;
+    background-image:
+        repeating-linear-gradient(to right, rgba(20, 30, 46, 0.08) 0px, rgba(20, 30, 46, 0.08) 2px, transparent 2px, transparent 7px),
+        repeating-linear-gradient(to bottom, rgba(20, 30, 46, 0.08) 0px, rgba(20, 30, 46, 0.08) 2px, transparent 2px, transparent 7px);
+    border-color: rgba(20, 30, 46, 0.14);
+}
+window.ddb-palette-matrix .ddb-volume-ramp {
+    padding: 0;
+    border-radius: 5px;
+    background-color: transparent;
+}
+window.ddb-palette-matrix .ddb-volume-ramp:hover {
+    background-color: transparent;
+}
+window.ddb-palette-matrix .ddb-count-pill {
+    border-radius: 5px;
+    background-color: #0e1622;
+    color: var(--ddb-matrix-led);
+    border: 1px solid rgba(118, 135, 153, 0.20);
+}
+window.ddb-palette-matrix.ddb-adw-light .ddb-count-pill {
+    background-color: #dbe3ee;
+    color: var(--accent-color);
+    border: 1px solid rgba(20, 30, 46, 0.14);
 }
 
 /* --- Center Canvas, Banner & Artwork Frames --- */
@@ -1829,5 +2547,28 @@ mod tests {
         assert!(ddb_light.contains("--window-bg-color: #f5f5f7;"));
         assert!(ddb_light.contains("--sidebar-bg-color: #ececef;"));
         assert!(ddb_light.contains("--accent-color: #8f7032;"));
+
+        let matrix_dark = build_override_css(
+            UiColorScheme::Dark,
+            UiThemePalette::LedMatrix,
+            UiAccentColor::System,
+            true,
+            (0xe6, 0xb4, 0x50),
+        );
+        assert!(matrix_dark.contains("--ddb-system-accent: #34e392;"));
+        assert!(matrix_dark.contains("--accent-bg-color: #34e392;"));
+        assert!(matrix_dark.contains("--ddb-matrix-led: #4cf2a1;"));
+        assert!(matrix_dark.contains("--view-bg-color: #0e141f;"));
+
+        let matrix_light_orange = build_override_css(
+            UiColorScheme::Light,
+            UiThemePalette::LedMatrix,
+            UiAccentColor::Orange,
+            false,
+            (0xe6, 0xb4, 0x50),
+        );
+        assert!(matrix_light_orange.contains("--window-bg-color: #dce2ea;"));
+        assert!(matrix_light_orange.contains("--accent-bg-color: #ed5b00;"));
+        assert!(matrix_light_orange.contains("--ddb-matrix-led: #ffa348;"));
     }
 }
