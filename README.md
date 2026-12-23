@@ -213,3 +213,5 @@ Optional environment switches: `DEADBEEF_NG_RETRO_CODECS=1`, `DEADBEEF_NG_REMOTE
 ## License
 
 Dual-licensed under **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)**, at your option.
+
+> Album cover artwork and artist/album titles shown in the screenshots belong to their respective copyright holders, are displayed solely to demonstrate the user interface, and are not covered by this project's MIT/Apache-2.0 license.
